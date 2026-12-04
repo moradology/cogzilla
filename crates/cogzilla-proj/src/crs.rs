@@ -957,7 +957,12 @@ impl CrsModel {
                     9001 => 1.0,
                     9002 => 0.3048,
                     9003 => 1200.0 / 3937.0,
-                    _ => return Err(unsupported("linear units other than metres or feet")),
+                    9036 => 1000.0,
+                    _ => {
+                        return Err(unsupported(
+                            "linear units other than metres, kilometres, or feet",
+                        ));
+                    }
                 };
                 let model_unit = model.linear_unit_metres();
                 if (gk_unit - model_unit).abs() / gk_unit.max(model_unit) > 1e-6 {

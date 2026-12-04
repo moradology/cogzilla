@@ -1529,4 +1529,47 @@ fn geostationary_from_geo_keys_gdal_esri_pe_string_goes_and_meteosat() {
     bad_ellip.semi_major_axis = Some(6_371_000.0);
     bad_ellip.inv_flattening = Some(0.0);
     assert!(CrsModel::from_geo_keys(&bad_ellip).is_err());
+
+    // Real GDAL 3.12 / rasterio 1.5 GeoTIFF outputs:
+    // 1. Meteosat ESRI PE String with PARAMETER["Height", ...] & Option=0 (no EXTENSION["PROJ4"])
+    let gdal_met_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Longitude_Of_Center",0.0],PARAMETER["Height",35785831.0],PARAMETER["Option",0.0],UNIT["Meter",1.0]]"#;
+    let gk_gdal_met = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        geographic_type: Some(4326),
+        geog_angular_units: Some(9102),
+        pcs_citation: Some(gdal_met_pe.to_string()),
+        proj_linear_units: Some(9001),
+        ..Default::default()
+    };
+    let gdal_met = CrsModel::from_geo_keys(&gk_gdal_met)
+        .expect("GDAL 3.12 Meteosat ESRI PE String should parse");
+    assert!(matches!(
+        gdal_met,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::Y && (g.h - 35_785_831.0).abs() < 1e-6
+    ));
+
+    // 2. GOES-16 in kilometres (ProjLinearUnitsGeoKey = 9036 + UNIT["kilometre", 1000] + Unknown based on GRS 1980)
+    let gdal_km_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786.023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["kilometre",1000],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +a=6378137 +b=6356752.31414 +units=km +no_defs"]]"#;
+    let gk_gdal_km = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        geographic_type: Some(32767),
+        semi_major_axis: Some(6_378_137.0),
+        inv_flattening: Some(298.257_222_101),
+        geog_angular_units: Some(9102),
+        pcs_citation: Some(gdal_km_pe.to_string()),
+        proj_linear_units: Some(9036),
+        ..Default::default()
+    };
+    let gdal_km =
+        CrsModel::from_geo_keys(&gk_gdal_km).expect("GDAL 3.12 km GOES-16 GeoKeys should parse");
+    assert!(matches!(
+        gdal_km,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::X
+                && (g.h - 35_786_023.0).abs() < 1e-3
+                && (g.unit - 1000.0).abs() < 1e-9
+    ));
 }

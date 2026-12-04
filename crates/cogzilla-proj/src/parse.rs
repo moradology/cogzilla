@@ -330,6 +330,11 @@ fn parse_proj4(
                     .ok()
                     .filter(|v| v.is_finite())
                     .ok_or_else(|| invalid(format!("invalid '+h={val}' in PROJ string")))?;
+                if let Some(prev) = h
+                    && (prev - v).abs() > 1e-6
+                {
+                    return Err(invalid("conflicting +h parameters in PROJ string".into()));
+                }
                 h = Some(v);
             }
             "sweep" => {
@@ -1810,6 +1815,7 @@ mod tests {
             "+proj=geos +h=-35786023 +lon_0=-75 +sweep=x +datum=WGS84",
             "+proj=geos +h=35786023 +lon_0=-75 +sweep=z +datum=WGS84",
             "+proj=geos +h=35786023 +sweep=x +sweep=y +datum=WGS84",
+            "+proj=geos +h=35786023 +h=35785831 +datum=WGS84",
             "+proj=geos +h=35786023 +units=m +to_meter=1000 +datum=WGS84",
             "+proj=geos +h=35786023 +datum=NAD27",
             "+proj=geos +h=35786023 +zone=10",
@@ -1881,5 +1887,56 @@ mod tests {
 
         let wkt_rot_towgs84 = r#"PROJCS["Geos_Rot",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,0,0,0,1.5]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["satellite_height",35786023],UNIT["metre",1]]"#;
         assert!(CrsModel::from_wkt(wkt_rot_towgs84).is_err());
+
+        // 6. Real GDAL 3.12 / rasterio 1.5 WKT formats
+        // GOES-16 GRS80 serialized with "Unknown based on GRS 1980 ellipsoid"
+        let wkt_gdal_goes_grs80 = r#"PROJCS["unnamed",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +a=6378137 +b=6356752.31414 +units=m +no_defs"]]"#;
+        let (gdal_goes_m, _) = CrsModel::from_wkt(wkt_gdal_goes_grs80).unwrap();
+        let (ggx, ggy) = gdal_goes_m.from_lonlat_deg(-100.0, 40.0);
+        assert!(
+            (ggx - (-1_947_935.148_979_773_3)).abs() < 1e-2
+                && (ggy - 3_852_931.246_131_861).abs() < 1e-2,
+            "GDAL GRS80 GOES-16 mismatch: ({ggx}, {ggy})"
+        );
+
+        // Meteosat ESRI WKT: PARAMETER["Height", ...], Longitude_Of_Center, Option=0, NO PROJ4 extension
+        let wkt_gdal_met_esri = r#"PROJCS["unnamed",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Longitude_Of_Center",0.0],PARAMETER["Height",35785831.0],PARAMETER["Option",0.0],UNIT["Meter",1.0]]"#;
+        let (gdal_met_m, _) = CrsModel::from_wkt(wkt_gdal_met_esri).unwrap();
+        assert_eq!(gdal_met_m, met_y);
+
+        // ESRI Option=1 selects SweepAxis::X; invalid Option=2 or conflicting Option vs PROJ4 rejected
+        let wkt_opt1 = r#"PROJCS["unnamed",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["Longitude_Of_Center",-75.0],PARAMETER["Height",35786023.0],PARAMETER["Option",1.0],UNIT["Meter",1.0]]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(wkt_opt1).unwrap().0,
+            CrsModel::Geostationary(g) if g.sweep == SweepAxis::X
+        ));
+        let wkt_opt2 = wkt_opt1.replace(r#"PARAMETER["Option",1.0]"#, r#"PARAMETER["Option",2.0]"#);
+        assert!(CrsModel::from_wkt(&wkt_opt2).is_err());
+
+        // WKT1 in kilometres: satellite_height is in outer PROJCS UNIT (35786.023 km -> 35786023 m)
+        let wkt_km = r#"PROJCS["GOES_KM",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786.023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["kilometre",1000],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=km +no_defs"]]"#;
+        let (km_m, _) = CrsModel::from_wkt(wkt_km).unwrap();
+        assert!(matches!(
+            km_m,
+            CrsModel::Geostationary(g)
+                if g.sweep == SweepAxis::X
+                    && (g.h - 35_786_023.0).abs() < 1e-3
+                    && (g.unit - 1000.0).abs() < 1e-9
+        ));
+
+        // EXTENSION["PROJ4", ...] contradictions (+proj, +lon_0, +x_0) must be rejected
+        for bad_ext in [
+            "+proj=moll +lon_0=-75",
+            "+proj=geos +h=35786023 +lon_0=-137 +sweep=x",
+            "+proj=geos +h=35786023 +lon_0=-75 +x_0=5000 +sweep=x",
+        ] {
+            let wkt_bad_ext = format!(
+                r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","{bad_ext}"]]"#
+            );
+            assert!(
+                CrsModel::from_wkt(&wkt_bad_ext).is_err(),
+                "should reject conflicting EXTENSION: {bad_ext}"
+            );
+        }
     }
 }

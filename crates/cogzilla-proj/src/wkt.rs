@@ -1345,14 +1345,19 @@ fn sweep_from_method_name(name: &str) -> Option<SweepAxis> {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Proj4ExtensionHints {
+    proj: Option<String>,
     sweep: Option<SweepAxis>,
     h_m: Option<f64>,
+    lon0_deg: Option<f64>,
+    x0_m: Option<f64>,
+    y0_m: Option<f64>,
 }
 
 /// Inspect `EXTENSION["PROJ4", "..."]` children of a WKT1 `PROJCS` node for geostationary
-/// parameters that WKT1 lacks standard parameter names for (notably `+sweep=x|y` and `+h=`).
+/// parameters that WKT1 lacks standard parameter names for (notably `+sweep=x|y`), and
+/// cross-check `+proj`, `+h`, `+lon_0`, `+x_0`, `+y_0` for contradictions.
 fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, String> {
     let mut hints = Proj4ExtensionHints::default();
     for child in root.children() {
@@ -1378,6 +1383,16 @@ fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, Stri
                 continue;
             };
             match key {
+                "proj" => {
+                    if let Some(ref prev) = hints.proj
+                        && prev != val
+                    {
+                        return Err(
+                            "conflicting +proj parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.proj = Some(val.to_string());
+                }
                 "sweep" => {
                     let parsed = match val {
                         "x" => SweepAxis::X,
@@ -1410,11 +1425,94 @@ fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, Stri
                     }
                     hints.h_m = Some(v);
                 }
+                "lon_0" => {
+                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                        format!("invalid '+lon_0={val}' in EXTENSION[\"PROJ4\"]")
+                    })?;
+                    if let Some(prev) = hints.lon0_deg
+                        && angular_diff_deg(prev, v) > 1e-3
+                    {
+                        return Err(
+                            "conflicting +lon_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.lon0_deg = Some(v);
+                }
+                "x_0" => {
+                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                        format!("invalid '+x_0={val}' in EXTENSION[\"PROJ4\"]")
+                    })?;
+                    if let Some(prev) = hints.x0_m
+                        && (prev - v).abs() > 1.0
+                    {
+                        return Err(
+                            "conflicting +x_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.x0_m = Some(v);
+                }
+                "y_0" => {
+                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                        format!("invalid '+y_0={val}' in EXTENSION[\"PROJ4\"]")
+                    })?;
+                    if let Some(prev) = hints.y0_m
+                        && (prev - v).abs() > 1.0
+                    {
+                        return Err(
+                            "conflicting +y_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.y0_m = Some(v);
+                }
                 _ => {}
             }
         }
     }
     Ok(hints)
+}
+
+/// Parse ESRI Geostationary `PARAMETER["Option", 0|1]` (`0` => sweep Y, `1` => sweep X).
+fn parse_esri_geostationary_option(root: &WktNode<'_>) -> Result<Option<SweepAxis>, String> {
+    let mut opt_sweep: Option<SweepAxis> = None;
+    let check_param = |child: &WktNode<'_>, opt_sweep: &mut Option<SweepAxis>| -> Result<(), String> {
+        if !child.keyword.eq_ignore_ascii_case("PARAMETER") {
+            return Ok(());
+        }
+        let Some(name) = child.first_str() else {
+            return Ok(());
+        };
+        if normalize_label(name) != "option" {
+            return Ok(());
+        }
+        let Some(raw) = child.arg_f64(1) else {
+            return Err("invalid non-numeric Geostationary Option parameter".to_string());
+        };
+        let parsed = if raw.abs() < 1e-9 {
+            SweepAxis::Y
+        } else if (raw - 1.0).abs() < 1e-9 {
+            SweepAxis::X
+        } else {
+            return Err(format!(
+                "unsupported ESRI Geostationary Option={raw} (expected 0 for sweep=y or 1 for sweep=x)"
+            ));
+        };
+        if let Some(prev) = *opt_sweep
+            && prev != parsed
+        {
+            return Err("conflicting Geostationary Option parameters".to_string());
+        }
+        *opt_sweep = Some(parsed);
+        Ok(())
+    };
+    for child in root.children() {
+        check_param(child, &mut opt_sweep)?;
+    }
+    if let Some(conv) = root.find_child(&["CONVERSION"]) {
+        for child in conv.children() {
+            check_param(child, &mut opt_sweep)?;
+        }
+    }
+    Ok(opt_sweep)
 }
 
 /// Validate that an authority-free WKT projected CRS (such as Mollweide or Geostationary)
@@ -1447,11 +1545,22 @@ fn validate_wgs84_compatible_wkt_params(
     };
 
     // Validate positive datum compatibility with WGS84: any named datum must be recognized as
-    // WGS84-compatible (except an explicit `"unknown"`/`"unnamed"` datum on a spherical Earth).
+    // WGS84-compatible, except explicit `"unknown"`/`"unnamed"` datums (or GDAL's writer-generated
+    // `"Unknown based on WGS 84 ellipsoid"` / `"Unknown based on GRS 1980 ellipsoid"`) whose
+    // ellipsoid has already been verified above as WGS84/GRS80 or an Earth-radius sphere.
     if let Some(ref datum_name) = params.datum_name {
         let norm = normalize_label(datum_name);
-        let allow_unknown_sphere = is_sphere && matches!(norm.as_str(), "unknown" | "unnamed" | "");
-        if !allow_unknown_sphere {
+        let allow_unknown_compatible = matches!(
+            norm.as_str(),
+            "unknown"
+                | "unnamed"
+                | ""
+                | "unknown based on wgs 84 ellipsoid"
+                | "unknown based on wgs84 ellipsoid"
+                | "unknown based on grs 1980 ellipsoid"
+                | "unknown based on grs80 ellipsoid"
+        ) && (is_sphere || params.ellipsoid.is_some());
+        if !allow_unknown_compatible {
             match classify_datum_name(datum_name) {
                 Some(declared_datum) if declared_datum.matches(ExpectedDatum::Wgs84Like) => {}
                 Some(declared_datum) => {
@@ -1567,17 +1676,33 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
         DeclaredMethod::Geostationary => {
             let ellip = validate_wgs84_compatible_wkt_params(&params, "Geostationary")?;
             let ext = parse_proj4_extension(root)?;
-
-            let method_sweep = sweep_from_method_name(method_name);
-            if let (Some(ms), Some(es)) = (method_sweep, ext.sweep)
-                && ms != es
+            if let Some(ref ext_proj) = ext.proj
+                && ext_proj != "geos"
             {
                 return Err(format!(
-                    "conflicting sweep axis between method '{}' ({ms:?}) and EXTENSION[\"PROJ4\"] ({es:?})",
-                    method_name
+                    "conflicting '+proj={ext_proj}' in EXTENSION[\"PROJ4\"] for Geostationary projection"
                 ));
             }
-            let sweep = method_sweep.or(ext.sweep).unwrap_or(SweepAxis::Y);
+            let option_sweep = parse_esri_geostationary_option(root)?;
+
+            let method_sweep = sweep_from_method_name(method_name);
+            let mut sweep_opt = method_sweep;
+            for (source, candidate) in [
+                ("EXTENSION[\"PROJ4\"]", ext.sweep),
+                ("PARAMETER[\"Option\"]", option_sweep),
+            ] {
+                if let Some(cand) = candidate {
+                    if let Some(prev) = sweep_opt
+                        && prev != cand
+                    {
+                        return Err(format!(
+                            "conflicting sweep axis ({prev:?}) and {source} ({cand:?}) for Geostationary projection"
+                        ));
+                    }
+                    sweep_opt = Some(cand);
+                }
+            }
+            let sweep = sweep_opt.unwrap_or(SweepAxis::Y);
 
             if let (Some(wh), Some(eh)) = (params.satellite_height_m, ext.h_m)
                 && (wh - eh).abs() > 1.0
@@ -1586,6 +1711,28 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
                     "conflicting satellite_height ({wh} m) and EXTENSION[\"PROJ4\"] +h={eh}"
                 ));
             }
+            if let (Some(wlon), Some(elon)) = (params.lon0_deg, ext.lon0_deg)
+                && angular_diff_deg(wlon, elon) > 1e-3
+            {
+                return Err(format!(
+                    "conflicting central meridian ({wlon}°) and EXTENSION[\"PROJ4\"] +lon_0={elon}"
+                ));
+            }
+            if let (Some(wfe), Some(efe)) = (params.false_easting_m, ext.x0_m)
+                && (wfe - efe).abs() > 1.0
+            {
+                return Err(format!(
+                    "conflicting false_easting ({wfe} m) and EXTENSION[\"PROJ4\"] +x_0={efe}"
+                ));
+            }
+            if let (Some(wfn), Some(efn)) = (params.false_northing_m, ext.y0_m)
+                && (wfn - efn).abs() > 1.0
+            {
+                return Err(format!(
+                    "conflicting false_northing ({wfn} m) and EXTENSION[\"PROJ4\"] +y_0={efn}"
+                ));
+            }
+
             let h = params
                 .satellite_height_m
                 .or(ext.h_m)
@@ -1601,9 +1748,9 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
                 return Err(format!("invalid linear unit ({unit} m)"));
             }
 
-            let lon0 = params.lon0_deg.unwrap_or(0.0);
-            let fe_m = params.false_easting_m.unwrap_or(0.0);
-            let fn_m = params.false_northing_m.unwrap_or(0.0);
+            let lon0 = params.lon0_deg.or(ext.lon0_deg).unwrap_or(0.0);
+            let fe_m = params.false_easting_m.or(ext.x0_m).unwrap_or(0.0);
+            let fn_m = params.false_northing_m.or(ext.y0_m).unwrap_or(0.0);
             if !lon0.is_finite() || !fe_m.is_finite() || !fn_m.is_finite() {
                 return Err("non-finite Geostationary projection parameter".to_string());
             }
@@ -1942,13 +2089,22 @@ fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
         }
     }
 
-    // Geostationary sweep axis from WKT2 method name or WKT1 EXTENSION["PROJ4", ...]
+    // Geostationary sweep axis from WKT2 method name, WKT1 EXTENSION["PROJ4", ...], or ESRI Option
     let method_sweep = out
         .projection_method
         .as_deref()
         .and_then(sweep_from_method_name);
     let ext_sweep = parse_proj4_extension(root).ok().and_then(|h| h.sweep);
-    out.sweep_axis = method_sweep.or(ext_sweep);
+    let opt_sweep = if out
+        .projection_method
+        .as_deref()
+        .is_some_and(|m| classify_projection_method(m) == DeclaredMethod::Geostationary)
+    {
+        parse_esri_geostationary_option(root).ok().flatten()
+    } else {
+        None
+    };
+    out.sweep_axis = method_sweep.or(ext_sweep).or(opt_sweep);
 
     out
 }
@@ -2015,12 +2171,8 @@ fn apply_wkt_parameter(
         | "northing at false origin"
         | "northing at projection centre"
         | "northing at projection center" => out.false_northing_m = Some(len_m()),
-        "satellite height" | "perspective point height" => {
-            let scale = param
-                .find_child(&["LENGTHUNIT", "UNIT"])
-                .and_then(|u| u.arg_f64(1))
-                .unwrap_or(1.0);
-            out.satellite_height_m = Some(raw_val * scale);
+        "satellite height" | "perspective point height" | "height" => {
+            out.satellite_height_m = Some(len_m());
         }
         _ => {}
     }
