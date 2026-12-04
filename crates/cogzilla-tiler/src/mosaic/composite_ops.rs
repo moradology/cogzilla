@@ -15,17 +15,17 @@ use cogzilla_zonal::{
 };
 use serde_json::{Map, Value};
 
-use crate::array_type::wider_type;
+use crate::array_type::{DtypeRule, wider_type};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
-use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
+use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams,
-    SceneRenderStep, classify_scene_render_result, default_raw_band_count,
+    classify_scene_render_result, default_raw_band_count,
     push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold, reads_whole_numbers,
     render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
@@ -146,19 +146,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut eff_fmt: Option<OutputFormat> = None;
     let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormap> = None;
-    let mut acc_rgba: Option<Vec<u8>> = None;
-    let mut acc_f64: Option<(usize, Vec<f64>)> = None;
-    let mut out_kind_f64: Option<SampleType> = None;
-    let mut filled_mask_f64: Vec<bool> = Vec::new();
+    let mut first_acc: Option<FirstAccumulator> = None;
+    let mut f64_dtype_rule = DtypeRule::empty();
     let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
-    let mut filled = 0usize;
-    let mut opaque_count = 0usize;
-    let mut any_ok = false;
-    let mut last_err: Option<TilerError> = None;
-    let mut used_assets: Vec<String> = Vec::new();
-    let mut failed_assets: Vec<String> = Vec::new();
+    let mut tracker = SceneErrorTracker::default();
 
     let prescanned_widest_st: Option<SampleType> = if scenes.len() > 1
         && method != Selection::First
@@ -176,14 +169,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let Some(cogs) = try_open_scene_cogs(
-            &tiler.store,
-            scene,
-            opts.nodata,
-            Some(&mut failed_assets),
-            &mut last_err,
-        )
-        .await?
+        let Some(cogs) =
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker).await?
         else {
             continue;
         };
@@ -244,27 +231,38 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }
         let resample = resolve_resample(&cogs[0]);
         if scenes.len() == 1 && method == Selection::First {
-            let d = render_scene_crs_bbox(
-                tiler,
-                &SceneCrsBboxParams {
-                    cogs: &cogs,
-                    bbox,
-                    dst_crs,
-                    out_w,
-                    out_h,
-                    poly_mask,
-                    bands: &bands,
-                    resample,
-                    fmt: scene_fmt,
-                    nodata: None,
-                    custom_lut: custom_lut.as_ref(),
-                    cf: opts.color_formula,
-                    return_mask: opts.return_mask,
-                    unscale: opts.unscale,
-                },
-            )
-            .await?;
-            return Ok((wrap_output(d, scene_fmt, true), scene.clone(), failed_assets));
+            let step = classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox,
+                        dst_crs,
+                        out_w,
+                        out_h,
+                        poly_mask,
+                        bands: &bands,
+                        resample,
+                        fmt: scene_fmt,
+                        nodata: None,
+                        custom_lut: custom_lut.as_ref(),
+                        cf: opts.color_formula,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await,
+                scene,
+                &mut tracker,
+            )?;
+            let Some(d) = tracker.observe(step) else {
+                continue;
+            };
+            return Ok((
+                wrap_output(d, scene_fmt, true),
+                scene.clone(),
+                tracker.into_failed_assets(),
+            ));
         }
         if method == Selection::First
             && matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -279,11 +277,13 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 MAX_FIRST_F64_WORKING_BYTES,
                 "width, height, or band count",
             )?;
-            out_kind_f64 = Some(match out_kind_f64 {
-                Some(prev) => wider_type(prev, sample_type),
-                None => sample_type,
-            });
-            let raw = match classify_scene_render_result(
+            let scene_rule: DtypeRule = cogs
+                .iter()
+                .map(|c| c.index.full_res().sample_type)
+                .collect();
+            let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px));
+            acc.merge_dtype(scene_rule);
+            let step = classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
                     &SceneCrsBboxParams {
@@ -305,41 +305,15 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                Some(&mut failed_assets),
-                &mut last_err,
-            )? {
-                SceneRenderStep::Rendered(b) => b,
-                SceneRenderStep::OutOfBounds => {
-                    any_ok = true;
-                    continue;
-                }
-                SceneRenderStep::Skipped => continue,
+                &mut tracker,
+            )?;
+            let Some(raw) = tracker.observe(step) else {
+                continue;
             };
-            any_ok = true;
-            used_assets.extend(scene.iter().cloned());
-            if total_px == 0 {
-                continue;
-            }
+            tracker.record_used(scene);
             let expected_nb = bands.output_bands().max(1);
-            crate::buffer::ChwShape::new(expected_nb, out_h as usize, out_w as usize)
-                .validate_byte_len(8, raw.len())?;
-            if filled_mask_f64.is_empty() {
-                filled_mask_f64.resize(total_px, false);
-            }
-            let (acc_nb, acc) = acc_f64
-                .get_or_insert_with(|| (expected_nb, vec![f64::NAN; expected_nb * total_px]));
-            if *acc_nb != expected_nb {
-                continue;
-            }
-            composite_float_first::<f64, f64>(
-                acc,
-                &mut filled_mask_f64,
-                &raw,
-                expected_nb,
-                total_px,
-                &mut filled,
-            );
-            if filled >= total_px {
+            acc.push_f64_bytes_exact(&raw, expected_nb, out_h as usize, out_w as usize)?;
+            if acc.is_complete() {
                 break;
             }
             continue;
@@ -355,11 +329,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 MAX_MEDIAN_BUFFER_BYTES,
                 "width, height, or band count",
             )?;
-            out_kind_f64 = Some(match out_kind_f64 {
-                Some(prev) => wider_type(prev, sample_type),
-                None => sample_type,
-            });
-            let raw = match classify_scene_render_result(
+            let scene_rule: DtypeRule = cogs
+                .iter()
+                .map(|c| c.index.full_res().sample_type)
+                .collect();
+            f64_dtype_rule = f64_dtype_rule.merge(scene_rule);
+            let step = classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
                     &SceneCrsBboxParams {
@@ -381,13 +356,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                Some(&mut failed_assets),
-                &mut last_err,
-            )? {
-                SceneRenderStep::Rendered(b) => b,
-                SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
+                &mut tracker,
+            )?;
+            let Some(raw) = tracker.observe(step) else {
+                continue;
             };
-            any_ok = true;
             let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
             let absent = opts
                 .nodata
@@ -411,7 +384,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )? {
                 continue;
             }
-            used_assets.extend(scene.iter().cloned());
+            tracker.record_used(scene);
             if fold_f64.as_ref().is_some_and(Fold::is_done) {
                 break;
             }
@@ -428,7 +401,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 MAX_MEDIAN_BUFFER_BYTES,
                 "width, height, or band count",
             )?;
-            let raw = match classify_scene_render_result(
+            let step = classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
                     &SceneCrsBboxParams {
@@ -450,13 +423,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                Some(&mut failed_assets),
-                &mut last_err,
-            )? {
-                SceneRenderStep::Rendered(b) => b,
-                SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
+                &mut tracker,
+            )?;
+            let Some(raw) = tracker.observe(step) else {
+                continue;
             };
-            any_ok = true;
             let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
             let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
             if !push_raw_f32_scene_to_fold(
@@ -475,13 +446,13 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )? {
                 continue;
             }
-            used_assets.extend(scene.iter().cloned());
+            tracker.record_used(scene);
             if fold.as_ref().is_some_and(Fold::is_done) {
                 break;
             }
             continue;
         }
-        let raw = match classify_scene_render_result(
+        let step = classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler,
                 &SceneCrsBboxParams {
@@ -503,39 +474,44 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )
             .await,
             scene,
-            Some(&mut failed_assets),
-            &mut last_err,
-        )? {
-            SceneRenderStep::Rendered(b) => b,
-            SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
+            &mut tracker,
+        )?;
+        let Some(raw) = tracker.observe(step) else {
+            continue;
         };
-        any_ok = true;
-        used_assets.extend(scene.iter().cloned());
-        if raw.len() != total_px * 4 {
+        tracker.record_used(scene);
+        let acc = first_acc.get_or_insert_with(|| FirstAccumulator::rgba(total_px));
+        if !acc.push_rgba(&raw) {
             continue;
         }
-        let acc = acc_rgba.get_or_insert_with(|| vec![0u8; total_px * 4]);
-        composite_rgba_first(acc, &raw, &mut filled, &mut opaque_count);
-        if filled >= total_px {
+        if acc.is_complete() {
             break;
         }
     }
-    if !any_ok {
-        return Err(last_err.unwrap_or_else(|| {
+    if !tracker.any_ok() {
+        return Err(tracker.take_last_err().unwrap_or_else(|| {
             TilerError::NotFound("no readable mosaic scenes intersect requested bounds".into())
         }));
     }
+    let (used_assets, failed_assets) = tracker.into_assets();
     let final_fmt = eff_fmt.unwrap_or(fmt);
     if method == Selection::First
         && matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
-        let (out_nb, vals_f64) = acc_f64.unwrap_or_else(|| {
-            let nb = first_bands
-                .as_ref()
-                .map(|b| default_raw_band_count(b, method))
-                .unwrap_or(1);
-            (nb, vec![f64::NAN; nb * total_px])
-        });
+        let default_nb = first_bands
+            .as_ref()
+            .map(|b| default_raw_band_count(b, method))
+            .unwrap_or(1);
+        let (out_nb, vals_f64, _, _, out_kind_f64) = match first_acc {
+            Some(acc) => acc.into_f64(default_nb),
+            None => (
+                default_nb,
+                vec![f64::NAN; default_nb * total_px],
+                Vec::new(),
+                0,
+                None,
+            ),
+        };
         if matches!(final_fmt, OutputFormat::NpyF64) {
             let kind = out_kind_f64.unwrap_or(SampleType::Float64);
             let npy = cogzilla_kernel::encode_npy_typed_f64(
@@ -572,7 +548,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     .as_ref()
                     .map(|b| default_raw_band_count(b, method))
                     .unwrap_or(1);
-                (nb, vec![f64::NAN; nb * total_px])
+                let fill = if method == Selection::Count {
+                    0.0
+                } else {
+                    f64::NAN
+                };
+                (nb, vec![fill; nb * total_px])
             }
         };
         if method == Selection::Count
@@ -596,7 +577,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
                 Selection::Stdev => SampleType::Float64,
                 Selection::Iqr => SampleType::Float32,
-                _ => out_kind_f64.unwrap_or(SampleType::Float64),
+                _ => f64_dtype_rule.resolve().unwrap_or(SampleType::Float64),
             };
             let npy = cogzilla_kernel::encode_npy_typed_f64(
                 &vals_f64,
@@ -640,7 +621,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                         .as_ref()
                         .map(|b| default_raw_band_count(b, method))
                         .unwrap_or(1);
-                    (nb, vec![f32::NAN; nb * total_px])
+                    let fill = if method == Selection::Count {
+                        0.0
+                    } else {
+                        f32::NAN
+                    };
+                    (nb, vec![fill; nb * total_px])
                 }
             };
         if method == Selection::Count
@@ -737,7 +723,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         );
         return Ok((wrap_output(data, final_fmt, false), used_assets, failed_assets));
     }
-    let mut acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
+    let mut acc = match first_acc {
+        Some(acc) => acc.into_rgba().0,
+        None => vec![0u8; total_px * 4],
+    };
     // A terrain encoding's `nodata_height` goes into the pixels no scene reached.
     if let Some(fill) = first_bands.as_ref().and_then(RenderStyle::terrain_nodata_fill) {
         crate::encode::fill_clear_pixels(&mut acc, fill);
@@ -842,16 +831,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
-    let mut any_ok = false;
-    let mut last_err: Option<TilerError> = None;
-    let mut used_assets: Vec<String> = Vec::new();
+    let mut tracker = SceneErrorTracker::default();
 
     for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
         let Some(cogs) =
-            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker).await?
         else {
             continue;
         };
@@ -998,7 +985,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             stats_cap,
             "max_size, width, height, or band count",
         )?;
-        let raw = match classify_scene_render_result(
+        let step = classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler,
                 &SceneCrsBboxParams {
@@ -1024,13 +1011,11 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             )
             .await,
             scene,
-            None,
-            &mut last_err,
-        )? {
-            SceneRenderStep::Rendered(b) => b,
-            SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
+            &mut tracker,
+        )?;
+        let Some(raw) = tracker.observe(step) else {
+            continue;
         };
-        any_ok = true;
         let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
         if scene_use_f64 {
             let absent = opts
@@ -1055,7 +1040,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             )? {
                 continue;
             }
-            used_assets.extend(scene.iter().cloned());
+            tracker.record_used(scene);
             if fold_f64.as_ref().is_some_and(Fold::is_done) {
                 break;
             }
@@ -1078,14 +1063,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         )? {
             continue;
         }
-        used_assets.extend(scene.iter().cloned());
+        tracker.record_used(scene);
         if fold.as_ref().is_some_and(Fold::is_done) {
             break;
         }
     }
 
-    if !any_ok {
-        if let Some(err) = last_err {
+    if !tracker.rendered_any() {
+        if let Some(err) = tracker.take_last_err() {
             return Err(err);
         }
         if let Some(mask) = poly_mask
@@ -1109,6 +1094,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             "no readable mosaic scenes intersect requested bounds".into(),
         ));
     }
+    let (used_assets, _) = tracker.into_assets();
 
     let (out_w, out_h) = out_dims.unwrap_or((1, 1));
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -1377,10 +1363,10 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
     .await?;
 
     let mut probed: Option<(Vec<u16>, Vec<String>, SampleType)> = None;
-    let mut last_err: Option<TilerError> = None;
+    let mut tracker = SceneErrorTracker::default();
     for scene in grouped.iter().take(8) {
         let Some(cogs) =
-            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker).await?
         else {
             continue;
         };
@@ -1734,6 +1720,56 @@ mod tests {
             matches!(err, TilerError::BadGateway(_)),
             "expected BadGateway for missing asset, got: {err:?}"
         );
+
+        // An opened scene that renders OutOfBounds must succeed cleanly (not 404) across all
+        // 4 arms (`f64 First`, `f64 Mean`, `f32 Mean`, `RGBA First`).
+        let oob_uri = "mem://composite_ops_oob_scene.tif";
+        let store_oob = MemoryByteStore::new();
+        store_oob.insert(
+            oob_uri,
+            make_f32_cog(&[vec![5.0; 16]], 4, 4, [0.0, 0.0, 2.0, 2.0], None),
+        );
+        let tiler_oob = TilerContext::new(store_oob, 4 * 1024 * 1024);
+        let oob_scenes = vec![vec![oob_uri.to_string()], vec![oob_uri.to_string()]];
+        let far_bbox = [50.0, 50.0, 52.0, 52.0];
+        for (label, sel, fmt) in [
+            ("f64_first", Selection::First, OutputFormat::RawF64),
+            ("f64_mean", Selection::Mean, OutputFormat::RawF64),
+            ("f32_mean", Selection::Mean, OutputFormat::RawF32),
+            ("rgba_first", Selection::First, OutputFormat::RawRgba),
+        ] {
+            let opts = default_bbox_opts(sel);
+            let (out, used, failed) = render_mosaic_scenes_bbox_composite(
+                &tiler_oob,
+                &oob_scenes,
+                far_bbox,
+                &CrsModel::Geographic,
+                2,
+                2,
+                None,
+                &opts,
+                fmt,
+                "application/octet-stream",
+                |_, _| {
+                    Ok(RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 255.0),
+                        colormap: ColormapName::Grayscale,
+                    })
+                },
+                |_, _, _| fmt,
+                |_, _| {},
+                |_, _| Ok(None),
+                |_| ResampleMode::Nearest,
+                simple_paint_fn,
+                |b, _, _| b,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("arm {label} must handle OutOfBounds cleanly, got {e:?}"));
+            assert!(!out.is_empty(), "arm {label} returned empty bytes");
+            assert!(used.is_empty(), "arm {label} should not record OOB scene as used");
+            assert!(failed.is_empty(), "arm {label} should not record OOB scene as failed");
+        }
     }
 
     #[tokio::test]

@@ -146,7 +146,7 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
 /// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
 /// asked for a `nodata_height` has it written into the clear pixels first
 /// ([`fill_clear_pixels`]).
-#[cfg(any(feature = "mosaic", test))]
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
@@ -162,6 +162,42 @@ pub(crate) fn encode_mosaic_rgba_output(
             encode_rgba_output(w, h, &filled, format, return_mask)
         }
         None => encode_rgba_output(w, h, rgba, format, return_mask),
+    }
+}
+
+/// Encode a mosaic's composited RGBA buffer for `format` (including [`crate::plan::TilerOutputFormat::Auto`]),
+/// applying terrain `nodata_height` alpha-0 fill *before* resolving effective output alpha for
+/// `Auto` JPEG/PNG selection via [`encode_auto_image`].
+#[cfg(any(feature = "mosaic", test))]
+pub(crate) fn encode_mosaic_rgba_format(
+    style: &RenderStyle,
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: &crate::plan::TilerOutputFormat,
+    return_mask: bool,
+) -> (Bytes, &'static str) {
+    let n_bytes = w.saturating_mul(h).saturating_mul(4).min(rgba.len());
+    let effective: std::borrow::Cow<'_, [u8]> = match style.terrain_nodata_fill() {
+        Some(fill) => {
+            let mut filled = rgba[..n_bytes].to_vec();
+            fill_clear_pixels(&mut filled, fill);
+            std::borrow::Cow::Owned(filled)
+        }
+        None => std::borrow::Cow::Borrowed(&rgba[..n_bytes]),
+    };
+    match format {
+        crate::plan::TilerOutputFormat::Auto => {
+            encode_auto_image(w, h, &effective, 85, return_mask)
+        }
+        crate::plan::TilerOutputFormat::Raster(f) => (
+            encode_rgba_output(w, h, &effective, *f, return_mask),
+            raster_content_type(*f),
+        ),
+        _ => (
+            encode_rgba_output(w, h, &effective, OutputFormat::Png, return_mask),
+            raster_content_type(OutputFormat::Png),
+        ),
     }
 }
 
@@ -426,13 +462,13 @@ mod compat {
         let all_opaque =
             !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
         if all_opaque {
-            (
-                encode_rgba_output(w, h, rgba, OutputFormat::Jpeg { quality: jpeg_quality }, false),
-                "image/jpeg",
-            )
-        } else {
-            (encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask), "image/png")
+            let jpeg =
+                encode_rgba_output(w, h, rgba, OutputFormat::Jpeg { quality: jpeg_quality }, false);
+            if !jpeg.is_empty() {
+                return (jpeg, "image/jpeg");
+            }
         }
+        (encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask), "image/png")
     }
 
     /// Options for [`encode_picture`].
