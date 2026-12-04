@@ -20,6 +20,18 @@ struct WaitState {
     active: usize,
     started: Option<Instant>,
     total: Duration,
+    finished: bool,
+}
+
+/// Told when a request starts and stops waiting on upstream I/O, so an admission controller can
+/// tell requests that are using the server from requests that are only waiting on an origin.
+///
+/// Called with the tracker's lock held: implementations must not block or call back into it.
+pub trait UpstreamWaitObserver: std::fmt::Debug + Send + Sync {
+    /// The request now has at least one upstream wait open.
+    fn wait_started(&self);
+    /// The request has no upstream wait open any more.
+    fn wait_ended(&self);
 }
 
 /// Accumulates non-overlapping wall-clock time spent waiting on upstream network I/O for a
@@ -27,6 +39,7 @@ struct WaitState {
 #[derive(Debug, Default)]
 pub struct UpstreamWaitTracker {
     state: Mutex<WaitState>,
+    observer: Option<Arc<dyn UpstreamWaitObserver>>,
 }
 
 impl UpstreamWaitTracker {
@@ -35,12 +48,25 @@ impl UpstreamWaitTracker {
         Self::default()
     }
 
+    /// Create a tracker that reports the start and end of each wait to `observer`.
+    pub fn with_observer(observer: Arc<dyn UpstreamWaitObserver>) -> Self {
+        Self {
+            observer: Some(observer),
+            ..Self::default()
+        }
+    }
+
     /// Mark the start of an upstream I/O wait interval.
     #[inline]
     pub fn enter(&self) {
         let mut st = self.state.lock();
         if st.active == 0 {
             st.started = Some(Instant::now());
+            if !st.finished
+                && let Some(observer) = &self.observer
+            {
+                observer.wait_started();
+            }
         }
         st.active = st.active.saturating_add(1);
     }
@@ -54,7 +80,28 @@ impl UpstreamWaitTracker {
             && let Some(started) = st.started.take()
         {
             st.total += started.elapsed();
+            if !st.finished
+                && let Some(observer) = &self.observer
+            {
+                observer.wait_ended();
+            }
         }
+    }
+
+    /// Close the tracker when its request ends and return the total wait, like [`Self::elapsed`].
+    ///
+    /// A cancelled request can leave a fetch task behind that still holds the tracker. Its open wait
+    /// is reported as ended here, and the observer hears nothing after this.
+    pub fn finish(&self) -> Duration {
+        let mut st = self.state.lock();
+        if !st.finished
+            && st.started.is_some()
+            && let Some(observer) = &self.observer
+        {
+            observer.wait_ended();
+        }
+        st.finished = true;
+        st.total + st.started.map_or(Duration::ZERO, |s| s.elapsed())
     }
 
     /// Return total accumulated non-overlapping upstream wait duration so far (including any
@@ -125,6 +172,18 @@ pub fn track_upstream_wait() -> UpstreamWaitGuard {
         t.enter();
     }
     UpstreamWaitGuard { tracker }
+}
+
+/// Lock a mutex that its holder keeps across an upstream fetch, counting the time queued behind
+/// that holder as an upstream wait. An uncontended lock records nothing.
+pub async fn lock_tracking_upstream_wait<T>(
+    mutex: &tokio::sync::Mutex<T>,
+) -> tokio::sync::MutexGuard<'_, T> {
+    if let Ok(guard) = mutex.try_lock() {
+        return guard;
+    }
+    let _upstream_wait = track_upstream_wait();
+    mutex.lock().await
 }
 
 #[cfg(test)]
@@ -208,6 +267,67 @@ mod tests {
         assert!(closed >= still_open);
         // After closing, repeated elapsed() calls stay constant.
         assert_eq!(tracker.elapsed(), closed);
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingObserver {
+        started: std::sync::atomic::AtomicUsize,
+        ended: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingObserver {
+        fn counts(&self) -> (usize, usize) {
+            let get = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+            (get(&self.started), get(&self.ended))
+        }
+    }
+
+    impl UpstreamWaitObserver for CountingObserver {
+        fn wait_started(&self) {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn wait_ended(&self) {
+            self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn observer_hears_each_merged_wait_once_and_nothing_after_finish() {
+        let obs = Arc::new(CountingObserver::default());
+        let tracker = UpstreamWaitTracker::with_observer(obs.clone());
+        tracker.enter();
+        tracker.enter();
+        tracker.exit();
+        assert_eq!(obs.counts(), (1, 0), "overlapping waits are one wait");
+        tracker.exit();
+        assert_eq!(obs.counts(), (1, 1));
+
+        // A request cancelled mid-fetch: `finish` ends its wait, and the late exit is ignored.
+        tracker.enter();
+        tracker.finish();
+        assert_eq!(obs.counts(), (2, 2));
+        tracker.exit();
+        tracker.enter();
+        assert_eq!(obs.counts(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn only_a_contended_lock_counts_as_an_upstream_wait() {
+        let mutex = tokio::sync::Mutex::new(());
+        let tracker = Arc::new(UpstreamWaitTracker::new());
+        scope_upstream_wait(Arc::clone(&tracker), async {
+            drop(lock_tracking_upstream_wait(&mutex).await);
+            assert_eq!(tracker.elapsed(), Duration::ZERO);
+
+            let held = mutex.lock().await;
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(held);
+            };
+            let (_guard, ()) = tokio::join!(lock_tracking_upstream_wait(&mutex), release);
+        })
+        .await;
+        assert!(tracker.elapsed() >= Duration::from_millis(30));
     }
 
     #[tokio::test]
