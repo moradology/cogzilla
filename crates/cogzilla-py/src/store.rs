@@ -196,14 +196,9 @@ impl ByteStore for PyByteStore {
     }
 }
 
-<<<<<<< HEAD
-/// Explicitly overrides [`CogBlockStore`] methods (including `with_nodata`) so
+/// Explicitly forwards [`CogBlockStore`] methods (including `with_nodata` and `with_rpc`) so
 /// [`PyByteStore::Native`] hits `CogStore`'s tuned native mmap / coalescer / disk-cache /
 /// singleflight-LRU / handle-preserving view paths.
-=======
-/// Explicitly forwards [`CogBlockStore`] methods so [`PyByteStore::Native`] hits
-/// `CogStore`'s tuned native mmap / coalescer / disk-cache / singleflight-LRU / memoized-view fast paths.
->>>>>>> 1687cc61 (fix(io,proj,wasm,py): resolve #1995, #1996, #1997, #1998)
 impl CogBlockStore for PyByteStore {
     fn caches_opened_cogs(&self) -> bool {
         matches!(self, Self::Native(_))
