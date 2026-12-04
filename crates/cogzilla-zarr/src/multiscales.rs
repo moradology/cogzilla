@@ -7,19 +7,33 @@ use serde_json::Value;
 
 use crate::{ArrayMeta, GroupView, ZarrError, ZarrHierarchy};
 
+/// Declared OME-NGFF `coordinateTransformations` (`scale` and/or `translation`) for a multiscale
+/// level, in array axis order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MultiscaleTransform {
+    /// Per-axis scale factors from `{"type": "scale", "scale": [...]}`.
+    pub scale: Option<Vec<f64>>,
+    /// Per-axis translations from `{"type": "translation", "translation": [...]}`.
+    pub translation: Option<Vec<f64>>,
+}
+
 /// One overview level inside a multiscale pyramid.
 #[derive(Debug, Clone)]
 pub struct MultiscaleLevel {
-    /// Group path of this level relative to the hierarchy root (e.g. `"0"`, `"1"`).
+    /// Group path of this level relative to the hierarchy root (e.g. `"0"`, `"1"` for GeoZarr
+    /// subgroup layouts, or the parent group path `""` / `"img"` for direct OME-NGFF arrays).
     pub group_path: String,
-    /// Variable name inside `group_path` (e.g. `"elevation"`).
+    /// Variable name inside `group_path` (e.g. `"elevation"` for subgroup layouts, or `"0"` /
+    /// `"1"` for direct OME-NGFF arrays).
     pub variable: String,
-    /// Full store prefix for chunk keys (e.g. `"0/elevation"`).
+    /// Full store prefix for chunk keys (e.g. `"0/elevation"` or `"0"`).
     pub store_prefix: String,
     pub width: u32,
     pub height: u32,
     /// Relative downsampling factor compared to level 0 (`1.0` for finest level, `2.0` for 2x coarser).
     pub downsample_factor: f64,
+    /// Optional declared `coordinateTransformations` (`scale` / `translation`) from the dataset entry.
+    pub transform: Option<MultiscaleTransform>,
 }
 
 /// Ordered multiscale pyramid (finest level first, coarsest level last).
@@ -28,9 +42,30 @@ pub struct MultiscalePyramid {
     pub levels: Vec<MultiscaleLevel>,
 }
 
+struct DatasetEntry {
+    path: String,
+    transform: Option<MultiscaleTransform>,
+}
+
+struct RawLevel {
+    group_path: String,
+    variable: String,
+    store_prefix: String,
+    width: u32,
+    height: u32,
+    x_axis: usize,
+    y_axis: usize,
+    transform: Option<MultiscaleTransform>,
+    is_direct_array: bool,
+}
+
 impl MultiscalePyramid {
-    /// Inspect `group`'s `multiscales` attribute (supporting both OME-Zarr/NGFF `datasets[].path`
-    /// and GeoZarr Proposal `layout[].asset` / `datasets[].path`).
+    /// Inspect `group`'s multiscale metadata:
+    /// - OME-NGFF 0.4 (`attributes.multiscales` array with `datasets[].path`, direct level arrays
+    ///   or subgroup layouts)
+    /// - OME-NGFF 0.5 (`attributes.ome.multiscales` array with `datasets[].path`, direct level
+    ///   arrays or subgroup layouts)
+    /// - GeoZarr Proposal (`attributes.multiscales` object with `layout[].asset` / `datasets[].path`)
     ///
     /// Returns `Ok(None)` if the group does not declare `multiscales` or has `< 2` usable levels.
     pub fn discover(
@@ -38,37 +73,64 @@ impl MultiscalePyramid {
         group: &GroupView<'_>,
         requested_variable: Option<&str>,
     ) -> Result<Option<Self>, ZarrError> {
-        let Some(ms_val) = group.attributes().get("multiscales") else {
+        let Some(ms_val) = find_multiscales_attr(group) else {
             return Ok(None);
         };
-        let paths = extract_dataset_paths(ms_val);
-        if paths.len() < 2 {
+        let entries = extract_dataset_entries(ms_val);
+        if entries.len() < 2 {
             return Ok(None);
         }
 
-        let mut raw_levels: Vec<(String, String, String, u32, u32)> = Vec::new();
-        for rel_path in paths {
-            let full_group = group.child_prefix(&rel_path);
-            let Ok(level_group) = hierarchy.group(Some(&full_group)) else {
-                continue;
-            };
-            let var_name = match requested_variable {
-                Some(v) if level_group.array(v).is_some() => v.to_string(),
-                _ => {
-                    let vars = level_group.data_variables();
-                    if vars.len() == 1 {
-                        vars[0].clone()
-                    } else {
-                        continue;
+        let mut raw_levels: Vec<RawLevel> = Vec::new();
+        for entry in entries {
+            let full_path = group.child_prefix(&entry.path);
+            if let Ok(level_group) = hierarchy.group(Some(&full_path)) {
+                let var_name = match requested_variable {
+                    Some(v) if level_group.array(v).is_some() => v.to_string(),
+                    _ => {
+                        let vars = level_group.data_variables();
+                        if vars.len() == 1 {
+                            vars[0].clone()
+                        } else {
+                            continue;
+                        }
                     }
+                };
+                let Some(meta) = level_group.array(&var_name) else {
+                    continue;
+                };
+                if let Some((w, h, x_axis, y_axis)) = spatial_dims(meta) {
+                    let prefix = level_group.child_prefix(&var_name);
+                    raw_levels.push(RawLevel {
+                        group_path: full_path,
+                        variable: var_name,
+                        store_prefix: prefix,
+                        width: w,
+                        height: h,
+                        x_axis,
+                        y_axis,
+                        transform: entry.transform,
+                        is_direct_array: false,
+                    });
                 }
-            };
-            let Some(meta) = level_group.array(&var_name) else {
-                continue;
-            };
-            if let Some((w, h)) = spatial_wh(meta) {
-                let prefix = level_group.child_prefix(&var_name);
-                raw_levels.push((full_group, var_name, prefix, w, h));
+            } else if let Some(meta) = hierarchy.array(&full_path)
+                && let Some((w, h, x_axis, y_axis)) = spatial_dims(meta)
+            {
+                let (parent_group, var_name) = match full_path.rsplit_once('/') {
+                    Some((parent, name)) => (parent.to_string(), name.to_string()),
+                    None => (String::new(), full_path.clone()),
+                };
+                raw_levels.push(RawLevel {
+                    group_path: parent_group,
+                    variable: var_name,
+                    store_prefix: full_path,
+                    width: w,
+                    height: h,
+                    x_axis,
+                    y_axis,
+                    transform: entry.transform,
+                    is_direct_array: true,
+                });
             }
         }
 
@@ -76,27 +138,55 @@ impl MultiscalePyramid {
             return Ok(None);
         }
 
+        if let Some(req) = requested_variable
+            && raw_levels.iter().all(|l| l.is_direct_array)
+            && !raw_levels
+                .iter()
+                .any(|l| l.variable == req || l.store_prefix == req)
+        {
+            return Ok(None);
+        }
+
         // Sort finest (largest pixel count) first.
         raw_levels.sort_by(|a, b| {
-            let area_a = (a.3 as u64) * (a.4 as u64);
-            let area_b = (b.3 as u64) * (b.4 as u64);
+            let area_a = (a.width as u64) * (a.height as u64);
+            let area_b = (b.width as u64) * (b.height as u64);
             area_b.cmp(&area_a)
         });
 
-        let base_w = raw_levels[0].3.max(1) as f64;
-        let base_h = raw_levels[0].4.max(1) as f64;
+        let base_w = raw_levels[0].width.max(1) as f64;
+        let base_h = raw_levels[0].height.max(1) as f64;
+        let base_scale = raw_levels[0]
+            .transform
+            .as_ref()
+            .and_then(|t| t.scale.clone());
+        let base_x_axis = raw_levels[0].x_axis;
+        let base_y_axis = raw_levels[0].y_axis;
+
         let levels = raw_levels
             .into_iter()
-            .map(|(group_path, variable, store_prefix, width, height)| {
-                let fx = base_w / (width.max(1) as f64);
-                let fy = base_h / (height.max(1) as f64);
+            .map(|lvl| {
+                let downsample_factor = scale_downsample_factor(
+                    base_scale.as_deref(),
+                    base_x_axis,
+                    base_y_axis,
+                    lvl.transform.as_ref().and_then(|t| t.scale.as_deref()),
+                    lvl.x_axis,
+                    lvl.y_axis,
+                )
+                .unwrap_or_else(|| {
+                    let fx = base_w / (lvl.width.max(1) as f64);
+                    let fy = base_h / (lvl.height.max(1) as f64);
+                    fx.max(fy)
+                });
                 MultiscaleLevel {
-                    group_path,
-                    variable,
-                    store_prefix,
-                    width,
-                    height,
-                    downsample_factor: fx.max(fy),
+                    group_path: lvl.group_path,
+                    variable: lvl.variable,
+                    store_prefix: lvl.store_prefix,
+                    width: lvl.width,
+                    height: lvl.height,
+                    downsample_factor,
+                    transform: lvl.transform,
                 }
             })
             .collect();
@@ -132,43 +222,155 @@ impl MultiscalePyramid {
     }
 }
 
-fn spatial_wh(meta: &ArrayMeta) -> Option<(u32, u32)> {
+fn find_multiscales_attr<'a>(group: &GroupView<'a>) -> Option<&'a Value> {
+    group.attributes().get("multiscales").or_else(|| {
+        group
+            .attributes()
+            .get("ome")
+            .and_then(Value::as_object)
+            .and_then(|ome| ome.get("multiscales"))
+    })
+}
+
+fn spatial_dims(meta: &ArrayMeta) -> Option<(u32, u32, usize, usize)> {
     let dims = crate::arrange_dims(meta).ok()?;
     Some((
         meta.shape[dims.x_axis] as u32,
         meta.shape[dims.y_axis] as u32,
+        dims.x_axis,
+        dims.y_axis,
     ))
 }
 
-fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {
+fn scale_downsample_factor(
+    base_scale: Option<&[f64]>,
+    base_x_axis: usize,
+    base_y_axis: usize,
+    lvl_scale: Option<&[f64]>,
+    lvl_x_axis: usize,
+    lvl_y_axis: usize,
+) -> Option<f64> {
+    let base = base_scale?;
+    let lvl = lvl_scale?;
+    let bx = *base.get(base_x_axis)?;
+    let by = *base.get(base_y_axis)?;
+    let lx = *lvl.get(lvl_x_axis)?;
+    let ly = *lvl.get(lvl_y_axis)?;
+    if !(bx.is_finite()
+        && by.is_finite()
+        && lx.is_finite()
+        && ly.is_finite()
+        && bx.abs() > 0.0
+        && by.abs() > 0.0
+        && lx.abs() > 0.0
+        && ly.abs() > 0.0)
+    {
+        return None;
+    }
+    let fx = (lx / bx).abs();
+    let fy = (ly / by).abs();
+    let factor = fx.max(fy);
+    factor.is_finite().then_some(factor)
+}
+
+fn extract_dataset_entries(ms_val: &Value) -> Vec<DatasetEntry> {
     // OME-Zarr / NGFF: multiscales is an array of objects, each with `datasets: [{path: ...}]`
     if let Some(arr) = ms_val.as_array()
         && let Some(first) = arr.first()
     {
-        return extract_paths_from_obj(first);
+        return extract_entries_from_obj(first);
     }
     // GeoZarr Proposal: multiscales is an object with `layout: [{asset: ...}]` or `datasets`
-    extract_paths_from_obj(ms_val)
+    extract_entries_from_obj(ms_val)
 }
 
-fn extract_paths_from_obj(obj: &Value) -> Vec<String> {
+fn extract_entries_from_obj(obj: &Value) -> Vec<DatasetEntry> {
     if let Some(datasets) = obj.get("datasets").and_then(Value::as_array) {
         return datasets
             .iter()
-            .filter_map(|d| d.get("path").or_else(|| d.get("asset")).and_then(Value::as_str))
-            .map(|s| s.trim_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+            .filter_map(|d| {
+                let path = d
+                    .get("path")
+                    .or_else(|| d.get("asset"))
+                    .and_then(Value::as_str)?
+                    .trim_matches('/')
+                    .to_string();
+                if path.is_empty() {
+                    return None;
+                }
+                let transform = parse_coordinate_transformations(d.get("coordinateTransformations"));
+                Some(DatasetEntry { path, transform })
+            })
             .collect();
     }
     if let Some(layout) = obj.get("layout").and_then(Value::as_array) {
         return layout
             .iter()
-            .filter_map(|d| d.get("asset").or_else(|| d.get("path")).and_then(Value::as_str))
-            .map(|s| s.trim_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+            .filter_map(|d| {
+                let path = d
+                    .get("asset")
+                    .or_else(|| d.get("path"))
+                    .and_then(Value::as_str)?
+                    .trim_matches('/')
+                    .to_string();
+                if path.is_empty() {
+                    return None;
+                }
+                let transform = parse_coordinate_transformations(d.get("coordinateTransformations"));
+                Some(DatasetEntry { path, transform })
+            })
             .collect();
     }
     Vec::new()
+}
+
+fn parse_coordinate_transformations(val: Option<&Value>) -> Option<MultiscaleTransform> {
+    let arr = val?.as_array()?;
+    let mut scale: Option<Vec<f64>> = None;
+    let mut translation: Option<Vec<f64>> = None;
+
+    for item in arr {
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "scale" => {
+                if let Some(nums) = parse_f64_vec(item.get("scale")) {
+                    scale = Some(nums);
+                }
+            }
+            "translation" => {
+                if let Some(nums) = parse_f64_vec(item.get("translation")) {
+                    translation = Some(nums);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if scale.is_none() && translation.is_none() {
+        None
+    } else {
+        Some(MultiscaleTransform { scale, translation })
+    }
+}
+
+fn parse_f64_vec(val: Option<&Value>) -> Option<Vec<f64>> {
+    let arr = val?.as_array()?;
+    let nums: Option<Vec<f64>> = arr
+        .iter()
+        .map(|v| v.as_f64().filter(|f| f.is_finite()))
+        .collect();
+    let nums = nums?;
+    (!nums.is_empty()).then_some(nums)
+}
+
+#[cfg(test)]
+fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {
+    extract_dataset_entries(ms_val)
+        .into_iter()
+        .map(|e| e.path)
+        .collect()
 }
 
 #[cfg(test)]
@@ -391,6 +593,7 @@ mod tests {
             width: (512.0 / f) as u32,
             height: (512.0 / f) as u32,
             downsample_factor: f,
+            transform: None,
         };
         let pyr = MultiscalePyramid {
             levels: vec![mk("0", 1.0), mk("1", 2.0), mk("2", 4.0)],
@@ -410,5 +613,197 @@ mod tests {
 
         let empty = MultiscalePyramid { levels: Vec::new() };
         assert_eq!(empty.max_downsample_factor(), 1.0);
+    }
+
+    #[tokio::test]
+    async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
+        // Exact reproducer from #1881: OME-NGFF 0.4 / Zarr v2 with direct 0 (4x4) and 1 (2x2) arrays.
+        let mut store = MemoryStore::new();
+        store.insert(".zgroup", br#"{"zarr_format": 2}"#.to_vec());
+        let root_attrs = serde_json::json!({
+            "multiscales": [{
+                "version": "0.4",
+                "axes": [
+                    {"name": "y", "type": "space"},
+                    {"name": "x", "type": "space"}
+                ],
+                "datasets": [
+                    {
+                        "path": "0",
+                        "coordinateTransformations": [
+                            {"type": "scale", "scale": [1, 1]}
+                        ]
+                    },
+                    {
+                        "path": "1",
+                        "coordinateTransformations": [
+                            {"type": "scale", "scale": [2, 2]},
+                            {"type": "translation", "translation": [0.5, 0.5]}
+                        ]
+                    }
+                ]
+            }]
+        });
+        store.insert(".zattrs", serde_json::to_vec(&root_attrs).unwrap());
+
+        let v2_arr = |h: u64, w: u64| {
+            serde_json::json!({
+                "zarr_format": 2,
+                "shape": [h, w],
+                "chunks": [h, w],
+                "dtype": "<u2",
+                "compressor": null,
+                "fill_value": 0,
+                "order": "C",
+                "filters": null
+            })
+        };
+        let dim_attrs = br#"{"_ARRAY_DIMENSIONS": ["y", "x"]}"#.to_vec();
+        store.insert("0/.zarray", serde_json::to_vec(&v2_arr(4, 4)).unwrap());
+        store.insert("0/.zattrs", dim_attrs.clone());
+        store.insert("1/.zarray", serde_json::to_vec(&v2_arr(2, 2)).unwrap());
+        store.insert("1/.zattrs", dim_attrs);
+
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+        assert_eq!(g.data_variables(), vec!["0", "1"]);
+
+        let pyr = MultiscalePyramid::discover(&h, &g, None)
+            .unwrap()
+            .expect("OME-NGFF 0.4 direct arrays must be discovered");
+        assert_eq!(pyr.levels.len(), 2);
+
+        assert_eq!(pyr.levels[0].group_path, "");
+        assert_eq!(pyr.levels[0].variable, "0");
+        assert_eq!(pyr.levels[0].store_prefix, "0");
+        assert_eq!((pyr.levels[0].width, pyr.levels[0].height), (4, 4));
+        assert_eq!(pyr.levels[0].downsample_factor, 1.0);
+        assert_eq!(
+            pyr.levels[0].transform,
+            Some(MultiscaleTransform {
+                scale: Some(vec![1.0, 1.0]),
+                translation: None,
+            })
+        );
+
+        assert_eq!(pyr.levels[1].group_path, "");
+        assert_eq!(pyr.levels[1].variable, "1");
+        assert_eq!(pyr.levels[1].store_prefix, "1");
+        assert_eq!((pyr.levels[1].width, pyr.levels[1].height), (2, 2));
+        assert_eq!(pyr.levels[1].downsample_factor, 2.0);
+        assert_eq!(
+            pyr.levels[1].transform,
+            Some(MultiscaleTransform {
+                scale: Some(vec![2.0, 2.0]),
+                translation: Some(vec![0.5, 0.5]),
+            })
+        );
+
+        assert_eq!(pyr.select_for_downsample(1.0).store_prefix, "0");
+        assert_eq!(pyr.select_for_downsample(2.0).store_prefix, "1");
+        assert_eq!(pyr.max_downsample_factor(), 2.0);
+
+        // Requesting one of the pyramid's arrays succeeds; requesting an unrelated variable returns None.
+        assert!(MultiscalePyramid::discover(&h, &g, Some("0")).unwrap().is_some());
+        assert!(MultiscalePyramid::discover(&h, &g, Some("other")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn discovers_ome_ngff_05_v3_direct_arrays_and_transforms() {
+        // Exact reproducer from #1881: OME-NGFF 0.5 / Zarr v3 with `attributes.ome.multiscales`
+        // and direct 0 (4x4) and 1 (2x2) arrays.
+        let mut store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {
+                "ome": {
+                    "version": "0.5",
+                    "multiscales": [{
+                        "axes": [
+                            {"name": "y", "type": "space"},
+                            {"name": "x", "type": "space"}
+                        ],
+                        "datasets": [
+                            {
+                                "path": "0",
+                                "coordinateTransformations": [
+                                    {"type": "scale", "scale": [1, 1]}
+                                ]
+                            },
+                            {
+                                "path": "1",
+                                "coordinateTransformations": [
+                                    {"type": "scale", "scale": [2, 2]}
+                                ]
+                            }
+                        ]
+                    }]
+                }
+            }
+        });
+        let v3_arr = |h: u64, w: u64| {
+            serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [h, w],
+                "data_type": "uint16",
+                "dimension_names": ["y", "x"],
+                "chunk_grid": {
+                    "name": "regular",
+                    "configuration": {"chunk_shape": [h, w]}
+                },
+                "chunk_key_encoding": {
+                    "name": "default",
+                    "configuration": {"separator": "/"}
+                },
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}}
+                ],
+                "fill_value": 0
+            })
+        };
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        store.insert("0/zarr.json", serde_json::to_vec(&v3_arr(4, 4)).unwrap());
+        store.insert("1/zarr.json", serde_json::to_vec(&v3_arr(2, 2)).unwrap());
+
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+        assert_eq!(g.data_variables(), vec!["0", "1"]);
+
+        let pyr = MultiscalePyramid::discover(&h, &g, None)
+            .unwrap()
+            .expect("OME-NGFF 0.5 direct arrays must be discovered");
+        assert_eq!(pyr.levels.len(), 2);
+
+        assert_eq!(pyr.levels[0].group_path, "");
+        assert_eq!(pyr.levels[0].variable, "0");
+        assert_eq!(pyr.levels[0].store_prefix, "0");
+        assert_eq!((pyr.levels[0].width, pyr.levels[0].height), (4, 4));
+        assert_eq!(pyr.levels[0].downsample_factor, 1.0);
+        assert_eq!(
+            pyr.levels[0].transform,
+            Some(MultiscaleTransform {
+                scale: Some(vec![1.0, 1.0]),
+                translation: None,
+            })
+        );
+
+        assert_eq!(pyr.levels[1].group_path, "");
+        assert_eq!(pyr.levels[1].variable, "1");
+        assert_eq!(pyr.levels[1].store_prefix, "1");
+        assert_eq!((pyr.levels[1].width, pyr.levels[1].height), (2, 2));
+        assert_eq!(pyr.levels[1].downsample_factor, 2.0);
+        assert_eq!(
+            pyr.levels[1].transform,
+            Some(MultiscaleTransform {
+                scale: Some(vec![2.0, 2.0]),
+                translation: None,
+            })
+        );
+
+        assert_eq!(pyr.select_for_downsample(1.0).store_prefix, "0");
+        assert_eq!(pyr.select_for_downsample(2.0).store_prefix, "1");
+        assert_eq!(pyr.max_downsample_factor(), 2.0);
     }
 }

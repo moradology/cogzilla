@@ -142,7 +142,7 @@ pub use geo::{
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
-pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
+pub use multiscales::{MultiscaleLevel, MultiscalePyramid, MultiscaleTransform};
 pub use reader::{
     ChunkWindow, ChunkWindowRequest, DEFAULT_MAX_CHUNKS_PER_REQUEST,
     DEFAULT_MAX_CURVILINEAR_COORD_BYTES, DEFAULT_MAX_DECODED_WINDOW_BYTES,
