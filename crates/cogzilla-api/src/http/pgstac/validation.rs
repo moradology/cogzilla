@@ -94,11 +94,11 @@ pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>,
         .map_err(param_error)
 }
 
-pub(super) struct MosaicQuery {
+pub(in crate::http) struct MosaicQuery {
     pub(super) assets: Vec<AssetSpec>,
     pub(super) asset_as_band: bool,
     pub(super) limits: SearchLimits,
-    pub(super) resampling: ResampleMode,
+    pub(in crate::http) resampling: ResampleMode,
     pub(super) reproject: ResampleMode,
     pub(super) lookup: Lookup,
     pub(super) selection: Option<Selection>,
@@ -107,7 +107,7 @@ pub(super) struct MosaicQuery {
 
 pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<ResampleMode, Resp> {
     match query_value(pairs, name) {
-        None => Ok(ResampleMode::Nearest),
+        None => Ok(crate::http::query::spec::DEFAULT_RESAMPLE),
         Some(method) => resample_method(name, method).ok_or_else(|| invalid_param("query", name, "Input should be a resampling method")),
     }
 }
@@ -120,7 +120,7 @@ pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
     validate_tileset_format(pairs).map(param_error)
 }
 
-pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
+pub(in crate::http) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
     check_mosaic_query_inner(pq, pairs, None)
 }
 

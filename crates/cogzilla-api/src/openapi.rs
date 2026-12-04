@@ -91,20 +91,26 @@ fn zarr_extra_params() -> Vec<Value> {
     ])
 }
 
+use crate::http::query::spec::{ParamDialect, RenderParam};
+
 fn common_band_render_params() -> Vec<Value> {
-    ps(&[
+    let mut out = ps(&[
         P::Arr("bidx", "integer", "1-based band indexes"),
         P::Str("expression", "Band math expression (e.g. (b1-b2)/(b1+b2))"),
         P::Str("nodata", "Override internal nodata value (number or 'nan')"),
         P::Bool("unscale", "Apply dataset internal scale/offset"),
-        P::Str("resampling", "Resampling method (nearest, bilinear, cubic, lanczos)"),
-        P::Str("reproject", "Warp resampling method"),
-        P::Arr("rescale", "string", "Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr"),
+    ]);
+    out.push(RenderParam::Resampling.to_openapi_param(ParamDialect::Raster));
+    out.push(P::Str("reproject", "Warp resampling method").to_json());
+    out.push(RenderParam::Rescale.to_openapi_param(ParamDialect::Raster));
+    out.extend(ps(&[
         P::Str("color_formula", "rio-color formula (e.g. Gamma RGB 1.5)"),
         P::Str("colormap_name", "Named rio-tiler colormap"),
         P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
-        P::Bool("return_mask", "Include alpha/validity mask in output"),
+    ]));
+    out.push(RenderParam::ReturnMask.to_openapi_param(ParamDialect::Raster));
+    out.extend(ps(&[
         P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
         P::Str("complex_mode", "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
@@ -113,7 +119,8 @@ fn common_band_render_params() -> Vec<Value> {
         P::Bool("tiff_tiled", "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
         P::Int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
         P::Bool("tiff_overviews", "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
-    ])
+    ]));
+    out
 }
 
 fn stac_asset_params() -> Vec<Value> {
@@ -365,7 +372,8 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
-            P::Str("resampling", "Resampling method"), P::Str("reproject", "Warp resampling method"),
+        ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Raster)], &ps(&[
+            P::Str("reproject", "Warp resampling method"),
             P::Str("coord_crs", "CRS of lon,lat coordinates (default EPSG:4326)"),
         ])]), "application/json");
 
@@ -428,7 +436,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let pts_p = concat(&[&extra, &ps(&[
         P::Str("bidx", "Comma-separated 1-based band indices"), P::Str("expression", pts_expr_desc),
         P::Str("coord_crs", "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"),
-        P::Str("resampling", "Point interpolation method: nearest (default), bilinear, or cubic"),
+    ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Point)], &ps(&[
         P::Bool("unscale", "Apply TIFF/Zarr scale & offset"), P::Str("nodata", "Override nodata sentinel"),
     ])]);
     post(paths, format!("{prefix}/points"), tag, format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"),
@@ -563,14 +571,17 @@ pub(crate) fn pgstac_paths() -> Value {
             F_JSON_HTML,
         ]),
     ]);
-    let pick = |names: &[&str]| -> Vec<Value> {
+    let pick = |names: &[&str], dialect: ParamDialect| -> Vec<Value> {
         names.iter().map(|name| {
+            if let Some(rp) = RenderParam::from_name(name) {
+                return rp.to_openapi_param(dialect);
+            }
             pool.iter().find(|p| p["name"] == *name).unwrap_or_else(|| panic!("no pgSTAC parameter {name}")).clone()
         }).collect()
     };
     // Where the handlers answer 422 `missing` without `assets`, as titiler-pgstac does.
     let required_assets = {
-        let mut param = pick(&["assets"]).remove(0);
+        let mut param = pick(&["assets"], ParamDialect::PgMosaicTile).remove(0);
         param["required"] = json!(true);
         param
     };
@@ -698,12 +709,24 @@ pub(crate) fn pgstac_paths() -> Value {
             }
             other => panic!("pgSTAC route {path} ({other}) has no documented parameters"),
         }
+        let dialect = if item && !tail.starts_with("point/") {
+            ParamDialect::Raster
+        } else if item {
+            ParamDialect::PgMosaicTile
+        } else {
+            match tail {
+                "WMTSCapabilities.xml" | "{tileMatrixSetId}/tilejson.json" | "{tileMatrixSetId}/map.html" => {
+                    ParamDialect::PgRenderCheck
+                }
+                _ => ParamDialect::PgMosaicTile,
+            }
+        };
         match assets {
             Some(true) => params.push(required_assets.clone()),
-            Some(false) => params.extend(pick(&["assets"])),
+            Some(false) => params.extend(pick(&["assets"], dialect)),
             None => {}
         }
-        params.extend(pick(&names));
+        params.extend(pick(&names, dialect));
         let operation = match method {
             "get" => op(tag, summary, params, content_type),
             "post" if path == "/searches/register" => {
@@ -819,15 +842,15 @@ pub fn build_openapi_spec() -> Value {
     get(&mut paths, "/zarr/dataset/coordinates/{name}", "Zarr", "Return 1-D coordinate array values (with optional CF time decoding)",
         concat(&[&[P::Path("name", "string", "Coordinate array name").to_json()], &zarr_ug, &[P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)").to_json()]]), "application/json");
 
-    let ts_common = ps(&[
+    let ts_common = concat(&[&ps(&[
         P::ReqStr("url", "Zarr store URL"), P::Str("variable", "Zarr array variable name"), P::Str("group", "Group subtree path"),
         P::Arr("sel", "string", "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
         P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
         P::Str("coord_crs", "CRS of input coordinates (e.g. EPSG:3857)"),
-        P::Str("resampling", "Point resampling method (nearest, bilinear, cubic)"),
+    ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Point)], &ps(&[
         P::Str("nodata", "Override internal nodata value"), P::Bool("unscale", "Apply dataset internal scale/offset"),
         P::Str("f", "Response format (json or ndjson)"),
-    ]);
+    ])]);
     get(&mut paths, "/zarr/timeseries/{lon},{lat}", "Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
         concat(&[&ps(&[P::Path("lon", "number", "Point X / longitude coordinate"), P::Path("lat", "number", "Point Y / latitude coordinate")]), &ts_common]), "application/json");
     post(&mut paths, "/zarr/timeseries", "Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",

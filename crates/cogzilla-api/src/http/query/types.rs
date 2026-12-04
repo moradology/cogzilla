@@ -447,34 +447,18 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
 pub(crate) use cogzilla_tiler::deps::catalog::cql2::looks_like_rfc3339_datetime;
 
 pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
-    match raw {
-        "nearest" => Some(ResampleMode::Nearest),
-        "bilinear" => Some(ResampleMode::Bilinear),
-        "cubic" => Some(ResampleMode::Cubic),
-        "cubic_spline" | "cubicspline" => Some(ResampleMode::CubicSpline),
-        "lanczos" => Some(ResampleMode::Lanczos),
-        "average" => Some(ResampleMode::Average),
-        "mode" => Some(ResampleMode::Mode),
-        "gauss" => Some(ResampleMode::Gauss),
-        "rms" => Some(ResampleMode::Rms),
-        "min" => Some(ResampleMode::Min),
-        "max" => Some(ResampleMode::Max),
-        "med" => Some(ResampleMode::Med),
-        "q1" => Some(ResampleMode::Q1),
-        "q3" => Some(ResampleMode::Q3),
-        "sum" => Some(ResampleMode::Sum),
-        _ => None,
-    }
+    crate::http::query::spec::ResampleModeSet::Raster.parse_exact(raw)
 }
 
 #[cfg(feature = "pgstac")]
 pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
-    let of_the_warp = parameter == "reproject";
-    match method {
-        "gauss" if of_the_warp => None,
-        "max" | "min" | "med" | "q1" | "q3" | "sum" if !of_the_warp => None,
-        "cubicspline" => None,
-        _ => parse_resample_mode(method),
+    if parameter == "reproject" {
+        match method {
+            "gauss" | "cubicspline" => None,
+            _ => crate::http::query::spec::ResampleModeSet::Raster.parse_exact(method),
+        }
+    } else {
+        crate::http::query::spec::ResampleModeSet::PgRead.parse_exact(method)
     }
 }
 

@@ -220,6 +220,7 @@ pub(in crate::http) fn invalid_algorithm_params_422(input: &str) -> super::Resp 
 
 mod parse;
 mod parse_ext;
+pub(crate) mod spec;
 mod types;
 
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};

@@ -1,9 +1,11 @@
 
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::ColormapName;
+#[cfg(test)]
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
-use crate::http::query::{ZarrParams, apply_zarr_param, push_sel_spec};
+use crate::http::query::{ZarrParams, apply_zarr_param, push_sel_spec, spec};
 use crate::http::query::parse_ext::parse_extended_param;
 use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
@@ -64,13 +66,13 @@ fn new_parsed_query() -> ParsedQuery {
         asset_entries: vec![], asset_bidx_by_name: vec![], asset_math_stages: None,
         band_math_type: None, expr_op_budget: cogzilla_tiler::deps::kernel::ExprProgram::MAX_OPS,
         asset_as_band: false, bidx: vec![], rescale: vec![], colormap: ColormapName::Grayscale,
-        custom_colormap_json: None, color_formula: None, resample: ResampleMode::Nearest,
-        reproject: ResampleMode::Nearest, tile_size: 256, max_size: 1024, width: None,
+        custom_colormap_json: None, color_formula: None, resample: spec::DEFAULT_RESAMPLE,
+        reproject: spec::DEFAULT_RESAMPLE, tile_size: 256, max_size: 1024, width: None,
         height: None, orientation_vertical: false, pixel_selection: Selection::First,
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
         histogram_edges: None, histogram_range: None, categorical: false, categories: vec![],
         area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
-        unscale: false, strict: false, return_mask: true, return_geometry: true, zones_url: None,
+        unscale: false, strict: false, return_mask: spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,
         bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, minzoom: None,

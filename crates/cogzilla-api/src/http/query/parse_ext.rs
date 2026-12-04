@@ -1,8 +1,12 @@
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::ColormapName;
+#[cfg(test)]
+use cogzilla_tiler::deps::kernel::ResampleMode;
+#[cfg(test)]
+use crate::http::query::RescaleSpec;
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{decode_non_empty, push_sel_spec};
-use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
+use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
 use super::parse::{set_bool, set_opt_bool};
 
 const EXPR_PLUS_MARKERS: &[&str] = &[
@@ -52,41 +56,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
     };
     match k {
         "rescale" => {
-            for group in percent_decode(v).split(';') {
-                let cleaned = group.trim().trim_matches(|c| c == '[' || c == ']').trim();
-                if cleaned.eq_ignore_ascii_case("auto") {
-                    pq.rescale.push(RescaleSpec::Percentile(2.0, 98.0));
-                    continue;
-                }
-                let Some((a, b)) = cleaned.split_once(',') else {
-                    bad("expected finite min,max, 'auto', or p<lo>,p<hi>");
-                    continue;
-                };
-                let (a, b) = (a.trim(), b.trim());
-                if let (Some(pa), Some(pb)) = (
-                    a.strip_prefix(['p', 'P']),
-                    b.strip_prefix(['p', 'P']),
-                ) {
-                    match (pa.parse::<f32>(), pb.parse::<f32>()) {
-                        (Ok(lo), Ok(hi))
-                            if lo.is_finite() && hi.is_finite()
-                                && (0.0..=100.0).contains(&lo) && (0.0..=100.0).contains(&hi) =>
-                        {
-                            pq.rescale.push(RescaleSpec::Percentile(lo, hi));
-                        }
-                        _ => bad("percentile rescale p<lo>,p<hi> values must be in 0..=100"),
-                    }
-                } else if a.starts_with(['p', 'P']) || b.starts_with(['p', 'P']) {
-                    bad("percentile rescale requires both bounds as p<lo>,p<hi>");
-                } else {
-                    match (a.parse::<f32>(), b.parse::<f32>()) {
-                        (Ok(mn), Ok(mx)) if mn.is_finite() && mx.is_finite() => {
-                            pq.rescale.push(RescaleSpec::Numeric(mn, mx));
-                        }
-                        _ => bad("expected finite min,max"),
-                    }
-                }
-            }
+            crate::http::query::spec::RangeSyntax::parse_raster_groups(v, &mut pq.rescale, &mut bad);
         }
         "colormap" => {
             let dec = percent_decode(v);
@@ -142,7 +112,10 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
         "strict" => set_bool(&mut pq.strict, v, &mut bad),
-        "return_mask" => set_bool(&mut pq.return_mask, v, &mut bad),
+        "return_mask" => match crate::http::query::spec::RenderParam::parse_flag_encoded(v) {
+            Some(b) => pq.return_mask = b,
+            None => bad("expected boolean"),
+        },
         "return_geometry" => set_bool(&mut pq.return_geometry, v, &mut bad),
         "shape_mask" => set_bool(&mut pq.shape_mask, v, &mut bad),
         "area_weighted" => set_bool(&mut pq.area_weighted, v, &mut bad),
@@ -194,7 +167,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 Some(m) => *dst = m,
                 None => {
                     bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
-                    *dst = ResampleMode::Nearest;
+                    *dst = crate::http::query::spec::DEFAULT_RESAMPLE;
                 }
             }
         }

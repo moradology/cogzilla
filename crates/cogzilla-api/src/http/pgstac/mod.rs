@@ -59,6 +59,8 @@ pub(super) use self::items::{
 };
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};
+#[cfg(test)]
+pub(super) use self::validation::check_mosaic_query;
 pub(super) use self::validation::{plain_numbers, query_pairs};
 pub(super) use crate::pgstac_http::item_meta::{asset_math_asked, item_preview_route};
 
