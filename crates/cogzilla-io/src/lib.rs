@@ -177,7 +177,11 @@ pub use cloud::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use limiter::{AimdLimiter, AimdPermit, OriginLimiterPool, upstream_origin_key};
+pub use limiter::{
+    AimdLimiter, AimdPermit, OriginLimiterPool, OriginPermitWaitSnapshot,
+    UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
+    upstream_origin_key,
+};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

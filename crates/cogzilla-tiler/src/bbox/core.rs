@@ -88,10 +88,16 @@ pub(crate) fn reserve_multi_asset_planes_working_mem(
     h: usize,
     n_planes: usize,
 ) -> Result<cogzilla_raster::WorkingMemoryLease, TilerError> {
-    let est = cogzilla_raster::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2])
-        .ok_or_else(|| TilerError::Work(budget.reject_too_large(u64::MAX)))?;
+    let est = cogzilla_raster::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2]).ok_or_else(
+        || {
+            TilerError::Work(budget.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::MultiAssetPlanes,
+                u64::MAX,
+            ))
+        },
+    )?;
     if est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        Ok(budget.try_acquire(est)?)
+        Ok(budget.try_acquire_at(cogzilla_raster::WorkingMemorySite::MultiAssetPlanes, est)?)
     } else {
         Ok(cogzilla_raster::WorkingMemoryLease::inert())
     }
@@ -234,9 +240,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             widen_to_f64,
             return_mask,
         )
-        .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
+        .ok_or_else(|| {
+            TilerError::Work(engine.working_mem.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::BboxRender,
+                u64::MAX,
+            ))
+        })?;
         if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            engine.working_mem.try_acquire(est_working_bytes)?
+            engine
+                .working_mem
+                .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, est_working_bytes)?
         } else {
             cogzilla_raster::WorkingMemoryLease::inert()
         }

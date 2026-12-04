@@ -1,11 +1,108 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::error::IoError;
+
+/// Inclusive upper bounds (in microseconds) for `cogzilla_upstream_permit_wait_seconds`.
+pub const UPSTREAM_PERMIT_WAIT_US_BOUNDS: [u64; 16] = [
+    100, 500, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+    2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000,
+];
+
+/// Outcome of a FIFO slow-path upstream concurrency permit wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum UpstreamPermitWaitOutcome {
+    Acquired = 0,
+    Abandoned = 1,
+}
+
+impl UpstreamPermitWaitOutcome {
+    pub const ALL: [Self; 2] = [Self::Acquired, Self::Abandoned];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acquired => "acquired",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Phase in which an upstream concurrency permit acquisition timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum UpstreamPermitTimeoutPhase {
+    Wait = 0,
+    NoWait = 1,
+    DeadlineBeforeWait = 2,
+}
+
+impl UpstreamPermitTimeoutPhase {
+    pub const ALL: [Self; 3] = [Self::Wait, Self::NoWait, Self::DeadlineBeforeWait];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::NoWait => "no_wait",
+            Self::DeadlineBeforeWait => "deadline_before_wait",
+        }
+    }
+}
+
+struct OriginPermitMetrics {
+    wait: [AtomicHistogram<16>; 2],
+    waiters: AtomicUsize,
+    timeouts: [AtomicU64; 3],
+}
+
+impl OriginPermitMetrics {
+    fn new() -> Self {
+        Self {
+            wait: std::array::from_fn(|_| AtomicHistogram::new()),
+            waiters: AtomicUsize::new(0),
+            timeouts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn record_timeout(&self, phase: UpstreamPermitTimeoutPhase) {
+        self.timeouts[phase.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> OriginPermitWaitSnapshot {
+        OriginPermitWaitSnapshot {
+            wait: std::array::from_fn(|i| self.wait[i].snapshot()),
+            waiters: self.waiters.load(Ordering::Relaxed),
+            timeouts: std::array::from_fn(|i| self.timeouts[i].load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`OriginLimiterPool`] FIFO permit wait telemetry.
+#[derive(Debug, Clone, Copy)]
+pub struct OriginPermitWaitSnapshot {
+    pub wait: [HistogramSnapshot<16>; 2],
+    pub waiters: usize,
+    pub timeouts: [u64; 3],
+}
 
 /// Default per-origin maximum concurrent upstream fetches (`COGZILLA_MAX_UPSTREAM_FETCHES`).
 pub const DEFAULT_UPSTREAM_MAX_FETCHES: usize = 64;
@@ -80,6 +177,7 @@ pub struct AimdLimiter {
     permit_timeout: Duration,
     fetch_deadline: Duration,
     state: Mutex<LimiterState>,
+    metrics: Option<Arc<OriginPermitMetrics>>,
 }
 
 impl std::fmt::Debug for AimdLimiter {
@@ -126,7 +224,20 @@ impl AimdLimiter {
                 throttles: 0,
                 waiters: VecDeque::new(),
             }),
+            metrics: None,
         }
+    }
+
+    fn with_deadlines_and_metrics(
+        min_limit: usize,
+        max_limit: usize,
+        permit_timeout: Duration,
+        fetch_deadline: Duration,
+        metrics: Arc<OriginPermitMetrics>,
+    ) -> Self {
+        let mut limiter = Self::with_deadlines(min_limit, max_limit, permit_timeout, fetch_deadline);
+        limiter.metrics = Some(metrics);
+        limiter
     }
 
     /// Override the maximum time a caller waits for a concurrency permit.
@@ -219,6 +330,7 @@ impl AimdLimiter {
             limiter: &'a AimdLimiter,
             rx: oneshot::Receiver<()>,
             acquired: bool,
+            started_at: Option<Instant>,
         }
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
@@ -233,17 +345,38 @@ impl AimdLimiter {
                         let mut st = self.limiter.state.lock();
                         st.waiters.retain(|tx| !tx.is_closed());
                     }
+                    if let (Some(metrics), Some(started_at)) =
+                        (&self.limiter.metrics, self.started_at)
+                    {
+                        metrics.wait[UpstreamPermitWaitOutcome::Abandoned.index()].observe(
+                            &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
+                            duration_to_us(started_at.elapsed()),
+                        );
+                        metrics.waiters.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
 
+        let started_at = self.metrics.as_ref().map(|metrics| {
+            metrics.waiters.fetch_add(1, Ordering::Relaxed);
+            Instant::now()
+        });
         let mut guard = WaiterGuard {
             limiter: self,
             rx,
             acquired: false,
+            started_at,
         };
         let _ = (&mut guard.rx).await;
         guard.acquired = true;
+        if let (Some(metrics), Some(started_at)) = (&self.metrics, guard.started_at) {
+            metrics.wait[UpstreamPermitWaitOutcome::Acquired.index()].observe(
+                &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
+                duration_to_us(started_at.elapsed()),
+            );
+            metrics.waiters.fetch_sub(1, Ordering::Relaxed);
+        }
         AimdPermit {
             limiter: self,
             finished: false,
@@ -264,6 +397,10 @@ impl AimdLimiter {
             }
             let limit = self.effective_limit(st.limit);
             let in_flight = st.in_flight;
+            drop(st);
+            if let Some(metrics) = &self.metrics {
+                metrics.record_timeout(UpstreamPermitTimeoutPhase::NoWait);
+            }
             return Err(IoError::UpstreamTimeout(format!(
                 "timed out waiting for upstream concurrency permit (limit={limit}, in_flight={in_flight})"
             )));
@@ -271,12 +408,17 @@ impl AimdLimiter {
 
         match tokio::time::timeout(timeout, self.acquire()).await {
             Ok(permit) => Ok(permit),
-            Err(_) => Err(IoError::UpstreamTimeout(format!(
-                "timed out after {:.2}s waiting for upstream concurrency permit (limit={}, in_flight={})",
-                timeout.as_secs_f64(),
-                self.current_limit(),
-                self.in_flight(),
-            ))),
+            Err(_) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_timeout(UpstreamPermitTimeoutPhase::Wait);
+                }
+                Err(IoError::UpstreamTimeout(format!(
+                    "timed out after {:.2}s waiting for upstream concurrency permit (limit={}, in_flight={})",
+                    timeout.as_secs_f64(),
+                    self.current_limit(),
+                    self.in_flight(),
+                )))
+            }
         }
     }
 
@@ -287,6 +429,9 @@ impl AimdLimiter {
     ) -> Result<AimdPermit<'_>, IoError> {
         let now = tokio::time::Instant::now();
         if now >= overall_deadline {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_timeout(UpstreamPermitTimeoutPhase::DeadlineBeforeWait);
+            }
             return Err(IoError::UpstreamTimeout(format!(
                 "upstream fetch exceeded total deadline of {:.2}s before acquiring permit",
                 self.fetch_deadline.as_secs_f64()
@@ -412,6 +557,7 @@ pub struct OriginLimiterPool {
     permit_timeout: Duration,
     fetch_deadline: Duration,
     state: Mutex<OriginPoolState>,
+    metrics: Arc<OriginPermitMetrics>,
 }
 
 impl std::fmt::Debug for OriginLimiterPool {
@@ -464,7 +610,13 @@ impl OriginLimiterPool {
                 tick: 0,
                 evicted_throttles: 0,
             }),
+            metrics: Arc::new(OriginPermitMetrics::new()),
         }
+    }
+
+    /// Lock-free snapshot of FIFO slow-path permit wait durations, live waiters, and timeout phases.
+    pub fn permit_wait_snapshot(&self) -> OriginPermitWaitSnapshot {
+        self.metrics.snapshot()
     }
 
     pub fn with_permit_timeout(mut self, timeout: Duration) -> Self {
@@ -545,11 +697,12 @@ impl OriginLimiterPool {
             st.evicted_throttles = st.evicted_throttles.saturating_sub(counted_throttles);
             live
         } else {
-            Arc::new(AimdLimiter::with_deadlines(
+            Arc::new(AimdLimiter::with_deadlines_and_metrics(
                 self.min_limit,
                 self.max_limit,
                 self.permit_timeout,
                 self.fetch_deadline,
+                Arc::clone(&self.metrics),
             ))
         };
         st.entries.insert(
@@ -872,5 +1025,77 @@ mod tests {
             pool.get_origin("https://origin-a.example").is_none(),
             "unreferenced idle origin must be reclaimed once callers drop it"
         );
+    }
+
+    #[tokio::test]
+    async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limiters() {
+        let pool1 = OriginLimiterPool::with_capacity(1, 1, 1);
+        let pool2 = OriginLimiterPool::with_capacity(1, 1, 1);
+        let lim = pool1.for_origin("https://origin-a.example");
+
+        // Immediate fast-path acquisition must not record a slow-path wait.
+        let p1 = lim.acquire().await;
+        assert_eq!(pool1.permit_wait_snapshot().wait[0].total_count(), 0);
+        assert_eq!(pool1.permit_wait_snapshot().waiters, 0);
+
+        // 1. Slow-path handoff (Acquired).
+        let lim_wait = Arc::clone(&lim);
+        let h = tokio::spawn(async move {
+            let p2 = lim_wait.acquire().await;
+            p2.on_success();
+        });
+        while pool1.permit_wait_snapshot().waiters == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool1.permit_wait_snapshot().waiters, 1);
+        p1.on_success();
+        h.await.unwrap();
+        let s = pool1.permit_wait_snapshot();
+        assert_eq!(s.waiters, 0);
+        assert_eq!(s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(), 1);
+        assert_eq!(s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(), 0);
+
+        // 2. Cancellation before handoff & after handoff (Abandoned) + Wait/NoWait/DeadlineBeforeWait timeouts.
+        let p_hold = lim.acquire().await;
+        // NoWait timeout
+        assert!(lim.acquire_timeout(Duration::ZERO).await.is_err());
+        // DeadlineBeforeWait timeout
+        assert!(
+            lim.acquire_until(tokio::time::Instant::now() - Duration::from_millis(1))
+                .await
+                .is_err()
+        );
+        // Wait timeout (also records 1 abandoned slow-path wait)
+        assert!(lim.acquire_timeout(Duration::from_millis(10)).await.is_err());
+
+        // Cancel after handoff: poll future once to enqueue, release holder (hands off permit), then drop future without polling.
+        let mut fut = Box::pin(lim.acquire());
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool1.permit_wait_snapshot().waiters, 1);
+        p_hold.on_success();
+        drop(fut);
+        assert_eq!(lim.in_flight(), 0, "dropped handed-off permit must be released");
+
+        // Evict origin-a from pool1 LRU while `lim` is still live, then observe a late timeout.
+        let _lim_b = pool1.for_origin("https://origin-b.example");
+        let p_late = lim.acquire().await;
+        assert!(lim.acquire_timeout(Duration::ZERO).await.is_err());
+        p_late.on_success();
+
+        let s = pool1.permit_wait_snapshot();
+        assert_eq!(s.waiters, 0);
+        assert_eq!(s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(), 1);
+        assert_eq!(s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(), 2);
+        assert_eq!(s.timeouts[UpstreamPermitTimeoutPhase::Wait.index()], 1);
+        assert_eq!(s.timeouts[UpstreamPermitTimeoutPhase::NoWait.index()], 2);
+        assert_eq!(
+            s.timeouts[UpstreamPermitTimeoutPhase::DeadlineBeforeWait.index()],
+            1
+        );
+        // Pool isolation: pool2 remains untouched.
+        assert_eq!(pool2.permit_wait_snapshot().wait[0].total_count(), 0);
+        assert_eq!(pool2.permit_wait_snapshot().timeouts, [0, 0, 0]);
     }
 }

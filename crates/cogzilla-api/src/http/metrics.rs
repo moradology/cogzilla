@@ -393,7 +393,6 @@ fn write_prom_entries(out: &mut String, entries: &[MetricEntry]) {
     }
 }
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn format_us_as_seconds(us: u64) -> String {
     let whole = us / 1_000_000;
     let frac = us % 1_000_000;
@@ -405,7 +404,6 @@ fn format_us_as_seconds(us: u64) -> String {
     format!("{whole}.{trimmed}")
 }
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn write_prom_scalar_u64(
     out: &mut String,
     name: &str,
@@ -425,7 +423,6 @@ fn write_prom_gauge_f64(out: &mut String, name: &str, help: &str, value: f64) {
     let _ = writeln!(out, "{name} {value}");
 }
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn write_prom_labeled_counter(
     out: &mut String,
     name: &str,
@@ -460,7 +457,35 @@ fn write_prom_histogram_u64<const N: usize>(
     let _ = writeln!(out, "{name}_count {total}");
 }
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_histogram_us_series<const N: usize>(
+    out: &mut String,
+    name: &str,
+    extra_labels: &str,
+    bounds_us: &[u64; N],
+    snap: &cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<N>,
+) {
+    let cumulative = snap.cumulative_bins();
+    let total = snap.total_count();
+    let prefix = if extra_labels.is_empty() {
+        String::new()
+    } else {
+        format!("{extra_labels},")
+    };
+    for (&bound_us, &count) in bounds_us.iter().zip(cumulative.iter()) {
+        let le = format_us_as_seconds(bound_us);
+        let _ = writeln!(out, "{name}_bucket{{{prefix}le=\"{le}\"}} {count}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{{prefix}le=\"+Inf\"}} {total}");
+    let sum_s = format_us_as_seconds(snap.sum);
+    if extra_labels.is_empty() {
+        let _ = writeln!(out, "{name}_sum {sum_s}");
+        let _ = writeln!(out, "{name}_count {total}");
+    } else {
+        let _ = writeln!(out, "{name}_sum{{{extra_labels}}} {sum_s}");
+        let _ = writeln!(out, "{name}_count{{{extra_labels}}} {total}");
+    }
+}
+
 fn write_prom_histogram_us<const N: usize>(
     out: &mut String,
     name: &str,
@@ -470,16 +495,179 @@ fn write_prom_histogram_us<const N: usize>(
 ) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} histogram");
-    let cumulative = snap.cumulative_bins();
-    let total = snap.total_count();
-    for (&bound_us, &count) in bounds_us.iter().zip(cumulative.iter()) {
-        let le = format_us_as_seconds(bound_us);
-        let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {count}");
+    write_prom_histogram_us_series(out, name, "", bounds_us, snap);
+}
+
+fn append_http_budget_origin_zarr_metrics(
+    engine: &TileEngine,
+    zarr_stats: &cogzilla_tiler::zarr::ZarrCacheStats,
+    out: &mut String,
+) {
+    use crate::aimd::{HTTP_DURATION_US_BOUNDS, WorkloadClass};
+    use crate::engine::{HttpOutcome, OptionalDenialReason};
+    use cogzilla_tiler::deps::io::{
+        UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
+    };
+    use cogzilla_tiler::deps::raster::WorkingMemorySite;
+
+    let http = engine.http_telemetry.snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_http_handler_duration_seconds End-to-end HTTP request handler duration by workload class and outcome."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_http_handler_duration_seconds histogram");
+    for class in WorkloadClass::ALL {
+        for outcome in HttpOutcome::ALL {
+            let labels = format!("class=\"{}\",outcome=\"{}\"", class.as_str(), outcome.as_str());
+            write_prom_histogram_us_series(
+                out,
+                "cogzilla_http_handler_duration_seconds",
+                &labels,
+                &HTTP_DURATION_US_BOUNDS,
+                &http.handler[class.index()][outcome.index()],
+            );
+        }
     }
-    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
-    let sum_s = format_us_as_seconds(snap.sum);
-    let _ = writeln!(out, "{name}_sum {sum_s}");
-    let _ = writeln!(out, "{name}_count {total}");
+
+    write_prom_histogram_us(
+        out,
+        "cogzilla_http_probe_duration_seconds",
+        "Duration of /healthz and /readyz probe responses.",
+        &HTTP_DURATION_US_BOUNDS,
+        &http.probe,
+    );
+
+    let aimd_lat: [(cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>, u64); 3] =
+        std::array::from_fn(|i| engine.aimd.latency_snapshot_class(WorkloadClass::ALL[i]));
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_aimd_local_work_duration_seconds Upstream-adjusted local server work duration observed by AIMD feedback."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_aimd_local_work_duration_seconds histogram");
+    for (i, class) in WorkloadClass::ALL.iter().enumerate() {
+        let labels = format!("class=\"{}\"", class.as_str());
+        write_prom_histogram_us_series(
+            out,
+            "cogzilla_aimd_local_work_duration_seconds",
+            &labels,
+            &HTTP_DURATION_US_BOUNDS,
+            &aimd_lat[i].0,
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_aimd_local_work_target_seconds Effective AIMD local-work latency target per workload class."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_aimd_local_work_target_seconds gauge");
+    for (i, class) in WorkloadClass::ALL.iter().enumerate() {
+        let target_s = format_us_as_seconds(aimd_lat[i].1);
+        let _ = writeln!(
+            out,
+            "cogzilla_aimd_local_work_target_seconds{{class=\"{}\"}} {target_s}",
+            class.as_str()
+        );
+    }
+
+    let wm_denials = engine.tiler.working_mem.denial_snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_working_memory_reservation_denials_total Working-memory reservation denials by call site and reason."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_working_memory_reservation_denials_total counter");
+    for site in WorkingMemorySite::ALL {
+        let d = wm_denials.sites[site.index()];
+        let _ = writeln!(
+            out,
+            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"busy\"}} {}",
+            site.as_str(),
+            d.busy
+        );
+        let _ = writeln!(
+            out,
+            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"too_large\"}} {}",
+            site.as_str(),
+            d.too_large
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_working_memory_optional_denials_total Optional working-memory reservation denials (graceful fallbacks)."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_working_memory_optional_denials_total counter");
+    for reason in OptionalDenialReason::ALL {
+        let _ = writeln!(
+            out,
+            "cogzilla_working_memory_optional_denials_total{{site=\"response_compression\",reason=\"{}\"}} {}",
+            reason.as_str(),
+            http.compression_denials[reason.index()]
+        );
+    }
+
+    let origin = engine.store.upstream_limiter.permit_wait_snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP cogzilla_upstream_permit_wait_seconds Time spent queued in the FIFO upstream origin concurrency limiter."
+    );
+    let _ = writeln!(out, "# TYPE cogzilla_upstream_permit_wait_seconds histogram");
+    for outcome in UpstreamPermitWaitOutcome::ALL {
+        let labels = format!("outcome=\"{}\"", outcome.as_str());
+        write_prom_histogram_us_series(
+            out,
+            "cogzilla_upstream_permit_wait_seconds",
+            &labels,
+            &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
+            &origin.wait[outcome.index()],
+        );
+    }
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_upstream_permit_waiters",
+        MetricKind::Gauge,
+        "Current futures waiting in the FIFO upstream origin concurrency limiter.",
+        origin.waiters as u64,
+    );
+    let timeout_samples: [(&str, u64); 3] = std::array::from_fn(|i| {
+        let p = UpstreamPermitTimeoutPhase::ALL[i];
+        (p.as_str(), origin.timeouts[p.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_upstream_permit_timeouts_total",
+        "Upstream origin concurrency permit timeouts by acquisition phase.",
+        "phase",
+        &timeout_samples,
+    );
+
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_zarr_decoded_chunk_cache_bytes",
+        MetricKind::Gauge,
+        "Resident bytes in the Zarr decoded chunk cache.",
+        zarr_stats.decoded_chunk_cache_bytes,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_zarr_shard_index_cache_bytes",
+        MetricKind::Gauge,
+        "Resident bytes in the Zarr shard index cache.",
+        zarr_stats.shard_index_cache_bytes,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_zarr_decoded_chunk_cache_max_bytes",
+        MetricKind::Gauge,
+        "Configured byte budget for the Zarr decoded chunk cache.",
+        engine.tiler.zarr_caches.decoded_chunks.max_bytes(),
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_zarr_shard_index_cache_max_bytes",
+        MetricKind::Gauge,
+        "Configured byte budget for the Zarr shard index cache.",
+        engine.tiler.zarr_caches.shard_indexes.max_bytes(),
+    );
 }
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -680,7 +868,10 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
     );
 }
 
-fn append_zarr_metrics(caches: &cogzilla_tiler::zarr::ZarrCaches, out: &mut String) {
+fn append_zarr_metrics(
+    caches: &cogzilla_tiler::zarr::ZarrCaches,
+    out: &mut String,
+) -> cogzilla_tiler::zarr::ZarrCacheStats {
     let st = caches.stats();
     let entries = [
         MetricEntry::counter(
@@ -727,6 +918,7 @@ fn append_zarr_metrics(caches: &cogzilla_tiler::zarr::ZarrCaches, out: &mut Stri
         ),
     ];
     write_prom_entries(out, &entries);
+    st
 }
 
 fn append_pmtiles_metrics(state: &cogzilla_tiler::pmtiles::PmTilesState, out: &mut String) {
@@ -872,12 +1064,13 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         ];
         write_prom_entries(&mut out, &pg_entries);
     }
-    append_zarr_metrics(&engine.tiler.zarr_caches, &mut out);
+    let zarr_stats = append_zarr_metrics(&engine.tiler.zarr_caches, &mut out);
     append_pmtiles_metrics(&engine.tiler.pmtiles, &mut out);
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     if let Some(gpu) = &snap.gpu {
         append_gpu_extended_metrics(gpu, &mut out);
     }
+    append_http_budget_origin_zarr_metrics(engine, &zarr_stats, &mut out);
     out
 }
 
@@ -1090,7 +1283,143 @@ mod tests {
         assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_healthy"));
         assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_coalescer_batch_size"));
         assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_fallbacks_total"));
+        // All non-GPU extended families (HTTP, AIMD, working memory, origin, Zarr) must be present on CPU-only too.
+        for fam in [
+            "cogzilla_http_handler_duration_seconds",
+            "cogzilla_http_probe_duration_seconds",
+            "cogzilla_aimd_local_work_duration_seconds",
+            "cogzilla_aimd_local_work_target_seconds",
+            "cogzilla_working_memory_reservation_denials_total",
+            "cogzilla_working_memory_optional_denials_total",
+            "cogzilla_upstream_permit_wait_seconds",
+            "cogzilla_upstream_permit_waiters",
+            "cogzilla_upstream_permit_timeouts_total",
+            "cogzilla_zarr_decoded_chunk_cache_bytes",
+            "cogzilla_zarr_shard_index_cache_bytes",
+            "cogzilla_zarr_decoded_chunk_cache_max_bytes",
+            "cogzilla_zarr_shard_index_cache_max_bytes",
+        ] {
+            assert!(
+                cpu_parsed.sample_families.contains(fam),
+                "missing extended metric family `{fam}`"
+            );
+        }
         let _ = (&parsed.helps, &parsed.types, parsed.series_count, &parsed.raw_series);
+    }
+
+    #[tokio::test]
+    async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_denials() {
+        use bytes::Bytes;
+        use hyper::{Method, Request, StatusCode};
+        use std::sync::Arc;
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        // 1. Metadata 2xx (GET + HEAD)
+        let r_get = crate::http::handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/conformance")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_get.status(), StatusCode::OK);
+        let r_head = crate::http::handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/conformance")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_head.status(), StatusCode::OK);
+
+        // 2. Error 404 (metadata class)
+        let r_err = crate::http::handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/no-such-route-xyz")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_err.status(), StatusCode::NOT_FOUND);
+
+        // 3. Probe (/healthz) and control-plane scrape bypass (/metrics)
+        let r_probe = crate::http::handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_probe.status(), StatusCode::OK);
+        let r_scrape = crate::http::handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_scrape.status(), StatusCode::OK);
+
+        // 4. Optional compression denial under tight working memory: uncompressed response served,
+        //    only optional denial increments (mandatory working-memory denials stay 0).
+        let tight_store = Arc::new(
+            cogzilla_tiler::deps::io::CogStore::new(1024 * 1024).with_working_mem(Arc::new(
+                cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(1024),
+            )),
+        );
+        let tight_engine = Arc::new(TileEngine::with_store(tight_store));
+        let r_comp = crate::http::handle_bytes_request(
+            Arc::clone(&tight_engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/openapi.json")
+                .header(hyper::header::ACCEPT_ENCODING, "gzip")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_comp.status(), StatusCode::OK);
+        assert!(r_comp.headers().get(hyper::header::CONTENT_ENCODING).is_none());
+        let tight_parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&tight_engine));
+        assert_eq!(
+            tight_parsed.raw_series.get(
+                "cogzilla_working_memory_optional_denials_total{site=\"response_compression\",reason=\"too_large\"}"
+            ),
+            Some(&1.0)
+        );
+        assert_eq!(
+            tight_parsed.raw_series.get("cogzilla_working_memory_rejected_too_large_total"),
+            Some(&0.0)
+        );
+
+        let parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
+        assert_eq!(
+            parsed.raw_series.get(
+                "cogzilla_http_handler_duration_seconds_count{class=\"metadata\",outcome=\"2xx\"}"
+            ),
+            Some(&2.0)
+        );
+        assert_eq!(
+            parsed.raw_series.get(
+                "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"error\"}"
+            ),
+            Some(&1.0)
+        );
+        assert_eq!(
+            parsed.raw_series.get("cogzilla_http_probe_duration_seconds_count"),
+            Some(&1.0)
+        );
     }
 
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]

@@ -743,9 +743,17 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         stream_chunky,
         opts.expressions.is_some(),
     )
-    .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
+    .ok_or_else(|| {
+        TilerError::Work(engine.working_mem.reject_too_large_at(
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            u64::MAX,
+        ))
+    })?;
     let work_lease = if total_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        engine.working_mem.try_acquire(total_est_bytes)?
+        engine.working_mem.try_acquire_at(
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            total_est_bytes,
+        )?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
     };

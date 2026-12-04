@@ -339,6 +339,142 @@ struct CatalogEntry {
     generation: u64,
 }
 
+/// Classified HTTP response outcome label for `cogzilla_http_handler_duration_seconds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum HttpOutcome {
+    Ok2xx = 0,
+    Redirect3xx = 1,
+    Error = 2,
+    AimdRejected = 3,
+}
+
+impl HttpOutcome {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Ok2xx,
+        Self::Redirect3xx,
+        Self::Error,
+        Self::AimdRejected,
+    ];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok2xx => "2xx",
+            Self::Redirect3xx => "3xx",
+            Self::Error => "error",
+            Self::AimdRejected => "aimd_rejected",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_status(status: hyper::StatusCode) -> Self {
+        if status.is_success() {
+            Self::Ok2xx
+        } else if status.is_redirection() {
+            Self::Redirect3xx
+        } else {
+            Self::Error
+        }
+    }
+}
+
+/// Denial reason for optional working-memory reservations (response compression).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum OptionalDenialReason {
+    Busy = 0,
+    TooLarge = 1,
+}
+
+impl OptionalDenialReason {
+    pub(crate) const ALL: [Self; 2] = [Self::Busy, Self::TooLarge];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// Lock-free HTTP handler, probe, and optional-compression telemetry owned by [`TileEngine`].
+pub(crate) struct HttpTelemetry {
+    handler: [[cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>; 4]; 3],
+    probe: cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>,
+    compression_denials: [AtomicU64; 2],
+}
+
+impl HttpTelemetry {
+    fn new() -> Self {
+        Self {
+            handler: std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    cogzilla_tiler::deps::raster::telemetry::AtomicHistogram::new()
+                })
+            }),
+            probe: cogzilla_tiler::deps::raster::telemetry::AtomicHistogram::new(),
+            compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observe_handler(
+        &self,
+        class: crate::aimd::WorkloadClass,
+        outcome: HttpOutcome,
+        duration: std::time::Duration,
+    ) {
+        self.handler[class.index()][outcome.index()].observe(
+            &crate::aimd::HTTP_DURATION_US_BOUNDS,
+            cogzilla_tiler::deps::raster::telemetry::duration_to_us(duration),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn observe_probe(&self, duration: std::time::Duration) {
+        self.probe.observe(
+            &crate::aimd::HTTP_DURATION_US_BOUNDS,
+            cogzilla_tiler::deps::raster::telemetry::duration_to_us(duration),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn record_compression_denial(&self, reason: OptionalDenialReason) {
+        self.compression_denials[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> HttpTelemetrySnapshot {
+        HttpTelemetrySnapshot {
+            handler: std::array::from_fn(|c| {
+                std::array::from_fn(|o| self.handler[c][o].snapshot())
+            }),
+            probe: self.probe.snapshot(),
+            compression_denials: std::array::from_fn(|i| {
+                self.compression_denials[i].load(Ordering::Relaxed)
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpTelemetrySnapshot {
+    pub(crate) handler: [[cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>; 4]; 3],
+    pub(crate) probe: cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>,
+    pub(crate) compression_denials: [u64; 2],
+}
+
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
 pub struct TileEngine {
     pub tiler: Arc<TilerContext<CogStore>>,
@@ -365,6 +501,7 @@ pub struct TileEngine {
     #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
+    pub(crate) http_telemetry: HttpTelemetry,
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
     trust_proxy_headers: bool,
     public_url: Option<String>,
@@ -450,6 +587,7 @@ impl TileEngine {
             #[cfg(feature = "pgstac")]
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
+            http_telemetry: HttpTelemetry::new(),
             gpu,
             trust_proxy_headers: false,
             public_url: None,

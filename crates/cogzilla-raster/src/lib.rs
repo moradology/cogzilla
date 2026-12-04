@@ -93,7 +93,8 @@ pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
 pub use work::{
-    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySnapshot,
+    WorkError, WorkingMemoryBudget, WorkingMemoryDenialSnapshot, WorkingMemoryLease,
+    WorkingMemorySite, WorkingMemorySiteDenialSnapshot, WorkingMemorySnapshot,
     checked_working_bytes,
 };
 
