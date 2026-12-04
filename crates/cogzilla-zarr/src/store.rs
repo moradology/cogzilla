@@ -156,6 +156,18 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// `/`). Returns `Ok(None)` when the key does not exist.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>;
 
+    /// Fetch raw bytes for an already-resolved [`ChunkLocation::StoreKey`] without re-running
+    /// [`VirtualChunkResolver`] lookup.
+    ///
+    /// Default delegates to [`Self::get`]; virtual wrappers override this to read directly from
+    /// their backing store so `A -> StoreKey("B")` does not re-resolve `B` through the manifest.
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get(key)
+    }
+
     /// Fetch byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
     fn get_range<'a>(
         &'a self,

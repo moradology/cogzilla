@@ -166,7 +166,7 @@ pub fn fetch_chunk_payloads<'a>(
         if !store_gets.is_empty() {
             let res: Vec<Result<SlotChunk, ZarrError>> = stream::iter(store_gets)
                 .map(|(slot, k, orig_key)| async move {
-                    match store.get(&k).await {
+                    match store.get_resolved_store_key(&k).await {
                         Ok(Some(raw)) => Ok((slot, Some(raw))),
                         Ok(None) => {
                             if has_fill {
@@ -322,6 +322,13 @@ fn translate_slice_range(
     start: u64,
     end: u64,
 ) -> Result<(u64, u64), ZarrError> {
+    if base_offset.checked_add(slice_len).is_none() {
+        return Err(ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: logical_key.to_string(),
+            detail: format!("virtual byte range {base_offset}+{slice_len} overflows u64"),
+        });
+    }
     if start > end || end > slice_len {
         return Err(ZarrError::Io {
             key: logical_key.to_string(),
@@ -336,16 +343,8 @@ fn translate_slice_range(
             cap: MAX_DECODED_CHUNK_BYTES,
         });
     }
-    let abs_start = base_offset.checked_add(start).ok_or_else(|| ZarrError::Codec {
-        codec: "byte_range".into(),
-        chunk_key: logical_key.to_string(),
-        detail: format!("virtual byte range {base_offset}+{start} overflows u64"),
-    })?;
-    let abs_end = base_offset.checked_add(end).ok_or_else(|| ZarrError::Codec {
-        codec: "byte_range".into(),
-        chunk_key: logical_key.to_string(),
-        detail: format!("virtual byte range {base_offset}+{end} overflows u64"),
-    })?;
+    let abs_start = base_offset + start;
+    let abs_end = base_offset + end;
     Ok((abs_start, abs_end))
 }
 
@@ -404,6 +403,39 @@ fn validate_range_batch_payloads(
     Ok(out)
 }
 
+async fn fetch_single_external_range(
+    outer: &dyn ZarrStore,
+    logical_key: &str,
+    uri: &str,
+    abs_start: u64,
+    req_len: u64,
+) -> Result<Vec<u8>, ZarrError> {
+    outer.check_external_uri(uri)?;
+    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: logical_key.to_string(),
+            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
+    }
+    if abs_start.checked_add(req_len).is_none() {
+        return Err(ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: logical_key.to_string(),
+            detail: format!("virtual byte range {abs_start}+{req_len} overflows u64"),
+        });
+    }
+    if req_len == 0 {
+        return Ok(Vec::new());
+    }
+    let payloads = outer
+        .get_external_ranges(uri, &[(abs_start, req_len)])
+        .await
+        .map_err(|err| virtual_target_error(logical_key, uri, Some(err)))?;
+    let mut validated = validate_range_batch_payloads(logical_key, uri, 1, payloads)?;
+    Ok(validated.pop().flatten().unwrap_or_default())
+}
+
 /// Validate `(offset, len)` range spans for `u64` overflow when a key is absent.
 pub fn check_ranges_overflow(logical_key: &str, ranges: &[(u64, u64)]) -> Result<(), ZarrError> {
     for &(offset, len) in ranges {
@@ -456,19 +488,10 @@ pub async fn fetch_target_get(
             offset,
             length,
         } => {
-            outer.check_external_uri(&uri)?;
             let (abs_start, _) = translate_slice_range(logical_key, offset, length, 0, length)?;
-            if length == 0 {
-                return Ok(Some(Vec::new()));
-            }
-            let mut res = match outer.get_external_ranges(&uri, &[(abs_start, length)]).await {
-                Ok(r) => r,
-                Err(err) => return Err(virtual_target_error(logical_key, &uri, Some(err))),
-            };
-            match res.pop().flatten() {
-                Some(raw) => Ok(Some(raw)),
-                None => Err(virtual_target_error(logical_key, &uri, None)),
-            }
+            Ok(Some(
+                fetch_single_external_range(outer, logical_key, &uri, abs_start, length).await?,
+            ))
         }
     }
 }
@@ -483,9 +506,29 @@ pub async fn fetch_target_size(
     match target {
         ChunkTarget::Inline(bytes) => Ok(Some(bytes.len() as u64)),
         ChunkTarget::StoreKey(k) => inner.size(&k).await,
-        ChunkTarget::StoreByteRange { length, .. } => Ok(Some(length)),
-        ChunkTarget::ExternalByteRange { uri, length, .. } => {
+        ChunkTarget::StoreByteRange { offset, length, .. } => {
+            if offset.checked_add(length).is_none() {
+                return Err(ZarrError::Codec {
+                    codec: "byte_range".into(),
+                    chunk_key: logical_key.to_string(),
+                    detail: format!("virtual byte range {offset}+{length} overflows u64"),
+                });
+            }
+            Ok(Some(length))
+        }
+        ChunkTarget::ExternalByteRange {
+            uri,
+            offset,
+            length,
+        } => {
             outer.check_external_uri(&uri)?;
+            if offset.checked_add(length).is_none() {
+                return Err(ZarrError::Codec {
+                    codec: "byte_range".into(),
+                    chunk_key: logical_key.to_string(),
+                    detail: format!("virtual byte range {offset}+{length} overflows u64"),
+                });
+            }
             Ok(Some(length))
         }
         ChunkTarget::ExternalWholeObject { uri } => fetch_target_get(
@@ -532,49 +575,29 @@ pub async fn fetch_target_range(
             offset,
             length,
         } => {
-            outer.check_external_uri(&uri)?;
             let (abs_start, abs_end) =
                 translate_slice_range(logical_key, offset, length, start, end)?;
-            let req_len = abs_end - abs_start;
-            if req_len == 0 {
-                return Ok(Some(Vec::new()));
-            }
-            let mut res = match outer.get_external_ranges(&uri, &[(abs_start, req_len)]).await {
-                Ok(r) => r,
-                Err(err) => return Err(virtual_target_error(logical_key, &uri, Some(err))),
-            };
-            match res.pop().flatten() {
-                Some(raw) => Ok(Some(raw)),
-                None => Err(virtual_target_error(logical_key, &uri, None)),
-            }
+            Ok(Some(
+                fetch_single_external_range(
+                    outer,
+                    logical_key,
+                    &uri,
+                    abs_start,
+                    abs_end - abs_start,
+                )
+                .await?,
+            ))
         }
         ChunkTarget::ExternalWholeObject { uri } => {
-            outer.check_external_uri(&uri)?;
             if start > end {
                 return Err(ZarrError::Io {
                     key: logical_key.to_string(),
                     message: format!("invalid byte range {start}..{end}"),
                 });
             }
-            let req_len = end - start;
-            if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                return Err(ZarrError::ChunkTooLarge {
-                    chunk_key: logical_key.to_string(),
-                    bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                });
-            }
-            if req_len == 0 {
-                return Ok(Some(Vec::new()));
-            }
-            let mut res = match outer.get_external_ranges(&uri, &[(start, req_len)]).await {
-                Ok(r) => r,
-                Err(err) => return Err(virtual_target_error(logical_key, &uri, Some(err))),
-            };
-            match res.pop().flatten() {
-                Some(raw) => Ok(Some(raw)),
-                None => Err(virtual_target_error(logical_key, &uri, None)),
-            }
+            Ok(Some(
+                fetch_single_external_range(outer, logical_key, &uri, start, end - start).await?,
+            ))
         }
     }
 }
@@ -597,9 +620,6 @@ pub async fn fetch_target_range_with_validator(
         } => {
             let (abs_start, abs_end) =
                 translate_slice_range(logical_key, offset, length, start, end)?;
-            if abs_start == abs_end {
-                return Ok(Some((Vec::new(), None)));
-            }
             match inner.get_range_with_validator(&key, abs_start, abs_end).await {
                 Ok(Some(res)) => Ok(Some(res)),
                 Ok(None) => Err(virtual_target_error(logical_key, &key, None)),
@@ -631,9 +651,6 @@ pub async fn fetch_target_range_validated(
         } => {
             let (abs_start, abs_end) =
                 translate_slice_range(logical_key, offset, length, start, end)?;
-            if abs_start == abs_end {
-                return Ok(Some(Vec::new()));
-            }
             match inner
                 .get_range_validated(&key, abs_start, abs_end, validator)
                 .await
@@ -662,46 +679,11 @@ pub async fn fetch_target_suffix_with_size(
             let start = total.saturating_sub(suffix_bytes) as usize;
             Ok(Some((bytes[start..].to_vec(), total)))
         }
-        ChunkTarget::StoreByteRange {
-            key,
-            offset,
-            length,
-        } => {
+        ChunkTarget::StoreByteRange { length, .. }
+        | ChunkTarget::ExternalByteRange { length, .. } => {
             let rel_start = length.saturating_sub(suffix_bytes);
-            let raw = fetch_target_range(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::StoreByteRange {
-                    key,
-                    offset,
-                    length,
-                },
-                rel_start,
-                length,
-            )
-            .await?;
-            Ok(raw.map(|b| (b, length)))
-        }
-        ChunkTarget::ExternalByteRange {
-            uri,
-            offset,
-            length,
-        } => {
-            let rel_start = length.saturating_sub(suffix_bytes);
-            let raw = fetch_target_range(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::ExternalByteRange {
-                    uri,
-                    offset,
-                    length,
-                },
-                rel_start,
-                length,
-            )
-            .await?;
+            let raw =
+                fetch_target_range(outer, inner, logical_key, target, rel_start, length).await?;
             Ok(raw.map(|b| (b, length)))
         }
         ChunkTarget::ExternalWholeObject { uri } => {
@@ -993,6 +975,13 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
             let target = self.resolve_target(key).await?;
             fetch_target_get(self, &self.inner, key, target).await
         })
+    }
+
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
     }
 
     fn get_range<'a>(
@@ -1762,5 +1751,221 @@ mod tests {
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<u8>>()
         );
+    }
+
+    #[test]
+    fn fetch_chunk_payloads_does_not_double_resolve_store_key() {
+        let mut mem = MemoryStore::new();
+        mem.insert("B", b"backing-bytes-at-B".to_vec());
+
+        let mut map = HashMap::new();
+        map.insert("A".into(), ChunkLocation::StoreKey("B".into()));
+        map.insert("B".into(), ChunkLocation::Inline(b"inline-decoy-at-B".to_vec()));
+
+        let vstore = VirtualZarrStore::new(mem, MapResolver { map }, false);
+
+        let got = run_async(fetch_chunk_payloads(
+            &vstore,
+            &["A".to_string(), "B".to_string()],
+            false,
+            4,
+        ))
+        .unwrap();
+        assert_eq!(got[0].as_deref(), Some(b"backing-bytes-at-B".as_slice()));
+        assert_eq!(got[1].as_deref(), Some(b"inline-decoy-at-B".as_slice()));
+
+        // Direct get("A") must also read backing "B", not re-resolve "B" to inline decoy.
+        assert_eq!(
+            run_async(vstore.get("A")).unwrap().as_deref(),
+            Some(b"backing-bytes-at-B".as_slice())
+        );
+        assert_eq!(
+            run_async(vstore.get("B")).unwrap().as_deref(),
+            Some(b"inline-decoy-at-B".as_slice())
+        );
+    }
+
+    #[test]
+    fn store_byte_range_enforces_base_overflow_and_nonzero_base_stale_validator() {
+        struct ValidatedInner {
+            inner: MemoryStore,
+            validator: String,
+        }
+
+        impl ZarrStore for ValidatedInner {
+            fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get(key)
+            }
+            fn get_range<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get_range(key, start, end)
+            }
+            fn get_range_with_validator<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+                let val = self.validator.clone();
+                Box::pin(async move {
+                    Ok(self
+                        .inner
+                        .get_range(key, start, end)
+                        .await?
+                        .map(|b| (b, Some(val))))
+                })
+            }
+            fn get_range_validated<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+                validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                if let Some(v) = validator
+                    && v != self.validator
+                {
+                    let k = key.to_string();
+                    return Box::pin(async move { Err(ZarrError::SourceChanged { key: k }) });
+                }
+                self.inner.get_range(key, start, end)
+            }
+            fn get_ranges_for_key_validated<'a>(
+                &'a self,
+                key: &'a str,
+                ranges: &'a [(u64, u64)],
+                validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+                if let Some(v) = validator
+                    && v != self.validator
+                {
+                    let k = key.to_string();
+                    return Box::pin(async move { Err(ZarrError::SourceChanged { key: k }) });
+                }
+                self.inner.get_ranges_for_key(key, ranges)
+            }
+        }
+
+        let mut mem = MemoryStore::new();
+        // 10-byte prefix + 8-byte native slice "ABCDEFGH" + 6-byte suffix.
+        mem.insert("chunks/cid0", b"0123456789ABCDEFGHzzzzzz".to_vec());
+        let backing = ValidatedInner {
+            inner: mem,
+            validator: "rev-2".into(),
+        };
+
+        let target = ChunkTarget::StoreByteRange {
+            key: "chunks/cid0".into(),
+            offset: 10,
+            length: 8,
+        };
+
+        // Validated read with matching validator translates offset 10 + [2..6) -> "CDEF".
+        let (bytes, val) = run_async(fetch_target_range_with_validator(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target.clone(),
+            2,
+            6,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(bytes, b"CDEF");
+        assert_eq!(val.as_deref(), Some("rev-2"));
+
+        let ok = run_async(fetch_target_range_validated(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target.clone(),
+            2,
+            6,
+            Some("rev-2"),
+        ))
+        .unwrap();
+        assert_eq!(ok.as_deref(), Some(b"CDEF".as_slice()));
+
+        // Stale validator rejected on single non-empty range, single zero-byte range, AND batch ranges.
+        let stale_single = run_async(fetch_target_range_validated(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target.clone(),
+            2,
+            6,
+            Some("rev-1"),
+        ))
+        .unwrap_err();
+        assert!(matches!(stale_single, ZarrError::SourceChanged { .. }));
+
+        let stale_zero = run_async(fetch_target_range_validated(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target.clone(),
+            3,
+            3,
+            Some("rev-1"),
+        ))
+        .unwrap_err();
+        assert!(matches!(stale_zero, ZarrError::SourceChanged { .. }));
+
+        let stale_batch = run_async(fetch_target_ranges_for_key_validated(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target.clone(),
+            &[(0, 4), (4, 4)],
+            Some("rev-1"),
+        ))
+        .unwrap_err();
+        assert!(matches!(stale_batch, ZarrError::SourceChanged { .. }));
+
+        // Matching validator on batch ranges returns offset-translated slices.
+        let ok_batch = run_async(fetch_target_ranges_for_key_validated(
+            &backing,
+            &backing,
+            "arr/c/0/0",
+            target,
+            &[(0, 4), (4, 4)],
+            Some("rev-2"),
+        ))
+        .unwrap();
+        assert_eq!(
+            ok_batch,
+            vec![Some(b"ABCD".to_vec()), Some(b"EFGH".to_vec())]
+        );
+
+        // Overflowing base + length rejected upfront even for a small subrange or size().
+        let overflow_target = ChunkTarget::StoreByteRange {
+            key: "chunks/cid0".into(),
+            offset: u64::MAX - 1,
+            length: 4,
+        };
+        assert!(matches!(
+            run_async(fetch_target_range(
+                &backing,
+                &backing,
+                "arr/c/0/0",
+                overflow_target.clone(),
+                0,
+                1,
+            )),
+            Err(ZarrError::Codec { ref codec, .. }) if codec == "byte_range"
+        ));
+        assert!(matches!(
+            run_async(fetch_target_size(
+                &backing,
+                &backing,
+                "arr/c/0/0",
+                overflow_target,
+            )),
+            Err(ZarrError::Codec { ref codec, .. }) if codec == "byte_range"
+        ));
     }
 }

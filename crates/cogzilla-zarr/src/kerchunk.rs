@@ -312,6 +312,13 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
         })
     }
 
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
+    }
+
     fn get_range<'a>(
         &'a self,
         key: &'a str,

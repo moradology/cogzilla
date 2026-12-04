@@ -1338,6 +1338,30 @@ impl ZarrStore for IcechunkStore {
         })
     }
 
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            let norm = key.trim_matches('/');
+            if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
+                let mut parts = rest.splitn(3, '/');
+                if let (Some(cid), Some(off_s), Some(len_s)) =
+                    (parts.next(), parts.next(), parts.next())
+                    && let (Ok(offset), Ok(length)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
+                {
+                    let target = ChunkTarget::StoreByteRange {
+                        key: format!("chunks/{cid}"),
+                        offset,
+                        length,
+                    };
+                    return fetch_target_get(self, self.backing.as_ref(), key, target).await;
+                }
+            }
+            self.backing.get(key).await
+        })
+    }
+
     fn get_range<'a>(
         &'a self,
         key: &'a str,

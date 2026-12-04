@@ -703,14 +703,17 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
 }
 
 impl<S: ZarrStore> ParquetRefStore<S> {
-    async fn resolve_target(&self, trimmed: &str) -> Result<ChunkTarget, ZarrError> {
+    async fn resolve_target(&self, trimmed: &str) -> Result<Option<ChunkTarget>, ZarrError> {
         if trimmed == ".zmetadata" {
-            return Ok(ChunkTarget::Inline(self.zmetadata_raw.clone()));
+            return Ok(Some(ChunkTarget::Inline(self.zmetadata_raw.clone())));
         }
-        if let Some(loc) = self.resolve_chunk(trimmed).await? {
-            return Ok(ChunkTarget::from(loc));
+        if self.split_chunk_key(trimmed).is_some() {
+            // Recognized chunk key: a missing partition already returns `Some(StoreKey(trimmed))`
+            // from `resolve_chunk`; `None` means an explicit Parquet reference hole (fill value)
+            // and must NOT fall back to any physical decoy at `trimmed` in `self.inner`.
+            return Ok(self.resolve_chunk(trimmed).await?.map(ChunkTarget::from));
         }
-        Ok(ChunkTarget::StoreKey(trimmed.to_string()))
+        Ok(Some(ChunkTarget::StoreKey(trimmed.to_string())))
     }
 }
 
@@ -749,9 +752,18 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_get(self, &self.inner, trimmed, target).await
         })
+    }
+
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
     }
 
     fn get_range<'a>(
@@ -762,7 +774,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_range(self, &self.inner, trimmed, target, start, end).await
         })
     }
@@ -775,7 +789,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_range_with_validator(self, &self.inner, trimmed, target, start, end).await
         })
     }
@@ -789,7 +805,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_range_validated(self, &self.inner, trimmed, target, start, end, validator)
                 .await
         })
@@ -798,7 +816,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_size(self, &self.inner, trimmed, target).await
         })
     }
@@ -810,7 +830,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_suffix_with_size(self, &self.inner, trimmed, target, suffix_bytes).await
         })
     }
@@ -822,7 +844,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_suffix_with_size_and_validator(
                 self,
                 &self.inner,
@@ -844,7 +868,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                return Ok(None);
+            };
             fetch_target_shard_index_tail(
                 self,
                 &self.inner,
@@ -866,7 +892,10 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                cogzilla_zarr::virtual_store::check_ranges_overflow(trimmed, ranges)?;
+                return Ok(vec![None; ranges.len()]);
+            };
             fetch_target_ranges_for_key(self, &self.inner, trimmed, target, ranges).await
         })
     }
@@ -879,7 +908,10 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
-            let target = self.resolve_target(trimmed).await?;
+            let Some(target) = self.resolve_target(trimmed).await? else {
+                cogzilla_zarr::virtual_store::check_ranges_overflow(trimmed, ranges)?;
+                return Ok(vec![None; ranges.len()]);
+            };
             fetch_target_ranges_for_key_validated(
                 self,
                 &self.inner,
@@ -1912,6 +1944,73 @@ mod tests {
         assert!(
             matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h2.bin"),
             "expected v2 target after revalidation, got {loc_v2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_ref_store_preserves_reference_holes_without_exposing_physical_decoys() {
+        // Array `v` has shape [4, 8] and chunks [2, 2] -> 2x4 = 8 chunks (flat indices 0..8),
+        // record_size = 4 -> refs.0.parq covers chunks 0..4, refs.1.parq covers chunks 4..8.
+        // Partition 0 exists: row 0 is inline, row 1 is a NULL reference hole.
+        // Partition 1 is absent: chunks 4..8 (`v/1.0`, ...) must still fall back to StoreKey.
+        let parq_0 = build_two_rg_parquet(&[
+            ("", 0, 0, Some(b"real-chunk-0")),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 4,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [4, 8],
+                    "chunks": [2, 2],
+                    "dtype": "<f4",
+                    "compressor": null,
+                    "fill_value": "NaN",
+                    "order": "C",
+                    "filters": null
+                }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+
+        let mut mem = MemoryStore::new();
+        mem.insert("v/refs.0.parq", parq_0);
+        // Plant physical decoy at the hole key `v/0.1` (row 1 of existing refs.0.parq).
+        mem.insert("v/0.1", b"physical-decoy-at-hole".to_vec());
+        // Plant real backing chunk at `v/1.0` (flat index 4 -> partition 1 missing -> fallback).
+        mem.insert("v/1.0", b"missing-partition-fallback".to_vec());
+
+        let pstore = ParquetRefStore::from_zmetadata_bytes(
+            mem,
+            "/tmp/fake.parq",
+            &zmeta_bytes,
+        )
+        .unwrap();
+
+        // Row 0 -> inline payload.
+        assert_eq!(
+            pstore.get("v/0.0").await.unwrap().as_deref(),
+            Some(b"real-chunk-0".as_slice())
+        );
+
+        // Row 1 -> Parquet reference hole (None), must NOT expose physical decoy at `v/0.1`!
+        assert_eq!(pstore.get("v/0.1").await.unwrap(), None);
+        assert_eq!(pstore.size("v/0.1").await.unwrap(), None);
+        assert_eq!(pstore.get_range("v/0.1", 0, 4).await.unwrap(), None);
+        assert_eq!(
+            pstore.get_ranges_for_key("v/0.1", &[(0, 4)]).await.unwrap(),
+            vec![None]
+        );
+
+        // Row 4 (`v/1.0`) -> missing partition `refs.1.parq` keeps explicit backing-store fallback!
+        assert_eq!(
+            pstore.get("v/1.0").await.unwrap().as_deref(),
+            Some(b"missing-partition-fallback".as_slice())
         );
     }
 }
