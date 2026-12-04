@@ -136,7 +136,8 @@ pub use self::kerchunk_parquet::{
 pub use self::metadata::{
     ZarrMultiscaleTileParams, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
     build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
-    resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+    resolve_default_multiscale_group, resolve_default_multiscale_target,
+    resolve_multiscale_group_for_tile, resolve_multiscale_target_for_tile,
 };
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]

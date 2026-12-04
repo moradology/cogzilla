@@ -35,7 +35,8 @@ use super::cache::{ZarrCaches, ZarrGeoResolveParams};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
-    ZarrMultiscaleTileParams, resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+    ZarrMultiscaleTileParams, resolve_default_multiscale_target,
+    resolve_multiscale_target_for_tile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::ops::eval_scalar_plane_expr_f64;
@@ -238,10 +239,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, validator) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let eff_group = if opts.default_multiscale {
-            resolve_default_multiscale_group(&hierarchy, group, variable)
+        let (eff_group, eff_variable) = if opts.default_multiscale {
+            resolve_default_multiscale_target(&hierarchy, group, variable)
         } else {
-            group.map(str::to_string)
+            (group.map(str::to_string), variable.map(str::to_string))
         };
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
@@ -251,7 +252,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             gpu,
             stats,
             uri,
-            variable,
+            variable: eff_variable.as_deref(),
             group: eff_group.as_deref(),
             opts,
         })
@@ -276,19 +277,20 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, validator) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let eff_group = resolve_multiscale_group_for_tile(&ZarrMultiscaleTileParams {
-            caches,
-            url: (!uri.is_empty()).then_some(uri),
-            validator: &validator,
-            store: &adapter,
-            hierarchy: &hierarchy,
-            explicit_group: group,
-            variable,
-            dst_crs,
-            tile_bounds,
-            out_dim,
-        })
-        .await;
+        let (eff_group, eff_variable) =
+            resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
+                caches,
+                url: (!uri.is_empty()).then_some(uri),
+                validator: &validator,
+                store: &adapter,
+                hierarchy: &hierarchy,
+                explicit_group: group,
+                variable,
+                dst_crs,
+                tile_bounds,
+                out_dim,
+            })
+            .await;
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
             hierarchy,
@@ -297,7 +299,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             gpu,
             stats,
             uri,
-            variable,
+            variable: eff_variable.as_deref(),
             group: eff_group.as_deref(),
             opts,
         })
