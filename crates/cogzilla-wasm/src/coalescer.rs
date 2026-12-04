@@ -61,33 +61,6 @@ impl Default for CoalescerConfig {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
-fn parse_content_range_total(header: &str) -> Option<u64> {
-    let trimmed = header.trim();
-    let slash = trimmed.rfind('/')?;
-    let total_str = trimmed[slash + 1..].trim();
-    if total_str == "*" {
-        None
-    } else {
-        total_str.parse::<u64>().ok()
-    }
-}
-
-#[cfg(any(target_arch = "wasm32", test))]
-fn content_range_starts_at(header: &str, expected_start: u64) -> bool {
-    let trimmed = header.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("bytes ")
-        .or_else(|| trimmed.strip_prefix("BYTES "))
-    else {
-        return false;
-    };
-    let Some((start_str, _)) = rest.split_once('-') else {
-        return false;
-    };
-    start_str.trim().parse::<u64>().ok() == Some(expected_start)
-}
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm_impl {
     use super::*;
@@ -452,13 +425,8 @@ pub(crate) mod wasm_impl {
             .map(|n| n as u16)
             .unwrap_or(0);
 
-        if status == 412 {
-            return Err(IoError::SourceChanged {
-                url: uri.to_string(),
-            });
-        }
-        if status != 206 {
-            // CSP-safe fire-and-forget body cancel before falling back to FetchByteStore (#1665).
+        let cancel_resp_body = || {
+            // CSP-safe fire-and-forget body cancel (#1665).
             if let Ok(body) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
                 && !body.is_null()
                 && !body.is_undefined()
@@ -471,9 +439,7 @@ pub(crate) mod wasm_impl {
                     let _ = JsFuture::from(promise).await;
                 });
             }
-            // Fall back to FetchByteStore for 200 / 416 / error handling
-            return Ok(false);
-        }
+        };
 
         let resp_headers = js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers"))
             .unwrap_or(JsValue::NULL);
@@ -486,32 +452,53 @@ pub(crate) mod wasm_impl {
                 .ok()?
                 .as_string()
         };
+        let ct = get_hdr("content-type");
         let cr = get_hdr("content-range");
-        if let Some(ref cr_val) = cr
-            && !content_range_starts_at(cr_val, span_start)
-        {
-            return Err(IoError::RangeNotSupported {
-                url: uri.to_string(),
-            });
-        }
-        let total_size = cr.as_deref().and_then(parse_content_range_total);
+        let cl = get_hdr("content-length").and_then(|s| s.trim().parse::<u64>().ok());
         let etag = get_hdr("etag");
         let last_modified = get_hdr("last-modified");
-        if let Some(expected) = validator {
-            let etag_mismatch = matches!(
-                (&expected.etag, &etag),
-                (Some(exp), Some(got)) if exp != got
-            );
-            let lm_mismatch = matches!(
-                (&expected.last_modified, &last_modified),
-                (Some(exp), Some(got)) if exp != got
-            );
-            if etag_mismatch || lm_mismatch {
-                return Err(IoError::SourceChanged {
-                    url: uri.to_string(),
+
+        let redacted_url = cogzilla_io::redact_http_url(uri);
+        let cap = cogzilla_io::byte_store::ignored_range_200_cap(span_len);
+        let spec = cogzilla_io::range_classify::ReadSpec {
+            url_redacted: &redacted_url,
+            shape: cogzilla_io::range_classify::ReadShape::From(span_start),
+            pin: cogzilla_io::range_classify::PinPolicy::VerifyEcho(validator),
+            max_full_response_len: Some(cap as u64),
+        };
+        let head = cogzilla_io::range_classify::ResponseHead {
+            status,
+            content_length: cl,
+            content_type: ct.as_deref(),
+            content_range: cr.as_deref(),
+            validators: cogzilla_io::range_classify::ValidatorHeaders {
+                etag: etag.as_deref(),
+                last_modified: last_modified.as_deref(),
+            },
+        };
+        let total_size = match cogzilla_io::range_classify::classify_read(&spec, &head) {
+            Ok(cogzilla_io::range_classify::ReadDecision::Partial { total }) => total,
+            Ok(
+                cogzilla_io::range_classify::ReadDecision::Full
+                | cogzilla_io::range_classify::ReadDecision::Unsatisfiable,
+            ) => {
+                // Valid 200 OK (offset 0, bounded) or unpinned/matching 416: fall back to
+                // FetchByteStore for bounded 200 buffering / known_size invalidation.
+                cancel_resp_body();
+                return Ok(false);
+            }
+            Ok(cogzilla_io::range_classify::ReadDecision::Retryable) => {
+                cancel_resp_body();
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: redacted_url,
                 });
             }
-        }
+            Err(err) => {
+                cancel_resp_body();
+                return Err(err);
+            }
+        };
 
         let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
             .unwrap_or(JsValue::NULL);
@@ -1082,7 +1069,8 @@ pub(crate) mod wasm_impl {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoalescerConfig, content_range_starts_at, parse_content_range_total};
+    use super::CoalescerConfig;
+    use cogzilla_io::{parse_content_range_total_str, validate_content_range_headers};
     use cogzilla_tiler::{TileByteReq, coalesce_ranges};
 
     #[test]
@@ -1264,28 +1252,37 @@ mod tests {
 
     #[test]
     fn parse_content_range_total_handles_valid_wildcard_and_malformed_headers() {
-        assert_eq!(parse_content_range_total("bytes 0-99/1000"), Some(1000));
+        assert_eq!(parse_content_range_total_str("bytes 0-99/1000"), Some(1000));
         assert_eq!(
-            parse_content_range_total("  bytes 100-199 / 9876543210  "),
+            parse_content_range_total_str("  bytes 100-199 / 9876543210  "),
             Some(9_876_543_210)
         );
-        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
-        assert_eq!(parse_content_range_total("bytes 0-99/ * "), None);
-        assert_eq!(parse_content_range_total("bytes 0-99"), None);
-        assert_eq!(parse_content_range_total("bytes 0-99/notanumber"), None);
-        assert_eq!(parse_content_range_total(""), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-99/*"), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-99/ * "), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-99"), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-99/notanumber"), None);
+        assert_eq!(parse_content_range_total_str(""), None);
     }
 
     #[test]
     fn content_range_starts_at_validates_prefix_case_and_offset() {
-        assert!(content_range_starts_at("bytes 0-99/1000", 0));
-        assert!(content_range_starts_at("  bytes 4096-8191/65536  ", 4096));
-        assert!(content_range_starts_at("BYTES 128-255/*", 128));
-        assert!(!content_range_starts_at("bytes 0-99/1000", 1));
-        assert!(!content_range_starts_at("items 0-99/1000", 0));
-        assert!(!content_range_starts_at("bytes */1000", 0));
-        assert!(!content_range_starts_at("bytes abc-99/1000", 0));
-        assert!(!content_range_starts_at("", 0));
+        assert!(validate_content_range_headers(None, Some("bytes 0-99/1000"), 0));
+        assert!(validate_content_range_headers(
+            None,
+            Some("  bytes 4096-8191/65536  "),
+            4096
+        ));
+        assert!(validate_content_range_headers(None, Some("BYTES 128-255/*"), 128));
+        assert!(!validate_content_range_headers(None, Some("bytes 0-99/1000"), 1));
+        assert!(!validate_content_range_headers(None, Some("items 0-99/1000"), 0));
+        assert!(!validate_content_range_headers(None, Some("bytes */1000"), 0));
+        assert!(!validate_content_range_headers(None, Some("bytes abc-99/1000"), 0));
+        assert!(!validate_content_range_headers(None, Some(""), 0));
+        assert!(!validate_content_range_headers(
+            Some("multipart/byteranges; boundary=abc"),
+            Some("bytes 0-99/1000"),
+            0
+        ));
     }
 
     #[test]

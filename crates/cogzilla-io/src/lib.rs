@@ -126,6 +126,8 @@ mod fork_safe;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
 #[forbid(unsafe_code)]
+pub mod range_classify;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod retry;
 #[forbid(unsafe_code)]
@@ -157,6 +159,10 @@ pub use backend::{
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
 pub use error::UriFreshness;
+pub use range_classify::{
+    PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
+    matches_revalidation,
+};
 pub use budget::{
     ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
     SingleflightLruCache,

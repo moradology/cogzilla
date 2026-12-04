@@ -63,6 +63,7 @@
 //! ```
 
 pub mod dem;
+pub mod fs_identity;
 pub mod georef;
 pub mod mercator;
 pub mod pansharpen;
@@ -76,6 +77,7 @@ pub mod text;
 pub mod vocab;
 pub mod work;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
+pub use fs_identity::LocalFileIdentity;
 pub use georef::{
     GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
 };

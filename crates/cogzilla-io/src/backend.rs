@@ -229,77 +229,7 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LocalFileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    #[cfg(unix)]
-    mtime: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(not(unix))]
-    mtime_ns: u128,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl LocalFileIdentity {
-    #[inline]
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                len: meta.len(),
-                mtime: meta.mtime(),
-                mtime_nsec: meta.mtime_nsec(),
-                ctime: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            Self {
-                len: meta.len(),
-                mtime_ns,
-            }
-        }
-    }
-
-    fn to_etag(self) -> String {
-        #[cfg(unix)]
-        {
-            format!(
-                "\"local:{}:{}:{}:{}:{}:{}:{}\"",
-                self.dev,
-                self.ino,
-                self.len,
-                self.mtime,
-                self.mtime_nsec,
-                self.ctime,
-                self.ctime_nsec,
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            format!("\"local:{}:{}\"", self.len, self.mtime_ns)
-        }
-    }
-}
+use cogzilla_raster::LocalFileIdentity;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn fetch_local_range(
@@ -312,7 +242,7 @@ fn fetch_local_range(
 ) -> Result<RangeResponse, IoError> {
     let meta_before = file.metadata()?;
     let id_before = LocalFileIdentity::from_metadata(&meta_before);
-    let total_size = id_before.len;
+    let total_size = id_before.len();
     let mut formatted_etag: Option<String> = None;
     if let Some(v) = validator {
         let etag = id_before.to_etag();
@@ -658,7 +588,7 @@ impl CogSource {
             Self::LocalFile { file, .. } => {
                 let meta_before = file.metadata()?;
                 let id_before = LocalFileIdentity::from_metadata(&meta_before);
-                let total = id_before.len;
+                let total = id_before.len();
                 let n = suffix_bytes.min(total);
                 let start = total - n;
                 let len = usize::try_from(n).map_err(|_| {

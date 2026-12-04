@@ -1298,17 +1298,7 @@ impl<S: ZarrByteStore> ZarrStore for UncachedByteStoreZarrAdapter<'_, S> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn local_path_stamp(path: &std::path::Path) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
-    let ns = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&m);
-    #[cfg(not(unix))]
-    let ino = 0u64;
-    Some(format!("fs:{ns}:{}:{ino}", m.len()))
+    Some(cogzilla_raster::LocalFileIdentity::from_metadata(&m).to_zarr_validator())
 }
 
 /// Owned backing adapter for [`super::kerchunk_parquet::ParquetRefStore`] that bypasses the

@@ -404,25 +404,6 @@ pub fn validate_content_range_headers(
     start_str.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) fn validate_content_range_start(resp: &reqwest::Response, expected_start: u64) -> bool {
-    let ct = match resp.headers().get(reqwest::header::CONTENT_TYPE) {
-        Some(v) => match v.to_str() {
-            Ok(s) => Some(s),
-            Err(_) => return false,
-        },
-        None => None,
-    };
-    let cr = match resp.headers().get(reqwest::header::CONTENT_RANGE) {
-        Some(v) => match v.to_str() {
-            Ok(s) => Some(s),
-            Err(_) => return false,
-        },
-        None => None,
-    };
-    validate_content_range_headers(ct, cr, expected_start)
-}
-
 /// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value.
 #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
@@ -440,14 +421,6 @@ pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
     }
     let (_, total_str) = cr.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
-}
-
-/// Extract the total object length from `Content-Range: bytes <start>-<end>/<total>`.
-/// Returns `None` when the header is missing, malformed, or uses unknown length `/*`.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
-    let cr = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
-    parse_content_range_total_str(cr)
 }
 
 #[cfg(test)]

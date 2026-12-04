@@ -1270,17 +1270,7 @@ where
 }
 
 fn fs_meta_validator(m: &std::fs::Metadata) -> String {
-    let ns = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(m);
-    #[cfg(not(unix))]
-    let ino = 0u64;
-    format!("fs:{ns}:{}:{ino}", m.len())
+    cogzilla_raster::LocalFileIdentity::from_metadata(m).to_zarr_validator()
 }
 
 impl ZarrStore for FsStore {

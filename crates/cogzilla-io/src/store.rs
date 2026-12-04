@@ -5921,9 +5921,21 @@ impl CogStore {
             let source = self.open_source_unchecked(uri)?;
             if let Some(v) = validator
                 && v.is_present()
-                && matches!(source.revalidate_remote(v).await, Ok(true))
             {
-                return Ok(ConditionalBytes::NotModified);
+                match source.revalidate_remote(v).await {
+                    Ok(true) => return Ok(ConditionalBytes::NotModified),
+                    Ok(false) => {}
+                    Err(IoError::HttpStatus { status: 416, .. }) => {
+                        // Object may have been overwritten with an empty 0-byte object
+                        // (S3/GCS/Azure returns 416 for `Range: bytes=0-0` on 0-byte objects).
+                        let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
+                        return Ok(ConditionalBytes::Modified {
+                            bytes,
+                            validator: None,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             let fetch_end = (max_bytes as u64).saturating_add(1);
             match source.fetch_range_with_meta(0, fetch_end, None).await {
@@ -9290,6 +9302,63 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             hits.load(Ordering::SeqCst),
             0,
             "overflowing range must be rejected before issuing any upstream request"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_conditional_probe_403_propagates_without_second_get_1901() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 403 Forbidden\r\n\
+                    Content-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let cfg = crate::s3::S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let mut store = CogStore::builder()
+            .allowlist(crate::UrlAllowlist::allow_all())
+            .build();
+        store.s3_cfg = Some(cfg);
+        let pinned = crate::RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let err = store
+            .fetch_uri_bytes_conditional("s3://test-bucket/meta.json", 1024, Some(&pinned))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::HttpStatus { status: 403, .. }),
+            "expected HttpStatus 403 from cloud conditional probe, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "403 from revalidate_remote must propagate without issuing a second GET"
         );
 
         srv.abort();
