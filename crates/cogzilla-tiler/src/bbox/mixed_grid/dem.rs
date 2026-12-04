@@ -183,17 +183,15 @@ pub(super) fn eval_dem_planes<'a>(
     let mut dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
         .abs()
         .max(1e-12);
-    if resolved.uses_ground_meters() {
-        if eff_crs.is_geographic() {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
-            dx = (dx * mx).max(1e-6);
-            dy = (dy * my).max(1e-6);
-        } else if matches!(eff_crs, CrsModel::Epsg3857) {
-            let c = cogzilla_proj::mercator_cos_lat(0.5 * (eff_bbox[1] + eff_bbox[3]));
-            dx = (dx * c).max(1e-6);
-            dy = (dy * c).max(1e-6);
-        }
+    if eff_crs.is_geographic() {
+        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+            .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
+        dx = (dx * mx).max(1e-6);
+        dy = (dy * my).max(1e-6);
+    } else if resolved.uses_ground_meters() && matches!(eff_crs, CrsModel::Epsg3857) {
+        let c = cogzilla_proj::mercator_cos_lat(0.5 * (eff_bbox[1] + eff_bbox[3]));
+        dx = (dx * c).max(1e-6);
+        dy = (dy * c).max(1e-6);
     }
 
     if resolved.is_colorized_rgba() {
@@ -546,9 +544,10 @@ mod tests {
         .unwrap()
         .expect("should render DEM");
         let vals = le_bytes_to_f32_vec(&raw, 16);
+        // 10 m / 1 deg (~111.3 km) -> ~0.00516 deg slope
         assert!(
-            vals.iter().all(|&v| v.is_finite() && v > 1.0),
-            "expected positive slope from ramp asset 2, got {vals:?}"
+            vals.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+            "expected ~0.00516 deg slope from ramp asset 2, got {vals:?}"
         );
 
         // 2. Single 2-band COG duplicated with asset_bands=[1, 2]:
@@ -588,8 +587,8 @@ mod tests {
         .unwrap();
         let ramp_vals = le_bytes_to_f32_vec(&raw_ramp, 16);
         assert!(
-            ramp_vals.iter().all(|&v| v.is_finite() && v > 1.0),
-            "band 2 is sloped, expected positive slope, got {ramp_vals:?}"
+            ramp_vals.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+            "band 2 is sloped, expected ~0.00516 deg slope, got {ramp_vals:?}"
         );
 
         // 3. Output formats: Npy, RawRgba, Png
@@ -711,8 +710,8 @@ mod tests {
         .unwrap();
         let vals_single = le_bytes_to_f32_vec(&raw_single, 16);
         assert!(
-            vals_single.iter().all(|&v| v.is_finite() && v > 1.0),
-            "Case A (single multi-band asset) expected positive slope, got {vals_single:?}"
+            vals_single.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+            "Case A (single multi-band asset) expected ~0.00516 deg slope, got {vals_single:?}"
         );
 
         // Case B: Distinct Arc<OpenedCog>s sharing the same base grid with slot_band == 1
@@ -734,9 +733,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let vals_shared = le_bytes_to_f32_vec(&raw_shared, 16);
+        // 25 m / 1 deg (~111.3 km) -> ~0.0129 deg slope
         assert!(
-            vals_shared.iter().all(|&v| v.is_finite() && v > 1.0),
-            "Case B (shared base grid + dedup) expected positive slope, got {vals_shared:?}"
+            vals_shared.iter().all(|&v| v.is_finite() && (0.010..0.016).contains(&v)),
+            "Case B (shared base grid + dedup) expected ~0.0129 deg slope, got {vals_shared:?}"
         );
 
         // Case B error: Distinct COGs on differing base grids -> BadRequest

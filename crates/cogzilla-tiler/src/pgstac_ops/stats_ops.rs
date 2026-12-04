@@ -386,16 +386,16 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     }
     if let Some(algorithm) = params.algorithm {
         let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
-        let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
-        if algorithm.uses_ground_meters() {
-            if !mercator {
-                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
-                pixel = (pixel.0 * mx, pixel.1 * my);
-            } else {
-                let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
-                pixel = (pixel.0 * c, pixel.1 * c);
-            }
-        }
+        let raw_pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
+        let alg_pixel = if !mercator {
+            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+            (raw_pixel.0 * mx, raw_pixel.1 * my)
+        } else if algorithm.uses_ground_meters() {
+            let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
+            (raw_pixel.0 * c, raw_pixel.1 * c)
+        } else {
+            raw_pixel
+        };
         if algorithm.looks_around() && pad == 0 {
             let inside = burn_counts(mask, bounds, (width, height), mercator)?;
             for band in &mut canvas {
@@ -406,15 +406,15 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 }
             }
         }
-        let (bands, described) = algorithm.apply(canvas, whole, width, pixel)?;
+        let (bands, described) = algorithm.apply(canvas, whole, width, alg_pixel)?;
         canvas = bands;
         if pad > 0 {
             (width, height) = (width - 2 * pad, height - 2 * pad);
             bounds = [
-                bounds[0] + pad as f64 * pixel.0,
-                bounds[1] + pad as f64 * pixel.1,
-                bounds[2] - pad as f64 * pixel.0,
-                bounds[3] - pad as f64 * pixel.1,
+                bounds[0] + pad as f64 * raw_pixel.0,
+                bounds[1] + pad as f64 * raw_pixel.1,
+                bounds[2] - pad as f64 * raw_pixel.0,
+                bounds[3] - pad as f64 * raw_pixel.1,
             ];
         }
         if !described.is_empty() {
