@@ -28,7 +28,7 @@ A contiguous, flat memory buffer holding decoded or staged raster samples (never
 
 Always qualify what kind of window is meant when ambiguity is possible:
 
-- **Pixel window** (`PixelWindow` in `cogzilla-raster` / `cogzilla-zarr`, `TileStrideWindow` in `cogzilla-zonal`, `OpenedCog::block_indices_for_window` in `cogzilla-io`): half-open pixel rectangle `[x0..x1, y0..y1]` in source IFD or array pixel coordinates.
+- **Pixel window** (`PixelWindow` in `cogzilla-raster`, re-exported by `cogzilla-zarr`, `TileStrideWindow` in `cogzilla-zonal`, `OpenedCog::block_indices_for_window` in `cogzilla-io`): half-open pixel rectangle `[x0..x1, y0..y1]` in source IFD or array pixel coordinates.
 - **Temporal window** (`TemporalWindowRequest` in `cogzilla-zarr`, `MosaicDiffReader` epochs in `cogzilla-tiler`): time range or ordered slice sequence over which a temporal reduction or diff is evaluated.
 - **Mosaic / spatial read area** (`GeoBox` in `cogzilla-tms`, `ProjectedMaskWindow` in `cogzilla-zonal`): target georeferenced grid or projected mask extent read across one or more scenes.
 
