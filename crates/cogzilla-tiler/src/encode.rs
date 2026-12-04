@@ -13,16 +13,15 @@ use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
 use crate::plan::RenderStyle;
 
+/// Canonical HTTP `Content-Type` for a GeoTIFF output.
+pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
+
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
-pub use compat::{
-    EncodePictureOptions, GEOTIFF_CONTENT_TYPE, as_geotiff, encode_auto_image, encode_picture,
-};
+pub use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
-pub(crate) use compat::{
-    EncodePictureOptions, GEOTIFF_CONTENT_TYPE, as_geotiff, encode_auto_image, encode_picture,
-};
+pub(crate) use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
 
 /// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
 pub fn encode_raw_f32_or_npy(
@@ -408,11 +407,11 @@ mod compat {
     use cogzilla_kernel::{ColorFormula, OutputFormat};
     use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-    use super::{encode_rgba_output, encode_rgba_output_colour, grey_png, npy_as_geotiff};
+    use super::{
+        GEOTIFF_CONTENT_TYPE, encode_rgba_output, encode_rgba_output_colour, grey_png,
+        npy_as_geotiff,
+    };
     use crate::error::TilerError;
-
-    /// Canonical HTTP `Content-Type` for a GeoTIFF output.
-    pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
     /// Auto-format encoder for extension-less HTTP routes: emits `image/jpeg` when all pixels
     /// are opaque (alpha == 255) and `image/png` when any pixel is transparent/masked.

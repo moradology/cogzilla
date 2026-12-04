@@ -19,7 +19,7 @@ use crate::array_type::wider_type;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::encode::encode_rgba_output;
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 use crate::mosaic::gpu::FoldGpuExt;
@@ -30,8 +30,6 @@ use crate::mosaic::render_ops::{
     render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
-
-const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
