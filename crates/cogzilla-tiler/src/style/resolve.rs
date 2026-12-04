@@ -615,22 +615,9 @@ pub fn build_render_style(
                 } else {
                     [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
                 };
-                let empty_map = serde_json::Map::new();
-                let params_map = pq.algorithm_params.unwrap_or(&empty_map);
-                let q = algorithm_params::number(params_map, "q")
-                    .or_else(|| algorithm_params::number(params_map, "Q"))
-                    .unwrap_or(8.0) as f32;
-                let stretch = algorithm_params::number(params_map, "stretch").unwrap_or(0.5) as f32;
-                let minimum = algorithm_params::float3(params_map, "minimum")
-                    .or_else(|| algorithm_params::float3(params_map, "min"))
-                    .unwrap_or([0.0; 3]);
                 return Ok(RenderStyle::LuptonRgb {
                     bands_1based: bands,
-                    params: cogzilla_kernel::LuptonParams {
-                        q,
-                        stretch,
-                        minimum,
-                    },
+                    params: algorithm_params::lupton_params(pq.algorithm_params),
                 });
             }
             AlgorithmId::Pansharpen => {
@@ -712,65 +699,38 @@ pub fn build_render_style(
             | AlgorithmId::Sum
             | AlgorithmId::Grayscale
             | AlgorithmId::Bitonal => {
-                let alg_lower = def.name.to_ascii_lowercase();
-                let alg = alg_lower.as_str();
-                let bands: Vec<u16> = if !pq.bidx.is_empty() {
-                    pq.bidx.to_vec()
-                } else {
-                    (1..=default_bands.clamp(1, 16)).collect()
-                };
-                let whole = algorithm_math::whole_numbers(sample_type, pq.unscale);
-                let source_range = default_rescale_for_dtype(sample_type, true);
-                if matches!(
-                    def.id,
-                    AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor
-                ) && bands.len() >= 3
-                {
-                    let one = |b: u16| -> Result<(ExprProgram, (f32, f32)), TilerError> {
-                        let (expr, range) =
-                            algorithm_math::integer_band(alg, b, whole, pq.cast_dtype);
-                        Ok((
-                            compile_expr_cached(&expr, ExprProgram::MAX_OPS)?,
-                            range.unwrap_or(source_range),
-                        ))
-                    };
-                    let ((p0, dr), (p1, _), (p2, _)) =
-                        (one(bands[0])?, one(bands[1])?, one(bands[2])?);
-                    let r0 = rescale_vals.first().copied().unwrap_or(dr);
-                    let r1 = rescale_vals.get(1).copied().unwrap_or(r0);
-                    let r2 = rescale_vals.get(2).copied().unwrap_or(r0);
-                    return Ok(RenderStyle::ExprRgb {
-                        progs: [p0, p1, p2],
-                        rescale_min: [r0.0, r1.0, r2.0],
-                        rescale_max: [r0.1, r1.1, r2.1],
-                    });
-                }
-                let expr_str = algorithm_math::band_math(
-                    alg,
-                    &bands,
-                    whole,
+                match algorithm_math::algorithm_expr_channels(
+                    def,
+                    pq.bidx,
+                    default_bands,
+                    sample_type,
+                    pq.unscale,
                     pq.cast_dtype,
                     pq.threshold,
-                )
-                .map_err(TilerError::BadRequest)?;
-                let default_rescale = match def.id {
-                    AlgorithmId::NormalizedIndex => (-1.0, 1.0),
-                    AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor => {
-                        algorithm_math::integer_band(alg, bands[0], whole, pq.cast_dtype)
-                            .1
-                            .unwrap_or(source_range)
+                )? {
+                    algorithm_math::AlgorithmExprChannels::Rgb([c0, c1, c2]) => {
+                        let p0 = compile_expr_cached(&c0.0, ExprProgram::MAX_OPS)?;
+                        let p1 = compile_expr_cached(&c1.0, ExprProgram::MAX_OPS)?;
+                        let p2 = compile_expr_cached(&c2.0, ExprProgram::MAX_OPS)?;
+                        let r0 = rescale_vals.first().copied().unwrap_or(c0.1);
+                        let r1 = rescale_vals.get(1).copied().unwrap_or(r0);
+                        let r2 = rescale_vals.get(2).copied().unwrap_or(r0);
+                        return Ok(RenderStyle::ExprRgb {
+                            progs: [p0, p1, p2],
+                            rescale_min: [r0.0, r1.0, r2.0],
+                            rescale_max: [r0.1, r1.1, r2.1],
+                        });
                     }
-                    AlgorithmId::Bitonal => (0.0, 255.0),
-                    AlgorithmId::Sum => (source_range.0, source_range.1 * bands.len() as f32),
-                    _ => source_range,
-                };
-                let prog = compile_expr_cached(&expr_str, ExprProgram::MAX_OPS)?;
-                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
-                return Ok(RenderStyle::ExprVm {
-                    prog,
-                    rescale,
-                    colormap: pq.colormap,
-                });
+                    algorithm_math::AlgorithmExprChannels::Single(expr_str, default_rescale) => {
+                        let prog = compile_expr_cached(&expr_str, ExprProgram::MAX_OPS)?;
+                        let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
+                        return Ok(RenderStyle::ExprVm {
+                            prog,
+                            rescale,
+                            colormap: pq.colormap,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1300,6 +1260,28 @@ mod tests {
         assert!(matches!(
             build_render_style(&q_rgb_math, 4, SampleType::Uint16).unwrap(),
             RenderStyle::ExprRgb { .. }
+        ));
+
+        // 8. Integer-op algorithms: 1-channel default range and 3-channel 2-pair RGB override (pair 2 fills from pair 0).
+        let mut q_cast1 = base_query();
+        q_cast1.algorithm = Some("cast");
+        q_cast1.cast_dtype = Some("int16");
+        assert!(matches!(
+            build_render_style(&q_cast1, 1, SampleType::Float32).unwrap(),
+            RenderStyle::ExprVm { rescale: (-32768.0, 32767.0), .. }
+        ));
+
+        let mut q_ceil3 = base_query();
+        q_ceil3.algorithm = Some("ceil");
+        q_ceil3.rescale_vals =
+            Ok(RescalePairs::try_from_iter([(1.0, 10.0), (2.0, 20.0)].into_iter().map(Ok::<_, ()>)).unwrap());
+        assert!(matches!(
+            build_render_style(&q_ceil3, 3, SampleType::Float32).unwrap(),
+            RenderStyle::ExprRgb {
+                rescale_min: [1.0, 2.0, 1.0],
+                rescale_max: [10.0, 20.0, 10.0],
+                ..
+            }
         ));
     }
 
