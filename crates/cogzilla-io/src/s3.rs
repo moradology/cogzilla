@@ -1903,8 +1903,9 @@ async fn fetch_s3_inner(
             if let Some(v) = validator {
                 let empty_body = resp.content_length() == Some(0);
                 if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
+                    let redacted_url = crate::error::redact_http_url(&url);
                     v.check_headers(
-                        &url,
+                        &redacted_url,
                         resp_etag.as_deref(),
                         resp_lm.as_deref(),
                         strong_etag.is_some(),
@@ -2755,5 +2756,80 @@ mod uri_tests {
             .expect("connection-closed notifier dropped unexpectedly");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "ETag: \"etag-new\"\r\n",
+                "Content-Range: bytes 0-3/100\r\n",
+                "Content-Length: 4\r\n",
+                "\r\n",
+                "ABCD",
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://user:supersecret@{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"etag-old\"".to_string()),
+            last_modified: None,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_s3_range_with_meta(
+                &S3RequestContext {
+                    client: &client,
+                    cfg: &cfg,
+                    dynamic_creds: None,
+                    limiter: None,
+                    metrics: None,
+                },
+                "priv-bucket",
+                "scene.tif",
+                "bytes=0-3",
+                4,
+                Some(&validator),
+            )
+            .await
+            .unwrap_err();
+            srv.await.unwrap();
+            err
+        })
+        .await
+        .expect("S3 validator redaction test timed out");
+
+        match err {
+            IoError::SourceChanged { url } => {
+                assert!(
+                    !url.contains("supersecret") && !url.contains("user:"),
+                    "expected credentials/query to be redacted in SourceChanged url, got: {url}"
+                );
+                assert!(
+                    url.contains("/priv-bucket/scene.tif"),
+                    "expected bucket/key path preserved in redacted url, got: {url}"
+                );
+            }
+            other => panic!("expected SourceChanged, got {other:?}"),
+        }
     }
 }
