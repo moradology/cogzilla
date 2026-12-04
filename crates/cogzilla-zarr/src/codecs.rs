@@ -114,7 +114,10 @@ enum StageOp {
     Shuffle(Option<usize>),
     BitShuffle(Option<usize>),
     Bytes(Endianness),
-    Transpose(Vec<usize>),
+    Transpose {
+        order: Vec<usize>,
+        input_shape: Vec<u64>,
+    },
     BitRound,
     Quantize,
     FixedScaleOffset { scale: f64, offset: f64 },
@@ -185,6 +188,7 @@ fn resolve_stage_plan(
 ) -> Result<(usize, Vec<StageLayout>), ZarrError> {
     let mut cur_dtype = meta.stored_dtype()?;
     let mut cur_endian = meta.endianness;
+    let mut cur_shape = chunk_shape.to_vec();
     let mut cur_bytes = expected_chunk_bytes(chunk_shape, cur_dtype, chunk_key)?;
     let logical_bytes = cur_bytes;
     let mut pending_checksums = 0usize;
@@ -238,8 +242,10 @@ fn resolve_stage_plan(
             }
             "transpose" => {
                 let order =
-                    parse_transpose_order(&codec.configuration, chunk_shape.len(), chunk_key)?;
-                StageOp::Transpose(order)
+                    parse_transpose_order(&codec.configuration, cur_shape.len(), chunk_key)?;
+                let input_shape = cur_shape;
+                cur_shape = order.iter().map(|&ax| input_shape[ax]).collect();
+                StageOp::Transpose { order, input_shape }
             }
             "bitround" => {
                 scientific::validate_bitround_config(&codec.configuration, cur_dtype, chunk_key)?;
@@ -452,11 +458,11 @@ pub fn decode_chunk_with_shape(
                 convert_endian_to_native(&mut buf, stage.wire_dtype.component_bytes(), *endian);
                 endian_handled = true;
             }
-            StageOp::Transpose(order) => {
+            StageOp::Transpose { order, input_shape } => {
                 ensure_exact_len(&buf, stage.wire_bytes, "transpose", chunk_key)?;
                 buf = untranspose(
                     &buf,
-                    chunk_shape,
+                    input_shape,
                     order,
                     stage.wire_dtype.bytes_per_sample(),
                     chunk_key,
@@ -1366,7 +1372,7 @@ impl PlaneSlicePlan {
                     seen_bytes_or_array = true;
                     wire_endian = *endian;
                 }
-                StageOp::Transpose(order) => {
+                StageOp::Transpose { order, .. } => {
                     seen_bytes_or_array = true;
                     if transpose_order.is_some() || order.len() != rank {
                         return Ok(None);
@@ -2454,6 +2460,20 @@ mod tests {
             .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(got, samples);
+
+        // Chained rectangular transposes: [2, 3] -> [1, 0] -> [3, 2] -> [1, 0] -> [2, 3] (identity).
+        let t_codec = CodecSpec {
+            name: "transpose".into(),
+            configuration: serde_json::json!({"order": [1, 0]}),
+        };
+        let chained_meta = make_meta(
+            vec![2, 3],
+            SampleType::Uint8,
+            Endianness::Little,
+            vec![t_codec.clone(), t_codec],
+        );
+        let raw = [0u8, 1, 2, 3, 4, 5];
+        assert_eq!(decode_chunk_bytes(&chained_meta, &raw, "c/0/0").unwrap(), raw);
     }
 
     #[test]

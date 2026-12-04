@@ -641,28 +641,10 @@ where
             };
             interval_cmp_ord(op, bmin, bmax, c, no_nulls)
         }
-        (PropertyBound::StrRange(bmin, bmax), Literal::TimestampNs(c)) => {
-            // Only compare string datetime ranges against timestamp bounds when both ends are
-            // canonical UTC 'Z' / date-only RFC3339 strings so lexicographic order matches UTC.
-            if !is_canonical_utc_str(&bmin) || !is_canonical_utc_str(&bmax) {
-                return TriBool::Unknown;
-            }
-            let (Some((tmin, _)), Some((tmax, dmax))) = (
-                parse_rfc3339_to_utc_ns(&bmin),
-                parse_rfc3339_to_utc_ns(&bmax),
-            ) else {
-                return TriBool::Unknown;
-            };
-            let hi = if dmax { tmax + NS_PER_DAY - 1 } else { tmax };
-            interval_cmp_ord(op, tmin, hi, *c, no_nulls)
-        }
+        // Do not prune temporal comparisons over StrRange: lexical order of RFC3339 strings
+        // does not match chronological order (e.g. "00Z" > "00.500Z" and mixed offsets).
         _ => TriBool::Unknown,
     }
-}
-
-fn is_canonical_utc_str(s: &str) -> bool {
-    let t = s.trim();
-    t.ends_with('Z') || (t.len() == 10 && parse_rfc3339_to_utc_ns(t).is_some())
 }
 
 fn eval_str_values_cmp(op: &str, vals: &[String], c: &str, no_nulls: bool) -> TriBool {
@@ -841,16 +823,10 @@ where
     let Some(bound) = st.bound else {
         return TriBool::Unknown;
     };
+    // Only prune typed TimestampNs bounds; lexical StrRange min/max does not preserve
+    // chronological order (e.g. "00Z" > "00.500Z" or mixed offsets).
     let (bmin, bmax) = match bound {
         PropertyBound::TimestampNs(lo, hi) => (lo, hi),
-        PropertyBound::StrRange(lo, hi) if is_canonical_utc_str(&lo) && is_canonical_utc_str(&hi) => {
-            let (Some((a, _)), Some((b, db))) =
-                (parse_rfc3339_to_utc_ns(&lo), parse_rfc3339_to_utc_ns(&hi))
-            else {
-                return TriBool::Unknown;
-            };
-            (a, if db { b + NS_PER_DAY - 1 } else { b })
-        }
         _ => return TriBool::Unknown,
     };
 
@@ -2430,6 +2406,7 @@ mod tests {
         assert_eq!(f_after.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::MaybeMatch);
         assert_eq!(f_disjoint.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::DefiniteSkip);
 
+        // String datetime stats cannot be pruned safely (lexical "00Z" > "00.500Z" and mixed offsets).
         let utc_str_summary = ColumnStatSummary {
             bound: Some(PropertyBound::StrRange(
                 "2024-07-01T00:00:00Z".into(),
@@ -2438,9 +2415,10 @@ mod tests {
             null_count: Some(0),
             num_rows: Some(5),
         };
-        assert_eq!(f_open_lo.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::DefiniteSkip);
+        assert_eq!(f_open_lo.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::MaybeMatch);
+        let f_gt_ts = Cql2Filter::parse("dt > TIMESTAMP('2024-07-31T23:59:59Z')", None).unwrap();
+        assert_eq!(f_gt_ts.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::MaybeMatch);
 
-        // Non-UTC offset string stats cannot be ordered lexicographically -> conservative MaybeMatch.
         let non_utc_summary = ColumnStatSummary {
             bound: Some(PropertyBound::StrRange(
                 "2024-07-01T00:00:00+02:00".into(),
