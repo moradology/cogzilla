@@ -403,7 +403,11 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub(crate) fn finish_prepared_bbox_job(&self, _completed: CompletedGpuBboxJob) -> Bytes {
+    pub(crate) fn finish_prepared_bbox_job(
+        &self,
+        _completed: CompletedGpuBboxJob,
+        _working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Bytes {
         Bytes::new()
     }
 

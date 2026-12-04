@@ -264,6 +264,107 @@ impl OwnedCoordPlan {
     pub fn is_unwidened(&self, mode: GpuColormapMode) -> bool {
         self.widened_scale(mode) == Some((1.0, 1.0))
     }
+
+    /// Zero-allocation check that every `strip_rows` band of this plan is sliceable and stays
+    /// unwidened (`scale == (1.0, 1.0)`) under `mode`, preventing a locally warped strip from
+    /// switching to a widened kernel without cloning any coordinate buffers.
+    pub fn all_strips_unwidened(&self, mode: GpuColormapMode, strip_rows: usize) -> bool {
+        if strip_rows == 0 || !self.is_unwidened(mode) {
+            return false;
+        }
+        let (dst_w, dst_h) = self.dst_dims();
+        if dst_w == 0 || dst_h <= strip_rows {
+            return false;
+        }
+        match self {
+            Self::Separable1D { u, v } => {
+                if v.len() != dst_h {
+                    return false;
+                }
+                let mut y0 = 0usize;
+                while y0 < dst_h {
+                    let y1 = (y0 + strip_rows).min(dst_h);
+                    if !matches!(mode, GpuColormapMode::Nearest)
+                        && separable_coord_scale(u, &v[y0..y1]) != (1.0, 1.0)
+                    {
+                        return false;
+                    }
+                    y0 = y1;
+                }
+                true
+            }
+            Self::Exact2D { u, v, .. } => {
+                let Some(total) = dst_w.checked_mul(dst_h) else {
+                    return false;
+                };
+                if u.len() < total || v.len() < total {
+                    return false;
+                }
+                let mut y0 = 0usize;
+                while y0 < dst_h {
+                    let y1 = (y0 + strip_rows).min(dst_h);
+                    let start = y0 * dst_w;
+                    let end = y1 * dst_w;
+                    if !matches!(mode, GpuColormapMode::Nearest)
+                        && exact_coord_scale(&u[start..end], &v[start..end], dst_w, y1 - y0)
+                            != (1.0, 1.0)
+                    {
+                        return false;
+                    }
+                    y0 = y1;
+                }
+                true
+            }
+            Self::Grid2D {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
+            } => {
+                if matches!(mode, GpuColormapMode::Nearest) {
+                    return false;
+                }
+                let mut y0 = 0usize;
+                while y0 < *dst_h {
+                    let y1 = (y0 + strip_rows).min(*dst_h);
+                    let Some(y0_16) = y0.checked_mul(16) else {
+                        return false;
+                    };
+                    let Some(y1_16) = y1.checked_mul(16) else {
+                        return false;
+                    };
+                    if !y0_16.is_multiple_of(*dst_h) || !y1_16.is_multiple_of(*dst_h) {
+                        return false;
+                    }
+                    let cell0 = y0_16 / *dst_h;
+                    let cell1 = y1_16 / *dst_h;
+                    if cell1 != cell0 + 1 {
+                        return false;
+                    }
+                    let mut sub_u = [0.0f32; 289];
+                    let mut sub_v = [0.0f32; 289];
+                    let r0 = cell0 * 17;
+                    let r1 = (cell0 + 1) * 17;
+                    for j in 0..17usize {
+                        let ty = (j as f32) / 16.0;
+                        let dst_row = j * 17;
+                        for i in 0..17usize {
+                            let u0 = grid_u[r0 + i];
+                            let v0 = grid_v[r0 + i];
+                            sub_u[dst_row + i] = u0 + (grid_u[r1 + i] - u0) * ty;
+                            sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
+                        }
+                    }
+                    if grid_coord_scale(&sub_u, &sub_v, *dst_w, y1 - y0) != (1.0, 1.0) {
+                        return false;
+                    }
+                    y0 = y1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
@@ -4457,9 +4558,10 @@ impl WorkerState {
         self.drain_completed_inner(wait_oldest, false)
     }
 
-    /// Staging size threshold separating low-latency interactive tile jobs (<= 4 MiB) from
-    /// large bulk exports (e.g. 2048² PNG = 16 MiB, 4096² .npy = 192 MiB).
-    const BULK_STAGING_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+    /// Staging size threshold separating interactive tiles & 1024² previews (< 8 MiB, e.g.
+    /// 512² RGBA = 1 MiB, 1024² RGBA = 4 MiB) from large bulk exports (e.g. 2048² PNG = 16 MiB,
+    /// 4096×256 3-band strip = 12 MiB, 4096² .npy = 192 MiB).
+    const BULK_STAGING_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
     /// Dedicated ring frame index for bulk jobs when `ring_depth >= 2` (leaves frames `0..depth-1`
     /// permanently small and reserved for interactive tiles).
@@ -4682,11 +4784,13 @@ impl GpuCoalescer {
                 let mut interactive_q: VecDeque<PendingRequest> = VecDeque::new();
                 let mut bulk_q: VecDeque<PendingRequest> = VecDeque::new();
                 let mut interactive_streak: usize = 0;
+                let mut last_interactive_at: Option<Instant> = None;
                 let mut in_burst = false;
                 let mut disconnected = false;
 
                 let enqueue_live = |interactive_q: &mut VecDeque<PendingRequest>,
                                     bulk_q: &mut VecDeque<PendingRequest>,
+                                    last_interactive_at: &mut Option<Instant>,
                                     req: PendingRequest| {
                     if req.is_cancelled() {
                         w_telemetry
@@ -4699,6 +4803,7 @@ impl GpuCoalescer {
                     if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
                         bulk_q.push_back(req);
                     } else {
+                        *last_interactive_at = Some(Instant::now());
                         interactive_q.push_back(req);
                     }
                 };
@@ -4712,7 +4817,12 @@ impl GpuCoalescer {
                     for _ in 0..max_ingress_per_pass {
                         match rx.try_recv() {
                             Ok(CoalescerMsg::Job(req)) => {
-                                enqueue_live(&mut interactive_q, &mut bulk_q, *req);
+                                enqueue_live(
+                                    &mut interactive_q,
+                                    &mut bulk_q,
+                                    &mut last_interactive_at,
+                                    *req,
+                                );
                             }
                             Ok(CoalescerMsg::FrameDone) => {
                                 state.drain_completed(false);
@@ -4725,13 +4835,22 @@ impl GpuCoalescer {
                         }
                     }
 
-                    // 2. Decide whether to dispatch an interactive batch or a bulk job.
-                    //    Interactive tiles NEVER mix into a bulk batch, get strict priority over
-                    //    bulk (with anti-starvation every 4 interactive batches), and always have
-                    //    reserved interactive ring frames when `ring_depth >= 2`.
+                    // 2. Decide whether to dispatch an interactive batch or a bulk batch.
+                    //    When interactive traffic is active (seen within 5 ms), bulk stays on its
+                    //    1 dedicated ring frame with 1 job/frame so interactive tiles keep low p99.
+                    //    Under pure bulk traffic (no interactive jobs in the last 5 ms), bulk can
+                    //    use all free ring frames and batch up to `max_frame_staging_bytes`.
+                    let interactive_active = !interactive_q.is_empty()
+                        || last_interactive_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(5));
                     let can_interactive = !interactive_q.is_empty()
                         && state.has_free_interactive_frame(bulk_q.is_empty());
-                    let can_bulk = !bulk_q.is_empty() && state.has_free_bulk_frame();
+                    let can_bulk = !bulk_q.is_empty()
+                        && if interactive_active {
+                            state.has_free_bulk_frame()
+                        } else {
+                            !state.free_frames.is_empty()
+                        };
 
                     if !can_interactive && !can_bulk {
                         if disconnected && interactive_q.is_empty() && bulk_q.is_empty() {
@@ -4741,7 +4860,12 @@ impl GpuCoalescer {
                             // Idle: wait for the next incoming job or shutdown.
                             match rx.recv() {
                                 Ok(CoalescerMsg::Job(req)) => {
-                                    enqueue_live(&mut interactive_q, &mut bulk_q, *req);
+                                    enqueue_live(
+                                        &mut interactive_q,
+                                        &mut bulk_q,
+                                        &mut last_interactive_at,
+                                        *req,
+                                    );
                                 }
                                 Ok(CoalescerMsg::FrameDone) => {}
                                 Ok(CoalescerMsg::Shutdown) | Err(_) => {
@@ -4760,7 +4884,12 @@ impl GpuCoalescer {
                             }
                             match rx.recv_timeout(state.next_deadline_wait()) {
                                 Ok(CoalescerMsg::Job(req)) => {
-                                    enqueue_live(&mut interactive_q, &mut bulk_q, *req);
+                                    enqueue_live(
+                                        &mut interactive_q,
+                                        &mut bulk_q,
+                                        &mut last_interactive_at,
+                                        *req,
+                                    );
                                 }
                                 Ok(CoalescerMsg::FrameDone) => {
                                     state.drain_completed(false);
@@ -4890,9 +5019,15 @@ impl GpuCoalescer {
                         };
                         idx
                     } else {
-                        // Bulk dispatch: at most 1 bulk job per dedicated bulk ring frame so
-                        // staging VRAM stays bounded and bulk dispatches cannot pile up.
-                        while let Some(req) = bulk_q.pop_front() {
+                        // Bulk dispatch: when interactive traffic is active, cap at 1 bulk job on
+                        // the dedicated bulk ring frame; when pure bulk (no interactive traffic),
+                        // batch up to `max_frame_staging_bytes` across all free ring frames.
+                        let mut bulk_staging_bytes: u64 = 0;
+                        let bulk_limit = if interactive_active { 1 } else { max_batch };
+                        while batch.len() < bulk_limit {
+                            let Some(req) = bulk_q.pop_front() else {
+                                break;
+                            };
                             if req.is_cancelled() {
                                 w_telemetry
                                     .cancelled_before_submit
@@ -4900,14 +5035,30 @@ impl GpuCoalescer {
                                 (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
                                 continue;
                             }
+                            let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
+                            if !batch.is_empty()
+                                && bulk_staging_bytes.saturating_add(req_bytes)
+                                    > max_frame_staging_bytes
+                            {
+                                w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
+                                bulk_q.push_front(req);
+                                break;
+                            }
+                            bulk_staging_bytes = bulk_staging_bytes.saturating_add(req_bytes);
                             batch.push(req);
-                            break;
                         }
                         if batch.is_empty() {
                             continue;
                         }
                         interactive_streak = 0;
-                        let Some(idx) = state.take_free_bulk_frame() else {
+                        let frame_opt = if interactive_active {
+                            state.take_free_bulk_frame()
+                        } else {
+                            state
+                                .take_free_bulk_frame()
+                                .or_else(|| state.free_frames.pop_front())
+                        };
+                        let Some(idx) = frame_opt else {
                             while let Some(r) = batch.pop() {
                                 bulk_q.push_front(r);
                             }

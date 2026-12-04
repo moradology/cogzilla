@@ -333,11 +333,12 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 u64::MAX,
             ))
         })?;
-        let bulk_permit = if width.saturating_mul(height) > 512 * 512 {
-            Some(engine.try_acquire_bulk_export_permit(est_working_bytes)?)
-        } else {
-            None
-        };
+        let bulk_permit =
+            if width.saturating_mul(height) > crate::context::BULK_EXPORT_PIXEL_THRESHOLD {
+                Some(engine.try_acquire_bulk_export_permit(est_working_bytes)?)
+            } else {
+                None
+            };
         let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
             engine
                 .working_mem

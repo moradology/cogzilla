@@ -395,10 +395,18 @@ impl CompletedGpuBboxJob {
     }
 }
 
-/// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations so
-/// repeated 4096² `.npy` exports avoid 65k kernel page faults and cross-core TLB shootdowns.
-fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
-    static POOL: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<Vec<u8>>>>> =
+struct PooledNpyEntry {
+    buf: Vec<u8>,
+    _lease: cogzilla_raster::WorkingMemoryLease,
+    returned_at: std::time::Instant,
+}
+
+/// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations.
+/// Each retained buffer is charged to the owning [`cogzilla_raster::WorkingMemoryBudget`] via a
+/// `WorkingMemoryLease`, expires after 5 s idle, and uses LRU eviction so odd sizes never wedge
+/// the pool or cause OOM in tight containers.
+fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<PooledNpyEntry>>> {
+    static POOL: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>> =
         std::sync::OnceLock::new();
     POOL.get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new())))
 }
@@ -414,18 +422,25 @@ fn bulk_npy_pool_max_cached() -> usize {
 }
 
 const MAX_POOLED_NPY_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+const POOLED_NPY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn purge_expired_pool_entries(pool: &mut Vec<PooledNpyEntry>, now: std::time::Instant) {
+    pool.retain(|e| now.saturating_duration_since(e.returned_at) < POOLED_NPY_IDLE_TTL);
+}
 
 fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
     let popped = if bulk_npy_pool_max_cached() > 0
         && out_len >= 64 * 1024 * 1024
         && let Ok(mut pool) = bulk_npy_pool().lock()
     {
+        let now = std::time::Instant::now();
+        purge_expired_pool_entries(&mut pool, now);
         // Match within a bounded size class (+25% max slack) so a 64 MiB request never checks out
         // and retains a 256 MiB backing allocation.
         let max_cap = out_len.saturating_add(out_len / 4);
         pool.iter()
-            .position(|v| v.capacity() >= out_len && v.capacity() <= max_cap)
-            .map(|pos| pool.swap_remove(pos))
+            .position(|e| e.buf.capacity() >= out_len && e.buf.capacity() <= max_cap)
+            .map(|pos| pool.swap_remove(pos).buf)
     } else {
         None
     };
@@ -441,7 +456,8 @@ fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
 
 struct PooledNpyBytes {
     buf: Vec<u8>,
-    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    pool: Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>,
+    working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
     max_cached: usize,
 }
 
@@ -459,14 +475,51 @@ impl Drop for PooledNpyBytes {
         }
         let buf = std::mem::take(&mut self.buf);
         let cap = buf.capacity();
-        if (64 * 1024 * 1024..=MAX_POOLED_NPY_TOTAL_BYTES).contains(&cap)
-            && let Ok(mut pool) = self.pool.lock()
-        {
-            let cur_bytes: usize = pool.iter().map(Vec::capacity).sum();
-            if pool.len() < self.max_cached
-                && cur_bytes.saturating_add(cap) <= MAX_POOLED_NPY_TOTAL_BYTES
+        // Only retain if within size bounds AND the working-memory budget can comfortably hold
+        // the idle buffer (at most 1/4 of a finite budget) — charging its lease while pooled.
+        let budget_limit = self.working_mem.limit_bytes();
+        let fits_budget = budget_limit == u64::MAX || (cap as u64) <= budget_limit / 4;
+        if !(64 * 1024 * 1024..=MAX_POOLED_NPY_TOTAL_BYTES).contains(&cap) || !fits_budget {
+            return;
+        }
+        let Some(lease) = self.working_mem.try_acquire_optional(cap as u64) else {
+            return;
+        };
+        if let Ok(mut pool) = self.pool.lock() {
+            let now = std::time::Instant::now();
+            purge_expired_pool_entries(&mut pool, now);
+            // LRU eviction: drop oldest entries until count and total-byte caps fit.
+            while pool.len() >= self.max_cached
+                || pool
+                    .iter()
+                    .map(|e| e.buf.capacity())
+                    .sum::<usize>()
+                    .saturating_add(cap)
+                    > MAX_POOLED_NPY_TOTAL_BYTES
             {
-                pool.push(buf);
+                if let Some((oldest_idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.returned_at)
+                {
+                    pool.swap_remove(oldest_idx);
+                } else {
+                    break;
+                }
+            }
+            if pool.len() < self.max_cached
+                && pool
+                    .iter()
+                    .map(|e| e.buf.capacity())
+                    .sum::<usize>()
+                    .saturating_add(cap)
+                    <= MAX_POOLED_NPY_TOTAL_BYTES
+            {
+                pool.push(PooledNpyEntry {
+                    buf,
+                    _lease: lease,
+                    returned_at: now,
+                });
             }
         }
     }
@@ -1351,29 +1404,9 @@ impl GpuBackend {
                             }
                             _ => DEFAULT_BULK_STRIP_ROWS,
                         };
-                        let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
-                            && matches!(mode, GpuColormapMode::Nearest);
-                        // Pre-validate that every strip slice exists and stays unwidened so a
-                        // warped local strip can never recompute a different resampling kernel.
-                        let all_strips_unwidened = |p: &OwnedCoordPlan, dh: usize, sr: usize| {
-                            let mut y = 0usize;
-                            while y < dh {
-                                let y_end = (y + sr).min(dh);
-                                let Some(sp) = p.slice_rows(y, y_end) else {
-                                    return false;
-                                };
-                                if !sp.is_unwidened(mode) {
-                                    return false;
-                                }
-                                y = y_end;
-                            }
-                            true
-                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
-                            && !grid2d_nearest
-                            && plan.is_unwidened(mode)
-                            && all_strips_unwidened(&plan, dst_h, strip_rows)
+                            && plan.all_strips_unwidened(mode, strip_rows)
                         {
                             let row_bytes = dst_w * 4;
                             if let Some(return_mask) = direct_npy_mask {
@@ -1523,29 +1556,9 @@ impl GpuBackend {
                             }
                             _ => DEFAULT_BULK_STRIP_ROWS,
                         };
-                        let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
-                            && matches!(mode, GpuColormapMode::Nearest);
-                        // Pre-validate that every strip slice exists and stays unwidened so a
-                        // warped local strip can never recompute a different resampling kernel.
-                        let all_strips_unwidened = |p: &OwnedCoordPlan, dh: usize, sr: usize| {
-                            let mut y = 0usize;
-                            while y < dh {
-                                let y_end = (y + sr).min(dh);
-                                let Some(sp) = p.slice_rows(y, y_end) else {
-                                    return false;
-                                };
-                                if !sp.is_unwidened(mode) {
-                                    return false;
-                                }
-                                y = y_end;
-                            }
-                            true
-                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
-                            && !grid2d_nearest
-                            && plan.is_unwidened(mode)
-                            && all_strips_unwidened(&plan, dst_h, strip_rows)
+                            && plan.all_strips_unwidened(mode, strip_rows)
                         {
                             let mut full_raw = Vec::with_capacity(total_bytes);
                             let mut y0 = 0usize;
@@ -1599,7 +1612,11 @@ impl GpuBackend {
         }
     }
 
-    pub(crate) fn finish_prepared_bbox_job(&self, completed: CompletedGpuBboxJob) -> Bytes {
+    pub(crate) fn finish_prepared_bbox_job(
+        &self,
+        completed: CompletedGpuBboxJob,
+        working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Bytes {
         match completed.post {
             CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
             CompletedGpuBboxPost::PreEncodedNpy => {
@@ -1608,6 +1625,7 @@ impl GpuBackend {
                     Bytes::from_owner(PooledNpyBytes {
                         buf: completed.raw,
                         pool: Arc::clone(bulk_npy_pool()),
+                        working_mem: Arc::clone(working_mem),
                         max_cached,
                     })
                 } else {

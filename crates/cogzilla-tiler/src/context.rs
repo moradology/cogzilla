@@ -530,7 +530,20 @@ pub struct TilerContext<S: CogBlockStore> {
     pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
 }
 
-/// RAII permit for an admitted bulk bbox export (`w * h > 512 * 512`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+tokio::task_local! {
+    /// Set to `true` while executing inside an admitted outer bulk-export scope so nested
+    /// sub-renders (such as `MosaicReader`'s 8-scene concurrent fan-out) inherit the outer
+    /// request's single `BulkExportPermit` instead of re-acquiring one per scene.
+    static IN_BULK_EXPORT_SCOPE: bool;
+}
+
+/// Pixel-count cutoff above which a bbox render acquires a [`BulkExportPermit`] (`> 1024²`).
+/// Keeps ordinary `1024×1024` `/preview` requests and `1024²` mosaics unthrottled while
+/// bounding `2048²` PNG and `4096²` `.npy` exports independently of `COGZILLA_MAX_WORKING_MEM_MB`.
+pub(crate) const BULK_EXPORT_PIXEL_THRESHOLD: u32 = 1024 * 1024;
+
+/// RAII permit for an admitted bulk bbox export (`w * h > 1024 * 1024`).
 #[derive(Debug)]
 pub struct BulkExportPermit {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -875,14 +888,18 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
-    /// Nonblocking early admission for large bulk bbox exports (`w * h > 512 * 512`).
-    /// Fails fast with `WorkError::Busy` (HTTP 503) when all bulk slots are occupied.
+    /// Nonblocking early admission for large bulk bbox exports (`w * h > 1024 * 1024`).
+    /// Skips re-acquiring when already inside an outer admitted bulk-export task scope (e.g.
+    /// multi-scene mosaic fan-out). Fails fast with `WorkError::Busy` (HTTP 503) when saturated.
     pub fn try_acquire_bulk_export_permit(
         &self,
         est_bytes: u64,
     ) -> Result<BulkExportPermit, TilerError> {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
+            if IN_BULK_EXPORT_SCOPE.try_with(|&held| held).unwrap_or(false) {
+                return Ok(BulkExportPermit { _permit: None });
+            }
             let permit = match &self.bulk_export_sem {
                 Some(sem) => Some(Arc::clone(sem).try_acquire_owned().map_err(|_| {
                     TilerError::Work(cogzilla_raster::WorkError::Busy {
@@ -899,6 +916,22 @@ impl<S: CogBlockStore> TilerContext<S> {
         {
             let _ = est_bytes;
             Ok(BulkExportPermit {})
+        }
+    }
+
+    /// Run `fut` inside a task-local bulk-export scope so nested sub-renders (such as
+    /// `MosaicReader`'s concurrent scene reads) inherit the outer request's single permit.
+    pub async fn scope_bulk_export<F, T>(fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            IN_BULK_EXPORT_SCOPE.scope(true, fut).await
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            fut.await
         }
     }
 

@@ -435,6 +435,14 @@ where
     let ct_str = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     if resp.status() == StatusCode::OK && ct_str.is_some_and(is_compressible_content_type) {
         let is_tiff = ct_str.is_some_and(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/tiff"));
+        let is_text_like = ct_str.is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.starts_with("text/")
+                || media.eq_ignore_ascii_case("application/json")
+                || media.eq_ignore_ascii_case("application/geo+json")
+                || media.eq_ignore_ascii_case("application/xml")
+                || media.eq_ignore_ascii_case("image/svg+xml")
+        });
         if preferred_enc != PreferredEncoding::None
             && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
@@ -443,7 +451,7 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let max_comp = max_compress_body_bytes();
-            let within_comp_cap = max_comp == 0 || raw.len() <= max_comp;
+            let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
             let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
                 // Nonblocking bulkhead for >= 1 MiB bodies so large-body compression never
                 // saturates `heavy_cpu_sem` or piles up duplicate multi-megabyte buffers.

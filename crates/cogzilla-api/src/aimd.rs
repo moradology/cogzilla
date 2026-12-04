@@ -219,9 +219,9 @@ struct ClassWindow {
     last_inc_ms: AtomicI64,
     last_dec_ms: AtomicI64,
     last_activity_ms: AtomicI64,
-    /// Single-atomic packed `(win_id: u32, total: u16, slow: u16)` for outlier-resistant
-    /// multiplicative decrease. Packing both counters and the monotonic 100 ms window ID into one
-    /// `AtomicU64` eliminates cross-window skew and stale-window overwrites.
+    /// Single-atomic packed `(total: u32, slow: u32)` rolling sample window for outlier-resistant
+    /// multiplicative decrease. Rolls by sample count (every 20 completions, or on idle > 1 s /
+    /// backoff) so sparse multi-second slow completions still accumulate and trigger backoff.
     stats_window: AtomicU64,
     idle_recovery_interval_ms: i64,
     admitted: AtomicU64,
@@ -288,55 +288,54 @@ impl ClassWindow {
 
     fn release(&self, epoch: Instant, local_work: Duration, record_rtt: bool) {
         let now_ms = epoch.elapsed().as_millis() as i64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
+        let prev_act_ms = self.last_activity_ms.swap(now_ms, Ordering::AcqRel);
         let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::AcqRel);
         if !record_rtt {
             return;
         }
         let work_us = local_work.as_micros() as u64;
         let is_slow = work_us > self.target_us;
-        let win_id = (now_ms.max(0) / 100) as u32;
-        // Atomically update `(win_id, total, slow)` in a single u64, ignoring stale windows so
-        // delayed completions from a prior 100 ms bucket never rewind or skew a newer bucket.
+        let reset_idle = now_ms.saturating_sub(prev_act_ms) > self.idle_recovery_interval_ms;
+        // Atomically accumulate `(total: u32, slow: u32)` until the window reaches 20 samples
+        // (or triggers an acute >=50%-slow burst of >=4 slow samples), resetting after evaluation.
+        // Because the window rolls by sample count rather than a 100 ms wall clock, sparse
+        // multi-second slow completions still accumulate and back off promptly.
         let mut cur = self.stats_window.load(Ordering::Relaxed);
-        let (is_stale, total_cnt, slow_cnt) = loop {
-            let cur_win = (cur >> 32) as u32;
-            let cur_total = ((cur >> 16) & 0xFFFF) as u16;
-            let cur_slow = (cur & 0xFFFF) as u16;
-            if win_id.wrapping_sub(cur_win) >= 0x8000_0000 {
-                break (true, cur_total as u32, cur_slow as u32);
-            }
-            let (next_total, next_slow) = if win_id == cur_win {
-                (
-                    cur_total.saturating_add(1),
-                    cur_slow.saturating_add(u16::from(is_slow)),
-                )
+        let (total_cnt, slow_cnt) = loop {
+            let (base_total, base_slow) = if reset_idle {
+                (0u32, 0u32)
             } else {
-                (1u16, u16::from(is_slow))
+                ((cur >> 32) as u32, (cur & 0xFFFF_FFFF) as u32)
             };
-            let next = ((win_id as u64) << 32) | ((next_total as u64) << 16) | (next_slow as u64);
+            let next_total = base_total.saturating_add(1);
+            let next_slow = base_slow.saturating_add(u32::from(is_slow));
+            let window_full = next_total >= 20;
+            let acute_burst = next_slow >= 4 && next_slow.saturating_mul(2) >= next_total;
+            let stored = if window_full || acute_burst {
+                0u64
+            } else {
+                ((next_total as u64) << 32) | (next_slow as u64)
+            };
             match self.stats_window.compare_exchange_weak(
                 cur,
-                next,
+                stored,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break (false, next_total as u32, next_slow as u32),
+                Ok(_) => break (next_total, next_slow),
                 Err(actual) => cur = actual,
             }
         };
-        if !is_stale {
-            if prev_in_flight > 1 {
-                let high_conc_backoff = (total_cnt >= 20 && slow_cnt.saturating_mul(20) >= total_cnt)
-                    || (is_slow && slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
-                if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
-                    self.decrease_limit(epoch);
-                } else if !is_slow {
-                    self.increase_limit(epoch, prev_in_flight);
-                }
+        if prev_in_flight > 1 {
+            let high_conc_backoff = (total_cnt >= 20 && slow_cnt.saturating_mul(20) >= total_cnt)
+                || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
+            if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
+                self.decrease_limit(epoch);
             } else if !is_slow {
                 self.increase_limit(epoch, prev_in_flight);
             }
+        } else if !is_slow {
+            self.increase_limit(epoch, prev_in_flight);
         }
         self.local_work.observe(&HTTP_DURATION_US_BOUNDS, work_us);
     }
@@ -1258,6 +1257,28 @@ mod tests {
         assert!(
             lim.current_limit_for(WorkloadClass::Tile) < before,
             ">= 5% slow completions in window must trigger multiplicative decrease"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn aimd_high_concurrency_sparse_slow_completions_still_back_off() {
+        let lim = AimdLimiter::new(true, 128, 32, 256, 150);
+        // Simulate 32 in flight with slow completions arriving spaced > 100 ms apart (e.g. 1 s
+        // each): sample-count rolling window must accumulate them and trigger decrease.
+        let held: Vec<_> = (0..32)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
+            .collect();
+        let before = lim.current_limit_for(WorkloadClass::Tile);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(120));
+            lim.tile
+                .release(lim.epoch, Duration::from_secs(1), true);
+            lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+        assert!(
+            lim.current_limit_for(WorkloadClass::Tile) < before,
+            "sparse slow completions (>100ms apart) at 32 in flight must still back off"
         );
         drop(held);
     }

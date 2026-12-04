@@ -712,6 +712,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     .then_some(return_mask);
                     let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
                     // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
+                    let working_mem_p3 = Arc::clone(&engine.working_mem);
                     return engine
                         .run_heavy_cpu(move || {
                             if let Some(completed) = completed {
@@ -719,9 +720,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     .gpu_dispatches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let bytes = if completed.is_pre_encoded_npy() {
-                                    gpu.finish_prepared_bbox_job(completed)
+                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
                                 } else if is_float {
-                                    let raw = gpu.finish_prepared_bbox_job(completed);
+                                    let raw =
+                                        gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
                                     encode_f32_float_sink(
                                         raw,
                                         bands_owned.output_bands(),
@@ -732,7 +734,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         return_mask,
                                     )?
                                 } else {
-                                    gpu.finish_prepared_bbox_job(completed)
+                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
                                 };
                                 return Ok(BboxRenderOutput::Bytes(
                                     bytes,

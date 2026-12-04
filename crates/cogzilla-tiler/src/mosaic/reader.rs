@@ -362,6 +362,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         // Stream scenes in batches of `MOSAIC_SCENES_AHEAD` (starting with 1 for `First` so a
         // single covering scene opens zero extra scenes!).
         let mut idx = 0usize;
+        let _mosaic_bulk_permit = if geobox.width.saturating_mul(geobox.height)
+            > crate::context::BULK_EXPORT_PIXEL_THRESHOLD
+        {
+            Some(self.ctx.try_acquire_bulk_export_permit(0)?)
+        } else {
+            None
+        };
         let mut batch_size = if method == Selection::First {
             1usize
         } else {
@@ -385,7 +392,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                 }
             });
-            let batch_results = try_join_all(futs).await?;
+            let batch_results = TilerContext::<S>::scope_bulk_export(try_join_all(futs)).await?;
 
             let mut done = false;
             for item in batch_results.into_iter().flatten() {
