@@ -128,10 +128,11 @@
         assert_eq!(zarr_params("resampling=bilinear&reproject=cubic").resample, ResampleMode::Cubic);
         assert_eq!(zarr_params("reproject=bilinear&resampling=nearest").resample, ResampleMode::Nearest);
 
-        // bidx supports > u16::MAX (e.g. hourly ERA5) and is last-wins; rescale is last-wins.
+        // bidx supports > u16::MAX (e.g. hourly ERA5), float-formatted integers, and is last-wins; rescale is last-wins.
         let req = parse_zarr_request("bidx=1&bidx=70001&rescale=0,100&rescale=250,310");
         let FamilyParams::Zarr(zb) = req.family else { unreachable!() };
         assert_eq!(zb.bidx, Some(70_000));
+        assert_eq!(zarr_params("bidx=2.0").bidx, Some(1));
         assert_eq!(req.common.rescale.last().copied(), Some(RescaleSpec::Numeric(250.0, 310.0)));
 
         // Auto / percentile rescale tokens parse cleanly into RescaleSpec::Percentile and validate bounds.

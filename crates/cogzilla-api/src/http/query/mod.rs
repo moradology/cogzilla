@@ -88,7 +88,13 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
         }
         "bidx" | "indexes" => {
             for part in percent_decode(v).split(',') {
-                if let Ok(b) = part.trim().parse::<u64>() && b >= 1 {
+                if let Some(b) = part
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
+                    && b >= 1
+                {
                     zp.bidx = Some(b - 1);
                 }
             }

@@ -189,21 +189,15 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
     let Some(q) = q else { return pq };
     let mut pq_errors: Vec<QueryParseError> = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
-        let (raw_k, v, has_eq) = match pair.split_once('=') {
-            Some((k, v)) => (k, v, true),
-            None => (pair, "", false),
-        };
-        if !has_eq {
-            if let Some(zp) = zarr.as_deref_mut() {
-                let k = query_key(raw_k);
-                apply_zarr_param(zp, k.as_ref(), v);
-            }
-            continue;
-        }
-        let k = query_key(raw_k);
+        let kv = pair.split_once('=');
+        let (k, v) = kv.unwrap_or((pair, ""));
+        let k = query_key(k);
         let k = k.as_ref();
         if let Some(zp) = zarr.as_deref_mut() {
             apply_zarr_param(zp, k, v);
+        }
+        if kv.is_none() {
+            continue;
         }
         pq.keys.push(k.to_string());
         let mut bad = |what: &str| {
