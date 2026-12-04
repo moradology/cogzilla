@@ -170,6 +170,7 @@ pub(super) fn straddles_src_branch_cut(src_crs: &CrsModel, dst_crs: &CrsModel, d
     let branch_lon0: Option<f64> = match unshifted_crs(src_crs) {
         CrsModel::Sinusoidal(p) => Some(p.lon0),
         CrsModel::EqualEarth(p) => Some(p.lon0),
+        CrsModel::Mollweide(p) => Some(p.lon0),
         CrsModel::Albers(p) => Some(p.lon0),
         CrsModel::LambertConformalConic(p) => Some(p.lon0),
         CrsModel::CylindricalEqualArea(p) => Some(p.lon0),

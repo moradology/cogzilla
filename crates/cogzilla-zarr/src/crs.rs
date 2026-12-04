@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
-    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
-    RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
+    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide,
+    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
     validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
     validate_wkt_against_model_with_ellipsoid,
 };
@@ -358,6 +358,14 @@ fn crs_from_cf_grid_mapping(
             let mut ee = EqualEarth::new(ellip, lon0, fe, fn_);
             ee.unit = coord_unit;
             CrsModel::EqualEarth(ee)
+        }
+        "mollweide" => {
+            let lon0 = attr_f64(attrs, "longitude_of_central_meridian")
+                .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
+                .unwrap_or(0.0);
+            let mut moll = Mollweide::new(ellip, lon0, fe, fn_);
+            moll.unit = coord_unit;
+            CrsModel::Mollweide(moll)
         }
         "mercator" => {
             let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
@@ -882,6 +890,10 @@ fn rescale_model_to_unit(model: CrsModel, new_unit: f64) -> CrsModel {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
             CrsModel::EqualEarth(p)
         }
+        CrsModel::Mollweide(mut p) => {
+            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
+            CrsModel::Mollweide(p)
+        }
         CrsModel::Equirectangular(mut p) => {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
             CrsModel::Equirectangular(p)
@@ -1289,7 +1301,12 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
             }
             if !trimmed.is_empty() {
                 match CrsModel::from_wkt(trimmed) {
-                    Ok((_, code)) => return Ok(code),
+                    Ok((model, code))
+                        if code != 0 && !matches!(model, CrsModel::Mollweide(_)) =>
+                    {
+                        return Ok(code);
+                    }
+                    Ok(_) => {}
                     Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
                         if reason.contains("contradict")
                             || reason.contains("invalid WKT syntax") =>
@@ -1345,11 +1362,26 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
                 });
             }
             match CrsModel::from_wkt(trimmed) {
-                Ok((model, code)) => WktOrProjJsonOutcome::Found(ZarrCrs {
-                    model,
-                    epsg: Some(code),
-                    description: format!("EPSG:{code}"),
-                }),
+                Ok((model, code)) => {
+                    if code != 0 && !matches!(model, CrsModel::Mollweide(_)) {
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: Some(code),
+                            description: format!("EPSG:{code}"),
+                        })
+                    } else {
+                        let description = if code == 54009 {
+                            "ESRI:54009".to_string()
+                        } else {
+                            crs_snippet(trimmed)
+                        };
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: None,
+                            description,
+                        })
+                    }
+                }
                 Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
                     if reason.contains("contradict") || reason.contains("invalid WKT syntax") =>
                 {

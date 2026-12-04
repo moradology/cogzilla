@@ -59,6 +59,7 @@ fn is_recognized_tag(tag: u16) -> bool {
             | TAG_MODEL_TRANSFORMATION
             | TAG_GEO_KEY_DIRECTORY
             | TAG_GEO_DOUBLE_PARAMS
+            | TAG_GEO_ASCII_PARAMS
             | TAG_GDAL_METADATA
             | TAG_GDAL_NODATA
             | TAG_LERC_PARAMETERS
@@ -386,7 +387,11 @@ impl TagEntry {
     }
 }
 
-fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
+fn parse_geo_keys(
+    raw_keys: &[u16],
+    double_params: &[f64],
+    ascii_params: Option<&[u8]>,
+) -> GeoKeys {
     let mut gk = GeoKeys::default();
     if raw_keys.len() < 4 {
         return gk;
@@ -399,7 +404,7 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
         }
         let key_id = raw_keys[base];
         let tiff_tag_loc = raw_keys[base + 1];
-        let _count = raw_keys[base + 2];
+        let count = raw_keys[base + 2];
         let val_or_offset = raw_keys[base + 3];
 
         let get_double = || -> Option<f64> {
@@ -410,9 +415,25 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
             }
         };
 
+        let get_ascii = || -> Option<String> {
+            if tiff_tag_loc == TAG_GEO_ASCII_PARAMS {
+                let bytes = ascii_params?;
+                let start = val_or_offset as usize;
+                let end = start.checked_add(count as usize)?;
+                let slice = bytes.get(start..end)?;
+                let up_to_nul = slice.split(|&b| b == 0).next().unwrap_or(slice);
+                let text = String::from_utf8_lossy(up_to_nul);
+                let trimmed = text.trim_end_matches('|').trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            } else {
+                None
+            }
+        };
+
         match key_id {
             1024 if tiff_tag_loc == 0 => gk.model_type = Some(val_or_offset),
             1025 if tiff_tag_loc == 0 => gk.raster_type = Some(val_or_offset),
+            1026 => gk.gt_citation = get_ascii(),
             2048 if tiff_tag_loc == 0 => gk.geographic_type = Some(val_or_offset),
             2050 if tiff_tag_loc == 0 => gk.geodetic_datum = Some(val_or_offset),
             2051 if tiff_tag_loc == 0 => gk.prime_meridian = Some(val_or_offset),
@@ -423,6 +444,8 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
             2059 => gk.inv_flattening = get_double(),
             2061 => gk.prime_meridian_long = get_double(),
             3072 if tiff_tag_loc == 0 => gk.projected_cs_type = Some(val_or_offset),
+            3073 => gk.pcs_citation = get_ascii(),
+            3074 if tiff_tag_loc == 0 => gk.projection_code = Some(val_or_offset),
             3075 if tiff_tag_loc == 0 => gk.proj_coord_trans = Some(val_or_offset),
             3076 if tiff_tag_loc == 0 => gk.proj_linear_units = Some(val_or_offset),
             3078 => gk.std_parallel_1 = get_double(),
@@ -794,6 +817,22 @@ fn collect_missing_ifd_tag_ranges(
                 let wire_sz = u16::wire_size(entry.ty)?;
                 probe_typed_array(entry, wire_sz, 2, missing)?;
             }
+            TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
+                if entry.ty != TYPE_ASCII {
+                    return Err(TiffError::Corrupt(
+                        "unexpected TIFF field type for GeoAsciiParamsTag",
+                    ));
+                }
+                if entry.count > MAX_TAG_ARRAY_BYTES {
+                    return Err(TiffError::Corrupt("GeoAsciiParamsTag exceeds max size"));
+                }
+                if entry.count > 0
+                    && let Err(TiffError::NeedRange { offset, end }) =
+                        r.need(entry.value_offset, entry.count)
+                {
+                    missing.push((offset, end));
+                }
+            }
             TAG_GDAL_METADATA | TAG_GDAL_NODATA if is_first_image_ifd => {
                 if !matches!(entry.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
                     return Err(TiffError::Corrupt(
@@ -949,6 +988,7 @@ struct RawIfdGeoref {
     model_transform: Option<Vec<f64>>,
     raw_geo_keys: Option<Vec<u16>>,
     double_params: Vec<f64>,
+    ascii_params: Option<Box<[u8]>>,
 }
 
 /// All raw tag values decoded from a single IFD before validation and layout resolution.
@@ -1303,6 +1343,15 @@ fn decode_ifd_tags(
                 state.charge_tag(entry.count, 8)?;
                 raw.georef.double_params = entry.read_typed_vec::<f64>(r)?;
             }
+            TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
+                if entry.ty != TYPE_ASCII {
+                    return Err(TiffError::Corrupt(
+                        "unexpected TIFF field type for GeoAsciiParamsTag",
+                    ));
+                }
+                state.charge_tag(entry.count, 1)?;
+                raw.georef.ascii_params = Some(entry.read_bytes(r)?);
+            }
             TAG_GDAL_METADATA if is_first_image_ifd => {
                 state.charge_tag(entry.count, 1)?;
                 raw.gdal_metadata_xml = Some(entry.read_ascii(r)?);
@@ -1506,7 +1555,7 @@ fn extract_ifd_georef(
 ) -> Result<(Affine2D, Affine2D, Option<Box<crate::gcp::GcpPoly>>), TiffError> {
     let (pixel_to_crs, gcp_poly) = if state.ifds.is_empty() {
         if let Some(rk) = georef.raw_geo_keys {
-            state.geo_keys = parse_geo_keys(&rk, &georef.double_params);
+            state.geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
         }
         let (aff, poly) = if let Some(m) = georef.model_transform {
             if m.len() < 16 {
@@ -2395,11 +2444,166 @@ mod tests {
             3096, TAG_GEO_DOUBLE_PARAMS, 1, 2, // rectified_grid_angle
         ];
         let doubles = [0.99984, 323.025_796_466_666_66, 323.130_102_361_111_1];
-        let gk = parse_geo_keys(&raw_keys, &doubles);
+        let gk = parse_geo_keys(&raw_keys, &doubles, None);
         assert_eq!(gk.proj_coord_trans, Some(3));
         assert_eq!(gk.scale_at_center, Some(0.99984));
         assert_eq!(gk.azimuth_angle, Some(323.025_796_466_666_66));
         assert_eq!(gk.rectified_grid_angle, Some(323.130_102_361_111_1));
+    }
+
+    #[test]
+    fn parse_geo_keys_extracts_gdal_esri_54009_pe_string() {
+        // Exact GeoKeyDirectory, GeoDoubleParams, and GeoAsciiParams written by GDAL for ESRI:54009.
+        let ascii = concat!(
+            "World_Mollweide|",
+            "GCS Name = WGS 84|Primem = Greenwich||",
+            r#"ESRI PE String = PROJCS["World_Mollweide",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]|"#,
+            "\0"
+        );
+        let raw_keys: [u16; 4 + 12 * 4] = [
+            1, 1, 0, 12,
+            1024, 0, 1, 32767,
+            1025, 0, 1, 1,
+            1026, TAG_GEO_ASCII_PARAMS, 16, 0,
+            2048, 0, 1, 32767,
+            2049, TAG_GEO_ASCII_PARAMS, 38, 16,
+            2050, 0, 1, 6326,
+            2054, 0, 1, 9102,
+            2057, TAG_GEO_DOUBLE_PARAMS, 1, 1,
+            2059, TAG_GEO_DOUBLE_PARAMS, 1, 0,
+            2061, TAG_GEO_DOUBLE_PARAMS, 1, 2,
+            3073, TAG_GEO_ASCII_PARAMS, 328, 54,
+            3076, 0, 1, 9001,
+        ];
+        let doubles = [298.257_223_563, 6_378_137.0, 0.0];
+        let gk = parse_geo_keys(&raw_keys, &doubles, Some(ascii.as_bytes()));
+        assert_eq!(gk.model_type, Some(32767));
+        assert_eq!(gk.gt_citation.as_deref(), Some("World_Mollweide"));
+        assert_eq!(gk.projected_cs_type, None);
+        assert_eq!(gk.proj_coord_trans, None);
+        assert_eq!(gk.proj_linear_units, Some(9001));
+        let pcs = gk.pcs_citation.as_deref().expect("PCSCitationGeoKey missing");
+        assert!(pcs.starts_with(r#"ESRI PE String = PROJCS["World_Mollweide""#));
+        assert!(pcs.ends_with(r#"UNIT["Meter",1.0]]"#));
+    }
+
+    #[test]
+    fn parse_cog_reads_gdal_esri_54009_geo_ascii_params_tag() {
+        let ascii = concat!(
+            "World_Mollweide|",
+            "GCS Name = WGS 84|Primem = Greenwich||",
+            r#"ESRI PE String = PROJCS["World_Mollweide",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]|"#,
+            "\0"
+        );
+        let raw_keys: [u16; 4 + 12 * 4] = [
+            1, 1, 0, 12,
+            1024, 0, 1, 32767,
+            1025, 0, 1, 1,
+            1026, TAG_GEO_ASCII_PARAMS, 16, 0,
+            2048, 0, 1, 32767,
+            2049, TAG_GEO_ASCII_PARAMS, 38, 16,
+            2050, 0, 1, 6326,
+            2054, 0, 1, 9102,
+            2057, TAG_GEO_DOUBLE_PARAMS, 1, 1,
+            2059, TAG_GEO_DOUBLE_PARAMS, 1, 0,
+            2061, TAG_GEO_DOUBLE_PARAMS, 1, 2,
+            3073, TAG_GEO_ASCII_PARAMS, 328, 54,
+            3076, 0, 1, 9001,
+        ];
+        let doubles = [298.257_223_563_f64, 6_378_137.0, 0.0];
+        let pixel_scale = [500_000.0_f64, 500_000.0, 0.0];
+        let tiepoint = [0.0_f64, 0.0, 0.0, -1_000_000.0, 1_000_000.0, 0.0];
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let n_entries: u16 = 16;
+        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+
+        let tile_off = (ifd_end + extra.len()) as u32;
+        extra.extend(std::iter::repeat_n(0u8, 16));
+
+        let ps_off = (ifd_end + extra.len()) as u32;
+        for v in pixel_scale {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let tp_off = (ifd_end + extra.len()) as u32;
+        for v in tiepoint {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let gk_off = (ifd_end + extra.len()) as u32;
+        for v in raw_keys {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let gd_off = (ifd_end + extra.len()) as u32;
+        for v in doubles {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let ga_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(ascii.as_bytes());
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, 4),
+            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, 16),
+            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, ps_off),
+            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tp_off),
+            (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, raw_keys.len() as u32, gk_off),
+            (TAG_GEO_DOUBLE_PARAMS, TYPE_DOUBLE, doubles.len() as u32, gd_off),
+            (TAG_GEO_ASCII_PARAMS, TYPE_ASCII, ascii.len() as u32, ga_off),
+        ];
+        entries.sort_by_key(|e| e.0);
+        assert_eq!(entries.len(), n_entries as usize);
+
+        buf.extend_from_slice(&n_entries.to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&extra);
+
+        let cog = parse_cog(&buf).expect("GDAL ESRI:54009 GeoTIFF should parse");
+        assert_eq!(cog.epsg(), None);
+        assert_eq!(cog.geo_keys.gt_citation.as_deref(), Some("World_Mollweide"));
+        let pcs = cog
+            .geo_keys
+            .pcs_citation
+            .as_deref()
+            .expect("PCSCitationGeoKey should be extracted from GeoAsciiParamsTag");
+        assert!(pcs.contains(r#"PROJECTION["Mollweide"]"#));
+
+        // Interior NUL must truncate the GeoKey slice before any trailing payload.
+        let nul_ascii = b"World\0|ESRI PE String = PROJCS[...]|";
+        let nul_keys: [u16; 4 + 4] = [
+            1, 1, 0, 1,
+            3073, TAG_GEO_ASCII_PARAMS, nul_ascii.len() as u16, 0,
+        ];
+        let gk_nul = parse_geo_keys(&nul_keys, &[], Some(nul_ascii));
+        assert_eq!(gk_nul.pcs_citation.as_deref(), Some("World"));
+
+        // Non-ASCII field type (TYPE_BYTE) on GeoAsciiParamsTag (34737) must be rejected.
+        let mut bad_buf = buf.clone();
+        // Locate TAG_GEO_ASCII_PARAMS (34737 = 0x87B1) in the IFD and mutate its type to TYPE_BYTE (1).
+        for chunk in bad_buf[10..10 + (n_entries as usize) * 12].chunks_exact_mut(12) {
+            if u16::from_le_bytes([chunk[0], chunk[1]]) == TAG_GEO_ASCII_PARAMS {
+                chunk[2..4].copy_from_slice(&TYPE_BYTE.to_le_bytes());
+            }
+        }
+        assert!(parse_cog(&bad_buf).is_err());
     }
 
     #[test]

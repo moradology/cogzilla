@@ -1,6 +1,7 @@
 //! Canonical user CRS-string parsing and WKT EPSG extraction.
 
 use crate::crs::{CrsModel, ProjError};
+use crate::ellipsoid::{Ellipsoid, Mollweide};
 
 impl CrsModel {
     /// Parse a user CRS string (`EPSG:32610`, `EPSG:900913`, `CRS84`, `http://.../EPSG/0/32610`,
@@ -27,6 +28,12 @@ impl CrsModel {
         }
         if lower == "esri:102100" || lower == "esri:102113" {
             return Ok((Self::Epsg3857, 3857));
+        }
+        if lower == "esri:54009"
+            || lower.ends_with(":esri::54009")
+            || lower.ends_with("/esri/0/54009")
+        {
+            return Ok((Self::world_mollweide(), 54009));
         }
         // Common PROJ4 strings (both `%2Bproj=...` and raw `+proj=...` where `+` was decoded as space)
         if lower.contains("proj=") || lower.contains("init=epsg:") {
@@ -75,20 +82,37 @@ impl CrsModel {
             input: wkt.to_string(),
             reason: format!("invalid WKT syntax: {detail}"),
         })?;
-        let code = root
-            .top_level_epsg_code()
-            .ok_or_else(|| ProjError::InvalidCrsString {
+        if let Some(code) = root.top_level_epsg_code() {
+            let model = Self::from_epsg(code)?;
+            crate::wkt::validate_wkt_node_against_epsg(&root, code, &model).map_err(|detail| {
+                ProjError::InvalidCrsString {
+                    input: format!("EPSG:{code}"),
+                    reason: format!("WKT parameters contradict EPSG:{code}: {detail}"),
+                }
+            })?;
+            return Ok((model, code));
+        }
+        if let Some(54009) = root.top_level_esri_code() {
+            let model = Self::world_mollweide();
+            crate::wkt::validate_wkt_against_model(wkt, "ESRI:54009", &model).map_err(|detail| {
+                ProjError::InvalidCrsString {
+                    input: "ESRI:54009".into(),
+                    reason: format!("WKT parameters contradict ESRI:54009: {detail}"),
+                }
+            })?;
+            return Ok((model, 54009));
+        }
+        match crate::wkt::model_from_wkt_node(&root) {
+            Ok(Some(resolved)) => Ok(resolved),
+            Ok(None) => Err(ProjError::InvalidCrsString {
                 input: wkt.to_string(),
                 reason: "WKT does not contain a top-level EPSG authority code".into(),
-            })?;
-        let model = Self::from_epsg(code)?;
-        crate::wkt::validate_wkt_node_against_epsg(&root, code, &model).map_err(|detail| {
-            ProjError::InvalidCrsString {
-                input: format!("EPSG:{code}"),
-                reason: format!("WKT parameters contradict EPSG:{code}: {detail}"),
-            }
-        })?;
-        Ok((model, code))
+            }),
+            Err(detail) => Err(ProjError::InvalidCrsString {
+                input: wkt.to_string(),
+                reason: detail,
+            }),
+        }
     }
 }
 
@@ -548,6 +572,74 @@ fn parse_proj4(
             Err(invalid(
                 "unsupported datum for '+proj=merc' in PROJ string".into(),
             ))
+        }
+        Some("moll") => {
+            if zone.is_some() || is_south || lat_ts.is_some() || k.is_some() {
+                return Err(invalid(
+                    "unsupported parameters (+zone/+south/+lat_ts/+k) for '+proj=moll'".into(),
+                ));
+            }
+            if nadgrids.is_some() {
+                return Err(invalid(
+                    "unsupported '+nadgrids' for '+proj=moll' in PROJ string".into(),
+                ));
+            }
+            let unit_m = match units {
+                None | Some("m" | "metre" | "meter") => 1.0,
+                Some("km" | "kilometre" | "kilometer") => 1000.0,
+                Some("dm") => 0.1,
+                Some("cm") => 0.01,
+                Some("mm") => 0.001,
+                Some("ft" | "foot") => 0.3048,
+                Some("us-ft") => 1200.0 / 3937.0,
+                Some("yd") => 0.9144,
+                Some("mi") => 1609.344,
+                Some(u) => {
+                    return Err(invalid(format!(
+                        "unsupported linear units '+units={u}' in PROJ string"
+                    )));
+                }
+            };
+            let ellip = if let Some(radius) = r {
+                if a.is_some() || b.is_some() || has_custom_ellps_param {
+                    return Err(invalid(
+                        "conflicting ellipsoid parameters with '+R=' for '+proj=moll'".into(),
+                    ));
+                }
+                if !(6.35e6..=6.40e6).contains(&radius) {
+                    return Err(invalid(format!(
+                        "sphere radius '+R={radius}' is outside Earth range"
+                    )));
+                }
+                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(
+                        "conflicting datum/ellipsoid on '+proj=moll' PROJ string".into(),
+                    ));
+                }
+                Ellipsoid::sphere(radius)
+            } else {
+                let eff_datum = resolve_datum()?;
+                if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {
+                    return Err(invalid(
+                        "unsupported datum for '+proj=moll' in PROJ string".into(),
+                    ));
+                }
+                Ellipsoid::WGS84
+            };
+            let lon0_deg = lon_0.unwrap_or(0.0);
+            let fe_m = x_0.unwrap_or(0.0);
+            let fn_m = y_0.unwrap_or(0.0);
+            let mut m = Mollweide::new(ellip, lon0_deg, fe_m / unit_m, fn_m / unit_m);
+            m.unit = unit_m;
+            let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
+                && lon0_deg.abs() <= 1e-9
+                && fe_m.abs() <= 1e-6
+                && fn_m.abs() <= 1e-6
+                && (unit_m - 1.0).abs() <= 1e-9;
+            let code = if is_world_mollweide { 54009 } else { 0 };
+            Ok((CrsModel::Mollweide(m), code))
         }
         _ => Err(invalid(format!(
             "unsupported PROJ projection '{}'",
@@ -1306,5 +1398,88 @@ mod tests {
                 "expected PROJ string to be rejected, but got Ok: {s}"
             );
         }
+    }
+
+    #[test]
+    fn mollweide_user_str_proj4_and_wkt_parsing() {
+        let expected = CrsModel::world_mollweide();
+
+        // Authority code & URI forms
+        for s in [
+            "ESRI:54009",
+            "esri:54009",
+            "urn:ogc:def:crs:ESRI::54009",
+            "http://www.opengis.net/def/crs/ESRI/0/54009",
+        ] {
+            let (model, code) = CrsModel::from_user_str(s).unwrap();
+            assert_eq!(model, expected, "input={s}");
+            assert_eq!(code, 54009, "input={s}");
+        }
+
+        // PROJ4 strings
+        let (m, code) = CrsModel::from_user_str(
+            "+proj=moll +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs +type=crs",
+        )
+        .unwrap();
+        assert_eq!(m, expected);
+        assert_eq!(code, 54009);
+
+        let (m_shifted, code_shifted) = CrsModel::from_user_str(
+            "+proj=moll +lon_0=15 +x_0=304.8 +y_0=0 +datum=WGS84 +units=ft +no_defs",
+        )
+        .unwrap();
+        assert_eq!(code_shifted, 0);
+        let (ox, oy) = m_shifted.from_lonlat_deg(15.0, 0.0);
+        assert!((ox - 1000.0).abs() < 1e-9 && oy.abs() < 1e-9);
+
+        let (m_sphere, code_sphere) =
+            CrsModel::from_user_str("+proj=moll +R=6371000 +units=m +no_defs").unwrap();
+        assert_eq!(code_sphere, 0);
+        assert!(matches!(m_sphere, CrsModel::Mollweide(p) if (p.a - 6_371_000.0).abs() < 1e-9));
+
+        // Invalid +proj=moll overrides rejected
+        for bad in [
+            "+proj=moll +zone=10",
+            "+proj=moll +datum=NAD27",
+            "+proj=moll +k=0.9996",
+            "+proj=moll +R=100",
+        ] {
+            assert!(CrsModel::from_user_str(bad).is_err(), "should reject {bad}");
+        }
+
+        // WKT1_GDAL with AUTHORITY["ESRI","54009"]
+        let wkt1_gdal = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["central_meridian",0],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["ESRI","54009"]]"#;
+        assert_eq!(CrsModel::from_wkt(wkt1_gdal).unwrap(), (expected.clone(), 54009));
+
+        // WKT1_ESRI without top-level authority (as embedded in GDAL ESRI PE String)
+        let wkt1_esri = r#"PROJCS["World_Mollweide",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]"#;
+        assert_eq!(CrsModel::from_wkt(wkt1_esri).unwrap(), (expected.clone(), 54009));
+
+        // WKT2 with METHOD["Mollweide"] and ID["ESRI",54009]
+        let wkt2 = r#"PROJCRS["World_Mollweide",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["Degree",0.0174532925199433]]],CONVERSION["World_Mollweide",METHOD["Mollweide"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["Degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54009]]"#;
+        assert_eq!(CrsModel::from_wkt(wkt2).unwrap(), (expected, 54009));
+
+        // Custom Mollweide WKT without authority (non-zero central meridian & feet)
+        let wkt_custom = r#"PROJCS["Custom_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",15.0],PARAMETER["False_Easting",1000.0],PARAMETER["False_Northing",0.0],UNIT["Foot",0.3048]]"#;
+        let (custom_m, custom_code) = CrsModel::from_wkt(wkt_custom).unwrap();
+        assert_eq!(custom_code, 0);
+        let (cx, cy) = custom_m.from_lonlat_deg(15.0, 0.0);
+        assert!((cx - 1000.0).abs() < 1e-6 && cy.abs() < 1e-6);
+
+        // Contradicting WKT for ESRI:54009 (wrong central meridian) must be rejected
+        let wkt_bad = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["central_meridian",30],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["ESRI","54009"]]"#;
+        assert!(CrsModel::from_wkt(wkt_bad).is_err());
+
+        // AUTHORITY["EPSG","54009"] must NOT be accepted (54009 is an ESRI code, not EPSG)
+        let wkt_epsg_54009 = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["central_meridian",0],UNIT["metre",1],AUTHORITY["EPSG","54009"]]"#;
+        assert!(CrsModel::from_wkt(wkt_epsg_54009).is_err());
+
+        // Unrecognized datum (e.g. D_GGRS_1987 even on GRS80) must be rejected
+        let wkt_ggrs87 = r#"PROJCS["GGRS87_Mollweide",GEOGCS["GCS_GGRS_1987",DATUM["D_GGRS_1987",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]"#;
+        assert!(CrsModel::from_wkt(wkt_ggrs87).is_err());
+
+        // 7-parameter TOWGS84 with rotation/scale-only non-zero shift must be rejected
+        let wkt_rot_towgs84 = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,1.5,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",0],UNIT["metre",1]]"#;
+        assert!(CrsModel::from_wkt(wkt_rot_towgs84).is_err());
     }
 }
