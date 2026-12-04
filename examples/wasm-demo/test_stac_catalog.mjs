@@ -75,7 +75,6 @@ test('discoverStacScenes queries POST /search, sorts newest-first, and supports 
   assert.equal(calls[0].url, 'https://earth-search.aws.element84.com/v1/search');
   assert.deepEqual(calls[0].body.collections, ['sentinel-2-l2a']);
   assert.deepEqual(calls[0].body.query, { 'eo:cloud_cover': { lte: 90 } });
-  assert.equal(res.mode, 'stac');
   assert.equal(res.needsAllOverlaps, true);
   assert.deepEqual(
     res.scenes.map((s) => s.id),
@@ -89,58 +88,12 @@ test('discoverStacScenes queries POST /search, sorts newest-first, and supports 
   assert.equal(spec.opts.pixel_selection, 'p25');
 });
 
-test('discoverStacScenes supports optional pgstac mode with exitwhenfull/skipcovered toggle', async () => {
-  const seenUrls = [];
-  const fakeFetch = async (url, init = {}) => {
-    seenUrls.push({ url, method: init.method || 'GET' });
-    if (url.endsWith('/searches/register')) {
-      return { ok: true, status: 200, async json() { return { id: 'hash123' }; } };
-    }
-    return {
-      ok: true,
-      status: 200,
-      async json() {
-        return [
-          {
-            id: 'scene-2026-06-22',
-            datetime: '2026-06-22T18:00:00Z',
-            assets: { visual: { href: '/cogs/scene-2026-06-22.tif' } },
-          },
-          {
-            id: 'scene-2026-06-15',
-            datetime: '2026-06-15T18:00:00Z',
-            assets: { visual: { href: '/cogs/scene-2026-06-15.tif' } },
-          },
-        ];
-      },
-    };
-  };
-
+test('needsAllOverlaps distinguishes first/last from multi-scene compositing modes', () => {
   assert.equal(needsAllOverlaps('first'), false);
+  assert.equal(needsAllOverlaps('last'), false);
   assert.equal(needsAllOverlaps('p25'), true);
-
-  await discoverStacScenes({
-    catalogUrl: 'http://127.0.0.1:8080/pgstac',
-    mode: 'pgstac',
-    collection: 'demo-puget-overlap',
-    bbox: [-122.6, 47.4, -122.0, 47.8],
-    compositing: 'first',
-    fetchImpl: fakeFetch,
-  });
-  // Both first and p25 preserve overlapping candidates for first-valid-pixel fallback & percentiles
-  assert.match(seenUrls[1].url, /exitwhenfull=false/);
-  assert.match(seenUrls[1].url, /skipcovered=false/);
-
-  await discoverStacScenes({
-    catalogUrl: 'http://127.0.0.1:8080/pgstac',
-    mode: 'pgstac',
-    collection: 'demo-puget-overlap',
-    bbox: [-122.6, 47.4, -122.0, 47.8],
-    compositing: 'p25',
-    fetchImpl: fakeFetch,
-  });
-  assert.match(seenUrls[3].url, /exitwhenfull=false/);
-  assert.match(seenUrls[3].url, /skipcovered=false/);
+  assert.equal(needsAllOverlaps('median'), true);
+  assert.equal(needsAllOverlaps('medoid'), true);
 });
 
 test('extractScenesFromPayload resolves relative assets via rel=self and extracts 3D bboxes', () => {

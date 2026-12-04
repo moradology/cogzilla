@@ -170,15 +170,9 @@
         </select>
       </label>
     </div>
-    <div class="stac-row">
+    <div class="stac-row full">
       <label>STAC API URL
         <input id="stac-url" type="text" value="https://earth-search.aws.element84.com/v1" />
-      </label>
-      <label>API Mode
-        <select id="stac-mode">
-          <option value="stac">STAC API (/search)</option>
-          <option value="pgstac">Cogzilla pgSTAC</option>
-        </select>
       </label>
     </div>
     <div class="stac-row">
@@ -507,7 +501,7 @@ const DEMOS = [
     id: 'stac-mosaic', cat: 'mosaic', badge: 'STAC', kind: 'stac',
     name: 'STAC Catalog Mosaic',
     desc: 'Discover dated scenes from any public STAC API and composite COGs in WASM (first vs p25)',
-    tags: 'stac pgstac earth search sentinel-2 catalog mosaic first p25 percentile dynamic search',
+    tags: 'stac earth search sentinel-2 catalog mosaic first p25 percentile dynamic search',
   },
 ];
 
@@ -766,7 +760,6 @@ function applyStacPreset(presetId) {
   $('stac-url').value = preset.catalogUrl.startsWith('/')
     ? location.origin + preset.catalogUrl
     : preset.catalogUrl;
-  $('stac-mode').value = preset.mode || 'stac';
   $('stac-collection').value = preset.collection;
   $('stac-asset').value = preset.assetKey;
   $('stac-start').value = preset.startDate || '';
@@ -781,7 +774,6 @@ function applyStacPreset(presetId) {
 async function runStacSearch({ fitView = true } = {}) {
   const req = catalogGuard.begin();
   const catalogUrl = $('stac-url').value.trim();
-  const mode = $('stac-mode').value;
   const collection = $('stac-collection').value.trim();
   const assetKey = $('stac-asset').value.trim();
   const startDate = $('stac-start').value;
@@ -811,7 +803,6 @@ async function runStacSearch({ fitView = true } = {}) {
   try {
     discovery = await discoverStacScenes({
       catalogUrl,
-      mode,
       collection,
       bbox,
       startDate,
@@ -954,7 +945,7 @@ $('stac-run').addEventListener('click', () => void runStacSearch({ fitView: true
 $('stac-footprints').addEventListener('change', () => {
   updateStacFootprints(lastCatalogState.scenes);
 });
-for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-collection', 'stac-max', 'stac-cloud', 'stac-mode']) {
+for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-collection', 'stac-max', 'stac-cloud']) {
   $(id).addEventListener('change', () => void runStacSearch({ fitView: false }));
 }
 
@@ -1094,7 +1085,6 @@ setInterval(async () => {
 const urlParams = new URLSearchParams(location.search);
 applyStacPreset(urlParams.get('preset') || 'earth-search-puget');
 if (urlParams.get('catalog')) $('stac-url').value = urlParams.get('catalog');
-if (urlParams.get('mode')) $('stac-mode').value = urlParams.get('mode');
 if (urlParams.get('collection')) $('stac-collection').value = urlParams.get('collection');
 if (urlParams.get('asset')) $('stac-asset').value = urlParams.get('asset');
 if (urlParams.get('start')) $('stac-start').value = urlParams.get('start');
@@ -1120,7 +1110,7 @@ window.__cogzillaDemo = {
 map.once('load', () => {
   const requested = urlParams.get('demo');
   const initial =
-    ((requested === 'stac' || requested === 'pgstac') && DEMOS.find((d) => d.id === 'stac-mosaic'))
+    (requested === 'stac' && DEMOS.find((d) => d.id === 'stac-mosaic'))
     || (requested && DEMOS.find((d) => d.id === requested))
     || DEMOS.find((d) => d.id === 'shaded-relief')
     || DEMOS[0];

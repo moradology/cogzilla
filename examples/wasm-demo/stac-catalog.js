@@ -2,10 +2,9 @@
  * STAC API catalog discovery + WASM mosaic specification helpers for the
  * Cogzilla WASM demo (`examples/wasm-demo/index.html`).
  *
- * Defaults to standard STAC API (`POST /search`) so the demo points directly
- * at public STAC catalogs (e.g. Element 84 Earth Search) with zero backend
- * setup. Also supports Cogzilla's pgSTAC routes (`POST /searches/register` +
- * `GET /searches/{id}/bbox/{w},{s},{e},{n}/assets`) when `mode === 'pgstac'`.
+ * Queries any CORS-enabled STAC API (`POST /search`, e.g. Element 84 Earth Search)
+ * directly from the browser with zero backend server, then feeds the discovered
+ * COG asset URLs to `cogzilla-wasm` for client-side decoding and compositing.
  *
  * Pure ES module with zero DOM dependencies so it is unit-testable in Node.
  */
@@ -25,7 +24,6 @@ export const STAC_PRESETS = Object.freeze([
     id: 'earth-search-puget',
     label: 'Earth Search · Sentinel-2 (Puget Sound)',
     catalogUrl: 'https://earth-search.aws.element84.com/v1',
-    mode: 'stac',
     collection: 'sentinel-2-l2a',
     assetKey: 'visual',
     startDate: '2025-07-01',
@@ -38,7 +36,6 @@ export const STAC_PRESETS = Object.freeze([
     id: 'earth-search-sf',
     label: 'Earth Search · Sentinel-2 (SF Bay)',
     catalogUrl: 'https://earth-search.aws.element84.com/v1',
-    mode: 'stac',
     collection: 'sentinel-2-l2a',
     assetKey: 'visual',
     startDate: '2025-07-01',
@@ -51,7 +48,6 @@ export const STAC_PRESETS = Object.freeze([
     id: 'local-seeded',
     label: 'Local Seeded Overlap (reproducible)',
     catalogUrl: '/stac',
-    mode: 'stac',
     collection: 'demo-puget-overlap',
     assetKey: 'visual',
     startDate: '2026-06-01',
@@ -234,16 +230,10 @@ export function extractScenesFromPayload(
 }
 
 /**
- * Discovers matching scenes for a collection, bbox, date range, and compositing mode.
- *
- * Modes:
- * - `'stac'` (default): standard STAC API `POST {catalogUrl}/search`
- * - `'pgstac'`: Cogzilla pgSTAC `POST {catalogUrl}/searches/register` +
- *   `GET {catalogUrl}/searches/{id}/bbox/{w},{s},{e},{n}/assets`
+ * Discovers matching scenes via STAC API `POST {catalogUrl}/search`.
  */
 export async function discoverStacScenes({
   catalogUrl,
-  mode = 'stac',
   collection,
   bbox,
   startDate,
@@ -272,76 +262,8 @@ export async function discoverStacScenes({
       ? Math.max(0, Math.min(100, Number(maxCloudCover)))
       : null;
 
-  if (mode === 'pgstac') {
-    const registerBody = {
-      collections: [col],
-      bbox: normBbox,
-      sortby: [{ field: 'datetime', direction: 'desc' }],
-    };
-    if (datetime) registerBody.datetime = datetime;
-    if (cloudCap !== null) {
-      registerBody.query = { 'eo:cloud_cover': { lte: cloudCap } };
-    }
-
-    const regResp = await fetchImpl(`${base}/searches/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(registerBody),
-      signal,
-    });
-    if (!regResp.ok) {
-      const detail = await safeReadText(regResp);
-      throw new Error(`Catalog register failed (HTTP ${regResp.status})${detail ? `: ${detail}` : ''}`);
-    }
-    const regJson = await regResp.json();
-    const searchId = regJson?.id;
-    if (!searchId) {
-      throw new Error('Catalog register response missing search `id`');
-    }
-
-    // Always pass exitwhenfull=false&skipcovered=false so overlapping candidates up to
-    // items_limit survive footprint-only filtering (preserving both multi-scene compositing
-    // and first-valid-pixel fallback when a newer item lacks the asset or has nodata holes).
-    const params = new URLSearchParams({
-      items_limit: String(cap),
-      exitwhenfull: 'false',
-      skipcovered: 'false',
-    });
-    const assetsUrl = `${base}/searches/${encodeURIComponent(searchId)}/bbox/${normBbox.join(',')}/assets?${params}`;
-    const assetsResp = await fetchImpl(assetsUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    if (!assetsResp.ok) {
-      const detail = await safeReadText(assetsResp);
-      throw new Error(`Catalog assets lookup failed (HTTP ${assetsResp.status})${detail ? `: ${detail}` : ''}`);
-    }
-    const payload = await assetsResp.json();
-    const scenes = extractScenesFromPayload(payload, {
-      assetKey,
-      baseUrl: resolveAbsoluteBaseUrl(base, assetsResp.url),
-      maxScenes: cap,
-      sortNewestFirst: false,
-    });
-    return {
-      mode: 'pgstac',
-      searchId,
-      bbox: normBbox,
-      datetime: datetime || null,
-      compositing,
-      needsAllOverlaps: allOverlaps,
-      scenes,
-      missingAssetCount: scenes.missingAssetCount || 0,
-      requests: {
-        registerUrl: `${base}/searches/register`,
-        assetsUrl,
-      },
-    };
-  }
-
-  // Standard STAC API POST /search: request descending datetime order when supported,
-  // and fetch a bounded page margin so missing-asset items don't starve the capped result.
+  // Request descending datetime order when supported, with a bounded page margin
+  // so items missing the requested asset don't starve the capped result.
   const pageLimit = Math.min(100, Math.max(cap * 2, 16));
   const searchBody = {
     collections: [col],
@@ -384,8 +306,6 @@ export async function discoverStacScenes({
     sortNewestFirst: true,
   });
   return {
-    mode: 'stac',
-    searchId: null,
     bbox: normBbox,
     datetime: datetime || null,
     compositing,

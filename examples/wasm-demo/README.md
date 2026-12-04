@@ -22,7 +22,7 @@ python3 -m http.server 8090 --directory examples/wasm-demo
 - **Direct cloud range reads**: Fetches only the COG header + intersecting TIFF tiles via browser `fetch()` with `Range:` headers (requires CORS-enabled buckets such as Copernicus DEM, Sentinel-2 AWS, Sentinel-1 RTC).
 - **Full rendering pipeline in WASM**: RGB, single-band colormaps, cross-COG band math (`ndvi`, custom expressions), DEM algorithms (`hillshade`, `shaded_relief`, `slope`, `aspect`, `tri`, `roughness`, `tpi` with `normalize`/`radius_m`, `contours`, `terrarium` 3D terrain), and SAR speckle filters (`lee`, `gamma_map`).
 - **Local GeoTIFF drag-and-drop**: Drop any `.tif` onto the sidebar to inspect it locally via `register_local_cog()` with zero upload.
-- **STAC-backed live mosaic discovery** (`stac-catalog.js`): Pick an area (preset or current viewport), date range, collection, asset key, and compositing mode (`first`, `p25`, `median`, `lowest`, `highest`, `mean`, `medoid`). Works out of the box against public CORS-enabled STAC APIs (defaults to Element 84 Earth Search `sentinel-2-l2a`) with zero backend setup, and also supports Cogzilla's pgSTAC endpoints when pointed at a pgSTAC deployment.
+- **STAC-backed live mosaic discovery** (`stac-catalog.js`): Pick an area (preset or current viewport), date range, collection, asset key, and compositing mode (`first`, `p25`, `median`, `lowest`, `highest`, `mean`, `medoid`). Works out of the box against public CORS-enabled STAC APIs (defaults to Element 84 Earth Search `sentinel-2-l2a`) with zero backend server, and draws the discovered STAC item footprints on the map with hover highlighting.
 
 ## STAC Catalog Mosaic Demo
 
@@ -59,9 +59,8 @@ In the seeded June overlap (`2026-06-01`..`2026-06-30`), `scene-2026-06-22` (bri
 - **`p25`** passes all 4 overlapping scenes to WASM and renders a clearly distinguishable 25th-percentile composite.
 - Narrowing the date range or selecting a different area updates returned scene IDs and rendered output live; rapid filter changes abort in-flight requests and ignore stale responses.
 
-### CORS, Range & Optional pgSTAC Mode
+### CORS & Range Requirements
 
-- **Browser CORS & Range requirements**: Public or self-hosted STAC catalogs and COG buckets must expose:
-  - STAC API responses: `Access-Control-Allow-Origin` + `Access-Control-Allow-Methods: GET, POST, OPTIONS` + `Access-Control-Allow-Headers: Content-Type`.
-  - COG object storage: `Accept-Ranges: bytes`, `Access-Control-Allow-Origin`, `Access-Control-Allow-Headers: Range`, and `Access-Control-Expose-Headers: ETag, Content-Range, Content-Length`.
-- **Optional Cogzilla pgSTAC mode**: Switching **API Mode** to `Cogzilla pgSTAC` (or `?mode=pgstac`) uses `POST /searches/register` + `GET /searches/{id}/bbox/{w},{s},{e},{n}/assets` (automatically setting `exitwhenfull=false&skipcovered=false` for multi-scene modes like `p25`), keeping database credentials server-side.
+Public or self-hosted STAC catalogs and COG buckets must expose:
+- **STAC API responses**: `Access-Control-Allow-Origin` + `Access-Control-Allow-Methods: GET, POST, OPTIONS` + `Access-Control-Allow-Headers: Content-Type`.
+- **COG object storage**: `Accept-Ranges: bytes`, `Access-Control-Allow-Origin`, `Access-Control-Allow-Headers: Range`, and `Access-Control-Expose-Headers: ETag, Content-Range, Content-Length`.
