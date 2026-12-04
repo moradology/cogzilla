@@ -1433,11 +1433,11 @@ impl ArrayMeta {
     ///   `.zarray`'s `fill_value`).
     /// - **Zarr v3**: CF `_FillValue` attribute, then the first CF `missing_value` attribute.
     ///   The mandatory `zarr.json` storage `fill_value` (which `zarr-python` defaults to `0` for
-    ///   integers) is **not** treated as nodata for written samples unless declared via a CF
-    ///   attribute; it is only used to materialize unwritten/absent chunks (as fill values for
-    ///   1-D coordinates, or as absent/masked blocks during 2-D raster window reads). Non-finite
-    ///   float samples (`NaN`) are still naturally masked as invalid during rendering, statistics,
-    ///   and point sampling regardless of this return value.
+    ///   integers) is **not** treated as nodata unless declared via a CF attribute; it supplies
+    ///   valid fill samples for unwritten/absent chunks (and missing inner chunks in a shard)
+    ///   unless masked by CF `_FillValue`/`missing_value`, `valid_range`, a request nodata
+    ///   override, or `NaN`. Non-finite float samples (`NaN`) are still naturally masked as
+    ///   invalid during rendering, statistics, and point sampling regardless of this return value.
     ///
     /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
     /// sentinel values are bit-reinterpreted to the unsigned type of the same width.

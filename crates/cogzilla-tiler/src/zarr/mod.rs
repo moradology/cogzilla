@@ -1439,4 +1439,317 @@ mod tests {
         let ts_pt = ts_reader.point(lon_col8, lat_row8, &PointOpts::default()).await.unwrap();
         assert_eq!(ts_pt.values, vec![Some(30.0)]);
     }
+
+    #[tokio::test]
+    async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
+        let u16_bytes = |vals: &[u16]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
+            let mut shard = Vec::new();
+            let mut index = Vec::new();
+            for chunk in inner_chunks {
+                match chunk {
+                    Some(raw) => {
+                        let off = shard.len() as u64;
+                        let len = raw.len() as u64;
+                        index.extend_from_slice(&off.to_le_bytes());
+                        index.extend_from_slice(&len.to_le_bytes());
+                        shard.extend_from_slice(raw);
+                    }
+                    None => {
+                        index.extend_from_slice(&u64::MAX.to_le_bytes());
+                        index.extend_from_slice(&u64::MAX.to_le_bytes());
+                    }
+                }
+            }
+            shard.extend_from_slice(&index);
+            shard
+        };
+
+        let left = u16_bytes(&[1, 3, 2, 4]);
+        let fill_right = u16_bytes(&[7, 7, 7, 7]);
+        let x_bytes: Vec<u8> = [-1.5f64, -0.5, 0.5, 1.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let y_bytes: Vec<u8> = [0.5f64, -0.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let t_bytes: Vec<u8> = [0i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let make_store = |base: &str, sharded: bool, write_fill: bool, attrs: serde_json::Value| {
+            let mem = MemoryByteStore::new();
+            let (chunk_shape_2d, codecs_2d) = if sharded {
+                (
+                    serde_json::json!([2, 4]),
+                    serde_json::json!([{
+                        "name": "sharding_indexed",
+                        "configuration": {
+                            "chunk_shape": [2, 2],
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "index_location": "end"
+                        }
+                    }]),
+                )
+            } else {
+                (
+                    serde_json::json!([2, 2]),
+                    serde_json::json!([{"name": "bytes", "configuration": {"endian": "little"}}]),
+                )
+            };
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": {},
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "must_understand": false,
+                    "metadata": {
+                        "elev": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2, 4],
+                            "data_type": "uint16",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape_2d}},
+                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                            "fill_value": 7,
+                            "codecs": codecs_2d,
+                            "dimension_names": ["y", "x"],
+                            "attributes": attrs
+                        },
+                        "elev_t": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2, 2, 4],
+                            "data_type": "uint16",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                            "fill_value": 7,
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "dimension_names": ["time", "y", "x"],
+                            "attributes": attrs
+                        },
+                        "x": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [4],
+                            "data_type": "float64",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                            "fill_value": "NaN",
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "dimension_names": ["x"],
+                            "attributes": {"standard_name": "longitude"}
+                        },
+                        "y": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2],
+                            "data_type": "float64",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                            "fill_value": "NaN",
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "dimension_names": ["y"],
+                            "attributes": {"standard_name": "latitude"}
+                        },
+                        "time": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2],
+                            "data_type": "int64",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                            "fill_value": 0,
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "dimension_names": ["time"],
+                            "attributes": {"units": "days since 2026-01-01"}
+                        }
+                    }
+                }
+            });
+            mem.insert(format!("{base}/zarr.json"), serde_json::to_vec(&root).unwrap());
+            mem.insert(format!("{base}/x/c/0"), x_bytes.clone());
+            mem.insert(format!("{base}/y/c/0"), y_bytes.clone());
+            mem.insert(format!("{base}/time/c/0"), t_bytes.clone());
+
+            if sharded {
+                let shard = if write_fill {
+                    build_shard(&[Some(&left), Some(&fill_right)])
+                } else {
+                    build_shard(&[Some(&left), None])
+                };
+                mem.insert(format!("{base}/elev/c/0/0"), shard);
+            } else {
+                mem.insert(format!("{base}/elev/c/0/0"), left.clone());
+                if write_fill {
+                    mem.insert(format!("{base}/elev/c/0/1"), fill_right.clone());
+                }
+            }
+
+            // 3D temporal variable: t=0 left chunk written; t=0 right & all t=1 fill-only
+            // (unwritten in sparse store, physically written in explicit store).
+            mem.insert(format!("{base}/elev_t/c/0/0/0"), left.clone());
+            if write_fill {
+                mem.insert(format!("{base}/elev_t/c/0/0/1"), fill_right.clone());
+                mem.insert(format!("{base}/elev_t/c/1/0/0"), fill_right.clone());
+                mem.insert(format!("{base}/elev_t/c/1/0/1"), fill_right.clone());
+            }
+            mem
+        };
+
+        let geobox = GeoBox::from_bbox([-2.0, -1.0, 2.0, 1.0], CrsModel::Geographic, 4, 2).unwrap();
+        let temp_opts = ZarrOpenOpts {
+            temporal_op: Some("mean".into()),
+            ..ZarrOpenOpts::default_pinned()
+        };
+
+        for (sharded, label) in [(false, "unsharded"), (true, "sharded")] {
+            // A. Empty CF attributes: sparse and explicit stores must agree on point, pixels,
+            //    masks, statistics, and temporal reductions.
+            let base_s = format!("mem://sparse_{label}_1878.zarr");
+            let base_e = format!("mem://explicit_{label}_1878.zarr");
+            let ctx_s = TilerContext::new(
+                make_store(&base_s, sharded, false, serde_json::json!({})),
+                8 * 1024 * 1024,
+            );
+            let ctx_e = TilerContext::new(
+                make_store(&base_e, sharded, true, serde_json::json!({})),
+                8 * 1024 * 1024,
+            );
+
+            let r_s = ctx_s
+                .open_zarr(&base_s, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+                .await
+                .unwrap();
+            let r_e = ctx_e
+                .open_zarr(&base_e, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+                .await
+                .unwrap();
+
+            // Point at (0.5, 0.5) in the right (unwritten in sparse) chunk -> [7.0] for both.
+            assert_eq!(
+                r_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(7.0)],
+                "{label} sparse point"
+            );
+            assert_eq!(
+                r_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(7.0)],
+                "{label} explicit point"
+            );
+
+            // Numeric pixels and validity masks match identically.
+            let buf_s = r_s.read(&geobox, &ReadOpts::default()).await.unwrap();
+            let buf_e = r_e.read(&geobox, &ReadOpts::default()).await.unwrap();
+            assert_eq!(buf_s.mask.to_alpha_vec(8), buf_e.mask.to_alpha_vec(8), "{label} mask parity");
+            assert!(buf_s.mask.is_all_valid(), "{label} all 8 pixels valid");
+            assert_eq!(
+                buf_s.band_f32_slice(0).unwrap(),
+                buf_e.band_f32_slice(0).unwrap(),
+                "{label} numeric pixel parity"
+            );
+
+            // Statistics: 8 valid pixels (100%), mean = (1+3+7+7+2+4+7+7)/8 = 4.75.
+            let st_s = r_s.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            let st_e = r_e.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            let b1_s = st_s.bands.get("b1").unwrap();
+            let b1_e = st_e.bands.get("b1").unwrap();
+            assert_eq!(b1_s.valid_percent, 100.0, "{label} sparse valid_percent");
+            assert_eq!(b1_e.valid_percent, 100.0, "{label} explicit valid_percent");
+            assert_eq!(b1_s.mean, Some(4.75), "{label} sparse mean");
+            assert_eq!(b1_e.mean, Some(4.75), "{label} explicit mean");
+
+            // Temporal reduction: sparse vs explicit agree on pixels, mask, and point.
+            let rt_s = ctx_s
+                .open_zarr(&base_s, Some("elev_t"), None, &temp_opts)
+                .await
+                .unwrap();
+            let rt_e = ctx_e
+                .open_zarr(&base_e, Some("elev_t"), None, &temp_opts)
+                .await
+                .unwrap();
+            assert_eq!(
+                rt_s.point(-1.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(4.0)],
+                "{label} sparse temporal mean at (-1.5, 0.5)"
+            );
+            assert_eq!(
+                rt_e.point(-1.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(4.0)],
+                "{label} explicit temporal mean at (-1.5, 0.5)"
+            );
+            assert_eq!(
+                rt_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(7.0)],
+                "{label} sparse temporal mean at (0.5, 0.5)"
+            );
+            assert_eq!(
+                rt_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![Some(7.0)],
+                "{label} explicit temporal mean at (0.5, 0.5)"
+            );
+            let tbuf_s = rt_s.read(&geobox, &ReadOpts::default()).await.unwrap();
+            let tbuf_e = rt_e.read(&geobox, &ReadOpts::default()).await.unwrap();
+            assert_eq!(
+                tbuf_s.mask.to_alpha_vec(8),
+                tbuf_e.mask.to_alpha_vec(8),
+                "{label} temporal mask parity"
+            );
+            assert_eq!(
+                tbuf_s.band_f32_slice(0).unwrap(),
+                tbuf_e.band_f32_slice(0).unwrap(),
+                "{label} temporal pixel parity"
+            );
+
+            // B. Control: explicit CF `_FillValue: 7` masks the fill chunk in BOTH stores.
+            let base_cs = format!("mem://cf_sparse_{label}_1878.zarr");
+            let base_ce = format!("mem://cf_explicit_{label}_1878.zarr");
+            let ctx_cs = TilerContext::new(
+                make_store(&base_cs, sharded, false, serde_json::json!({"_FillValue": 7})),
+                8 * 1024 * 1024,
+            );
+            let ctx_ce = TilerContext::new(
+                make_store(&base_ce, sharded, true, serde_json::json!({"_FillValue": 7})),
+                8 * 1024 * 1024,
+            );
+            let rc_s = ctx_cs
+                .open_zarr(&base_cs, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+                .await
+                .unwrap();
+            let rc_e = ctx_ce
+                .open_zarr(&base_ce, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+                .await
+                .unwrap();
+            assert_eq!(
+                rc_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![None],
+                "{label} CF sparse point must be masked"
+            );
+            assert_eq!(
+                rc_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+                vec![None],
+                "{label} CF explicit point must be masked"
+            );
+            let cbuf_s = rc_s.read(&geobox, &ReadOpts::default()).await.unwrap();
+            let cbuf_e = rc_e.read(&geobox, &ReadOpts::default()).await.unwrap();
+            let cmask_s = cbuf_s.mask.to_alpha_vec(8);
+            let cmask_e = cbuf_e.mask.to_alpha_vec(8);
+            assert_eq!(cmask_s, cmask_e, "{label} CF mask parity");
+            assert_eq!(
+                cmask_s.iter().filter(|&&m| m == 255).count(),
+                4,
+                "{label} CF exactly 4 valid pixels"
+            );
+            let cst_s = rc_s.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            let cst_e = rc_e.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            assert_eq!(cst_s.bands["b1"].valid_percent, 50.0);
+            assert_eq!(cst_e.bands["b1"].valid_percent, 50.0);
+            assert_eq!(cst_s.bands["b1"].mean, Some(2.5));
+            assert_eq!(cst_e.bands["b1"].mean, Some(2.5));
+        }
+    }
 }
