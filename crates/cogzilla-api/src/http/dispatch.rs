@@ -10,6 +10,7 @@ use crate::http::responses::pgstac_cacheable;
 use crate::http::request_helpers::read_limited_body;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
+#[cfg(feature = "pgstac")]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
@@ -675,7 +676,7 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
                         return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
                     }
                 }
-                Err(e) => return Some(json_error_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+                Err(e) => return Some(crate::http::responses::error_to_http_response(&e)),
             }
         } else if pq.quality_expr.is_none() && pq.pixel_selection.requires_quality_expr() {
             return Some(json_error_resp(

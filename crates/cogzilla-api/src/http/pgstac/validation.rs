@@ -150,11 +150,27 @@ fn check_mosaic_query_inner(
         |n| ColormapName::from_str_opt(n).is_some(),
     ).map_err(param_error)?;
     let selection = match temporal_windows {
-        None => parse_pixel_selection_with_quality(query_value(pairs, "pixel_selection"), pq.quality_expr.as_deref())
+        None => {
+            let sel = parse_pixel_selection_with_quality(
+                query_value(pairs, "pixel_selection"),
+                pq.quality_expr.as_deref(),
+            )
             .map_err(|err| match err {
                 PixelSelectionParamError::InvalidSelection(msg) => invalid_param("query", "pixel_selection", msg),
                 PixelSelectionParamError::IncompatibleQualityExpr(msg) => detail(StatusCode::BAD_REQUEST, msg),
-            })?,
+            })?;
+            if pq.quality_expr.is_none()
+                && pq.keys.iter().any(|k| k == "quality_expr")
+                && sel.is_none_or(|s| !s.accepts_quality_expr())
+            {
+                let name = sel.map_or_else(|| "first".into(), Selection::name);
+                return Err(detail(
+                    StatusCode::BAD_REQUEST,
+                    format!("quality_expr requires pixel_selection=quality_high or quality_low (got {name})"),
+                ));
+            }
+            sel
+        }
         Some(num_windows) => {
             let sel = match query_value(pairs, "pixel_selection") {
                 None => None,
@@ -763,6 +779,18 @@ mod tests {
         let pq_overridden = parse_query(q_overridden);
         assert_eq!(
             check_temporal_mosaic_query(&pq_overridden, &pairs(q_overridden), 2).err().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Blank ?quality_expr= is rejected consistently on both single-window and temporal queries.
+        let q_blank = "assets=red&pixel_selection=first&quality_expr=";
+        let pq_blank = parse_query(q_blank);
+        assert_eq!(
+            check_mosaic_query(&pq_blank, &pairs(q_blank)).err().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            check_temporal_mosaic_query(&pq_blank, &pairs(q_blank), 2).err().unwrap().status(),
             StatusCode::BAD_REQUEST
         );
     }

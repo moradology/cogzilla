@@ -308,6 +308,11 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     mode: EpochFootprintMode,
     max_scenes_per_tile: usize,
 ) -> Result<CompositeWindowsPointResult, TilerError> {
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NoContent);
     };

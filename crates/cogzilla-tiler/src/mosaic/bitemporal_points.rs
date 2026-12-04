@@ -46,6 +46,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let eps = 1e-6;
     let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
@@ -220,6 +225,11 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 ) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
     type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);

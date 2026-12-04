@@ -55,12 +55,17 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
     let slots = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
     let mut requires = None;
     let mut any_accepts = false;
+    let mut active_names: Vec<String> = Vec::new();
     for sel in slots[..num_windows.min(4)].iter().map(|s| s.unwrap_or(pq.pixel_selection)) {
         if sel.requires_quality_expr() && requires.is_none() {
             requires = Some(sel);
         }
         if sel.accepts_quality_expr() {
             any_accepts = true;
+        }
+        let name = sel.name().into_owned();
+        if !active_names.contains(&name) {
+            active_names.push(name);
         }
     }
     if let Some(sel) = requires
@@ -69,9 +74,13 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
         return Err(format!("pixel_selection={} requires ?quality_expr=...", sel.name()));
     }
     if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr")) && !any_accepts {
+        let got = if active_names.is_empty() {
+            pq.pixel_selection.name().into_owned()
+        } else {
+            active_names.join(", ")
+        };
         return Err(format!(
-            "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
-            pq.pixel_selection.name()
+            "quality_expr requires pixel_selection=quality_high or quality_low (got {got})"
         ));
     }
     Ok(())
@@ -649,9 +658,12 @@ mod tests {
         let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1"));
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
 
-        // Global quality_high overridden on all active windows by first/median + quality_expr -> error.
+        // Global quality_high overridden on all active windows by first/median + quality_expr -> error
+        // reporting the active window selections rather than the overridden global selection.
         let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1"));
-        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        let err = validate_bitemporal_quality_selection(&pq, 2).unwrap_err();
+        assert!(err.contains("first, median"), "expected active selections in error, got: {err}");
+        assert!(!err.contains("got quality_high"), "should not report overridden global selection: {err}");
 
         // Global quality_high overridden on all active windows without quality_expr -> ok.
         let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median"));
