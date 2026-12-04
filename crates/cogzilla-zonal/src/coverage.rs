@@ -770,6 +770,21 @@ pub fn rasterize_exact_coverage(
             // Single linear scanline pass per row: combine prefix run with boundary cell area.
             let area_slice = &st.area[..n_px];
             let delta_slice = &st.run_delta[..win_h * stride_delta];
+            let serial_scan = |cov: &mut [f64]| {
+                for row in 0..win_h {
+                    let d_off = row * stride_delta;
+                    let a_off = row * win_w;
+                    let mut prefix = 0.0_f64;
+                    for col in 0..win_w {
+                        prefix += delta_slice[d_off + col];
+                        let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
+                        if v > 1e-12 {
+                            cov[a_off + col] = (cov[a_off + col] + v).min(1.0);
+                        }
+                    }
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             if n_px >= 65_536 && win_h >= 16 {
                 let threads = std::thread::available_parallelism()
                     .map(|p| p.get().clamp(2, 8))
@@ -799,19 +814,10 @@ pub fn rasterize_exact_coverage(
                     }
                 });
             } else {
-                for row in 0..win_h {
-                    let d_off = row * stride_delta;
-                    let a_off = row * win_w;
-                    let mut prefix = 0.0_f64;
-                    for col in 0..win_w {
-                        prefix += delta_slice[d_off + col];
-                        let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
-                        if v > 1e-12 {
-                            cov[a_off + col] = (cov[a_off + col] + v).min(1.0);
-                        }
-                    }
-                }
+                serial_scan(&mut cov);
             }
+            #[cfg(target_arch = "wasm32")]
+            serial_scan(&mut cov);
         }
 
         // LineString / MultiLineString: weight each touched cell by its segment length inside the cell (clamped to 1.0).
@@ -1684,6 +1690,7 @@ impl PolygonMask {
             }
             covered
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let covered = if n_words >= 4096 {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get().clamp(2, 8))
@@ -1703,6 +1710,8 @@ impl PolygonMask {
         } else {
             pack_chunk(0, &mut words)
         };
+        #[cfg(target_arch = "wasm32")]
+        let covered = pack_chunk(0, &mut words);
         (words, covered)
     }
 }

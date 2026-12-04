@@ -2801,17 +2801,78 @@ fn apply_rgba_alpha_if_present(
         _ => {}
     }
 
-    // Apply deferred GDAL_NODATA to non-alpha color bands only.
+    // Apply deferred GDAL_NODATA to non-alpha color bands only, using the same per-dtype
+    // nodata rule as `predictor::reconstruct_*` (binary16 quantization for Float16; real/imag
+    // matching for Complex bands rather than amplitude comparison).
     if let Some(nd_f64) = deferred_color_nodata {
-        let nd_f32 = nd_f64 as f32;
+        let nd_f32 = if ifd.sample_type == SampleType::Float16 {
+            if nd_f64.is_nan() {
+                f32::NAN
+            } else {
+                quantize_f16_nodata(nd_f64 as f32)
+            }
+        } else {
+            nd_f64 as f32
+        };
         for (idx, b) in bands.iter_mut().enumerate() {
             if idx == alpha_idx {
                 continue;
             }
-            let is_f64 = matches!(b.data, BandData::F64(_));
-            let nd_cmp = if is_f64 { nd_f64 } else { f64::from(nd_f32) };
-            let limit = b.data.len();
-            mask_band_where(b, limit, |_, v| !nd_cmp.is_nan() && v == nd_cmp);
+            match &mut b.data {
+                BandData::ComplexF32 { re, im } => {
+                    let finite_nd = (!nd_f64.is_nan()).then_some(nd_f64 as f32);
+                    let mut any_valid = false;
+                    let mut any_nodata = false;
+                    let mut min_amp = f32::INFINITY;
+                    let mut max_amp = f32::NEG_INFINITY;
+                    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+                        let (nr, ni) = predictor::check_complex_f32(
+                            *r,
+                            *i,
+                            finite_nd,
+                            &mut any_valid,
+                            &mut any_nodata,
+                            &mut min_amp,
+                            &mut max_amp,
+                        );
+                        *r = nr;
+                        *i = ni;
+                    }
+                    b.stats = predictor::finalize_stats(any_valid, any_nodata, min_amp, max_amp);
+                }
+                BandData::ComplexF64 { re, im } => {
+                    let finite_nd = (!nd_f64.is_nan()).then_some(nd_f64);
+                    let mut any_valid = false;
+                    let mut any_nodata = false;
+                    let mut min_amp = f64::INFINITY;
+                    let mut max_amp = f64::NEG_INFINITY;
+                    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+                        let (nr, ni) = predictor::check_complex_f64(
+                            *r,
+                            *i,
+                            finite_nd,
+                            &mut any_valid,
+                            &mut any_nodata,
+                            &mut min_amp,
+                            &mut max_amp,
+                        );
+                        *r = nr;
+                        *i = ni;
+                    }
+                    b.stats = predictor::finalize_stats(
+                        any_valid,
+                        any_nodata,
+                        predictor::clamp_f64_stat(min_amp),
+                        predictor::clamp_f64_stat(max_amp),
+                    );
+                }
+                _ => {
+                    let is_f64 = matches!(b.data, BandData::F64(_));
+                    let nd_cmp = if is_f64 { nd_f64 } else { f64::from(nd_f32) };
+                    let limit = b.data.len();
+                    mask_band_where(b, limit, |_, v| !nd_cmp.is_nan() && v == nd_cmp);
+                }
+            }
         }
     }
 
@@ -3671,6 +3732,27 @@ mod tests {
         let tile_f32 = decode_tile(&raw_f32, &layout, Some(1.0)).unwrap();
         assert_eq!(tile_f32.bands[0].data.get_f32(0), 42.0);
         assert!(tile_f32.bands[0].data.get_f32(1).is_nan());
+
+        // Float16 Gray+Alpha with GDAL_NODATA = -9999.0 (binary16 rounds to -10000.0).
+        layout.sample_type = SampleType::Float16;
+        let raw_f16: Vec<u8> = [42.0f32, 1.0, -9999.0, 1.0]
+            .into_iter()
+            .flat_map(|v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let tile_f16 = decode_tile(&raw_f16, &layout, Some(-9999.0)).unwrap();
+        assert_eq!(tile_f16.bands[0].data.get_f32(0), 42.0);
+        assert!(tile_f16.bands[0].data.get_f32(1).is_nan());
+
+        // CFloat32 Gray+Alpha with GDAL_NODATA = 5.0: (3,4) has amplitude 5.0 but must NOT be
+        // masked; (5,0) matches the complex nodata rule and must become NaN.
+        layout.sample_type = SampleType::CFloat32;
+        let raw_cf32: Vec<u8> = [3.0f32, 4.0, 1.0, 0.0, 5.0, 0.0, 1.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tile_cf32 = decode_tile(&raw_cf32, &layout, Some(5.0)).unwrap();
+        assert_eq!(tile_cf32.bands[0].data.get_f32(0), 5.0);
+        assert!(tile_cf32.bands[0].data.get_f32(1).is_nan());
     }
 
     #[cfg(feature = "lerc")]

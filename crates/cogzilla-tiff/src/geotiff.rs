@@ -2669,8 +2669,8 @@ pub fn retype_f32_geotiff_with_options(
         .projected_cs_type
         .or(index.geo_keys.geographic_type)
         .unwrap_or(4326);
-    let pixel_size = [ifd.pixel_to_crs.a.abs(), ifd.pixel_to_crs.e.abs()];
-    let corner = [ifd.pixel_to_crs.c, ifd.pixel_to_crs.f];
+    let t = ifd.pixel_to_crs;
+    let placement = GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]);
     let pixels = (width as usize).checked_mul(height as usize)?;
     let out_bytes = out_bands_us
         .checked_mul(pixels)?
@@ -2771,7 +2771,7 @@ pub fn retype_f32_geotiff_with_options(
         let effective = downgrade_unsupported_compression(options);
         return try_write_geotiff_placed_with_options_and_mask(
             &spec,
-            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+            placement,
             effective,
             overview_validity,
             internal_mask,
@@ -2871,7 +2871,7 @@ pub fn retype_f32_geotiff_with_options(
     let effective = downgrade_unsupported_compression(options);
     try_write_geotiff_placed_with_options_and_mask(
         &spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        placement,
         effective,
         overview_validity,
         internal_mask,
@@ -6691,5 +6691,29 @@ mod cog_compressed_tests {
         assert_eq!(dec2.sample(0).unwrap().value, SampleValue::I16(0));
         assert_eq!(dec2.sample(1).unwrap().value, SampleValue::I16(-9999));
         assert_eq!(dec2.sample(2).unwrap().value, SampleValue::I16(7));
+
+        // Retyping a rotated/south-up affine GeoTIFF preserves all 6 affine terms.
+        let rot = [2.0, 0.5, 100.0, -0.25, 3.0, 200.0];
+        let rot_src = try_write_geotiff_typed_f32_chw_affine_with_options(
+            &raw_f32,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            grid,
+            rot,
+        )
+        .unwrap();
+        let rot_out = retype_f32_geotiff_with_options(
+            &rot_src,
+            SampleType::Int16,
+            false,
+            Some(-9999.0),
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .unwrap();
+        let aff = parse_cog(&rot_out).unwrap().full_res().pixel_to_crs;
+        assert_eq!([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f], rot);
     }
 }
