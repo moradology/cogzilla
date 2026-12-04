@@ -934,6 +934,31 @@ mod tests {
     }
 
     #[test]
+    fn estimate_bbox_working_bytes_accounts_for_npy_f32_and_f64_mask_widths() {
+        let rgb = RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        };
+        let px = 4096u64 * 4096;
+        // 3 bands × f32 (192 MiB) × 2 overlap = 384 MiB + 1 B/px mask (16 MiB) = 400 MiB
+        assert_eq!(
+            estimate_bbox_working_bytes_with_mask_width(4096, 4096, &rgb, false, false, 1),
+            Some(px * 3 * 4 * 2 + px)
+        );
+        // .npy f32 mask is 4 B/px (64 MiB) -> 448 MiB total
+        assert_eq!(
+            estimate_bbox_working_bytes_with_mask_width(4096, 4096, &rgb, false, false, 4),
+            Some(px * 3 * 4 * 2 + px * 4)
+        );
+        // .npy f64 mask is 8 B/px (128 MiB) -> 3× f32 widen + 128 MiB
+        assert_eq!(
+            estimate_bbox_working_bytes_with_mask_width(4096, 4096, &rgb, false, true, 8),
+            Some(px * 3 * 4 * 3 + px * 8)
+        );
+    }
+
+    #[test]
     fn estimate_bbox_working_bytes_clamps_dims_and_accounts_for_mask_and_exact_f64() {
         let style = single_style(1);
         // 0x0 clamps to 1x1: 1 * 1 * 4 * 2 = 8 B (+1 B for mask)

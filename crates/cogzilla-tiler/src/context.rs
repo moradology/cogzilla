@@ -539,10 +539,10 @@ pub struct BulkExportPermit {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn default_bulk_export_permits() -> Option<usize> {
-    if let Ok(raw) = std::env::var("COGZILLA_MAX_BULK_EXPORTS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            return (n > 0).then_some(n);
-        }
+    if let Ok(raw) = std::env::var("COGZILLA_MAX_BULK_EXPORTS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return (n > 0).then_some(n);
     }
     Some((default_cpu_render_permits() / 3).clamp(2, 4))
 }

@@ -584,14 +584,15 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             let lut_p1 = lut_owned.clone();
             let cf_p1 = cf_owned.clone();
 
+            struct BulkGpuAwaitState {
+                prepared: crate::gpu::PreparedGpuBboxJob,
+                is_float: bool,
+                coord_map: BboxCoordMap,
+                cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+                continuous_alpha: Option<Vec<f32>>,
+            }
             enum BulkGpuPhase1 {
-                AwaitGpu {
-                    prepared: crate::gpu::PreparedGpuBboxJob,
-                    is_float: bool,
-                    coord_map: BboxCoordMap,
-                    cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
-                    continuous_alpha: Option<Vec<f32>>,
-                },
+                AwaitGpu(Box<BulkGpuAwaitState>),
                 Done(Result<BboxRenderOutput, TilerError>),
             }
 
@@ -674,13 +675,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         }
                     };
                     if let Some(prepared) = prepared_opt {
-                        BulkGpuPhase1::AwaitGpu {
+                        BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
                             prepared,
                             is_float: is_float_format,
                             coord_map,
                             cog_tiles,
                             continuous_alpha,
-                        }
+                        }))
                     } else {
                         BulkGpuPhase1::Done(render_cpu(
                             coord_map,
@@ -696,13 +697,14 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
             match phase1 {
                 BulkGpuPhase1::Done(res) => return res,
-                BulkGpuPhase1::AwaitGpu {
-                    prepared,
-                    is_float,
-                    coord_map,
-                    cog_tiles,
-                    continuous_alpha,
-                } => {
+                BulkGpuPhase1::AwaitGpu(state) => {
+                    let BulkGpuAwaitState {
+                        prepared,
+                        is_float,
+                        coord_map,
+                        cog_tiles,
+                        continuous_alpha,
+                    } = *state;
                     // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
                     let direct_npy_mask = (is_float
                         && format == OutputFormat::Npy

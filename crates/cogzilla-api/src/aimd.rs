@@ -1216,4 +1216,31 @@ mod tests {
             .try_acquire_class(WorkloadClass::Tile)
             .expect("immediate re-admission after saturating drops");
     }
+
+    #[test]
+    fn aimd_high_rps_isolated_p997_outlier_does_not_ratchet_limit() {
+        let lim = AimdLimiter::new(true, 128, 32, 256, 150);
+        // Simulate 100 fast completions + 2 isolated slow outliers (< 5% slow ratio) in one window
+        // while concurrency > 1: limit must NOT decrease.
+        let held_a = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+        let held_b = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+        for _ in 0..100 {
+            let p = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+            drop(p);
+        }
+        let before = lim.current_limit_for(WorkloadClass::Tile);
+        lim.tile
+            .release(lim.epoch, Duration::from_millis(200), true);
+        lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        lim.tile
+            .release(lim.epoch, Duration::from_millis(200), true);
+        lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            lim.current_limit_for(WorkloadClass::Tile),
+            before,
+            "isolated <5% tail jitter must not shrink Tile limit"
+        );
+        drop(held_a);
+        drop(held_b);
+    }
 }

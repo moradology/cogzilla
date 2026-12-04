@@ -350,7 +350,7 @@ pub(crate) enum PreparedGpuBboxPost {
     StyledIndexed {
         dst_w: usize,
         dst_h: usize,
-        rgb_lut: [[u8; 3]; 256],
+        rgb_lut: Box<[[u8; 3]; 256]>,
     },
 }
 
@@ -373,7 +373,7 @@ pub(crate) enum CompletedGpuBboxPost {
     StyledIndexed {
         dst_w: usize,
         dst_h: usize,
-        rgb_lut: [[u8; 3]; 256],
+        rgb_lut: Box<[[u8; 3]; 256]>,
     },
     JpegCoeffs {
         dst_w: usize,
@@ -414,16 +414,16 @@ fn bulk_npy_pool_max_cached() -> usize {
 }
 
 fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
-    if bulk_npy_pool_max_cached() > 0 && out_len >= 64 * 1024 * 1024 {
-        if let Ok(mut pool) = bulk_npy_pool().lock() {
-            if let Some(pos) = pool.iter().position(|v| v.capacity() >= out_len) {
-                let mut buf = pool.swap_remove(pos);
-                if buf.len() != out_len {
-                    buf.resize(out_len, 0);
-                }
-                return buf;
-            }
+    if bulk_npy_pool_max_cached() > 0
+        && out_len >= 64 * 1024 * 1024
+        && let Ok(mut pool) = bulk_npy_pool().lock()
+        && let Some(pos) = pool.iter().position(|v| v.capacity() >= out_len)
+    {
+        let mut buf = pool.swap_remove(pos);
+        if buf.len() != out_len {
+            buf.resize(out_len, 0);
         }
+        return buf;
     }
     vec![0u8; out_len]
 }

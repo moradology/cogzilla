@@ -209,7 +209,10 @@ impl OwnedCoordPlan {
                 // Exact sub-grid evaluation when the strip aligns to the 16-cell vertical grid
                 // (e.g. 256-row strips on 4096px = 1 cell/strip, 128-row on 2048px, etc.).
                 let strip_h = y1 - y0;
-                if *dst_h == 0 || (y0 * 16) % *dst_h != 0 || (y1 * 16) % *dst_h != 0 {
+                if *dst_h == 0
+                    || !(y0 * 16).is_multiple_of(*dst_h)
+                    || !(y1 * 16).is_multiple_of(*dst_h)
+                {
                     return None;
                 }
                 let cell0 = (y0 * 16) / *dst_h;
@@ -6525,5 +6528,65 @@ mod tests {
         let snap = coalescer.telemetry_snapshot();
         assert_eq!(snap.rejections[CoalescerRejectionReason::QueueFull.index()], 1);
         coalescer.pending_count.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn owned_coord_plan_grid2d_slice_rows_matches_full_grid_bilinear() {
+        let mut grid_u = [0.0f32; 289];
+        let mut grid_v = [0.0f32; 289];
+        for r in 0..17usize {
+            for c in 0..17usize {
+                grid_u[r * 17 + c] = (c as f32) * 10.0 + (r as f32) * 0.25;
+                grid_v[r * 17 + c] = (r as f32) * 20.0 - (c as f32) * 0.5;
+            }
+        }
+        let plan = OwnedCoordPlan::Grid2D {
+            dst_w: 512,
+            dst_h: 512,
+            grid_u,
+            grid_v,
+        };
+        // Non-cell-aligned slice must return None.
+        assert!(plan.slice_rows(0, 1).is_none());
+        // Exact single-cell slice (`512 / 16 = 32` rows per cell) must match full-grid eval.
+        let eval_grid = |gu: &[f32; 289], gv: &[f32; 289], dw: usize, dh: usize, px: usize, py: usize| {
+            let gx_f = (px as f32) * 16.0 / (dw as f32);
+            let gy_f = (py as f32) * 16.0 / (dh as f32);
+            let gx = (gx_f as usize).min(15);
+            let gy = (gy_f as usize).min(15);
+            let tx = gx_f - gx as f32;
+            let ty = gy_f - gy as f32;
+            let r0 = gy * 17 + gx;
+            let r1 = (gy + 1) * 17 + gx;
+            let u_l = gu[r0] + (gu[r1] - gu[r0]) * ty;
+            let u_r = gu[r0 + 1] + (gu[r1 + 1] - gu[r0 + 1]) * ty;
+            let v_l = gv[r0] + (gv[r1] - gv[r0]) * ty;
+            let v_r = gv[r0 + 1] + (gv[r1 + 1] - gv[r0 + 1]) * ty;
+            (u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx)
+        };
+        for cell in 0..16usize {
+            let y0 = cell * 32;
+            let y1 = y0 + 32;
+            let Some(OwnedCoordPlan::Grid2D {
+                dst_w: sw,
+                dst_h: sh,
+                grid_u: su,
+                grid_v: sv,
+            }) = plan.slice_rows(y0, y1)
+            else {
+                panic!("expected Grid2D slice for cell {cell}");
+            };
+            assert_eq!((sw, sh), (512, 32));
+            for local_y in [0, 7, 16, 31] {
+                for px in [0, 123, 256, 511] {
+                    let (u_full, v_full) = eval_grid(&grid_u, &grid_v, 512, 512, px, y0 + local_y);
+                    let (u_sub, v_sub) = eval_grid(&su, &sv, sw, sh, px, local_y);
+                    assert!(
+                        (u_full - u_sub).abs() < 1e-4 && (v_full - v_sub).abs() < 1e-4,
+                        "mismatch at cell={cell} px={px} y={local_y}: full=({u_full},{v_full}) sub=({u_sub},{v_sub})"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1002,7 +1002,7 @@ impl GpuBackend {
                     GpuPixelOutput::IndexedU8 => PreparedGpuBboxPost::StyledIndexed {
                         dst_w,
                         dst_h,
-                        rgb_lut: **rgb_lut,
+                        rgb_lut: Box::new(**rgb_lut),
                     },
                     GpuPixelOutput::Rgba8 => PreparedGpuBboxPost::Rgba {
                         dst_w,

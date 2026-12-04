@@ -169,6 +169,51 @@ Live HTTP overload benchmarks via [e2e_aimd_overload_bench.rs](../crates/cogzill
 
 ---
 
+## Mixed-Load Bulk Isolation Ablation & 24-Worker TiTiler 2.5 Comparison
+
+Measured on Linux x86-64 (Threadripper 3960X + RTX 3090 Ti `24 GiB`, Vulkan), with each server pinned to the same 24-thread slice (`taskset -c 0-11,24-35`, 12 physical cores) and a 6-process `aiohttp` load generator on the isolated 24-thread slice (`12-23,36-47`) against a local HTTP COG origin (`satellite_utm10n_rgb_zstd_p3.tif` + `mercator_4k_zstd_p3.tif`).
+
+### Ablation: Eliminating the High-RAM Tile Collapse (`4096 MiB identity`, `--tile-cache-mb 0`, `COGZILLA_AIMD=on`)
+
+Prior to bulk isolation, raising `COGZILLA_MAX_WORKING_MEM_MB` from `512 MiB` to `4096 MiB` admitted unbounded concurrent `4096²` `.npy` exports (`192 MiB` GPU readbacks + `256 MiB` `.npy` + `256 MiB` gzip buffers) into the shared FIFO GPU coalescer and `heavy_lane_sem`, collapsing interactive `512²` tile goodput from `28,164 RPS` down to `432 RPS` (`p99 = 431 ms`). Each fix was measured one by one:
+
+| Ablation Stage | Tile RPS | Tile `p99` | Tile `429` | `4096npy` RPS | GPU `qw_p99` | VRAM | Anon PSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline (`main`)** | `432` | `431.1 ms` | `519,557` | `7.8` | `≤500 ms` | `1,271 MiB` | `1,930 MiB` |
+| **+ Fix A** (early bulk bulkhead + async GPU bbox wait) | `3,947` (`9.1×`) | `178.9 ms` | `555,288` | `4.9` | `≤250 ms` | `1,143 MiB` | `687 MiB` |
+| **+ Fix B1** (interactive/bulk coalescer + dedicated bulk frame) | `12,903` (`30×`) | `130.7 ms` | `0` | `5.6` | `≤250 ms` | `535 MiB` | `1,709 MiB` |
+| **+ Fix C** (exact `.npy` mask + `16 MiB` gzip cap/bulkhead) | `13,584` (`31×`) | `128.9 ms` | `0` | `5.6` | `≤250 ms` | `527 MiB` | `2,688 MiB` |
+| **+ Fix B2 / Wave 2** (`Grid2D` 256-row strips + direct `.npy`, `AIMD=off`) | `22,355` (`51.7×`) | `35.5 ms` | `0` | `3.4` | `≤50 ms` | `303 MiB` | `3,238 MiB` |
+| **+ Wave 3** (`p95`-ratio AIMD + pooled `.npy` buffers, `AIMD=on`) | **`20,218`** (**`46.8×`**) | **`34.4 ms`** (**`12.5×`**) | `22,771` | `2.8` | **`≤50 ms`** | **`335 MiB`** | **`1,198 MiB`** |
+
+> **What we ruled out**: Sweeping `MIMALLOC_PURGE_DELAY` (`10` vs. `5000` vs. `-1`, zero purging / `6.2 GiB` PSS) did not eliminate the Tile `429` ratchet — isolating the true culprit as AIMD reacting to sub-1% (`p99.7`) tail jitter at `20k+` RPS. Switching AIMD backoff to require `≥ 5%` slow completions in the `100 ms` window (`p95 > target_ms`) recovered `20,218 RPS` (`p99 = 34.4 ms`) with `COGZILLA_AIMD=on` while keeping `MIMALLOC_PURGE_DELAY=10` for tight RSS.
+
+### RAM-Envelope Scaling (`COGZILLA_AIMD=on`, 512-Client Mixed Torture Flood)
+
+| RAM Profile (`wm` / `cache` / `tile-cache`) | Encoding | Tile RPS | Tile `p99` | Tile `429` | `2048png` RPS (`p99`) | `4096npy` RPS | VRAM |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Small (`512 / 128 / 0 MiB`)** | `gzip` / `identity` | `21,879` / `23,012` | `33.6` / `31.3 ms` | `7,347` / `0` | `18.7` / `17.6` (`139 ms`) | `1.2` / `1.3` | `335 MiB` |
+| **Medium (`1024 / 512 / 128 MiB`)** | `gzip` / `identity` | **`33,249` / `34,929`** | **`13.5` / `13.1 ms`** | **`0` / `0`** | `18.0` / `19.9` (`120 ms`) | **`5.4` / `5.4`** | **`267 MiB`** |
+| **Large (`4096 / 1024 / 512 MiB`)** | `gzip` / `identity` | **`32,214` / `31,665`** | **`13.9` / `14.0 ms`** | **`0` / `0`** | `12.7` / `11.6` (**`99.7 ms`**) | **`5.5` / `5.8`** | **`267 MiB`** |
+
+### Head-to-Head: Tuned 24-Worker TiTiler 2.5 vs. Single-Process Cogzilla
+
+TiTiler 2.5.0 (`rio-tiler 9.4.16`, `rasterio 1.5.2`) launched with `uvicorn --workers 24 --loop uvloop --http httptools --no-access-log --backlog 2048` and full production GDAL tuning (`GDAL_CACHEMAX=200`, `VSI_CACHE=TRUE`, `VSI_CACHE_SIZE=512MB`, `GDAL_HTTP_MULTIPLEX=YES`, `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES`, `GDAL_BAND_BLOCK_CACHE=HASHSET`, `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`) on the identical 24-thread CPU slice (`0-11,24-35`):
+
+| Scenario / Metric | TiTiler 2.5 (24 workers) | Cogzilla-GPU (live, `--tile-cache-mb 0`) | Cogzilla-GPU (`--tile-cache-mb 512`) |
+| :--- | ---: | ---: | ---: |
+| **Pure `256²` PNG** (256 conc) | `380.8 RPS` (`p99 3,384 ms`) | **`24,559 RPS`** (`p99 23.9 ms`, **64.5×**) | **`79,569 RPS`** (`p99 3.5 ms`, **209×**) |
+| **Pure `512²` PNG** (256 conc) | `155.4 RPS` (`p99 7,673 ms`) | **`50,657 RPS`** (`p99 9.3 ms`, **326×**) | **`79,242 RPS`** (`p99 3.9 ms`, **510×**) |
+| **Pure `2048²` PNG** (48 conc) | `10.9 RPS` (`p99 7,881 ms`) | **`138.4 RPS`** (`p99 48.3 ms`, **12.7×**) | **`141.2 RPS`** (`p99 46.4 ms`, **13.0×**) |
+| **Pure `4096²` `.npy`** (16 conc) | `4.8 RPS` (`1,227 MB/s`, `p99 4,756 ms`) | **`8.1 RPS`** (**`2,075 MB/s`**, `p99 1,585 ms`) | **`8.1 RPS`** (**`2,071 MB/s`**, `p99 1,574 ms`) |
+| **Mixed Torture `tile_512`** (512 conc) | `71.4 RPS` (`p99 16,549 ms`) | **`28,192 RPS`** (`p99 84.7 ms`, **395×**) | **`35,916 RPS`** (`p99 13.2 ms`, **503×**) |
+| **Mixed Torture `npy_4096`** (512 conc) | `0.0 RPS` (`8.4 MB/s`, 24 timeouts) | **`4.5 RPS`** (**`1,158.5 MB/s`**, `0` timeouts) | **`6.7 RPS`** (**`1,715.8 MB/s`**, `0` timeouts) |
+| **Cold Boot / Procs / Open FDs** | `2.37 s` / `26` procs / `2,100` FDs | **`0.50 s`** / **`1` proc** / **`68` FDs** | **`0.50 s`** / **`1` proc** / **`68` FDs** |
+| **Idle / Peak / Post-Burst Anon PSS** | `3.2 GiB` / **`26.5 GiB`** / `26.5 GiB` | **`50 MiB`** / **`3.9 GiB`** / `3.0 GiB` | **`50 MiB`** / `5.7 GiB` / `5.7 GiB` |
+| **Peak RSS / Peak GPU VRAM** | **`29.0 GiB`** / `0 MiB` | **`4.2 GiB`** / **`239 MiB`** | `6.0 GiB` / **`207 MiB`** |
+
+---
+
 ## What These Numbers Do and Don't Say
 
 - **Compute & encode ceiling, not S3 latency**: The soak runs against a local tiled GeoTIFF with warmed decoded blocks in `CogStore`. On cold S3 reads, network I/O and TIFF decompression (DEFLATE/LZW/Zstd) remain on CPU and will dominate single-request latency until blocks enter the cache.
