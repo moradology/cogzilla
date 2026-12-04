@@ -704,7 +704,25 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<V>, E>>,
     {
-        if let Some(hit) = self.get(key) {
+        self.get_or_try_refresh(key, size_of, |_| true, |_| fetch())
+            .await
+    }
+
+    /// Like [`Self::get_or_try_fetch_opt`], but a cached value that `is_fresh` rejects is handed to
+    /// `refresh`, which may return it again (e.g. after the origin answered `304 Not Modified`).
+    pub async fn get_or_try_refresh<E, F, Fut>(
+        &self,
+        key: &str,
+        size_of: impl FnOnce(&Arc<str>, &V) -> u64,
+        is_fresh: impl Fn(&V) -> bool,
+        refresh: F,
+    ) -> Result<Option<V>, E>
+    where
+        V: Clone,
+        F: FnOnce(Option<V>) -> Fut,
+        Fut: Future<Output = Result<Option<V>, E>>,
+    {
+        if let Some(hit) = self.get(key).filter(&is_fresh) {
             return Ok(Some(hit));
         }
         // Bind `start_epoch` capture and flight-slot enrollment atomically under
@@ -712,17 +730,18 @@ impl<V> SingleflightLruCache<V> {
         // Re-enroll if `clear()` detached our slot while we were queued so post-clear followers
         // coalesce in the new epoch.
         let arc_key: Arc<str> = Arc::from(key);
-        let (start_epoch, _guard) = loop {
+        let (start_epoch, _guard, stale) = loop {
             let (epoch, mut guard) = self.enroll_with_epoch(Arc::clone(&arc_key));
             guard.acquire().await;
-            if let Some(hit) = self.get(key) {
-                return Ok(Some(hit));
+            let cached = self.get(key);
+            if cached.as_ref().is_some_and(&is_fresh) {
+                return Ok(cached);
             }
             if self.clear_epoch() == epoch {
-                break (epoch, guard);
+                break (epoch, guard, cached);
             }
         };
-        let res = fetch().await;
+        let res = refresh(stale).await;
         if let Ok(Some(ref val)) = res {
             let bytes = size_of(&arc_key, val);
             self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);

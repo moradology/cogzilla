@@ -960,8 +960,7 @@ impl CogSource {
     }
 
     /// Fetch a whole cloud object up to `max_bytes` while preserving response `ETag` /
-    /// `Last-Modified` validators (used as the empty-object `416` fallback in
-    /// `CogStore::fetch_uri_bytes_conditional`).
+    /// `Last-Modified` validators (used by `CogStore::fetch_uri_bytes_conditional`).
     pub(crate) async fn fetch_object_capped_with_meta(
         &self,
         max_bytes: usize,

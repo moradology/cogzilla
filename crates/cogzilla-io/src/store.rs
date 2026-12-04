@@ -2125,8 +2125,7 @@ impl crate::budget::EvictTarget for CogStore {
     }
 }
 
-/// Result of a conditional full-object fetch via [`CogStore::fetch_uri_bytes_conditional`].
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+/// Result of a conditional full-object fetch (see `CogStore::fetch_uri_bytes_conditional`).
 #[derive(Debug, Clone)]
 pub enum ConditionalBytes {
     /// Origin confirmed the cached validator is still current (`304 Not Modified`).
@@ -2134,7 +2133,7 @@ pub enum ConditionalBytes {
     /// Object bytes fetched (initial fetch, modified content, or unconditional fetch).
     Modified {
         bytes: bytes::Bytes,
-        validator: Option<crate::backend::RemoteValidator>,
+        validator: Option<crate::error::RemoteValidator>,
     },
 }
 
@@ -5919,59 +5918,22 @@ impl CogStore {
 
         if is_cloud_scheme(uri) {
             let source = self.open_source_unchecked(uri)?;
-            let fetch_empty_fallback = || async {
-                let resp = source.fetch_object_capped_with_meta(max_bytes).await?;
-                let next_validator = crate::backend::RemoteValidator::from_response(&resp);
-                Ok(ConditionalBytes::Modified {
-                    bytes: resp.bytes,
-                    validator: next_validator,
-                })
-            };
             if let Some(v) = validator
                 && v.is_present()
             {
                 match source.revalidate_remote(v).await {
                     Ok(true) => return Ok(ConditionalBytes::NotModified),
-                    Ok(false) => {}
-                    Err(IoError::HttpStatus { status: 416, .. }) => {
-                        // Object may have been overwritten with an empty 0-byte object
-                        // (S3/GCS/Azure returns 416 for `Range: bytes=0-0` on 0-byte objects).
-                        return fetch_empty_fallback().await;
-                    }
+                    // `416` is how cloud stores answer the 1-byte probe on an empty object.
+                    Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
                     Err(e) => return Err(e),
                 }
             }
-            let fetch_end = (max_bytes as u64).saturating_add(1);
-            match source.fetch_range_with_meta(0, fetch_end, None).await {
-                Ok(resp) => {
-                    if resp.bytes.len() > max_bytes
-                        || resp.total_size.is_some_and(|t| t > max_bytes as u64)
-                    {
-                        return Err(IoError::ResponseTooLarge {
-                            limit: max_bytes,
-                            actual: resp.total_size,
-                        });
-                    }
-                    if resp.total_size.is_some_and(|t| (resp.bytes.len() as u64) < t) {
-                        return Err(IoError::Transport(format!(
-                            "truncated cloud metadata object for {}: got {} of {} bytes",
-                            crate::backend::redact_http_url(uri),
-                            resp.bytes.len(),
-                            resp.total_size.unwrap_or(0)
-                        )));
-                    }
-                    let next_validator = crate::backend::RemoteValidator::from_response(&resp);
-                    return Ok(ConditionalBytes::Modified {
-                        bytes: resp.bytes,
-                        validator: next_validator,
-                    });
-                }
-                Err(IoError::HttpStatus { status: 416, .. }) => {
-                    // Empty 0-byte object on S3/GCS/Azure returns 416 for `bytes=0-N`.
-                    return fetch_empty_fallback().await;
-                }
-                Err(e) => return Err(e),
-            }
+            let resp = source.fetch_object_capped_with_meta(max_bytes).await?;
+            let next_validator = crate::backend::RemoteValidator::from_response(&resp);
+            return Ok(ConditionalBytes::Modified {
+                bytes: resp.bytes,
+                validator: next_validator,
+            });
         }
 
         let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
@@ -6271,6 +6233,18 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         source.fetch_suffix_with_meta(suffix_bytes).await
+    }
+
+    /// Whether a remote object still matches `validator`, at the cost of one conditional 1-byte GET.
+    pub async fn revalidate_uri(
+        &self,
+        uri: &str,
+        validator: &crate::backend::RemoteValidator,
+    ) -> Result<bool, IoError> {
+        self.allowlist.check_url(uri)?;
+        self.open_source_unchecked(uri)?
+            .revalidate_remote(validator)
+            .await
     }
 
     /// Cheaply probe an HTTP(S) or cloud (`s3://`, `gs://`, `az://`/`abfs://`) URI to extract a
