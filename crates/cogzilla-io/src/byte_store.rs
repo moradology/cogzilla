@@ -22,8 +22,9 @@ use crate::backend::{
 /// `min(item.len, total.saturating_sub(item.offset))`: genuine EOF overlap returns the bytes up
 /// to EOF and items wholly past EOF return empty, while a response shorter than the known
 /// expected length fails with retryable [`IoError::Transport`] instead of silently returning
-/// truncated `Ok(Bytes)` (#1685). When `resp.total_size` is unknown (`None`), preserves the
-/// existing clean-EOF slicing convention.
+/// truncated `Ok(Bytes)` (#1685). When `resp.total_size` is unknown (`None`), the item must be
+/// covered in full (`item.len` bytes); a shorter span cannot be distinguished from in-transit
+/// truncation and fails with retryable [`IoError::Transport`] (#1677).
 pub(crate) fn slice_coalesced_span_item(
     uri: &str,
     span_start: u64,
@@ -44,12 +45,10 @@ pub(crate) fn slice_coalesced_span_item(
     if expected_len == 0 {
         return Ok(Bytes::new());
     }
-    let rel_end = rel_start.saturating_add(expected_len);
-    if rel_start <= bytes.len() && rel_end <= bytes.len() {
+    if let Some(rel_end) = rel_start.checked_add(expected_len)
+        && rel_end <= bytes.len()
+    {
         Ok(bytes.slice(rel_start..rel_end))
-    } else if resp.total_size.is_none() {
-        let s = rel_start.min(bytes.len());
-        Ok(bytes.slice(s..bytes.len()))
     } else {
         Err(IoError::Transport(format!(
             "short multi-range response for {}: item at offset {}..{} expected {expected_len} bytes (total_size={:?}), span {}..{} returned {} bytes",
@@ -2489,8 +2488,36 @@ mod tests {
             Err(IoError::Transport(_))
         ));
 
-        // 3. Unknown total_size=None preserves clean-EOF short-slice convention.
-        let unknown_store = MockRangeStore {
+        // 3. Unknown total_size=None with full coverage -> exact slices on both paths (#1677).
+        let unknown_full_reqs = [
+            TileByteReq { slot: 0, offset: 4, len: 4 },
+            TileByteReq { slot: 1, offset: 10, len: 4 },
+        ];
+        let unknown_ok_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"456789abcd"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: None,
+            },
+        };
+        for out in [
+            unknown_ok_store
+                .get_ranges("https://ex/a", &unknown_full_reqs, 2)
+                .await
+                .unwrap(),
+            unknown_ok_store
+                .get_ranges_validated("https://ex/a", &unknown_full_reqs, 2, Some(&val))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out[0].as_ref(), b"4567");
+            assert_eq!(out[1].as_ref(), b"abcd");
+        }
+
+        // 4. Unknown total_size=None with short/truncated span -> retryable Transport error on
+        //    both paths instead of leniently returning truncated or empty bytes (#1677).
+        let unknown_short_store = MockRangeStore {
             resp: RangeResponse {
                 bytes: Bytes::from_static(b"45"),
                 etag: Some("\"v1\"".into()),
@@ -2498,14 +2525,41 @@ mod tests {
                 total_size: None,
             },
         };
-        for out in [
-            unknown_store.get_ranges("https://ex/a", &reqs[..1], 2).await.unwrap(),
-            unknown_store
+        let err = unknown_short_store
+            .get_ranges("https://user:pass@ex/a?sig=secret", &reqs[..1], 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::Transport(_)));
+        assert!(
+            !err.to_string().contains("secret") && !err.to_string().contains("pass"),
+            "unknown-total truncation error must redact credentials/query: {err}"
+        );
+        assert!(matches!(
+            unknown_short_store
                 .get_ranges_validated("https://ex/a", &reqs[..1], 2, Some(&val))
-                .await
-                .unwrap(),
-        ] {
-            assert_eq!(out[0].as_ref(), b"45");
-        }
+                .await,
+            Err(IoError::Transport(_))
+        ));
+        // Second item completely past the returned span also fails with Transport (not empty Ok).
+        let unknown_partial_span_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"4567"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: None,
+            },
+        };
+        assert!(matches!(
+            unknown_partial_span_store
+                .get_ranges("https://ex/a", &unknown_full_reqs, 2)
+                .await,
+            Err(IoError::Transport(_))
+        ));
+        assert!(matches!(
+            unknown_partial_span_store
+                .get_ranges_validated("https://ex/a", &unknown_full_reqs, 2, Some(&val))
+                .await,
+            Err(IoError::Transport(_))
+        ));
     }
 }
