@@ -24,6 +24,13 @@ pub(super) struct CpuStatsParams<'a> {
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
 }
 
+/// Returns `true` when `scale` or `offset` cannot be represented without precision loss in `f32`,
+/// requiring the exact `f64` CPU statistics path instead of `f32` GPU/CPU fast paths.
+#[inline]
+fn scale_offset_needs_f64(scale: f64, offset: f64) -> bool {
+    scale != f64::from(scale as f32) || offset != f64::from(offset as f32)
+}
+
 pub(super) fn compute_statistics_cpu(
     p: &CpuStatsParams<'_>,
     fetched: StatsTiles,
@@ -161,10 +168,12 @@ pub(super) fn compute_statistics_cpu(
                 let eval_band = |b: usize| -> Option<(String, serde_json::Value)> {
                     let blocks = stats_band_blocks(&fetched, n_tiles, b);
                     let (sc, off) = if unscale {
-                        (
-                            cog.index.band_scale_f64(b) as f32,
-                            cog.index.band_offset_f64(b) as f32,
-                        )
+                        let sc_f64 = cog.index.band_scale_f64(b);
+                        let off_f64 = cog.index.band_offset_f64(b);
+                        if scale_offset_needs_f64(sc_f64, off_f64) {
+                            return None;
+                        }
+                        (sc_f64, off_f64)
                     } else {
                         (1.0, 0.0)
                     };
@@ -180,7 +189,7 @@ pub(super) fn compute_statistics_cpu(
                         &blocks,
                     )
                     .with_nodata_override(nodata_override)
-                    .with_scale_offset(sc, off);
+                    .with_scale_offset_f64(sc, off);
                     let gs = gpu_ref
                         .try_render_bbox(
                             coords,
@@ -246,7 +255,18 @@ pub(super) fn compute_statistics_cpu(
     }
 
     let mut per_band: Vec<BandStatsAcc> = (0..count)
-        .map(|_| BandStatsAcc::for_sample_type(ifd.sample_type, capacity_hint))
+        .map(|b| {
+            if unscale
+                && scale_offset_needs_f64(
+                    cog.index.band_scale_f64(b),
+                    cog.index.band_offset_f64(b),
+                )
+            {
+                BandStatsAcc::Floats64(Vec::with_capacity(capacity_hint))
+            } else {
+                BandStatsAcc::for_sample_type(ifd.sample_type, capacity_hint)
+            }
+        })
         .collect();
 
     match fetched {
@@ -1087,5 +1107,97 @@ mod tests {
         assert_eq!(expr_obj["min"].as_f64(), Some(11.0));
         assert_eq!(expr_obj["max"].as_f64(), Some(44.0));
         assert!((expr_obj["mean"].as_f64().unwrap() - 27.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_gpu() {
+        // Band 1: high-precision scale + offset that both lose precision in f32.
+        // Band 2: cancellation case (2^24 * (1 + 2^-24) - 2^24 == 1.0 in f64, 0.0 in f32).
+        let scale1 = 1.0000001_f64;
+        let offset1 = 100_000_000.25_f64;
+        let scale2 = 1.0_f64 + 1.0_f64 / 16_777_216.0_f64;
+        let offset2 = -16_777_216.0_f64;
+        assert!(scale_offset_needs_f64(scale1, offset1));
+        assert!(scale_offset_needs_f64(scale2, offset2));
+        assert_eq!(scale2 as f32, 1.0_f32);
+
+        let mut cog = make_opened_cog(
+            9005,
+            256,
+            256,
+            256,
+            256,
+            2,
+            PlanarConfig::Chunky,
+            vec![],
+            vec![scale1 as f32, scale2 as f32],
+            vec![offset1 as f32, offset2 as f32],
+        );
+        Arc::make_mut(&mut cog.index).scales_f64 = vec![scale1, scale2];
+        Arc::make_mut(&mut cog.index).offsets_f64 = vec![offset1, offset2];
+
+        let n_px = 256 * 256;
+        let raw1 = 1000.0_f32;
+        let raw2 = 16_777_216.0_f32;
+        let expected1 = f64::from(raw1) * scale1 + offset1;
+        let expected2 = f64::from(raw2) * scale2 + offset2;
+        assert_eq!(expected2, 1.0_f64);
+
+        let tile = Arc::new(DecodedTile {
+            bands: vec![
+                make_f32_band(256, 256, &vec![raw1; n_px], false),
+                make_f32_band(256, 256, &vec![raw2; n_px], false),
+            ],
+        });
+        let opts = StatsOptions::default();
+
+        // Check CPU-only path and (when available) with a live GPU backend attached.
+        let gpu_opt = crate::gpu::GpuBackend::try_init(16 * 1024 * 1024);
+        let backends: [Option<&crate::gpu::GpuBackend>; 2] = [None, gpu_opt.as_deref()];
+        for gpu in backends {
+            let json = compute_statistics_cpu(
+                &CpuStatsParams {
+                    cog: &cog,
+                    ifd_idx: 0,
+                    poly_mask: None,
+                    unscale: true,
+                    nodata_override: None,
+                    step: 1,
+                    sample_dims: None,
+                    opts: &opts,
+                    gpu,
+                },
+                StatsTiles::Chunky {
+                    tiles: vec![Some(Arc::clone(&tile))],
+                    tile_masks: None,
+                    mask_total_pixels: 0,
+                },
+            );
+
+            let b1 = &json["b1"];
+            assert_eq!(b1["valid_pixels"].as_u64(), Some(n_px as u64));
+            assert!(
+                (b1["min"].as_f64().unwrap() - expected1).abs() < 1e-9,
+                "b1 min mismatch: got {:?}, expected {expected1}",
+                b1["min"]
+            );
+            assert!(
+                (b1["max"].as_f64().unwrap() - expected1).abs() < 1e-9,
+                "b1 max mismatch: got {:?}, expected {expected1}",
+                b1["max"]
+            );
+            assert!(
+                (b1["mean"].as_f64().unwrap() - expected1).abs() < 1e-3,
+                "b1 mean mismatch: got {:?}, expected {expected1}",
+                b1["mean"]
+            );
+
+            let b2 = &json["b2"];
+            assert_eq!(b2["valid_pixels"].as_u64(), Some(n_px as u64));
+            assert_eq!(b2["min"].as_f64(), Some(1.0));
+            assert_eq!(b2["max"].as_f64(), Some(1.0));
+            assert_eq!(b2["mean"].as_f64(), Some(1.0));
+            assert_eq!(b2["sum"].as_f64(), Some(n_px as f64));
+        }
     }
 }
