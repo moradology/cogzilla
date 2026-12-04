@@ -294,25 +294,26 @@ pub(crate) fn classify_scene_render_result(
     }
 }
 
-pub(crate) struct RawSceneFoldParams<'a> {
+pub(crate) struct RawSceneFoldParams<'a, T = f32> {
     pub(crate) raw: &'a [u8],
     pub(crate) score_raw: Option<&'a [u8]>,
     pub(crate) n_px: usize,
     pub(crate) method: Selection,
     pub(crate) integer: bool,
-    pub(crate) absent: f32,
+    pub(crate) absent: T,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) limit_hint: &'a str,
 }
 
-/// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
-/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
-/// did not match.
-pub(crate) fn push_raw_f32_scene_to_fold(
-    fold: &mut Option<Fold>,
+fn push_raw_scene_to_fold<T>(
+    fold: &mut Option<Fold<T>>,
     taken: &mut usize,
-    p: &RawSceneFoldParams<'_>,
-) -> Result<bool, TilerError> {
+    nb: usize,
+    p: &RawSceneFoldParams<'_, T>,
+) -> Result<bool, TilerError>
+where
+    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel,
+{
     let RawSceneFoldParams {
         raw,
         score_raw,
@@ -323,19 +324,13 @@ pub(crate) fn push_raw_f32_scene_to_fold(
         quality_expr,
         limit_hint,
     } = *p;
-    if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
-        return Ok(false);
-    }
-    let nb = raw.len() / (n_px * 4);
-    if nb == 0 {
-        return Ok(false);
-    }
+    let stride_bytes = n_px * T::BYTES;
     let score_pair = match score_raw {
         Some(sr) if method.accepts_quality_expr() => {
-            if !sr.len().is_multiple_of(n_px * 4) {
+            if !sr.len().is_multiple_of(stride_bytes) {
                 return Ok(false);
             }
-            let snb = sr.len() / (n_px * 4);
+            let snb = sr.len() / stride_bytes;
             if snb == 0 {
                 return Ok(false);
             }
@@ -352,16 +347,10 @@ pub(crate) fn push_raw_f32_scene_to_fold(
                     "pixel_selection by the last band needs at least two bands".into(),
                 ));
             }
-            Fold::<f32>::check_working_limit(
-                method,
-                nb,
-                n_px,
-                MAX_MEDIAN_BUFFER_BYTES,
-                limit_hint,
-            )
-            .map_err(catalog_err_to_tiler)?;
+            Fold::<T>::check_working_limit(method, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+                .map_err(catalog_err_to_tiler)?;
             fold.insert(
-                Fold::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
+                Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
                     .map_err(catalog_err_to_tiler)?
                     .absent_as(absent),
             )
@@ -371,7 +360,7 @@ pub(crate) fn push_raw_f32_scene_to_fold(
         return Ok(false);
     }
     *taken += 1;
-    Fold::<f32>::check_held_limit(
+    Fold::<T>::check_held_limit(
         method,
         *taken,
         nb,
@@ -380,132 +369,49 @@ pub(crate) fn push_raw_f32_scene_to_fold(
         limit_hint,
     )
     .map_err(catalog_err_to_tiler)?;
+    let vals = (0..raw.len() / T::BYTES).map(|i| T::read_le(raw, i));
     if let Some((sr, _)) = score_pair {
-        let score_vals: Vec<f32> = sr
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect();
-        f.add_with_score_planes(
-            raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)),
-            &score_vals,
-            integer,
-        );
+        let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| T::read_le(sr, i)).collect();
+        f.add_with_score_planes(vals, &score_vals, integer);
     } else {
-        f.add_le_bytes(raw, integer);
+        f.add(vals, integer);
     }
     Ok(true)
 }
 
-pub(crate) struct RawSceneFoldF64Params<'a> {
-    pub(crate) raw: &'a [u8],
-    pub(crate) score_raw: Option<&'a [u8]>,
-    pub(crate) expected_nb: usize,
-    pub(crate) n_px: usize,
-    pub(crate) method: Selection,
-    pub(crate) integer: bool,
-    pub(crate) absent: f64,
-    pub(crate) quality_expr: Option<&'a str>,
-    pub(crate) limit_hint: &'a str,
+/// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
+/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// did not match.
+pub(crate) fn push_raw_f32_scene_to_fold(
+    fold: &mut Option<Fold>,
+    taken: &mut usize,
+    p: &RawSceneFoldParams<'_, f32>,
+) -> Result<bool, TilerError> {
+    if p.n_px == 0 || !p.raw.len().is_multiple_of(p.n_px * 4) {
+        return Ok(false);
+    }
+    let nb = p.raw.len() / (p.n_px * 4);
+    if nb == 0 {
+        return Ok(false);
+    }
+    push_raw_scene_to_fold(fold, taken, nb, p)
 }
 
-/// Validate, lazily initialize, check memory budgets, and fold one raw `f64` (or fallback `f32`)
-/// CHW scene into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// Validate, lazily initialize, check memory budgets, and fold one raw `f64` CHW scene
+/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
 /// did not match.
 pub(crate) fn push_raw_f64_scene_to_fold(
     fold: &mut Option<Fold<f64>>,
     taken: &mut usize,
-    p: &RawSceneFoldF64Params<'_>,
+    expected_nb: usize,
+    p: &RawSceneFoldParams<'_, f64>,
 ) -> Result<bool, TilerError> {
-    let RawSceneFoldF64Params {
-        raw,
-        score_raw,
-        expected_nb,
-        n_px,
-        method,
-        integer,
-        absent,
-        quality_expr,
-        limit_hint,
-    } = *p;
-    if n_px == 0 {
+    if p.n_px == 0 {
         return Ok(false);
     }
     let nb = expected_nb.max(1);
-    crate::buffer::ChwShape::new(nb, 1, n_px).validate_byte_len(8, raw.len())?;
-    let score_pair = match score_raw {
-        Some(sr) if method.accepts_quality_expr() => {
-            if !sr.len().is_multiple_of(n_px * 8) {
-                return Ok(false);
-            }
-            let snb = sr.len() / (n_px * 8);
-            if snb == 0 {
-                return Ok(false);
-            }
-            Some((sr, snb))
-        }
-        _ => None,
-    };
-    let score_nb = score_pair.map_or(nb, |(_, snb)| snb);
-    let f = match fold {
-        Some(f) => f,
-        None => {
-            if method.by_last_band() && nb < 2 {
-                return Err(TilerError::BadRequest(
-                    "pixel_selection by the last band needs at least two bands".into(),
-                ));
-            }
-            Fold::<f64>::check_working_limit(
-                method,
-                nb,
-                n_px,
-                MAX_MEDIAN_BUFFER_BYTES,
-                limit_hint,
-            )
-            .map_err(catalog_err_to_tiler)?;
-            fold.insert(
-                Fold::<f64>::try_new_with_score_bands(
-                    method,
-                    nb,
-                    score_nb,
-                    n_px,
-                    quality_expr,
-                )
-                .map_err(catalog_err_to_tiler)?
-                .absent_as(absent),
-            )
-        }
-    };
-    if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
-        return Ok(false);
-    }
-    *taken += 1;
-    Fold::<f64>::check_held_limit(
-        method,
-        *taken,
-        nb,
-        n_px,
-        MAX_MEDIAN_BUFFER_BYTES,
-        limit_hint,
-    )
-    .map_err(catalog_err_to_tiler)?;
-    if let Some((sr, _)) = score_pair {
-        let score_vals: Vec<f64> = sr
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| f64::from_le_bytes(c))
-            .collect();
-        f.add_with_score_planes(
-            raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
-            &score_vals,
-            integer,
-        );
-    } else {
-        f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)), integer);
-    }
-    Ok(true)
+    crate::buffer::ChwShape::new(nb, 1, p.n_px).validate_byte_len(8, p.raw.len())?;
+    push_raw_scene_to_fold(fold, taken, nb, p)
 }
 
 /// Parameters for [`render_scene_crs_bbox`].
@@ -888,10 +794,10 @@ where
                     push_raw_f64_scene_to_fold(
                         &mut fold_f64,
                         &mut taken,
-                        &RawSceneFoldF64Params {
+                        default_raw_band_count(&scene_bands, Selection::First),
+                        &RawSceneFoldParams {
                             raw: &raw,
                             score_raw: score_raw.as_deref(),
-                            expected_nb: default_raw_band_count(&scene_bands, Selection::First),
                             n_px,
                             method,
                             integer,
@@ -2278,10 +2184,10 @@ mod tests {
                 push_raw_f64_scene_to_fold(
                     &mut fold,
                     &mut taken,
-                    &RawSceneFoldF64Params {
+                    1,
+                    &RawSceneFoldParams {
                         raw,
                         score_raw: None,
-                        expected_nb: 1,
                         n_px: 4,
                         method: Selection::Highest,
                         integer: false,

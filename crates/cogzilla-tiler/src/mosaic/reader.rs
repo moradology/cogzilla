@@ -624,118 +624,93 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 None => (None, SampleType::Float32, false),
             };
 
-        if post_exprs.is_none()
-            && let Some(Selected { bands, values }) = selected
-        {
-            let mut metas = Vec::with_capacity(bands);
-            for b in 0..bands {
-                metas.push(BandMeta {
-                    name: if method == Selection::Count {
-                        "count".to_string()
-                    } else {
-                        format!("b{}", b + 1)
-                    },
-                    source_sample_type: sample_type,
-                    ..Default::default()
-                });
-            }
-            let mut alpha = vec![255u8; n_px];
-            let mut all_valid = true;
-            if bands > 0 {
-                for (i, a) in alpha.iter_mut().enumerate() {
-                    let mut any_finite = false;
-                    for b in 0..bands {
-                        if values[b * n_px + i].is_finite() {
-                            any_finite = true;
-                            break;
-                        }
-                    }
-                    if !any_finite {
-                        *a = 0;
-                        all_valid = false;
-                    }
-                }
-            }
-            let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
-            slab.as_mut_slice().copy_from_slice(&values);
-            return Ok((
-                RasterBuffer {
-                    geobox: geobox.clone(),
-                    storage: RasterStorage::ContiguousChw {
-                        bands,
-                        data: RasterPlanes::F32(slab),
-                    },
-                    mask: if all_valid {
-                        RasterMask::AllValid
-                    } else {
-                        RasterMask::AlphaU8(alpha)
-                    },
-                    band_meta: metas,
-                },
-                scenes_evaluated,
-                gpu_used,
-            ));
-        }
-
-        let (planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
+        let (bands, flat_values, metas): (usize, Vec<f32>, Vec<BandMeta>) = match selected {
             Some(Selected { bands, values }) => {
-                let mut ps = Vec::with_capacity(bands);
-                let mut ms = Vec::with_capacity(bands);
-                for b in 0..bands {
-                    ps.push(values[b * n_px..(b + 1) * n_px].to_vec());
-                    ms.push(BandMeta {
-                        name: if method == Selection::Count {
-                            "count".to_string()
-                        } else {
-                            format!("b{}", b + 1)
-                        },
-                        source_sample_type: sample_type,
-                        ..Default::default()
-                    });
-                }
-                (ps, ms)
+                let metas = if method == Selection::Count {
+                    (0..bands)
+                        .map(|_| BandMeta {
+                            name: "count".to_string(),
+                            source_sample_type: sample_type,
+                            ..Default::default()
+                        })
+                        .collect()
+                } else if post_exprs.is_some() {
+                    (0..bands)
+                        .map(|ei| BandMeta {
+                            name: format!("expr{}", ei + 1),
+                            source_sample_type: SampleType::Float32,
+                            ..Default::default()
+                        })
+                        .collect()
+                } else {
+                    (0..bands)
+                        .map(|b| BandMeta {
+                            name: format!("b{}", b + 1),
+                            source_sample_type: sample_type,
+                            ..Default::default()
+                        })
+                        .collect()
+                };
+                (bands, values, metas)
             }
             None => {
-                let nb = post_exprs.as_ref().map_or(1, |p| p.len().max(1));
-                (
-                    vec![vec![f32::NAN; n_px]; nb],
+                let nb = if method == Selection::Count {
+                    1
+                } else if let Some(ref progs) = post_exprs {
+                    let raw = progs.len();
+                    if method.by_last_band() {
+                        raw.saturating_sub(1).max(1)
+                    } else {
+                        raw.max(1)
+                    }
+                } else {
+                    1
+                };
+                let metas = if method == Selection::Count {
+                    vec![BandMeta {
+                        name: "count".to_string(),
+                        source_sample_type: SampleType::Float32,
+                        ..Default::default()
+                    }]
+                } else if post_exprs.is_some() {
+                    (0..nb)
+                        .map(|ei| BandMeta {
+                            name: format!("expr{}", ei + 1),
+                            source_sample_type: SampleType::Float32,
+                            ..Default::default()
+                        })
+                        .collect()
+                } else {
                     (0..nb)
                         .map(|i| BandMeta {
                             name: format!("b{}", i + 1),
                             source_sample_type: SampleType::Float32,
                             ..Default::default()
                         })
-                        .collect(),
-                )
+                        .collect()
+                };
+                (nb, vec![f32::NAN; nb * n_px], metas)
             }
         };
 
-        if let Some(progs) = post_exprs {
-            metas = (0..progs.len())
-                .map(|ei| BandMeta {
-                    name: format!("expr{}", ei + 1),
-                    source_sample_type: SampleType::Float32,
-                    ..Default::default()
-                })
-                .collect();
-        }
-
         let mut alpha = vec![255u8; n_px];
         let mut all_valid = true;
-        for (i, a) in alpha.iter_mut().enumerate() {
-            if !planes.is_empty() && planes.iter().all(|p| !p[i].is_finite()) {
-                *a = 0;
-                all_valid = false;
+        if bands > 0 {
+            for (i, a) in alpha.iter_mut().enumerate() {
+                if (0..bands).all(|b| !flat_values[b * n_px + i].is_finite()) {
+                    *a = 0;
+                    all_valid = false;
+                }
             }
         }
-        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-        let data = RasterPlanes::from_f32_planes(&refs);
+        let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(flat_values.len());
+        slab.as_mut_slice().copy_from_slice(&flat_values);
         Ok((
             RasterBuffer {
                 geobox: geobox.clone(),
                 storage: RasterStorage::ContiguousChw {
-                    bands: planes.len(),
-                    data,
+                    bands,
+                    data: RasterPlanes::F32(slab),
                 },
                 mask: if all_valid {
                     RasterMask::AllValid
@@ -4064,5 +4039,52 @@ mod tests {
         let cap_alpha = cap_buf.mask.to_alpha_vec(256 * 256);
         assert_eq!(cap_alpha.iter().filter(|&&a| a == 255).count(), 34_304);
         assert_eq!(cap_alpha.iter().filter(|&&a| a == 0).count(), 31_232);
+    }
+
+    #[tokio::test]
+    async fn expr_multi_count_and_last_band_high_match_band_meta_count() {
+        let store = MemoryByteStore::new();
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        store.insert(
+            "mem://expr_meta_a.tif",
+            make_nodata_wgs84_cog_bytes(4, 4, 2, bounds, -9999.0),
+        );
+        store.insert(
+            "mem://expr_meta_b.tif",
+            make_nodata_wgs84_cog_bytes(4, 4, 2, bounds, -9999.0),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cat = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://expr_meta_a.tif".into(), bbox_3857, priority: 1 },
+            SceneEntry { uri: "mem://expr_meta_b.tif".into(), bbox_3857, priority: 2 },
+        ]));
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+        let exprs = vec![
+            cogzilla_kernel::ExprProgram::compile("b1").unwrap(),
+            cogzilla_kernel::ExprProgram::compile("b2").unwrap(),
+        ];
+        let read_opts = ReadOpts {
+            bands: BandSelection::ExprMulti(exprs),
+            ..Default::default()
+        };
+
+        for (selection, expected_name) in [
+            (Selection::Count, "count"),
+            (Selection::LastBandHigh, "expr1"),
+        ] {
+            let reader = MosaicReader::new(
+                Arc::clone(&ctx),
+                Arc::clone(&cat),
+                MosaicQuery {
+                    pixel_selection: selection,
+                    ..Default::default()
+                },
+            );
+            let buf = reader.read(&geobox, &read_opts).await.unwrap();
+            buf.validate().expect("band_meta count must match output planes");
+            assert_eq!(buf.band_meta.len(), 1);
+            assert_eq!(buf.band_meta[0].name, expected_name);
+        }
     }
 }
