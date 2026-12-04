@@ -482,8 +482,10 @@ pub fn parse_temporal_windows_native(
     windows
         .into_iter()
         .map(|(dt, sel)| {
+            let range = cogzilla_catalog::catalog::DatetimeRange::parse(&dt)?;
             Ok(crate::plan::TemporalWindow {
-                range: cogzilla_catalog::catalog::DatetimeRange::parse(&dt)?,
+                datetime: dt,
+                range,
                 selection: sel.unwrap_or(default_selection),
             })
         })

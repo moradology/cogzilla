@@ -617,8 +617,12 @@ pub(crate) fn next_cache_generation() -> u64 {
     NEXT_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+type NamedAssetMap = BTreeMap<String, String>;
+type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>);
+
 pub struct InMemoryCatalog {
     uris: Vec<String>,
+    named_assets: Vec<Option<NamedAssetMap>>,
     bboxes: Vec<[f64; 4]>,
     datetimes_ns: Vec<Option<(i128, i128)>>,
     fine: FlatGrid,
@@ -652,18 +656,24 @@ impl InMemoryCatalog {
         Self::new_with_datetimes(with_dt)
     }
 
-    pub fn new_with_datetimes(mut entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
+    pub fn new_with_datetimes(entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
+        let with_assets = entries.into_iter().map(|(e, dt)| (e, dt, None)).collect();
+        Self::new_with_datetimes_and_assets(with_assets)
+    }
+
+    fn new_with_datetimes_and_assets(mut entries: Vec<TimedAssetEntry>) -> Self {
         // Stable sort by descending priority so ties preserve input order.
-        entries.sort_by_key(|(e, _)| std::cmp::Reverse(e.priority));
+        entries.sort_by_key(|(e, _, _)| std::cmp::Reverse(e.priority));
 
         let mut uris = Vec::with_capacity(entries.len());
+        let mut named_assets = Vec::with_capacity(entries.len());
         let mut bboxes = Vec::with_capacity(entries.len());
         let mut datetimes_ns = Vec::with_capacity(entries.len());
         let mut fine_items = Vec::new();
         let mut coarse_items = Vec::new();
         let mut overflow = Vec::new();
 
-        for (i, (e, dt)) in entries.into_iter().enumerate() {
+        for (i, (e, dt, assets)) in entries.into_iter().enumerate() {
             let idx = i as u32;
             let bb = [
                 e.bbox_3857[0].min(e.bbox_3857[2]),
@@ -672,6 +682,7 @@ impl InMemoryCatalog {
                 e.bbox_3857[1].max(e.bbox_3857[3]),
             ];
             uris.push(e.uri);
+            named_assets.push(assets);
             bboxes.push(bb);
             datetimes_ns.push(dt);
 
@@ -695,6 +706,7 @@ impl InMemoryCatalog {
 
         Self {
             uris,
+            named_assets,
             bboxes,
             datetimes_ns,
             fine,
@@ -803,6 +815,7 @@ impl InMemoryCatalog {
             let features = features_val.as_array().ok_or_else(|| {
                 crate::CatalogError::InvalidJson("catalog 'features' must be a JSON array".into())
             })?;
+            let mut stac_entries = Vec::with_capacity(features.len());
             for (i, feat) in features.iter().enumerate() {
                 if !feat.is_object() {
                     return Err(crate::CatalogError::InvalidJson(format!(
@@ -816,27 +829,29 @@ impl InMemoryCatalog {
                 let uri = extract_stac_feature_uri(feat).ok_or_else(|| {
                     crate::CatalogError::InvalidJson(format!("{label} has no usable raster asset"))
                 })?;
+                let named = extract_stac_feature_named_assets(feat);
                 let dt = extract_json_datetime_interval(feat);
                 let priority = feat
                     .get("properties")
                     .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
                     .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
                     .unwrap_or(i64::MIN);
-                entries.push((
+                stac_entries.push((
                     SceneEntry {
                         uri,
                         bbox_3857,
                         priority,
                     },
                     dt,
+                    named,
                 ));
             }
-            if entries.is_empty() {
+            if stac_entries.is_empty() {
                 return Err(crate::CatalogError::InvalidJson(
                     "catalog contains no scenes".into(),
                 ));
             }
-            return Ok(Self::new_with_datetimes(entries));
+            return Ok(Self::new_with_datetimes_and_assets(stac_entries));
         }
 
         Err(crate::CatalogError::InvalidJson(
@@ -854,14 +869,24 @@ impl InMemoryCatalog {
         Self::from_json_str(&raw)
     }
 
-    /// Validate that every scene URI in this catalog is allowed when loaded from `parent_uri`.
-    /// When `parent_uri` is remote, any scene URI resolving to a local path or `file://` URI is
-    /// rejected with [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
+    /// Validate that every primary scene URI in this catalog is allowed when loaded from
+    /// `parent_uri`. When `parent_uri` is remote, any scene URI resolving to a local path or
+    /// `file://` URI is rejected with
+    /// [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
     pub fn validate_for_parent_uri(&self, parent_uri: &str) -> Result<(), crate::CatalogError> {
         for u in &self.uris {
             cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog")?;
         }
         Ok(())
+    }
+
+    /// Drop any named asset hrefs disallowed for `parent_uri` (e.g. relative thumbnail or metadata
+    /// links in a remote STAC FeatureCollection) so disallowed assets cannot be reached via
+    /// `?assets=` without rejecting catalogs whose primary raster URI is valid.
+    pub fn retain_allowed_named_assets(&mut self, parent_uri: &str) {
+        for map in self.named_assets.iter_mut().flatten() {
+            map.retain(|_, u| cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog").is_ok());
+        }
     }
 }
 
@@ -900,6 +925,75 @@ impl SceneCatalog for InMemoryCatalog {
             })
             .map(|idx| self.uris[idx as usize].clone())
             .collect();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn query_scenes_3857_async<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::CatalogError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return Box::pin(async move {
+                Err(crate::CatalogError::BadRequest(
+                    "catalog backend does not support CQL2 / collection filtering".into(),
+                ))
+            });
+        }
+        let dt_range = match q.datetime.as_deref() {
+            Some(dt) => match DatetimeRange::parse(dt) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    return Box::pin(async move { Err(e) });
+                }
+            },
+            None => None,
+        };
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut out: Vec<CatalogScene> = self
+            .query_hits_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .filter(|&idx| {
+                if let Some(ref range) = dt_range {
+                    self.datetimes_ns
+                        .get(idx as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|iv| range.intersects(iv))
+                } else {
+                    true
+                }
+            })
+            .filter_map(|idx| {
+                let i = idx as usize;
+                if q.assets.is_empty() {
+                    return Some(CatalogScene::from_single_uri(self.uris[i].clone()));
+                }
+                if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
+                    let mut selected = BTreeMap::new();
+                    for name in &q.assets {
+                        let href = assets.get(name)?;
+                        selected.insert(name.clone(), href.clone());
+                    }
+                    Some(CatalogScene {
+                        id: None,
+                        collection: None,
+                        bbox_wgs84: None,
+                        assets: selected,
+                    })
+                } else {
+                    Some(CatalogScene::from_single_uri(self.uris[i].clone()))
+                }
+            })
+            .collect();
+        if let Some(limit) = q.scan_limit {
+            out.truncate(limit);
+        }
         Box::pin(async move { Ok(out) })
     }
 
@@ -1102,6 +1196,24 @@ fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
         })
         .collect();
     select_stac_raster_asset_href(&entries).map(str::to_string)
+}
+
+/// Extract all named non-empty asset hrefs from a STAC feature's `assets` object so multi-asset
+/// JSON `FeatureCollection` catalogs resolve `?assets=<name>` accurately instead of collapsing
+/// every item to a single `"data"` href.
+fn extract_stac_feature_named_assets(feat: &serde_json::Value) -> Option<BTreeMap<String, String>> {
+    let assets = feat.get("assets")?.as_object()?;
+    let mut map = BTreeMap::new();
+    for (k, v) in assets {
+        if let Some(href) = v
+            .get("href")
+            .and_then(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(k.clone(), href.to_string());
+        }
+    }
+    (!map.is_empty()).then_some(map)
 }
 
 /// Encode an XYZ WebMercator tile `(z, x, y)` into a Bing/Mercantile quadkey string.
@@ -1552,8 +1664,9 @@ pub fn load_catalog_json_str_for_uri(
         cat.validate_for_parent_uri(parent_uri)?;
         return Ok(Arc::new(cat));
     }
-    let cat = InMemoryCatalog::from_json_str(json)?;
+    let mut cat = InMemoryCatalog::from_json_str(json)?;
     cat.validate_for_parent_uri(parent_uri)?;
+    cat.retain_allowed_named_assets(parent_uri);
     Ok(Arc::new(cat))
 }
 
@@ -2601,5 +2714,93 @@ mod tests {
         let scenes = mem.query_scenes_3857_async(&q).await.unwrap();
         assert_eq!(scenes.len(), 1);
         assert_eq!(scenes[0].primary_href(), Some("/high.tif"));
+    }
+
+    #[tokio::test]
+    async fn query_scenes_preserves_default_asset_selection_and_filters_disallowed_remote_assets() {
+        let fc = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "properties": { "priority": 3 },
+                    "assets": {
+                        "a_thumb": { "href": "https://example.com/thumb.tif", "roles": ["thumbnail"] },
+                        "main": { "href": "https://example.com/main.tif", "roles": ["data"] }
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "url": "https://example.com/explicit.tif",
+                    "properties": { "priority": 2 },
+                    "assets": {
+                        "visual": { "href": "https://example.com/visual.tif" }
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "properties": { "priority": 1 },
+                    "assets": {
+                        "a_png": { "href": "https://example.com/p.png", "type": "image/png" },
+                        "cog": { "href": "https://example.com/signed-object", "type": "image/tiff; application=geotiff" },
+                        "local_thumb": { "href": "./thumb.png" }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        // Remote catalog loads cleanly despite the unused relative `./thumb.png` asset.
+        let cat = load_catalog_json_str_for_uri(&fc, "https://example.com/catalog.json")
+            .expect("remote catalog with relative unused thumbnail should load");
+        let bbox_3857 = wgs84_bbox_to_3857([0.2, 0.2, 0.8, 0.8]);
+
+        // With empty q.assets, default asset selection matches roles/url/MIME exactly.
+        let default_scenes = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let default_hrefs: Vec<Option<&str>> =
+            default_scenes.iter().map(|s| s.primary_href()).collect();
+        assert_eq!(
+            default_hrefs,
+            vec![
+                Some("https://example.com/main.tif"),
+                Some("https://example.com/explicit.tif"),
+                Some("https://example.com/signed-object"),
+            ]
+        );
+
+        // Allowed named asset is reachable via ?assets=visual.
+        let vis_scenes = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857,
+                assets: vec!["visual".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vis_scenes.len(), 1);
+        assert_eq!(
+            vis_scenes[0].resolve_hrefs(&["visual".into()], true),
+            Some(vec!["https://example.com/visual.tif".into()])
+        );
+
+        // Disallowed relative asset `./thumb.png` was stripped and is unreachable via ?assets=.
+        let thumb_scenes = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857,
+                assets: vec!["local_thumb".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(thumb_scenes.is_empty());
     }
 }

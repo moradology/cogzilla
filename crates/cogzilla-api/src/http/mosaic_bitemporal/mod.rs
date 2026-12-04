@@ -56,7 +56,7 @@ pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>
 pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpts<'_>, EngineError> {
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into()))?;
     Ok(TemporalRasterOpts {
-        expr_raw, bidx: &pq.bidx, unscale: pq.unscale, nodata: pq.nodata,
+        expr_raw, bidx: &pq.bidx, assets: &pq.assets, unscale: pq.unscale, nodata: pq.nodata,
         quality_expr: pq.quality_expr.as_deref(), max_median_buffer_bytes: MAX_MEDIAN_BUFFER_BYTES,
     })
 }
@@ -119,7 +119,7 @@ pub(super) async fn render_temporal_mosaic_tile(
 ) -> Resp {
     let TemporalTileReq { tms, z, x, y, sc, ext, path, raw_query, if_none_match } = *req;
     let windows = match parse_window_specs(pq) { Ok(w) => w, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
-    let plan = match prepare_temporal_tile_plan(catalog.as_ref(), &windows, tms, z, x, y, sc, pq.tile_size, pq.buffer).await {
+    let plan = match prepare_temporal_tile_plan(catalog.as_ref(), &windows, &pq.assets, tms, z, x, y, sc, pq.tile_size, pq.buffer).await {
         Ok(p) => p, Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.all_urls, pq.dem_url.as_deref()).await;
@@ -195,15 +195,9 @@ async fn render_temporal_mosaic_bbox(
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
-    let win_dts: Vec<String> = pq
-        .temporal_windows()?
-        .into_iter()
-        .map(|w| w.datetime)
-        .collect();
     let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(
         catalog,
         &windows,
-        &win_dts,
         wgs84_bbox_to_3857(wgs_bbox),
         grid,
         &pq.assets,
