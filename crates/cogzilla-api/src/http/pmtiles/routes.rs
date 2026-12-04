@@ -12,11 +12,10 @@ use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_poi
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, cache_control_header, etag_matches};
+use crate::http::responses::{attach_tile_geo_headers, cache_control_header, tagged_binary_response};
 use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
-use http_body_util::Full;
-use hyper::{Method, Response, StatusCode};
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
+use hyper::{Method, StatusCode};
+use hyper::header::HeaderValue;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -394,7 +393,7 @@ fn finish_cached_tile(
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
             let etag = crate::tile_cache::compute_tile_etag(Some(meta.validator), &cached.bytes);
-            let mut resp = cached_resp_with_etag(engine, cached.bytes, cached.content_type, etag, meta.if_none_match);
+            let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag, meta.if_none_match);
             attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
             Ok(resp)
         }
@@ -403,28 +402,13 @@ fn finish_cached_tile(
 }
 
 fn cached_resp_with_etag(
-    engine: &TileEngine,
     bytes: Bytes,
     content_type: &'static str,
     etag_hv: HeaderValue,
     if_none_match: Option<&str>,
 ) -> super::super::Resp {
-    let cc = cache_control_header().clone();
-    if let Some(inm) = if_none_match && etag_hv.to_str().is_ok_and(|s| etag_matches(inm, s)) {
-        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
-        let mut resp = Response::new(super::super::RespBody::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        resp.headers_mut().insert(ETAG, etag_hv);
-        resp.headers_mut().insert(CACHE_CONTROL, cc);
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        return resp;
-    }
-    let mut resp = Response::new(super::super::RespBody::Full(Full::new(bytes)));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ETAG, etag_hv);
-    resp.headers_mut().insert(CACHE_CONTROL, cc);
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    resp
+    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
+        .map(super::super::RespBody::Full)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -670,8 +654,9 @@ mod tests {
     use crate::tile_cache::CachedTile;
     use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
     use cogzilla_tiler::encode::encode_rgba_output;
-    use http_body_util::BodyExt;
+    use http_body_util::{BodyExt, Full};
     use hyper::Request;
+    use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG};
     use hyper::header::ALLOW;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -917,7 +902,6 @@ mod tests {
         let body_200 = resp_200.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_200, payload);
         assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 1);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 0);
 
         // Matching If-None-Match -> 304 Not Modified with empty body
         let meta_304 = PmTileCacheMeta { if_none_match: Some(&etag), ..meta_200 };
@@ -928,13 +912,11 @@ mod tests {
         let body_304 = resp_304.into_body().collect().await.unwrap().to_bytes();
         assert!(body_304.is_empty());
         assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 2);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
 
-        // Non-matching If-None-Match -> 200 OK without incrementing 304 counter
+        // Non-matching If-None-Match -> 200 OK
         let meta_miss = PmTileCacheMeta { if_none_match: Some("\"different\""), ..meta_200 };
         let resp_miss = finish_cached_tile(&engine, Ok(make_cached(payload)), &meta_miss, &pq).unwrap();
         assert_eq!(resp_miss.status(), StatusCode::OK);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
 
         // Error propagates without incrementing tiles_served
         let before = engine.stats.tiles_served.load(Ordering::Relaxed);

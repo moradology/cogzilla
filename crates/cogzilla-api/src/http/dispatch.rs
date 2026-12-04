@@ -21,7 +21,7 @@ use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_li
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
 use crate::http::query::QueryErrorKind;
-use crate::http::request_helpers::{plain_resp, resolve_custom_lut, web_mercator_buffered_3857_bbox};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, plain_resp, resolve_custom_lut};
 use crate::http::responses::{attach_tile_geo_headers, json_error_resp, to_http_response, to_http_response_cached};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
 use crate::stats::{get_algorithm_json, list_algorithms_json};
@@ -330,22 +330,8 @@ async fn handle_registered_tile(
         let cf = pq.parse_color_formula()?;
         let tms_def = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
-        let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside WebMercatorQuad matrix"));
-        let (geobox, buffer_px, out_dim, out_bbox) = if pq.buffer.fract() == 0.0 {
-            let gb = cogzilla_tiler::deps::tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
-            let buf_px = pq.buffer as u32;
-            let (dim, bbox) = if buf_px == 0 {
-                (treq.tile_size, gb.bounds())
-            } else {
-                let p = gb.pad_pixels(buf_px)?;
-                (p.width, p.bounds())
-            };
-            (gb, buf_px, dim, bbox)
-        } else {
-            let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
-            let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
-            (cogzilla_tiler::deps::tms::GeoBox::from_bbox(bbox_3857, cogzilla_tiler::deps::proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
-        };
+        let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
+            build_tile_geobox(tms_def, "WebMercatorQuad", z, x, y, treq.tile_size, pq.buffer)?;
         let out_fmt = treq.format;
         let mut plan = RenderPlan {
             style: treq.style,
@@ -675,25 +661,32 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
         ));
     }
-    let all_ps = [Some(pq.pixel_selection), pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
-    if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !supports_ps {
+    if pq.keys.iter().any(|k| k == "quality_expr") && !supports_ps {
+        return Some(json_error_resp(
+            StatusCode::BAD_REQUEST,
+            "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+        ));
+    }
+    if supports_ps {
+        if pq.has_temporal_windows() {
+            if let Ok(windows) = pq.temporal_windows()
+                && let Err(msg) = super::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, windows.len())
+            {
+                return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+            }
+        } else if pq.quality_expr.is_none() && pq.pixel_selection.requires_quality_expr() {
             return Some(json_error_resp(
                 StatusCode::BAD_REQUEST,
-                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+                &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
             ));
-        }
-        if !all_ps.into_iter().flatten().any(Selection::accepts_quality_expr) {
+        } else if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr"))
+            && !pq.pixel_selection.accepts_quality_expr()
+        {
             return Some(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!("quality_expr requires pixel_selection=quality_high or quality_low (got {})", pq.pixel_selection.name()),
             ));
         }
-    } else if supports_ps && all_ps.into_iter().flatten().any(Selection::requires_quality_expr) {
-        return Some(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
-        ));
     }
 
     if route_applies_algorithm(segs) {

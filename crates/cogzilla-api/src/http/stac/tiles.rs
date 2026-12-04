@@ -19,7 +19,7 @@ use crate::http::format::{data_band_count, geotiff_render_format, target_grid_co
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms, resolve_geotiff_nodata};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, resolve_custom_lut_opt};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, resolve_custom_lut_opt};
 use crate::http::responses::{
     TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
 };
@@ -28,7 +28,6 @@ use crate::tile_cache::{TileHeaders, attach_cached_headers};
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native;
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
-use cogzilla_tiler::deps::tms::GeoBox;
 
 
 #[derive(Debug, Clone, Copy)]
@@ -155,22 +154,8 @@ pub(super) async fn handle_tile(
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
-            let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms} matrix"));
-            let (geobox, buffer_px, out_dim, out_bbox) = if pq_stac.buffer.fract() == 0.0 {
-                let gb = GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
-                let buf_px = pq_stac.buffer as u32;
-                let (dim, bbox) = if buf_px == 0 {
-                    (treq.tile_size, gb.bounds())
-                } else {
-                    let p = gb.pad_pixels(buf_px)?;
-                    (p.width, p.bounds())
-                };
-                (gb, buf_px, dim, bbox)
-            } else {
-                let bbox = tms_def.tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size).ok_or_else(oob)?;
-                let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
-                (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?, 0, out_dim, bbox)
-            };
+            let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
+                build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq_stac.buffer)?;
 
             let plan = RenderPlan {
                 style: treq.style,

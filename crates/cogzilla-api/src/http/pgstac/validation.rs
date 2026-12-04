@@ -121,6 +121,22 @@ pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
 }
 
 pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
+    check_mosaic_query_inner(pq, pairs, None)
+}
+
+pub(super) fn check_temporal_mosaic_query(
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+    num_windows: usize,
+) -> Result<MosaicQuery, Resp> {
+    check_mosaic_query_inner(pq, pairs, Some(num_windows))
+}
+
+fn check_mosaic_query_inner(
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+    temporal_windows: Option<usize>,
+) -> Result<MosaicQuery, Resp> {
     let raw = validate_mosaic_query_raw(
         &crate::pgstac_http::mosaic_meta::MosaicQueryRawInput {
             has_assets: !pq.assets.is_empty(),
@@ -133,11 +149,26 @@ pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -
         pairs,
         |n| ColormapName::from_str_opt(n).is_some(),
     ).map_err(param_error)?;
-    let selection = parse_pixel_selection_with_quality(query_value(pairs, "pixel_selection"), pq.quality_expr.as_deref())
-        .map_err(|err| match err {
-            PixelSelectionParamError::InvalidSelection(msg) => invalid_param("query", "pixel_selection", msg),
-            PixelSelectionParamError::IncompatibleQualityExpr(msg) => detail(StatusCode::BAD_REQUEST, msg),
-        })?;
+    let selection = match temporal_windows {
+        None => parse_pixel_selection_with_quality(query_value(pairs, "pixel_selection"), pq.quality_expr.as_deref())
+            .map_err(|err| match err {
+                PixelSelectionParamError::InvalidSelection(msg) => invalid_param("query", "pixel_selection", msg),
+                PixelSelectionParamError::IncompatibleQualityExpr(msg) => detail(StatusCode::BAD_REQUEST, msg),
+            })?,
+        Some(num_windows) => {
+            let sel = match query_value(pairs, "pixel_selection") {
+                None => None,
+                Some(name) => match name.parse::<Selection>() {
+                    Ok(Selection::First) => None,
+                    Ok(method) => Some(method),
+                    Err(err) => return Err(invalid_param("query", "pixel_selection", err.to_string())),
+                },
+            };
+            crate::http::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, num_windows)
+                .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))?;
+            sel
+        }
+    };
     Ok(MosaicQuery {
         assets: raw.assets.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect(),
         asset_as_band: raw.asset_as_band, limits: raw.limits, lookup: raw.lookup, selection,
@@ -700,5 +731,39 @@ mod tests {
         );
         let feat = parse_feature_body(Some(&valid)).unwrap();
         assert_eq!(feat["type"], "Feature");
+    }
+
+    #[test]
+    fn check_temporal_mosaic_query_validates_selection_and_quality_expr() {
+        // Invalid global selection spelling -> 422 Unprocessable Entity.
+        let q_bad_spell = "assets=red&pixel_selection=not_a_mode";
+        let pq_bad_spell = parse_query(q_bad_spell);
+        assert_eq!(
+            check_temporal_mosaic_query(&pq_bad_spell, &pairs(q_bad_spell), 2).err().unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // Global median + window B quality_high without quality_expr -> 400 Bad Request.
+        let q_missing = "assets=red&pixel_selection=median&pixel_selection_b=quality_high";
+        let pq_missing = parse_query(q_missing);
+        assert_eq!(
+            check_temporal_mosaic_query(&pq_missing, &pairs(q_missing), 2).err().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Global median + window B quality_high with quality_expr -> Ok with preserved quality_expr.
+        let q_ok = "assets=red&pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1";
+        let pq_ok = parse_query(q_ok);
+        let mq = check_temporal_mosaic_query(&pq_ok, &pairs(q_ok), 2).expect("valid temporal query");
+        assert_eq!(mq.selection, Some(Selection::Median));
+        assert_eq!(mq.quality_expr.as_deref(), Some("b1"));
+
+        // Global quality_high overridden by first/median + quality_expr -> 400 Bad Request.
+        let q_overridden = "assets=red&pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1";
+        let pq_overridden = parse_query(q_overridden);
+        assert_eq!(
+            check_temporal_mosaic_query(&pq_overridden, &pairs(q_overridden), 2).err().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

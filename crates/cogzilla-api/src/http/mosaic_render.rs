@@ -1,6 +1,5 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use crate::http::paint;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::CustomColormap;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
@@ -8,7 +7,6 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::paint::Paint;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
 use crate::http::stac_helpers::names_in_expression;
@@ -82,44 +80,34 @@ pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[
 }
 
 pub(super) fn paint_selected(
-    mut selected: Selected, pixels: usize, bands: &RenderStyle, pq: &ParsedQuery, custom: Option<&CustomColormap>,
+    selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    pq: &ParsedQuery,
+    custom: Option<&CustomColormap>,
 ) -> Result<Vec<u8>, EngineError> {
-    let (formula, three) = (pq.parse_color_formula()?, selected.bands >= 3);
-    let paint = match (Paint::of(bands), bands) {
-        (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
-        (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => Paint::Rgb { min: *rescale_min, max: *rescale_max },
-        (_, RenderStyle::MultiBand { .. }) if three && !pq.rescale.is_empty() => {
-            let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-            let (r1, r2) = (pq.numeric_rescale_at(1)?.unwrap_or(r0), pq.numeric_rescale_at(2)?.unwrap_or(r0));
-            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+    let formula = pq.parse_color_formula()?;
+    let rescales = if matches!(bands, RenderStyle::MultiBand { .. }) && !pq.rescale.is_empty() {
+        let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+        if selected.bands >= 3 {
+            let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
+            let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
+            vec![r0, r1, r2]
+        } else {
+            vec![r0]
         }
-        (_, RenderStyle::MultiBand { .. }) if !three && !pq.rescale.is_empty() => {
-            let (min, max) = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-            Paint::Gray { min, max, colormap: pq.colormap }
-        }
-        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
-        _ => Paint::Gray { min: 0.0, max: 255.0, colormap: pq.colormap },
+    } else {
+        Vec::new()
     };
-    if three {
-        selected.bands = 3;
-        let mut rgba = paint.rgba(&selected, pixels);
-        if let Some(f) = &formula { f.apply_buffer_in_place(&mut rgba, 4); }
-        return Ok(rgba);
-    }
-    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
-        let inv = 255.0 / cogzilla_tiler::deps::kernel::safe_rescale_denom(min, max);
-        let mut rgba = vec![0u8; pixels * 4];
-        for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
-            if v.is_finite() { px.copy_from_slice(&custom.lookup(*v, min, inv)); }
-        }
-        if let Some(f) = &formula { f.apply_buffer_in_place(&mut rgba, 4); }
-        return Ok(rgba);
-    }
-    Ok(match &formula {
-        Some(f) => paint.rgba_through(&selected, pixels, &paint::formula_levels(f)),
-        None => paint.rgba(&selected, pixels),
-    })
+    Ok(render_ops::paint_selected(
+        selected,
+        pixels,
+        bands,
+        &rescales,
+        pq.colormap,
+        custom,
+        formula.as_ref(),
+    ))
 }
 
 pub(super) async fn render_mosaic_tile_styled(

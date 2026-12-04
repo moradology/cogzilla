@@ -537,6 +537,9 @@ where
         }
         resp = Response::from_parts(parts, RespBody::empty());
     }
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
+    }
     if matches!(req_uri.path(), "/healthz" | "/readyz") {
         engine.http_telemetry.observe_probe(t0.elapsed());
     } else if !is_control_plane && req_method != Method::OPTIONS {

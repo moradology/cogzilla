@@ -31,6 +31,66 @@ use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 /// per-scene planes in order to compute exact per-pixel medians.
 pub const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
+/// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
+/// per-band numeric rescales, colormap, custom LUT, and color formula.
+pub fn paint_selected(
+    mut selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    rescales: &[(f32, f32)],
+    colormap: cogzilla_kernel::ColormapName,
+    custom: Option<&CustomColormap>,
+    formula: Option<&ColorFormula>,
+) -> Vec<u8> {
+    use crate::style::paint::{self, Paint};
+
+    let three = selected.bands >= 3;
+    let paint = match (Paint::of(bands), bands) {
+        (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
+        (Some(p @ Paint::Gray { .. }), _) if !three => p,
+        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => {
+            Paint::Rgb { min: *rescale_min, max: *rescale_max }
+        }
+        (_, RenderStyle::MultiBand { .. }) if three && !rescales.is_empty() => {
+            let r0 = rescales[0];
+            let r1 = rescales.get(1).copied().unwrap_or(r0);
+            let r2 = rescales.get(2).copied().unwrap_or(r0);
+            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+        }
+        (_, RenderStyle::MultiBand { .. }) if !three && !rescales.is_empty() => {
+            let (min, max) = rescales[0];
+            Paint::Gray { min, max, colormap }
+        }
+        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
+        _ => Paint::Gray { min: 0.0, max: 255.0, colormap },
+    };
+    if three {
+        selected.bands = 3;
+        let mut rgba = paint.rgba(&selected, pixels);
+        if let Some(f) = formula {
+            f.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
+        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(min, max);
+        let mut rgba = vec![0u8; pixels * 4];
+        for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
+            if v.is_finite() {
+                px.copy_from_slice(&custom.lookup(*v, min, inv));
+            }
+        }
+        if let Some(f) = formula {
+            f.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    match formula {
+        Some(f) => paint.rgba_through(&selected, pixels, &paint::formula_levels(f)),
+        None => paint.rgba(&selected, pixels),
+    }
+}
+
 pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -> usize {
     if pixel_selection == Selection::Count {
         return 1;
@@ -2539,5 +2599,57 @@ mod tests {
                 &vals[..4]
             );
         }
+    }
+
+    #[test]
+    fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
+        // 1-band MultiBand with numeric rescale (0..10) -> mid value 5 maps near 128 gray.
+        let sel1 = Selected { bands: 1, values: vec![0.0, 5.0, 10.0, f32::NAN] };
+        let style1 = RenderStyle::MultiBand { bands_1based: vec![1] };
+        let rgba = paint_selected(
+            sel1.clone(),
+            4,
+            &style1,
+            &[(0.0, 10.0)],
+            cogzilla_kernel::ColormapName::Grayscale,
+            None,
+            None,
+        );
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert!((rgba[4] as i16 - 128).abs() <= 1 && rgba[7] == 255);
+        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+
+        // 3-band MultiBand with per-band rescales.
+        let sel3 = Selected { bands: 3, values: vec![5.0, 10.0, 20.0] };
+        let style3 = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3] };
+        let rgba3 = paint_selected(
+            sel3,
+            1,
+            &style3,
+            &[(0.0, 10.0), (0.0, 10.0), (0.0, 20.0)],
+            cogzilla_kernel::ColormapName::Grayscale,
+            None,
+            None,
+        );
+        assert!((rgba3[0] as i16 - 128).abs() <= 1);
+        assert_eq!((rgba3[1], rgba3[2], rgba3[3]), (255, 255, 255));
+
+        // Custom colormap lookup on 1-band Gray.
+        let custom = CustomColormap::parse_opt(r#"{"0":[10,20,30,255],"10":[40,50,60,255]}"#, false, false)
+            .unwrap()
+            .unwrap();
+        let rgba_lut = paint_selected(
+            sel1,
+            4,
+            &style1,
+            &[],
+            cogzilla_kernel::ColormapName::Grayscale,
+            Some(&custom),
+            None,
+        );
+        assert_eq!(&rgba_lut[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&rgba_lut[8..12], &[40, 50, 60, 255]);
+        assert_eq!(&rgba_lut[12..16], &[0, 0, 0, 0]);
     }
 }
