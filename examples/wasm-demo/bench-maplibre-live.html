@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cogzilla WASM — Real MapLibre GL JS Multi-Round Live S3 Benchmark (#1961)</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121926;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px 20px 28px;
+    }
+    h1 { margin: 0 0 4px; font-size: 19px; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      font-size: 12.5px;
+    }
+    select, button {
+      background: #0d131f;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+    }
+    button.primary {
+      background: linear-gradient(135deg, #0ea5e9, #2563eb);
+      border: none;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 7px 16px;
+    }
+    button.primary:disabled { opacity: 0.5; cursor: wait; }
+    #status { margin-left: auto; color: var(--accent); font-family: ui-monospace, monospace; font-size: 12px; }
+    .layout {
+      display: grid;
+      grid-template-columns: 520px 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 1100px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .map-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    #map {
+      width: 100%;
+      height: 390px;
+      background: #070a10;
+    }
+    .log-box {
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      max-height: 220px;
+      overflow-y: auto;
+      border-top: 1px solid var(--border);
+      white-space: pre-wrap;
+    }
+    .table-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    th, td {
+      padding: 6px 8px;
+      border-bottom: 1px solid #1d283b;
+      text-align: right;
+      white-space: nowrap;
+    }
+    th:nth-child(1), td:nth-child(1), th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    tr.champ td { color: var(--green); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Cogzilla WASM · Real MapLibre GL JS Multi-Round Live S3 Benchmark (#1961)</h1>
+  <div class="sub">Real <code>maplibre-gl@4.7.1</code> + <code>addProtocol('cogzilla')</code> + 4-Worker <code>CogzillaWorkerPool</code> + <code>SharedFetchPool</code> over real browser HTTP/1.1 sockets against public S3 COGs (interleaved rounds, 100% cold cache-busted per trial).</div>
+
+  <div class="bar">
+    <label>Rounds:
+      <select id="sel-rounds">
+        <option value="1">1 quick round</option>
+        <option value="3">3 interleaved rounds</option>
+        <option value="5" selected>5 interleaved rounds</option>
+        <option value="10">10 interleaved rounds</option>
+      </select>
+    </label>
+    <label>Suite:
+      <select id="sel-suite">
+        <option value="all" selected>All 4 Data Widths (1B → 4B/px)</option>
+        <option value="fast">Fast (1B SCL + 4B Rainier DEM)</option>
+      </select>
+    </label>
+    <label>Viewport:
+      <select id="sel-vp">
+        <option value="desktop" selected>Desktop (960×600 · ~20 tiles)</option>
+        <option value="compact">Compact (520×390 · ~8–15 tiles)</option>
+      </select>
+    </label>
+    <button id="btn-run" class="primary">▶ Run Interleaved MapLibre Benchmark</button>
+    <span id="status">idle</span>
+  </div>
+
+  <div class="layout">
+    <div class="map-wrap">
+      <div id="map"></div>
+      <div class="log-box" id="log">Ready. Click Run (or pass ?autorun=1&rounds=5).</div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload (Data Width)</th>
+            <th>Strategy</th>
+            <th>N</th>
+            <th>GETs</th>
+            <th>MiB</th>
+            <th>Hedges</th>
+            <th>TTFT Mean/Med</th>
+            <th>Total Mean/Med</th>
+            <th>Pan Med</th>
+            <th>vs S0</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('rounds')) $('sel-rounds').value = qs.get('rounds');
+    if (qs.get('suite')) $('sel-suite').value = qs.get('suite');
+    if (qs.get('vp')) $('sel-vp').value = qs.get('vp');
+
+    // Instrument globalThis.fetch BEFORE creating CogzillaWorkerPool so we count exact
+    // origin GETs and streamed bytes without buffering ReadableStream chunks.
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const netStats = { gets: 0, bytes: 0, aborts: 0 };
+    function resetNetStats() {
+      netStats.gets = 0;
+      netStats.bytes = 0;
+      netStats.aborts = 0;
+    }
+    const isS3Url = (u) => u.includes('s3.amazonaws.com') || u.includes('s3.us-west-2.amazonaws.com');
+
+    globalThis.fetch = async (input, init = {}) => {
+      const urlStr = typeof input === 'string' ? input : input.url;
+      if (!isS3Url(urlStr)) return realFetch(input, init);
+      netStats.gets += 1;
+      try {
+        const resp = await realFetch(input, { ...init, cache: 'no-store' });
+        if (!resp.body || typeof resp.body.getReader !== 'function') {
+          const cl = Number(resp.headers.get('content-length') || 0);
+          if (Number.isFinite(cl)) netStats.bytes += cl;
+          return resp;
+        }
+        const reader = resp.body.getReader();
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              if (value && value.byteLength > 0) {
+                netStats.bytes += value.byteLength;
+                controller.enqueue(value);
+              }
+            } catch (err) {
+              if (err?.name === 'AbortError') netStats.aborts += 1;
+              controller.error(err);
+            }
+          },
+          cancel(reason) {
+            return reader.cancel(reason).catch(() => {});
+          },
+        });
+        return new Response(stream, {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers: resp.headers,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') netStats.aborts += 1;
+        throw err;
+      }
+    };
+
+    const { createCogzillaEngine } = await import('./worker-pool.js');
+    const engine = await createCogzillaEngine({ size: 4, sharedFetch: true });
+
+    const S2_BASE = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
+    const ALL_WORKLOADS = [
+      {
+        name: 'u8_1b_scl (1B/px)',
+        url: `${S2_BASE}/SCL.tif`,
+        opts: { rescale: [0, 11], colormap_name: 'viridis', reproject: 'nearest' },
+        center: [-122.35, 47.62],
+        panTo: [-122.25, 47.62],
+        zoom: 11.2,
+      },
+      {
+        name: 'u16_1b_b08 (2B/px)',
+        url: `${S2_BASE}/B08.tif`,
+        opts: { rescale: [0, 4000], colormap_name: 'inferno', reproject: 'bilinear' },
+        center: [-122.35, 47.62],
+        panTo: [-122.27, 47.62],
+        zoom: 12.2,
+      },
+      {
+        name: 'u8_3b_tci (3B/px)',
+        url: `${S2_BASE}/TCI.tif`,
+        opts: { reproject: 'bilinear' },
+        center: [-122.35, 47.62],
+        panTo: [-122.27, 47.62],
+        zoom: 12.2,
+      },
+      {
+        name: 'f32_1b_rainier (4B/px)',
+        url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
+        opts: { algorithm: 'hillshade', reproject: 'cubic' },
+        center: [-121.50, 46.55],
+        panTo: [-121.40, 46.55],
+        zoom: 11.2,
+      },
+      {
+        name: 's2_ndvi_2file (B08+B04)',
+        url: `${S2_BASE}/B08.tif`,
+        opts: {
+          extra_urls: [`${S2_BASE}/B04.tif`],
+          expression: '(b1 - b2) / (b1 + b2)',
+          rescale: [-0.2, 0.8],
+          colormap_name: 'rdylgn',
+          reproject: 'bilinear',
+        },
+        center: [-122.35, 47.62],
+        panTo: [-122.27, 47.62],
+        zoom: 12.2,
+      },
+    ];
+
+    const STRATEGIES = [
+      {
+        name: 'S0_base_off',
+        apply: () => {
+          engine.setAdaptiveCoalesce(null);
+          engine.setStripBatching(false);
+          engine.setRowAffinity(false);
+          // Also turn off per-worker 1ms coalescing for true S0 baseline
+          for (const c of engine.clients) {
+            if (c.ready && !c._terminated) {
+              c.worker.postMessage({ type: 'set_range_coalescer', enabled: false, windowMs: 0, maxGapBytes: 32768, maxSpanBytes: 2 * 1024 * 1024 });
+            }
+          }
+        },
+      },
+      {
+        name: 'S7_budget_4M',
+        apply: () => {
+          engine.setStripBatching(false);
+          engine.setRowAffinity(true);
+          engine.setAdaptiveCoalesce({
+            initialMs: 3,
+            extendMs: 2,
+            maxDeadlineMs: 12,
+            maxGapBytes: 32768,
+            maxSpanBytes: 4 * 1024 * 1024,
+            flushItems: 64,
+            flushBytes: 64 * 1024 * 1024,
+            targetParallelSpans: 4,
+            minParallelSpanBytes: 256 * 1024,
+            streaming: true,
+            bodyStallMs: 0,
+          });
+        },
+      },
+      {
+        name: 'S9_relative_hedge',
+        apply: () => {
+          engine.setStripBatching(false);
+          engine.setRowAffinity(true);
+          engine.setAdaptiveCoalesce({
+            initialMs: 3,
+            extendMs: 2,
+            maxDeadlineMs: 12,
+            maxGapBytes: 32768,
+            maxSpanBytes: 4 * 1024 * 1024,
+            flushItems: 64,
+            flushBytes: 64 * 1024 * 1024,
+            targetParallelSpans: 4,
+            minParallelSpanBytes: 256 * 1024,
+            streaming: true,
+            bodyStallMs: 1200,
+            bodyMinBytesPerSec: 150 * 1024,
+            bodyRelativeRatio: 0.35,
+          });
+        },
+      },
+    ];
+
+    const activeConfigs = new Map();
+    let trialT0 = 0;
+    let trialTileTimes = [];
+
+    maplibregl.addProtocol('cogzilla', async (params, abortController) => {
+      const parts = params.url.replace('cogzilla://', '').split('/');
+      const cfg = activeConfigs.get(parts[0]);
+      if (!cfg) throw new Error('unknown config');
+      const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
+      const signal = abortController && abortController.signal;
+      const data = await engine.renderTile(cfg.url, z, x, y, cfg.handle, signal);
+      trialTileTimes.push(performance.now() - trialT0);
+      return { data };
+    });
+
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: { version: 8, sources: {}, layers: [] },
+      center: [-121.50, 46.55],
+      zoom: 11.2,
+      fadeDuration: 0,
+    });
+    await new Promise((r) => map.once('load', r));
+
+    function logLine(s) {
+      const el = $('log');
+      el.textContent += `\n${s}`;
+      el.scrollTop = el.scrollHeight;
+    }
+
+    const mean = (a) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+    const median = (a) => {
+      const s = a.slice().sort((x, y) => x - y);
+      const m = Math.floor(s.length / 2);
+      return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+
+    function renderSummary(workloads, trials) {
+      const tbody = $('tbody');
+      tbody.innerHTML = '';
+      const summaryRows = [];
+      for (const wl of workloads) {
+        const s0 = trials.filter((t) => t.workload === wl.name && t.strategy === 'S0_base_off');
+        const s0Med = s0.length ? median(s0.map((x) => x.totalMs)) : 0;
+        for (const st of STRATEGIES) {
+          const rows = trials.filter((t) => t.workload === wl.name && t.strategy === st.name);
+          if (!rows.length) continue;
+          const medTot = median(rows.map((x) => x.totalMs));
+          const meanTot = mean(rows.map((x) => x.totalMs));
+          const medTtft = median(rows.map((x) => x.ttftMs));
+          const meanTtft = mean(rows.map((x) => x.ttftMs));
+          const medPan = median(rows.map((x) => x.panMs));
+          const medGets = median(rows.map((x) => x.gets));
+          const medMib = median(rows.map((x) => x.egressMib));
+          const totHedgesFired = rows.reduce((a, b) => a + (b.hedgesFired || 0), 0);
+          const totHedgeWins = rows.reduce((a, b) => a + (b.hedgeWins || 0), 0);
+          const speedup = s0Med > 0 ? s0Med / Math.max(1, medTot) : 1;
+          summaryRows.push({ workload: wl.name, strategy: st.name, n: rows.length, medGets, medMib, totHedgeWins, totHedgesFired, meanTtft, medTtft, meanTot, medTot, medPan, speedup });
+
+          const tr = document.createElement('tr');
+          if (st.name === 'S9_relative_hedge') tr.className = 'champ';
+          tr.innerHTML = `
+            <td>${wl.name}</td>
+            <td>${st.name}</td>
+            <td>${rows.length}</td>
+            <td>${medGets.toFixed(0)}</td>
+            <td>${medMib.toFixed(1)}</td>
+            <td>${totHedgeWins}/${totHedgesFired}</td>
+            <td>${Math.round(meanTtft)} / ${Math.round(medTtft)} ms</td>
+            <td>${Math.round(meanTot)} / ${Math.round(medTot)} ms</td>
+            <td>${Math.round(medPan)} ms</td>
+            <td>${speedup.toFixed(2)}×</td>
+          `;
+          tbody.appendChild(tr);
+        }
+      }
+      return summaryRows;
+    }
+
+    function waitIdle(timeoutMs = 25000) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          map.off('idle', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        map.once('idle', finish);
+      });
+    }
+
+    async function runBenchmark() {
+      const rounds = Number($('sel-rounds').value);
+      const suite = $('sel-suite').value;
+      const vp = $('sel-vp').value;
+      const mapEl = $('map');
+      const layoutEl = document.querySelector('.layout');
+      if (vp === 'desktop') {
+        layoutEl.style.gridTemplateColumns = '1fr';
+        mapEl.style.width = '960px';
+        mapEl.style.height = '600px';
+      } else {
+        layoutEl.style.gridTemplateColumns = '520px 1fr';
+        mapEl.style.width = '100%';
+        mapEl.style.height = '390px';
+      }
+      map.resize();
+      await new Promise((res) => requestAnimationFrame(res));
+
+      const workloads = suite === 'fast' ? [ALL_WORKLOADS[0], ALL_WORKLOADS[3]] : ALL_WORKLOADS;
+      const trials = [];
+
+      $('btn-run').disabled = true;
+      $('log').textContent = `Starting ${rounds} interleaved rounds (${vp}) × ${workloads.length} workloads × ${STRATEGIES.length} strategies...`;
+      window.__MAPLIBRE_BENCH_RESULT__ = null;
+
+      let cfgSeq = 1;
+      for (let r = 1; r <= rounds; r++) {
+        const rot = STRATEGIES.slice((r - 1) % STRATEGIES.length).concat(STRATEGIES.slice(0, (r - 1) % STRATEGIES.length));
+        for (const wl of workloads) {
+          for (const st of rot) {
+            $('status').textContent = `round ${r}/${rounds} · ${wl.name} · ${st.name}`;
+            if (map.getLayer('cog-layer')) map.removeLayer('cog-layer');
+            if (map.getSource('cog-src')) map.removeSource('cog-src');
+            await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+
+            await engine.clearCaches();
+            st.apply();
+            const cbTag = `${Date.now()}-r${r}-${st.name}`;
+            const trialOpts = wl.opts.extra_urls
+              ? { ...wl.opts, extra_urls: wl.opts.extra_urls.map((u) => `${u}?_cb=${cbTag}`) }
+              : wl.opts;
+            const handle = await engine.compileOptions('cog', JSON.stringify(trialOpts));
+            const cbUrl = `${wl.url}?_cb=${cbTag}`;
+            const cfgId = `cfg${cfgSeq++}`;
+            activeConfigs.clear();
+            activeConfigs.set(cfgId, { url: cbUrl, handle });
+
+            map.jumpTo({ center: wl.center, zoom: wl.zoom });
+            resetNetStats();
+            const fsBefore = engine.fetchStats?.() || {};
+            trialTileTimes = [];
+            trialT0 = performance.now();
+
+            map.addSource('cog-src', {
+              type: 'raster',
+              tiles: [`cogzilla://${cfgId}/{z}/{x}/{y}`],
+              tileSize: 256,
+            });
+            map.addLayer({ id: 'cog-layer', type: 'raster', source: 'cog-src' });
+            await waitIdle();
+            const totalMs = performance.now() - trialT0;
+            const coldGets = netStats.gets;
+            const coldMib = netStats.bytes / (1024 * 1024);
+            const fsAfter = engine.fetchStats?.() || {};
+            const hedgesFired = (fsAfter.hedgesFired || 0) - (fsBefore.hedgesFired || 0);
+            const hedgeWins = (fsAfter.hedgeWins || 0) - (fsBefore.hedgeWins || 0);
+            trialTileTimes.sort((a, b) => a - b);
+            const ttftMs = trialTileTimes.length ? trialTileTimes[0] : totalMs;
+
+            // Now run a real MapLibre pan gesture and measure incremental pan-to-idle!
+            const panT0 = performance.now();
+            map.easeTo({ center: wl.panTo, duration: 200 });
+            await waitIdle();
+            const panMs = performance.now() - panT0;
+
+            await engine.dropOptions(handle);
+            const rec = {
+              round: r,
+              workload: wl.name,
+              strategy: st.name,
+              tiles: trialTileTimes.length,
+              gets: coldGets,
+              egressMib: coldMib,
+              hedgesFired,
+              hedgeWins,
+              ttftMs,
+              totalMs,
+              panMs,
+            };
+            trials.push(rec);
+            logLine(`[r${r}/${rounds}] ${wl.name} | ${st.name} | tiles=${rec.tiles} gets=${rec.gets} ${rec.egressMib.toFixed(1)}MiB h=${rec.hedgeWins}/${rec.hedgesFired} ttft=${Math.round(rec.ttftMs)}ms total=${Math.round(rec.totalMs)}ms pan=${Math.round(rec.panMs)}ms`);
+            renderSummary(workloads, trials);
+            await new Promise((res) => setTimeout(res, 150));
+          }
+        }
+      }
+
+      const summary = renderSummary(workloads, trials);
+      window.__MAPLIBRE_BENCH_RESULT__ = { rounds, suite, summary, trials };
+      $('status').textContent = `done (${trials.length} trials)`;
+      $('btn-run').disabled = false;
+    }
+
+    $('btn-run').addEventListener('click', runBenchmark);
+    if (qs.get('autorun') === '1') runBenchmark();
+  </script>
+</body>
+</html>

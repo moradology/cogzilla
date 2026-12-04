@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>cogzilla-wasm — Stock MapLibre CustomLayerInterface (Pre-Coalesced 4×1 Strips)</title>
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body, #map { margin: 0; width: 100%; height: 100%; background: #0b1120; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e2e8f0; }
+  #bar {
+    position: absolute; top: 12px; left: 12px; z-index: 10;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px);
+    border: 1px solid #334155; border-radius: 10px; padding: 8px 12px;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+  }
+  #bar strong { color: #f8fafc; font-size: 13px; }
+  #bar .sub { color: #38bdf8; font-size: 11px; font-weight: 600; }
+  select, button {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #475569;
+    border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  button[aria-pressed="true"] { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+  .kpi-row { display: flex; gap: 10px; padding-left: 6px; border-left: 1px solid #334155; }
+  .kpi { text-align: center; }
+  .kpi b { display: block; font-size: 14px; font-family: ui-monospace, Menlo, monospace; color: #4ade80; }
+  .kpi span { font-size: 9.5px; color: #94a3b8; }
+  a { color: #94a3b8; text-decoration: none; font-size: 11.5px; }
+  a:hover { color: #38bdf8; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar">
+  <div>
+    <strong>MapLibre CustomLayerInterface</strong>
+    <div class="sub">Zero fork · Pre-coalesced 4×1 strips · Direct WebGL2 upload</div>
+  </div>
+  <select id="ds">
+    <option value="rainier-hillshade">Mt. Rainier DEM Hillshade (USGS S3)</option>
+    <option value="rainier-relief">Mt. Rainier Shaded Relief (USGS S3)</option>
+    <option value="s2-rgb">Sentinel-2 Puget Sound RGB (AWS S3)</option>
+  </select>
+  <button id="btn-borders" type="button" aria-pressed="true">Strip Borders</button>
+  <button id="btn-reload" type="button">Cold Reload</button>
+  <div class="kpi-row">
+    <div class="kpi"><b id="k-gets">0</b><span>burst GETs</span></div>
+    <div class="kpi"><b id="k-strips">0</b><span>strips</span></div>
+    <div class="kpi"><b id="k-ttft">–</b><span>TTFT</span></div>
+    <div class="kpi"><b id="k-tot">–</b><span>viewport</span></div>
+    <div class="kpi"><b id="k-vram">0</b><span>VRAM tex</span></div>
+  </div>
+  <a href="./io-lab.html">I/O Lab</a>
+  <a href="./index.html">Full Demo</a>
+</div>
+
+<script type="module">
+import { createCogzillaEngine } from './worker-pool.js';
+import { CogzillaStripLayer } from './cogzilla-custom-layer.js';
+
+const $ = (id) => document.getElementById(id);
+const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
+const S2_RGB = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A/TCI.tif';
+
+const DATASETS = {
+  'rainier-hillshade': {
+    url: DEM_RAINIER,
+    opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    center: [-121.76, 46.853],
+    zoom: 11,
+  },
+  'rainier-relief': {
+    url: DEM_RAINIER,
+    opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' },
+    center: [-121.76, 46.853],
+    zoom: 11,
+  },
+  's2-rgb': {
+    url: S2_RGB,
+    opts: { reproject: 'bilinear' },
+    center: [-122.35, 47.62],
+    zoom: 12,
+  },
+};
+
+const engine = await createCogzillaEngine();
+const initial = DATASETS['rainier-hillshade'];
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      osm: {
+        type: 'raster',
+        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        attribution: '© OpenStreetMap',
+      },
+    },
+    layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
+  },
+  center: initial.center,
+  zoom: initial.zoom,
+});
+map.addControl(new maplibregl.NavigationControl(), 'bottom-right');
+
+const layer = new CogzillaStripLayer({
+  id: 'cogzilla-custom-strips',
+  engine,
+  url: initial.url,
+  opts: initial.opts,
+  maxStripWidth: 4,
+  showBorders: true,
+  onTelemetry: (t) => {
+    $('k-gets').textContent = String(t.gets);
+    $('k-strips').textContent = `${t.completedStrips}/${t.plannedStrips}`;
+    $('k-ttft').textContent = t.ttftMs != null ? `${t.ttftMs}ms` : '–';
+    $('k-tot').textContent = `${t.totalMs}ms`;
+    $('k-vram').textContent = String(t.vramTextures);
+  },
+});
+
+map.on('load', () => {
+  map.addLayer(layer);
+});
+
+let bordersOn = true;
+$('btn-borders').addEventListener('click', () => {
+  bordersOn = !bordersOn;
+  $('btn-borders').setAttribute('aria-pressed', String(bordersOn));
+  layer.setShowBorders(bordersOn);
+});
+
+$('btn-reload').addEventListener('click', () => {
+  void layer.coldReload();
+});
+
+$('ds').addEventListener('change', () => {
+  const ds = DATASETS[$('ds').value];
+  map.jumpTo({ center: ds.center, zoom: ds.zoom });
+  void layer.setSource(ds.url, ds.opts);
+});
+</script>
+</body>
+</html>
