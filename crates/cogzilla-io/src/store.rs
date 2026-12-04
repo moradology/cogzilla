@@ -204,6 +204,7 @@ fn validate_block_request_caps(
         });
     }
     let sidecar = ifd.validity_sidecar(true);
+    let mut seen_mask_indices: Option<std::collections::HashSet<usize>> = None;
     let mut total_compressed: u64 = 0;
     for tidx in active_tile_indices {
         let bc = ifd
@@ -222,17 +223,29 @@ fn validate_block_request_caps(
         match sidecar {
             ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ifd, tidx) {
                 Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present { len: sbc, .. })) => {
-                    if sbc > MAX_COMPRESSED_TILE_BYTES {
-                        return Err(IoError::LimitExceeded {
-                            what: "compressed mask tile bytes",
-                            limit: MAX_COMPRESSED_TILE_BYTES as u64,
-                            actual: sbc as u64,
-                        });
+                    let per_plane =
+                        ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                    let mask_idx = (tidx as usize) % per_plane;
+                    if seen_mask_indices
+                        .get_or_insert_with(std::collections::HashSet::new)
+                        .insert(mask_idx)
+                    {
+                        if sbc > MAX_COMPRESSED_TILE_BYTES {
+                            return Err(IoError::LimitExceeded {
+                                what: "compressed mask tile bytes",
+                                limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                                actual: sbc as u64,
+                            });
+                        }
+                        total_compressed = total_compressed.saturating_add(sbc as u64);
                     }
-                    total_compressed = total_compressed.saturating_add(sbc as u64);
                 }
                 Some(MaskBlockPlan::Stitched { pieces, .. }) => {
+                    let seen = seen_mask_indices.get_or_insert_with(std::collections::HashSet::new);
                     for piece in pieces {
+                        if !seen.insert(piece.mask_idx) {
+                            continue;
+                        }
                         if piece.len > MAX_COMPRESSED_TILE_BYTES {
                             return Err(IoError::LimitExceeded {
                                 what: "compressed mask tile bytes",
@@ -270,19 +283,11 @@ fn validate_block_request_caps(
     Ok(())
 }
 
-/// Pre-fetched mismatched-grid mask pieces ready to stitch onto a decoded data tile.
-struct StitchedMaskBytes<'a> {
-    dst_width: u32,
-    dst_height: u32,
-    pieces: &'a [MaskOverlapPiece],
-    bytes: Vec<&'a [u8]>,
-}
-
 /// Pre-fetched sidecar mask/alpha payload for a single decoded tile (zero-allocation view).
 struct SidecarBytes<'a> {
     sparse_transparent: bool,
     mask: Option<&'a [u8]>,
-    stitched_mask: Option<StitchedMaskBytes<'a>>,
+    predecoded_mask: Option<&'a [u8]>,
     alpha: Option<&'a [u8]>,
 }
 
@@ -301,15 +306,8 @@ fn apply_sidecar_bytes_to_tile(
         mark_tile_all_nodata(tile);
         return Ok(());
     }
-    if let (Some(mask_ifd), Some(stitched)) = (ifd.mask_ifd.as_deref(), sidecar.stitched_mask) {
-        let mask = MaskBlockPlan::decode_stitched(
-            mask_ifd,
-            stitched.dst_width,
-            stitched.dst_height,
-            stitched.pieces,
-            &stitched.bytes,
-        )?;
-        apply_mask_to_tile(tile, &mask);
+    if let Some(mask) = sidecar.predecoded_mask {
+        apply_mask_to_tile(tile, mask);
     } else if let (Some(mask_ifd), Some(mbytes)) = (ifd.mask_ifd.as_deref(), sidecar.mask) {
         let mask_rows = tile_idx
             .map(|tidx| {
@@ -332,8 +330,12 @@ fn apply_sidecar_bytes_to_tile(
 
 /// Resolve the selected validity sidecar (`mask_ifd` or `planar_alpha`) from a local mmap
 /// `CogSource` and apply it via [`apply_sidecar_bytes_to_tile`].
+///
+/// `decoded_mask_cache` memoizes decoded mismatched-grid mask blocks by `mask_idx` across all
+/// tiles in a batch so a single-strip or coarse-tiled mask is read and decoded at most once.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn apply_local_sidecar_to_tile(
     tile: &mut DecodedTile,
     cog_src: &CogSource,
@@ -342,15 +344,15 @@ fn apply_local_sidecar_to_tile(
     tile_idx: u32,
     rows: u32,
     _alpha_plane: Option<usize>,
+    decoded_mask_cache: &mut HashMap<usize, Vec<u8>>,
 ) -> Result<(), IoError> {
     let mut sparse_transparent = false;
     let mut mask_buf: Option<Vec<u8>> = None;
-    let mut stitched_plan: Option<(u32, u32, Vec<MaskOverlapPiece>)> = None;
-    let mut stitched_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut predecoded_mask_buf: Option<Vec<u8>> = None;
     let mut alpha_buf: Option<Vec<u8>> = None;
     let sidecar = ifd.validity_sidecar(true);
     match sidecar {
-        ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ifd, tile_idx) {
+        ValiditySidecar::Mask(mask_ifd) => match sidecar.mask_block_plan(ifd, tile_idx) {
             Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
                 offset: moff,
                 len: mlen,
@@ -372,17 +374,30 @@ fn apply_local_sidecar_to_tile(
                 dst_height,
                 pieces,
             }) => {
-                stitched_bufs.reserve(pieces.len());
                 for piece in &pieces {
-                    let Some(mbytes) = cog_src.read_local_exact(piece.offset, piece.len)? else {
-                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                            required: piece.offset.saturating_add(piece.len as u64),
-                            available: 0,
-                        }));
-                    };
-                    stitched_bufs.push(mbytes);
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        decoded_mask_cache.entry(piece.mask_idx)
+                    {
+                        let Some(mbytes) = cog_src.read_local_exact(piece.offset, piece.len)?
+                        else {
+                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                                required: piece.offset.saturating_add(piece.len as u64),
+                                available: 0,
+                            }));
+                        };
+                        let decoded =
+                            decode_mask_tile_rows(&mbytes, &mask_ifd.layout, piece.mask_rows)?;
+                        e.insert(decoded);
+                    }
                 }
-                stitched_plan = Some((dst_width, dst_height, pieces));
+                let stitched = MaskBlockPlan::stitch_from_decoded(
+                    mask_ifd,
+                    dst_width,
+                    dst_height,
+                    &pieces,
+                    |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
+                )?;
+                predecoded_mask_buf = Some(stitched);
             }
             _ => {}
         },
@@ -406,14 +421,6 @@ fn apply_local_sidecar_to_tile(
         },
         ValiditySidecar::None => {}
     }
-    let stitched_mask = stitched_plan
-        .as_ref()
-        .map(|(dst_width, dst_height, pieces)| StitchedMaskBytes {
-            dst_width: *dst_width,
-            dst_height: *dst_height,
-            pieces: pieces.as_slice(),
-            bytes: stitched_bufs.iter().map(Vec::as_slice).collect(),
-        });
     apply_sidecar_bytes_to_tile(
         tile,
         ifd,
@@ -423,7 +430,7 @@ fn apply_local_sidecar_to_tile(
         SidecarBytes {
             sparse_transparent,
             mask: mask_buf.as_deref(),
-            stitched_mask,
+            predecoded_mask: predecoded_mask_buf.as_deref(),
             alpha: alpha_buf.as_deref(),
         },
     )
@@ -1539,7 +1546,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         let mut sparse_transparent: Vec<bool> = vec![false; owned.len()];
         let mut stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> =
             vec![None; owned.len()];
-        let mut stitched_bytes: Vec<Vec<Option<bytes::Bytes>>> = vec![Vec::new(); owned.len()];
+        let mut unique_mask_meta: HashMap<usize, (u64, u32, u32)> = HashMap::new();
+        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
 
         for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
             let tile_idx = tile_indices[slot];
@@ -1572,14 +1580,18 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         dst_height,
                         pieces,
                     }) => {
-                        stitched_bytes[oi] = vec![None; pieces.len()];
-                        for (pi, piece) in pieces.iter().enumerate() {
-                            req_targets.push((oi, 3, pi));
-                            reqs.push(TileByteReq {
-                                slot: req_targets.len() - 1,
-                                offset: piece.offset,
-                                len: piece.len,
-                            });
+                        for piece in &pieces {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                unique_mask_meta.entry(piece.mask_idx)
+                            {
+                                e.insert((piece.offset, piece.len, piece.mask_rows));
+                                req_targets.push((oi, 3, piece.mask_idx));
+                                reqs.push(TileByteReq {
+                                    slot: req_targets.len() - 1,
+                                    offset: piece.offset,
+                                    len: piece.len,
+                                });
+                            }
                         }
                         stitched_plans[oi] = Some((dst_width, dst_height, pieces));
                     }
@@ -1636,9 +1648,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                             1 => mask_bytes[oi] = Some(bytes),
                             2 => alpha_bytes[oi] = Some(bytes),
                             3 => {
-                                if let Some(slot_b) = stitched_bytes[oi].get_mut(sub) {
-                                    *slot_b = Some(bytes);
-                                }
+                                unique_mask_bytes.insert(sub, bytes);
                             }
                             _ => {}
                         }
@@ -1656,6 +1666,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             }
         }
 
+        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
         for (oi, (slot, guard, _, _)) in owned.into_iter().enumerate() {
             let tile_idx = tile_indices[slot];
             let actual_rows = ifd.block_height(tile_idx);
@@ -1724,25 +1735,40 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             )
             .map_err(IoError::Codec)
             .and_then(|mut tile| {
-                let stitched_mask = if let Some((dst_width, dst_height, ref pieces)) =
-                    stitched_plans[oi]
+                let predecoded_mask_buf = if let (
+                    Some(mask_ifd),
+                    Some((dst_width, dst_height, pieces)),
+                ) = (ifd.mask_ifd.as_deref(), &stitched_plans[oi])
                 {
-                    let mut slices = Vec::with_capacity(pieces.len());
-                    for (pi, piece) in pieces.iter().enumerate() {
-                        let Some(ref b) = stitched_bytes[oi][pi] else {
-                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                required: piece.offset.saturating_add(piece.len as u64),
-                                available: 0,
-                            }));
-                        };
-                        slices.push(b.as_ref());
+                    for piece in pieces {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            decoded_mask_cache.entry(piece.mask_idx)
+                        {
+                            let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
+                                let (off, len, _) = unique_mask_meta
+                                    .get(&piece.mask_idx)
+                                    .copied()
+                                    .unwrap_or((piece.offset, piece.len, piece.mask_rows));
+                                return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                                    required: off.saturating_add(len as u64),
+                                    available: 0,
+                                }));
+                            };
+                            let decoded = decode_mask_tile_rows(
+                                raw_m,
+                                &mask_ifd.layout,
+                                piece.mask_rows,
+                            )?;
+                            e.insert(decoded);
+                        }
                     }
-                    Some(StitchedMaskBytes {
-                        dst_width,
-                        dst_height,
-                        pieces: pieces.as_slice(),
-                        bytes: slices,
-                    })
+                    Some(MaskBlockPlan::stitch_from_decoded(
+                        mask_ifd,
+                        *dst_width,
+                        *dst_height,
+                        pieces,
+                        |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
+                    )?)
                 } else {
                     None
                 };
@@ -1755,7 +1781,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                     SidecarBytes {
                         sparse_transparent: false,
                         mask: mask_bytes[oi].as_deref(),
-                        stitched_mask,
+                        predecoded_mask: predecoded_mask_buf.as_deref(),
                         alpha: alpha_bytes[oi].as_deref(),
                     },
                 )?;
@@ -3768,6 +3794,7 @@ impl CogStore {
                             Some(tile_idx),
                             rows,
                         )?;
+                        let mut decoded_mask_cache = HashMap::new();
                         apply_local_sidecar_to_tile(
                             &mut decoded,
                             cog_src,
@@ -3776,6 +3803,7 @@ impl CogStore {
                             tile_idx,
                             rows,
                             ifd.planar_alpha_plane(),
+                            &mut decoded_mask_cache,
                         )?;
                         Ok(decoded)
                     })();
@@ -4221,6 +4249,7 @@ impl CogStore {
         // uncompressed blocks, and local COGs with an internal mask_ifd).
         let byte_order = ctx.cog.index.byte_order;
         let nodata = cog_tile_nodata(&ctx.cog.index);
+        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
                 let Some(bytes) = ctx.cog_source.read_local_exact(item.offset, item.count)? else {
@@ -4243,6 +4272,7 @@ impl CogStore {
                         *tidx,
                         rows,
                         ctx.alpha_plane,
+                        &mut decoded_mask_cache,
                     )?;
                 }
                 Ok(decoded)
@@ -4626,7 +4656,7 @@ impl CogStore {
             Primary(usize),
             Mask(usize),
             Alpha(usize),
-            StitchedMask(usize, usize),
+            StitchedMask(usize),
         }
 
         let n = owned.len();
@@ -4634,7 +4664,9 @@ impl CogStore {
         let mut targets: Vec<JointTarget> = Vec::with_capacity(n * 2);
         let mut sparse_transparent = vec![false; n];
         let mut stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> = vec![None; n];
-        let mut stitched_bytes: Vec<Vec<Option<bytes::Bytes>>> = vec![Vec::new(); n];
+        let mut unique_mask_seen: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
 
         let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK);
 
@@ -4668,14 +4700,15 @@ impl CogStore {
                             dst_height,
                             pieces,
                         }) => {
-                            stitched_bytes[i] = vec![None; pieces.len()];
-                            for (pi, piece) in pieces.iter().enumerate() {
-                                targets.push(JointTarget::StitchedMask(i, pi));
-                                reqs.push(TileByteReq {
-                                    slot: targets.len() - 1,
-                                    offset: piece.offset,
-                                    len: piece.len,
-                                });
+                            for piece in &pieces {
+                                if unique_mask_seen.insert(piece.mask_idx) {
+                                    targets.push(JointTarget::StitchedMask(piece.mask_idx));
+                                    reqs.push(TileByteReq {
+                                        slot: targets.len() - 1,
+                                        offset: piece.offset,
+                                        len: piece.len,
+                                    });
+                                }
                             }
                             stitched_plans[i] = Some((dst_width, dst_height, pieces));
                         }
@@ -4730,10 +4763,8 @@ impl CogStore {
                     JointTarget::Primary(idx) => primary_bytes[idx] = Some(slice),
                     JointTarget::Mask(idx) => mask_bytes[idx] = Some(slice),
                     JointTarget::Alpha(idx) => alpha_bytes[idx] = Some(slice),
-                    JointTarget::StitchedMask(idx, pi) => {
-                        if let Some(slot_b) = stitched_bytes[idx].get_mut(pi) {
-                            *slot_b = Some(slice);
-                        }
+                    JointTarget::StitchedMask(mask_idx) => {
+                        unique_mask_bytes.insert(mask_idx, slice);
                     }
                 }
             }
@@ -4793,6 +4824,7 @@ impl CogStore {
         if fetch_err.is_none() {
             let byte_order = ctx.cog.index.byte_order;
             let nodata = cog_tile_nodata(&ctx.cog.index);
+            let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
             for (i, owned_slot) in owned.iter_mut().enumerate() {
                 let orig_slot = owned_slot.slot;
                 let Some(ref raw_primary) = primary_bytes[i] else {
@@ -4813,32 +4845,55 @@ impl CogStore {
                     rows,
                 ) {
                     Ok(mut decoded) => {
-                        let stitched_mask = if let Some((dst_width, dst_height, ref pieces)) =
-                            stitched_plans[i]
+                        let predecoded_mask_buf = if let (
+                            Some(mask_ifd),
+                            Some((dst_width, dst_height, pieces)),
+                        ) = (ctx.ifd.mask_ifd.as_deref(), &stitched_plans[i])
                         {
-                            let mut slices = Vec::with_capacity(pieces.len());
-                            let mut missing_err = None;
-                            for (pi, piece) in pieces.iter().enumerate() {
-                                if let Some(ref b) = stitched_bytes[i][pi] {
-                                    slices.push(b.as_ref());
-                                } else {
-                                    missing_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                        required: piece.offset.saturating_add(piece.len as u64),
-                                        available: 0,
-                                    }));
-                                    break;
+                            let mut decode_err = None;
+                            for piece in pieces {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    decoded_mask_cache.entry(piece.mask_idx)
+                                {
+                                    let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
+                                        decode_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                                            required: piece.offset.saturating_add(piece.len as u64),
+                                            available: 0,
+                                        }));
+                                        break;
+                                    };
+                                    match decode_mask_tile_rows(
+                                        raw_m,
+                                        &mask_ifd.layout,
+                                        piece.mask_rows,
+                                    ) {
+                                        Ok(dec) => {
+                                            e.insert(dec);
+                                        }
+                                        Err(err) => {
+                                            decode_err = Some(IoError::Codec(err));
+                                            break;
+                                        }
+                                    }
                                 }
                             }
-                            if let Some(e) = missing_err {
+                            if let Some(e) = decode_err {
                                 fetch_err = Some(e);
                                 break;
                             }
-                            Some(StitchedMaskBytes {
-                                dst_width,
-                                dst_height,
-                                pieces: pieces.as_slice(),
-                                bytes: slices,
-                            })
+                            match MaskBlockPlan::stitch_from_decoded(
+                                mask_ifd,
+                                *dst_width,
+                                *dst_height,
+                                pieces,
+                                |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
+                            ) {
+                                Ok(buf) => Some(buf),
+                                Err(err) => {
+                                    fetch_err = Some(IoError::Codec(err));
+                                    break;
+                                }
+                            }
                         } else {
                             None
                         };
@@ -4851,7 +4906,7 @@ impl CogStore {
                             SidecarBytes {
                                 sparse_transparent: sparse_transparent[i],
                                 mask: mask_bytes[i].as_deref(),
-                                stitched_mask,
+                                predecoded_mask: predecoded_mask_buf.as_deref(),
                                 alpha: alpha_bytes[i].as_deref(),
                             },
                         ) {
@@ -5235,8 +5290,9 @@ impl CogStore {
         let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
         let mut stitched_plans_by_slot: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> =
             vec![None; span.items.len()];
-        let mut stitched_bytes_by_slot: Vec<Vec<Option<bytes::Bytes>>> =
-            vec![Vec::new(); span.items.len()];
+        let mut unique_mask_seen: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
         let mut sparse_transparent_by_slot: Vec<bool> = vec![false; span.items.len()];
 
         // Resolve the governing validity sidecar (`mask_ifd` exclusively overrides `planar_alpha`).
@@ -5270,14 +5326,15 @@ impl CogStore {
                                 dst_height,
                                 pieces,
                             }) => {
-                                stitched_bytes_by_slot[idx_in_span] = vec![None; pieces.len()];
-                                for (pi, piece) in pieces.iter().enumerate() {
-                                    mtargets.push((idx_in_span, Some(pi)));
-                                    mreqs.push(TileByteReq {
-                                        slot: mtargets.len() - 1,
-                                        offset: piece.offset,
-                                        len: piece.len,
-                                    });
+                                for piece in &pieces {
+                                    if unique_mask_seen.insert(piece.mask_idx) {
+                                        mtargets.push((idx_in_span, Some(piece.mask_idx)));
+                                        mreqs.push(TileByteReq {
+                                            slot: mtargets.len() - 1,
+                                            offset: piece.offset,
+                                            len: piece.len,
+                                        });
+                                    }
                                 }
                                 stitched_plans_by_slot[idx_in_span] =
                                     Some((dst_width, dst_height, pieces));
@@ -5299,14 +5356,12 @@ impl CogStore {
                     {
                         Ok(bytes) => {
                             for (ri, b_opt) in bytes.into_iter().enumerate() {
-                                let (idx_in_span, pi_opt) = mtargets[ri];
-                                match pi_opt {
+                                let (idx_in_span, midx_opt) = mtargets[ri];
+                                match midx_opt {
                                     None => mask_bytes_by_slot[idx_in_span] = b_opt,
-                                    Some(pi) => {
-                                        if let Some(slot_b) =
-                                            stitched_bytes_by_slot[idx_in_span].get_mut(pi)
-                                        {
-                                            *slot_b = b_opt;
+                                    Some(mask_idx) => {
+                                        if let Some(b) = b_opt {
+                                            unique_mask_bytes.insert(mask_idx, b);
                                         }
                                     }
                                 }
@@ -5364,6 +5419,7 @@ impl CogStore {
             return;
         }
 
+        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
         for (idx_in_span, item) in span.items.into_iter().enumerate() {
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;
@@ -5398,32 +5454,55 @@ impl CogStore {
                             &decoded,
                         );
                     }
-                    let stitched_mask = if let Some((dst_width, dst_height, ref pieces)) =
-                        stitched_plans_by_slot[idx_in_span]
+                    let predecoded_mask_buf = if let (
+                        Some(mask_ifd),
+                        Some((dst_width, dst_height, pieces)),
+                    ) = (ctx.ifd.mask_ifd.as_deref(), &stitched_plans_by_slot[idx_in_span])
                     {
-                        let mut slices = Vec::with_capacity(pieces.len());
-                        let mut missing_err = None;
-                        for (pi, piece) in pieces.iter().enumerate() {
-                            if let Some(ref b) = stitched_bytes_by_slot[idx_in_span][pi] {
-                                slices.push(b.as_ref());
-                            } else {
-                                missing_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                    required: piece.offset.saturating_add(piece.len as u64),
-                                    available: 0,
-                                }));
-                                break;
+                        let mut decode_err = None;
+                        for piece in pieces {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                decoded_mask_cache.entry(piece.mask_idx)
+                            {
+                                let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
+                                    decode_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                                        required: piece.offset.saturating_add(piece.len as u64),
+                                        available: 0,
+                                    }));
+                                    break;
+                                };
+                                match decode_mask_tile_rows(
+                                    raw_m,
+                                    &mask_ifd.layout,
+                                    piece.mask_rows,
+                                ) {
+                                    Ok(dec) => {
+                                        e.insert(dec);
+                                    }
+                                    Err(err) => {
+                                        decode_err = Some(IoError::Codec(err));
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        if let Some(e) = missing_err {
+                        if let Some(e) = decode_err {
                             *fetch_err = Some(e);
                             continue;
                         }
-                        Some(StitchedMaskBytes {
-                            dst_width,
-                            dst_height,
-                            pieces: pieces.as_slice(),
-                            bytes: slices,
-                        })
+                        match MaskBlockPlan::stitch_from_decoded(
+                            mask_ifd,
+                            *dst_width,
+                            *dst_height,
+                            pieces,
+                            |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
+                        ) {
+                            Ok(buf) => Some(buf),
+                            Err(err) => {
+                                *fetch_err = Some(IoError::Codec(err));
+                                continue;
+                            }
+                        }
                     } else {
                         None
                     };
@@ -5436,7 +5515,7 @@ impl CogStore {
                         SidecarBytes {
                             sparse_transparent: sparse_transparent_by_slot[idx_in_span],
                             mask: mask_bytes_by_slot[idx_in_span].as_deref(),
-                            stitched_mask,
+                            predecoded_mask: predecoded_mask_buf.as_deref(),
                             alpha: alpha_bytes_by_slot[idx_in_span].as_deref(),
                         },
                     ) {
@@ -8474,6 +8553,46 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         ));
         // Clear to avoid unused mut warning on `idx`.
         let _ = &mut idx;
+    }
+
+    #[test]
+    fn shared_single_strip_mask_counted_once_against_compressed_cap() {
+        // 8192x8192 image with 256x256 tiles (32x32 = 1024 tiles) and a single 1.9 MB 1-bit mask
+        // strip shared across all tiles. Requesting 144 tiles must count the 1.9 MB mask strip
+        // once, not 144 * 1.9 MB = 273 MB (> 256 MiB cap).
+        let idx = parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap();
+        let mut ifd = idx.ifds[0].clone();
+        ifd.width = 8192;
+        ifd.height = 8192;
+        ifd.tile_width = 256;
+        ifd.tile_height = 256;
+        ifd.tiles_across = 32;
+        ifd.tiles_down = 32;
+        ifd.tile_offsets = vec![1024u64; 1024].into_boxed_slice();
+        ifd.tile_byte_counts = vec![1024u32; 1024].into_boxed_slice();
+        ifd.mask_ifd = Some(Box::new(cogzilla_tiff::MaskIfdMeta {
+            width: 8192,
+            height: 8192,
+            tile_width: 8192,
+            tile_height: 8192,
+            tiles_across: 1,
+            tiles_down: 1,
+            bits_per_sample: 1,
+            compression: cogzilla_tiff::Compression::None,
+            predictor: cogzilla_tiff::Predictor::None,
+            is_stripped: true,
+            tile_offsets: vec![4096].into_boxed_slice(),
+            tile_byte_counts: vec![1_900_000].into_boxed_slice(),
+            layout: cogzilla_codec::MaskBlockLayout {
+                tile_width: 8192,
+                tile_height: 8192,
+                bits_per_sample: 1,
+                compression: cogzilla_tiff::Compression::None,
+                predictor: cogzilla_tiff::Predictor::None,
+            },
+        }));
+        validate_block_request_caps(&ifd, 0u32..144)
+            .expect("shared 1.9 MB single-strip mask must be counted once across 144 tiles");
     }
 
     #[tokio::test]

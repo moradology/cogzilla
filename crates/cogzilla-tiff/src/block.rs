@@ -83,26 +83,28 @@ pub enum MaskBlockPlan {
 }
 
 impl MaskBlockPlan {
-    /// Decode and stitch `piece_bytes` (aligned 1-to-1 with `pieces`) into a `(dst_width × dst_height)`
-    /// validity buffer (`0` = nodata, `255` = valid) at data-block stride.
-    pub fn decode_stitched(
+    /// Stitch pre-decoded mask blocks (resolved by `mask_idx` via `get_decoded`) into a
+    /// `(dst_width × dst_height)` validity buffer (`0` = nodata, `255` = valid) at data-block
+    /// stride. Callers decoding multiple data tiles that overlap the same larger mask block
+    /// (e.g. a single-strip mask spanning many data tiles) can decode each `mask_idx` once and
+    /// share the decoded buffer across tiles.
+    pub fn stitch_from_decoded<'b>(
         mask_ifd: &MaskIfdMeta,
         dst_width: u32,
         dst_height: u32,
         pieces: &[MaskOverlapPiece],
-        piece_bytes: &[&[u8]],
+        mut get_decoded: impl FnMut(usize) -> Option<&'b [u8]>,
     ) -> Result<Vec<u8>, CodecError> {
-        if pieces.len() != piece_bytes.len() {
-            return Err(CodecError::Unsupported(
-                "mismatched mask piece byte count for stitched internal mask decode".into(),
-            ));
-        }
         let dst_w = dst_width as usize;
         let dst_h = dst_height as usize;
         let src_w = mask_ifd.tile_width as usize;
         let mut out = vec![0u8; dst_w.saturating_mul(dst_h)];
-        for (piece, bytes) in pieces.iter().zip(piece_bytes.iter()) {
-            let decoded = decode_mask_tile_rows(bytes, &mask_ifd.layout, piece.mask_rows)?;
+        for piece in pieces {
+            let decoded = get_decoded(piece.mask_idx).ok_or_else(|| {
+                CodecError::Unsupported(
+                    "missing pre-decoded mask block for stitched internal mask".into(),
+                )
+            })?;
             let copy_w = piece.copy_w as usize;
             let copy_h = piece.copy_h as usize;
             let src_x = piece.src_x as usize;
@@ -121,6 +123,32 @@ impl MaskBlockPlan {
             }
         }
         Ok(out)
+    }
+
+    /// Decode and stitch `piece_bytes` (aligned 1-to-1 with `pieces`) into a `(dst_width × dst_height)`
+    /// validity buffer (`0` = nodata, `255` = valid) at data-block stride.
+    pub fn decode_stitched(
+        mask_ifd: &MaskIfdMeta,
+        dst_width: u32,
+        dst_height: u32,
+        pieces: &[MaskOverlapPiece],
+        piece_bytes: &[&[u8]],
+    ) -> Result<Vec<u8>, CodecError> {
+        if pieces.len() != piece_bytes.len() {
+            return Err(CodecError::Unsupported(
+                "mismatched mask piece byte count for stitched internal mask decode".into(),
+            ));
+        }
+        let mut decoded_pieces = Vec::with_capacity(pieces.len());
+        for (piece, bytes) in pieces.iter().zip(piece_bytes.iter()) {
+            decoded_pieces.push(decode_mask_tile_rows(bytes, &mask_ifd.layout, piece.mask_rows)?);
+        }
+        let mut idx = 0usize;
+        Self::stitch_from_decoded(mask_ifd, dst_width, dst_height, pieces, |_| {
+            let slice = decoded_pieces.get(idx).map(Vec::as_slice);
+            idx += 1;
+            slice
+        })
     }
 }
 
