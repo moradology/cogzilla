@@ -12,16 +12,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrStore};
-use crate::store::{
-    RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
-};
-use crate::virtual_store::{
-    ChunkLocation, ChunkTarget, VirtualChunkResolver, check_ranges_overflow, fetch_target_get,
-    fetch_target_range, fetch_target_range_validated, fetch_target_range_with_validator,
-    fetch_target_ranges_for_key, fetch_target_ranges_for_key_validated,
-    fetch_target_shard_index_tail, fetch_target_size, fetch_target_suffix_with_size,
-    fetch_target_suffix_with_size_and_validator,
-};
+use crate::virtual_store::{ChunkLocation, ChunkTarget, VirtualChunkResolver};
 use crate::{ZarrError, ZarrVersion};
 
 /// Default upper bound (128 MiB) when loading a Kerchunk v1 JSON manifest.
@@ -264,8 +255,7 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
 }
 
 impl<S: ZarrStore> KerchunkStore<S> {
-    fn resolve_target(&self, key: &str) -> Option<ChunkTarget> {
-        let trimmed = key.trim_start_matches('/');
+    fn resolve_target(&self, trimmed: &str) -> Option<ChunkTarget> {
         if let Some(loc) = self.refs.get(trimmed) {
             return Some(ChunkTarget::from(loc.clone()));
         }
@@ -273,6 +263,19 @@ impl<S: ZarrStore> KerchunkStore<S> {
             return self.synthesize_v2_consolidated().map(ChunkTarget::Inline);
         }
         None
+    }
+
+    fn prepare_read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> (
+        &'a dyn ZarrStore,
+        &'a str,
+        impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
+    ) {
+        let trimmed = key.trim_start_matches('/');
+        let target = self.resolve_target(trimmed);
+        (&self.inner, trimmed, std::future::ready(Ok(target)))
     }
 }
 
@@ -301,17 +304,6 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
         self.inner.put_decoded_chunk_at(key, generation, bytes);
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_get(self, &self.inner, trimmed, target).await
-        })
-    }
-
     fn get_resolved_store_key<'a>(
         &'a self,
         key: &'a str,
@@ -319,172 +311,7 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
         self.inner.get(key)
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_range(self, &self.inner, trimmed, target, start, end).await
-        })
-    }
-
-    fn get_range_with_validator<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_range_with_validator(self, &self.inner, trimmed, target, start, end).await
-        })
-    }
-
-    fn get_range_validated<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_range_validated(self, &self.inner, trimmed, target, start, end, validator)
-                .await
-        })
-    }
-
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_size(self, &self.inner, trimmed, target).await
-        })
-    }
-
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_suffix_with_size(self, &self.inner, trimmed, target, suffix_bytes).await
-        })
-    }
-
-    fn get_suffix_with_size_and_validator<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_suffix_with_size_and_validator(
-                self,
-                &self.inner,
-                trimmed,
-                target,
-                suffix_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        demanded_chunks: usize,
-        total_inner_chunks: usize,
-        uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                return Ok(None);
-            };
-            fetch_target_shard_index_tail(
-                self,
-                &self.inner,
-                trimmed,
-                target,
-                index_bytes,
-                demanded_chunks,
-                total_inner_chunks,
-                uncompressed_shard_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                check_ranges_overflow(trimmed, ranges)?;
-                return Ok(vec![None; ranges.len()]);
-            };
-            fetch_target_ranges_for_key(self, &self.inner, trimmed, target, ranges).await
-        })
-    }
-
-    fn get_ranges_for_key_validated<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        let target = self.resolve_target(trimmed);
-        Box::pin(async move {
-            let Some(target) = target else {
-                check_ranges_overflow(trimmed, ranges)?;
-                return Ok(vec![None; ranges.len()]);
-            };
-            fetch_target_ranges_for_key_validated(
-                self,
-                &self.inner,
-                trimmed,
-                target,
-                ranges,
-                validator,
-            )
-            .await
-        })
-    }
+    crate::impl_resolved_reads!();
 
     fn list_dir<'a>(
         &'a self,
