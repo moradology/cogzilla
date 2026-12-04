@@ -2363,19 +2363,17 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                 ColdSuffixFetch::Direct((bytes, start, total_size, validator))
                                 | ColdSuffixFetch::Fallback((bytes, start, total_size, validator)),
                             ) => {
-                                if flight.is_fresh() {
-                                    caches.remote_chunks.record_size_if_epoch(
-                                        &size_key,
-                                        Some(total_size),
-                                        size_epoch,
-                                    );
-                                    flight.put_index_if_fresh(
-                                        Arc::clone(&index_key),
-                                        bytes.clone(),
-                                        total_size,
-                                        validator.clone(),
-                                    );
-                                }
+                                caches.remote_chunks.record_size_if_epoch(
+                                    &size_key,
+                                    Some(total_size),
+                                    size_epoch,
+                                );
+                                flight.put_index_if_fresh(
+                                    Arc::clone(&index_key),
+                                    bytes.clone(),
+                                    total_size,
+                                    validator.clone(),
+                                );
                                 let out = bytes.to_vec();
                                 flight.finish(Ok(Some((
                                     bytes,
@@ -4939,6 +4937,123 @@ mod tests {
             assert_eq!(cached_footer.as_ref(), b"_REV");
             assert_eq!(cached_total, 20);
             assert_eq!(cached_val.as_deref(), Some("e:\"rev-B\""));
+        }
+
+        // 4. Exact owner under `shard_indexes.clear()` only:
+        //    Compact footer is fenced, while object size still records under its independent
+        //    `size_epoch`.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"EXACT_20_BYTE_OBJECT"),
+                total_size: Some(20),
+                etag: Some("\"rev-E\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/fence-exact-index-only",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let task = tokio::spawn(async move {
+                owner_adapter
+                    .get_suffix_with_size_and_validator("c/0", 4)
+                    .await
+                    .unwrap()
+                    .expect("exact footer")
+            });
+            store.entered.notified().await;
+
+            caches.shard_indexes.clear();
+            store.release.notify_one();
+            let (footer, total, _) = task.await.unwrap();
+            assert_eq!(footer, b"JECT");
+            assert_eq!(total, 20);
+
+            let uri = "https://example.com/fence-exact-index-only/c/0";
+            let size_key = scoped_cache_key(uri, None);
+            let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, None, 4));
+            assert!(
+                caches.shard_indexes.get_confirmed(&index_key, 0).is_none(),
+                "compact footer write must be fenced by shard_indexes.clear()"
+            );
+            assert_eq!(
+                caches.remote_chunks.cached_size(&size_key),
+                Some(20),
+                "exact path records size under independent size_epoch"
+            );
+        }
+
+        // 5. Speculative owner paused in renewal with `remote_chunks.clear()` only:
+        //    Compact footer lands (index flight still fresh), while size, hint, and speculative
+        //    payload are fenced by the pre-renewal remote/size epochs.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"SEED_PAYLOAD_000"),
+                total_size: Some(16),
+                etag: Some("\"rev-0\"".to_string()),
+                last_modified: None,
+            })));
+            store.gate_unchanged_call = Some(0);
+            store.push_unchanged(false);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"SPEC_AFTER_RENEW"),
+                total_size: Some(16),
+                etag: Some("\"rev-1\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let base = ByteStoreZarrAdapter::from_url(
+                "https://example.com/fence-spec-renewal-remote",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+            let gen0 = base.with_cache_scope("root#mgen:0");
+            let _ = gen0
+                .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                .await
+                .unwrap()
+                .expect("seeded");
+
+            let gen1 = base.with_cache_scope("root#mgen:1");
+            let owner_adapter = gen1.clone();
+            let task = tokio::spawn(async move {
+                owner_adapter
+                    .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                    .await
+                    .unwrap()
+                    .expect("spec tail")
+            });
+            store.entered.notified().await;
+
+            caches.remote_chunks.clear();
+            store.release.notify_one();
+            let tail = task.await.unwrap();
+            assert_eq!(tail.raw, b"SPEC_AFTER_RENEW");
+
+            let uri = "https://example.com/fence-spec-renewal-remote/c/0";
+            let size_key = scoped_cache_key(uri, Some("root#mgen:1"));
+            let whole_key = scoped_whole_shard_cache_key(uri, Some("root#mgen:1"), Some("e:\"rev-1\""));
+            let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, Some("root"), 4));
+            assert!(
+                caches.shard_indexes.get_confirmed(&index_key, 1).is_some(),
+                "compact footer lands when only remote_chunks was cleared during renewal"
+            );
+            assert!(
+                caches.remote_chunks.cached_size(&size_key).is_none(),
+                "pre-renewal size_epoch fences stale size write"
+            );
+            assert!(
+                caches.remote_chunks.get(&whole_key).is_none(),
+                "pre-renewal remote_epoch fences stale speculative payload write"
+            );
         }
     }
 
