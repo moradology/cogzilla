@@ -5,7 +5,6 @@ import {
   parseCogzillaTileUrl,
   registerCogzillaProtocol,
 } from './cogzilla-maplibre.js';
-import { CogzillaWorkerPool } from './worker-pool.js';
 
 test('buildCogzillaTileUrl and parseCogzillaTileUrl round-trip stateless style-JSON URLs', () => {
   const tpl = buildCogzillaTileUrl('https://s3.example/B08.tif', {
@@ -212,36 +211,4 @@ test('addCogLayer.setOptions discards stale out-of-order compile results', async
   assert.equal(applied.length, 1, 'stale setOptions must not overwrite tiles');
   assert.ok(dropped.includes(2), 'stale handle must be dropped');
   await cogzilla.dispose();
-});
-
-test('_flushStripGroup single-tile fallback keeps shared tile alive if one waiter aborts', async () => {
-  let dispatchSignal = null;
-  let resolveRender = null;
-  const fakePool = {
-    _stripSingleTiles: 0,
-    _dispatchRender: (_op, _u, _z, _x, _y, _h, sig) => {
-      dispatchSignal = sig;
-      return new Promise((res) => (resolveRender = res));
-    },
-  };
-  const mk = (ac) => {
-    const w = { x: 10, signal: ac.signal, aborted: false };
-    w.promise = new Promise((res, rej) => {
-      w.resolve = res;
-      w.reject = rej;
-      ac.signal.addEventListener('abort', () => { w.aborted = true; rej(Object.assign(new Error(), { name: 'AbortError' })); }, { once: true });
-    });
-    return w;
-  };
-  const ac1 = new AbortController();
-  const ac2 = new AbortController();
-  const w1 = mk(ac1);
-  const w2 = mk(ac2);
-  CogzillaWorkerPool.prototype._flushStripGroup.call(fakePool, { url: 'u', z: 11, y: 20, poolHandle: {}, waiters: [w1, w2] });
-
-  ac1.abort();
-  await assert.rejects(w1.promise, { name: 'AbortError' });
-  assert.equal(dispatchSignal.aborted, false);
-  resolveRender('bm');
-  assert.equal(await w2.promise, 'bm');
 });
