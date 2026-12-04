@@ -16,23 +16,40 @@ use serde_json::{Value, json};
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::grid_plan::multiscale_downsample_factor;
 
+/// Resolve the default multiscale base `(group_path, variable)` (`levels[0]`) when no explicit
+/// `group` is pinned. Preserves both `group_path` and `variable` so direct-array OME-Zarr
+/// pyramids (where levels `"0"`, `"1"`, ... share the parent group) hand off the selected array.
+pub fn resolve_default_multiscale_target(
+    hierarchy: &ZarrHierarchy,
+    explicit_group: Option<&str>,
+    variable: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if explicit_group.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(hierarchy, &root_g, variable)
+    {
+        (
+            Some(pyr.levels[0].group_path.clone()),
+            Some(pyr.levels[0].variable.clone()),
+        )
+    } else {
+        (
+            explicit_group.map(str::to_string),
+            variable.map(str::to_string),
+        )
+    }
+}
+
 /// Resolve the default multiscale base group (`levels[0]`) when no explicit `group` is pinned.
 pub fn resolve_default_multiscale_group(
     hierarchy: &ZarrHierarchy,
     explicit_group: Option<&str>,
     variable: Option<&str>,
 ) -> Option<String> {
-    if explicit_group.is_none()
-        && let Ok(root_g) = hierarchy.group(None)
-        && let Ok(Some(pyr)) = MultiscalePyramid::discover(hierarchy, &root_g, variable)
-    {
-        Some(pyr.levels[0].group_path.clone())
-    } else {
-        explicit_group.map(str::to_string)
-    }
+    resolve_default_multiscale_target(hierarchy, explicit_group, variable).0
 }
 
-/// Parameters for [`resolve_multiscale_group_for_tile`].
+/// Parameters for [`resolve_multiscale_target_for_tile`] / [`resolve_multiscale_group_for_tile`].
 pub struct ZarrMultiscaleTileParams<'a, Z: ZarrStore> {
     pub caches: &'a ZarrCaches,
     pub url: Option<&'a str>,
@@ -57,11 +74,11 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrMultiscaleTileParams<'_, Z> {
     }
 }
 
-/// Resolve the best GeoZarr / OME-Zarr multiscale pyramid group for a tile request when no
-/// explicit `group` is pinned (#375).
-pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
+/// Resolve the best GeoZarr / OME-Zarr multiscale pyramid `(group_path, variable)` for a tile
+/// request when no explicit `group` is pinned (#375, #1881).
+pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     params: &ZarrMultiscaleTileParams<'_, Z>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let ZarrMultiscaleTileParams {
         caches,
         url,
@@ -75,6 +92,7 @@ pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
         out_dim,
     } = *params;
     let mut effective_group = explicit_group.map(str::to_string);
+    let mut effective_variable = variable.map(str::to_string);
     if effective_group.is_none()
         && let Some(pyr) = caches.discover_multiscale_cached(url, validator, hierarchy, variable)
     {
@@ -103,9 +121,18 @@ pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
             );
             let chosen = pyr.select_for_downsample(req_downsample);
             effective_group = Some(chosen.group_path.clone());
+            effective_variable = Some(chosen.variable.clone());
         }
     }
-    effective_group
+    (effective_group, effective_variable)
+}
+
+/// Resolve the best GeoZarr / OME-Zarr multiscale pyramid group for a tile request when no
+/// explicit `group` is pinned (#375).
+pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
+    params: &ZarrMultiscaleTileParams<'_, Z>,
+) -> Option<String> {
+    resolve_multiscale_target_for_tile(params).await.0
 }
 
 /// Build `/zarr/info` metadata JSON and WGS84 bounds for a selected Zarr variable.
@@ -740,6 +767,93 @@ mod tests {
             assert_eq!(
                 resolve_multiscale_group_for_tile(&explicit_params).await.as_deref(),
                 Some("1")
+            );
+        }
+
+        #[tokio::test]
+        async fn direct_array_ome_multiscale_tile_resolution_hands_off_selected_variable() {
+            let mem = MemoryByteStore::new();
+            let base = "mem://ome_direct.zarr";
+            let zmeta = json!({
+                "zarr_consolidated_format": 1,
+                "metadata": {
+                    ".zgroup": { "zarr_format": 2 },
+                    ".zattrs": {
+                        "multiscales": [{
+                            "version": "0.4",
+                            "datasets": [
+                                {
+                                    "path": "0",
+                                    "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]
+                                },
+                                {
+                                    "path": "1",
+                                    "coordinateTransformations": [{"type": "scale", "scale": [2, 2]}]
+                                }
+                            ]
+                        }]
+                    },
+                    "x/.zarray": {
+                        "zarr_format": 2, "shape": [8], "chunks": [8],
+                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                    },
+                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                    "y/.zarray": {
+                        "zarr_format": 2, "shape": [8], "chunks": [8],
+                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                    },
+                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                    "0/.zarray": {
+                        "zarr_format": 2, "shape": [8, 8], "chunks": [8, 8],
+                        "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null
+                    },
+                    "0/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
+                    "1/.zarray": {
+                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                        "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null
+                    },
+                    "1/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+                }
+            });
+            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+            mem.insert(format!("{base}/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]));
+            mem.insert(format!("{base}/y/0"), f64_le(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5]));
+
+            let caches = Arc::new(ZarrCaches::new());
+            let (adapter, hierarchy, validator) =
+                open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+
+            // Default multiscale target selects root group "" and finest array "0".
+            assert_eq!(
+                resolve_default_multiscale_target(&hierarchy, None, None),
+                (Some(String::new()), Some("0".to_string()))
+            );
+
+            // Fine tile selects ("", "0"); coarse tile selects ("", "1") even when caller passed variable="0".
+            let fine_params = ZarrMultiscaleTileParams {
+                caches: &caches,
+                url: Some(base),
+                validator: &validator,
+                store: &adapter,
+                hierarchy: &hierarchy,
+                explicit_group: None,
+                variable: Some("0"),
+                dst_crs: &CrsModel::Geographic,
+                tile_bounds: [0.0, 0.0, 8.0, 8.0],
+                out_dim: 8,
+            };
+            assert_eq!(
+                resolve_multiscale_target_for_tile(&fine_params).await,
+                (Some(String::new()), Some("0".to_string()))
+            );
+
+            let coarse_params = ZarrMultiscaleTileParams {
+                out_dim: 2,
+                ..fine_params
+            };
+            assert_eq!(
+                resolve_multiscale_target_for_tile(&coarse_params).await,
+                (Some(String::new()), Some("1".to_string()))
             );
         }
 
