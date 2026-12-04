@@ -2218,9 +2218,10 @@ mod tests {
             };
             assert!(read_zarr_window(&empty_read).await.unwrap().blocks.is_empty());
 
-            let ZarrBandSelection::Temporal(mut invalid) = temporal else {
+            let ZarrBandSelection::Temporal(plan) = &temporal else {
                 panic!("expected temporal selection");
             };
+            let mut invalid = plan.clone();
             invalid.pinned.push((invalid.time_axis, 0));
             let invalid = ZarrBandSelection::Temporal(invalid);
             empty_read.selection = &invalid;
