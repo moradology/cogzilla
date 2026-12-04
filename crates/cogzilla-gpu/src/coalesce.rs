@@ -1800,13 +1800,115 @@ enum PipeKind {
     PansharpenF32,
 }
 
+enum PreparedPixels {
+    Rgba8 {
+        dst_w: usize,
+        dst_h: usize,
+    },
+    IndexedU8 {
+        dst_w: usize,
+        dst_h: usize,
+        words_per_row: usize,
+    },
+    RawF32 {
+        dst_w: usize,
+        dst_h: usize,
+        planes: usize,
+    },
+}
+
+impl PreparedPixels {
+    #[inline]
+    fn from_format(output: CoalescedOutput, dst_w: usize, dst_h: usize, planes: usize) -> Self {
+        match output {
+            CoalescedOutput::Rgba8 => Self::Rgba8 { dst_w, dst_h },
+            CoalescedOutput::IndexedU8 => Self::IndexedU8 {
+                dst_w,
+                dst_h,
+                words_per_row: dst_w.div_ceil(4),
+            },
+            CoalescedOutput::RawF32 => Self::RawF32 {
+                dst_w,
+                dst_h,
+                planes,
+            },
+        }
+    }
+
+    #[inline]
+    fn staging_words(&self) -> usize {
+        match *self {
+            Self::Rgba8 { dst_w, dst_h } => dst_w * dst_h,
+            Self::IndexedU8 {
+                dst_h,
+                words_per_row,
+                ..
+            } => words_per_row * dst_h,
+            Self::RawF32 {
+                dst_w,
+                dst_h,
+                planes,
+            } => dst_w * dst_h * planes,
+        }
+    }
+}
+
+enum PreparedOutput {
+    Pixels(PreparedPixels),
+    JpegCoeffs {
+        mcu_w: u32,
+        mcu_h: u32,
+        bind_group: wgpu::BindGroup,
+    },
+    Stats {
+        num_wg: u32,
+        bind_group: wgpu::BindGroup,
+    },
+}
+
+impl PreparedOutput {
+    const STATS_RESOLVED_WORDS: usize =
+        std::mem::size_of::<crate::stats::ResolvedStats>() / std::mem::size_of::<u32>();
+    const STATS_HIST_WORDS: usize = 2 * crate::stats::CDF_BINS;
+
+    #[inline]
+    fn staging_words(&self) -> usize {
+        match self {
+            Self::Pixels(pixels) => pixels.staging_words(),
+            Self::JpegCoeffs { mcu_w, mcu_h, .. } => (*mcu_w as usize) * (*mcu_h as usize) * 192,
+            Self::Stats { num_wg, .. } => {
+                Self::STATS_RESOLVED_WORDS + Self::STATS_HIST_WORDS + (*num_wg as usize)
+            }
+        }
+    }
+
+    #[inline]
+    fn staging_bytes(&self) -> usize {
+        self.staging_words() * std::mem::size_of::<u32>()
+    }
+
+    fn extract_bytes(&self, mapped_slice: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Pixels(PreparedPixels::IndexedU8 {
+                dst_w,
+                dst_h,
+                words_per_row,
+            }) => crate::wgpu_util::unpack_indexed_u8(
+                mapped_slice,
+                *dst_w,
+                *dst_h,
+                *words_per_row,
+            ),
+            Self::Pixels(PreparedPixels::Rgba8 { .. } | PreparedPixels::RawF32 { .. })
+            | Self::JpegCoeffs { .. }
+            | Self::Stats { .. } => mapped_slice.to_vec(),
+        }
+    }
+}
+
 struct PreparedDispatch {
     slot_idx: usize,
-    dst_w: usize,
-    dst_h: usize,
-    words_per_row: usize,
-    out_words: usize,
-    output: CoalescedOutput,
+    output: PreparedOutput,
     pre_passes: Vec<(u32, u32, u32, PipeKind, wgpu::BindGroup)>,
     wg_x: u32,
     wg_y: u32,
@@ -1814,18 +1916,12 @@ struct PreparedDispatch {
     pipe_kind: PipeKind,
     bind_group: wgpu::BindGroup,
     pan_bind_group: Option<wgpu::BindGroup>,
-    jpeg_pass: Option<(u32, u32, wgpu::BindGroup)>,
-    stats_pass: Option<(u32, wgpu::BindGroup)>,
 }
 
 impl PreparedDispatch {
     fn into_job(self, staging_byte_off: u64, reply: ReplyFn) -> PreparedJob {
         PreparedJob {
             slot_idx: self.slot_idx,
-            dst_w: self.dst_w,
-            dst_h: self.dst_h,
-            words_per_row: self.words_per_row,
-            out_words: self.out_words,
             staging_byte_off,
             output: self.output,
             pre_passes: self.pre_passes,
@@ -1835,8 +1931,6 @@ impl PreparedDispatch {
             pipe_kind: self.pipe_kind,
             bind_group: self.bind_group,
             pan_bind_group: self.pan_bind_group,
-            jpeg_pass: self.jpeg_pass,
-            stats_pass: self.stats_pass,
             reply,
         }
     }
@@ -1844,12 +1938,8 @@ impl PreparedDispatch {
 
 struct PreparedJob {
     slot_idx: usize,
-    dst_w: usize,
-    dst_h: usize,
-    words_per_row: usize,
-    out_words: usize,
     staging_byte_off: u64,
-    output: CoalescedOutput,
+    output: PreparedOutput,
     pre_passes: Vec<(u32, u32, u32, PipeKind, wgpu::BindGroup)>,
     wg_x: u32,
     wg_y: u32,
@@ -1857,8 +1947,6 @@ struct PreparedJob {
     pipe_kind: PipeKind,
     bind_group: wgpu::BindGroup,
     pan_bind_group: Option<wgpu::BindGroup>,
-    jpeg_pass: Option<(u32, u32, wgpu::BindGroup)>,
-    stats_pass: Option<(u32, wgpu::BindGroup)>,
     reply: ReplyFn,
 }
 
@@ -1878,39 +1966,56 @@ struct InFlightBatch {
     deadline: Instant,
 }
 
+struct Staging {
+    buf: wgpu::Buffer,
+    words_cap: usize,
+}
+
+impl Staging {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        (self.words_cap * std::mem::size_of::<u32>()) as u64
+    }
+}
+
+enum FrameState {
+    Free(Option<Staging>),
+    Mapping {
+        staging: Staging,
+        batch: InFlightBatch,
+    },
+}
+
 struct RingFrame {
     slots: Vec<JobSlot>,
-    staging_buf: Option<wgpu::Buffer>,
-    staging_words_cap: usize,
     staging_shrink: IdleShrinkTracker,
-    in_flight: Option<InFlightBatch>,
+    state: FrameState,
+    freed_seq: u64,
 }
 
 impl RingFrame {
-    fn new(device: &wgpu::Device, telemetry: &CoalescerTelemetry) -> Self {
+    fn new(device: &wgpu::Device, telemetry: &CoalescerTelemetry, freed_seq: u64) -> Self {
         let init_cap = 512 * 512 * 4;
-        match WorkerState::alloc_staging(device, init_cap) {
+        let staging = match WorkerState::alloc_staging(device, init_cap) {
             Ok(buf) => {
+                let s = Staging {
+                    buf,
+                    words_cap: init_cap,
+                };
                 telemetry.record_staging_event(StagingEvent::Allocate);
-                telemetry.update_staging_bytes(0, (init_cap * 4) as u64);
-                Self {
-                    slots: Vec::new(),
-                    staging_buf: Some(buf),
-                    staging_words_cap: init_cap,
-                    staging_shrink: IdleShrinkTracker::new(),
-                    in_flight: None,
-                }
+                telemetry.update_staging_bytes(0, s.bytes());
+                Some(s)
             }
             Err(_) => {
                 telemetry.record_staging_event(StagingEvent::AllocationFailed);
-                Self {
-                    slots: Vec::new(),
-                    staging_buf: None,
-                    staging_words_cap: 0,
-                    staging_shrink: IdleShrinkTracker::new(),
-                    in_flight: None,
-                }
+                None
             }
+        };
+        Self {
+            slots: Vec::new(),
+            staging_shrink: IdleShrinkTracker::new(),
+            state: FrameState::Free(staging),
+            freed_seq,
         }
     }
 }
@@ -1967,8 +2072,7 @@ struct WorkerGpu {
 struct WorkerState {
     gpu: WorkerGpu,
     frames: Vec<RingFrame>,
-    in_flight_order: VecDeque<usize>,
-    free_frames: VecDeque<usize>,
+    next_free_seq: u64,
     wake_tx: Option<mpsc::Sender<CoalescerMsg>>,
     telemetry: Arc<CoalescerTelemetry>,
 }
@@ -2435,14 +2539,6 @@ impl WorkerGpu {
     }
 
     #[inline]
-    fn words_per_row(dst_w: usize, output: CoalescedOutput) -> usize {
-        match output {
-            CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => dst_w,
-            CoalescedOutput::IndexedU8 => dst_w.div_ceil(4),
-        }
-    }
-
-    #[inline]
     fn upload_coords(&self, slot: &JobSlot, u_slice: &[u8], v_slice: &[u8]) {
         self.queue.write_buffer(&slot.u_buf, 0, u_slice);
         self.queue.write_buffer(&slot.v_buf, 0, v_slice);
@@ -2866,9 +2962,13 @@ impl WorkerGpu {
         } = args;
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let words_per_row = Self::words_per_row(dst_w, output);
-        let out_words = words_per_row * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::from_format(output, dst_w, dst_h, 1);
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         let params = ColormapParams {
@@ -2900,18 +3000,16 @@ impl WorkerGpu {
             slot,
             &slot.out_buf,
         );
-        let (pipe_kind, wg_x) = match output {
-            CoalescedOutput::Rgba8 => (PipeKind::CmRgba8, (dst_w as u32).div_ceil(16)),
-            CoalescedOutput::IndexedU8 => (PipeKind::CmIndexed, (words_per_row as u32).div_ceil(16)),
-            CoalescedOutput::RawF32 => (PipeKind::CmF32, (dst_w as u32).div_ceil(16)),
+        let (pipe_kind, wg_x) = match pixels {
+            PreparedPixels::Rgba8 { .. } => (PipeKind::CmRgba8, (dst_w as u32).div_ceil(16)),
+            PreparedPixels::IndexedU8 { words_per_row, .. } => {
+                (PipeKind::CmIndexed, (words_per_row as u32).div_ceil(16))
+            }
+            PreparedPixels::RawF32 { .. } => (PipeKind::CmF32, (dst_w as u32).div_ceil(16)),
         };
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x,
             wg_y: (dst_h as u32).div_ceil(16),
@@ -2919,8 +3017,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -2976,8 +3072,12 @@ impl WorkerGpu {
                 "colorized terrain encoding requires Rgba8 or RawF32".into(),
             ));
         }
+        if is_shaded_horizon && output != CoalescedOutput::Rgba8 {
+            return Err(GpuError::Unsupported(
+                "horizon-lit shaded relief requires Rgba8 output".into(),
+            ));
+        }
 
-        let words_per_row = Self::words_per_row(dst_w, output);
         let out_channels = if output == CoalescedOutput::RawF32 && alg.output_channels() == 3 {
             3
         } else {
@@ -2991,8 +3091,13 @@ impl WorkerGpu {
             } => Some(r as usize),
             _ => None,
         };
-        let out_words = words_per_row * dst_h * out_channels;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::from_format(output, dst_w, dst_h, out_channels);
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
         if let Some(r) = tpi_window_r {
             let aux_words = dst_w * (dst_h + 2 * r) * 2;
             slot.ensure_aux_caps(&self.device, aux_words)?;
@@ -3150,14 +3255,31 @@ impl WorkerGpu {
         let pipe_kind = if is_pointwise {
             match output {
                 CoalescedOutput::RawF32 => PipeKind::TrRgbF32,
-                _ => PipeKind::TrRgb,
+                CoalescedOutput::Rgba8 => PipeKind::TrRgb,
+                CoalescedOutput::IndexedU8 => {
+                    return Err(GpuError::Unsupported(
+                        "colorized terrain encoding does not support IndexedU8".into(),
+                    ));
+                }
             }
         } else if is_shaded_horizon {
-            PipeKind::TrShadedReliefHorizon
+            match output {
+                CoalescedOutput::Rgba8 => PipeKind::TrShadedReliefHorizon,
+                CoalescedOutput::RawF32 | CoalescedOutput::IndexedU8 => {
+                    return Err(GpuError::Unsupported(
+                        "horizon-lit shaded relief requires Rgba8 output".into(),
+                    ));
+                }
+            }
         } else if is_shaded_relief {
             match output {
                 CoalescedOutput::RawF32 => PipeKind::TrShadedReliefF32,
-                _ => PipeKind::TrShadedRelief,
+                CoalescedOutput::Rgba8 => PipeKind::TrShadedRelief,
+                CoalescedOutput::IndexedU8 => {
+                    return Err(GpuError::Unsupported(
+                        "shaded relief does not support IndexedU8".into(),
+                    ));
+                }
             }
         } else if is_horizon {
             match output {
@@ -3181,11 +3303,7 @@ impl WorkerGpu {
 
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes,
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3193,8 +3311,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3221,9 +3337,13 @@ impl WorkerGpu {
             ));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let words_per_row = Self::words_per_row(dst_w, output);
-        let out_words = words_per_row * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::from_format(output, dst_w, dst_h, 1);
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
@@ -3263,18 +3383,16 @@ impl WorkerGpu {
         self.upload_coords(slot, u_slice, v_slice);
 
         let bind_group = self.bind_group_expr("coal-expr-bg", &slab.buffer, slot, &slot.out_buf);
-        let (wg_x, pipe_kind) = match output {
-            CoalescedOutput::Rgba8 => ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8),
-            CoalescedOutput::IndexedU8 => ((words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed),
-            CoalescedOutput::RawF32 => ((dst_w as u32).div_ceil(16), PipeKind::ExprF32),
+        let (wg_x, pipe_kind) = match pixels {
+            PreparedPixels::Rgba8 { .. } => ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8),
+            PreparedPixels::IndexedU8 { words_per_row, .. } => {
+                ((words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed)
+            }
+            PreparedPixels::RawF32 { .. } => ((dst_w as u32).div_ceil(16), PipeKind::ExprF32),
         };
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x,
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3282,8 +3400,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3320,12 +3436,21 @@ impl WorkerGpu {
             ));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out_words = if output == CoalescedOutput::RawF32 {
-            dst_w * dst_h * 3
+        let pixels = if output == CoalescedOutput::RawF32 {
+            PreparedPixels::RawF32 {
+                dst_w,
+                dst_h,
+                planes: 3,
+            }
         } else {
-            dst_w * dst_h
+            PreparedPixels::Rgba8 { dst_w, dst_h }
         };
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let (mut flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let rgb_inv_255 = if let Some([q, stretch]) = lupton {
@@ -3378,11 +3503,7 @@ impl WorkerGpu {
         };
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row: dst_w,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3390,8 +3511,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3419,8 +3538,13 @@ impl WorkerGpu {
             ));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out_words = dst_w * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::Rgba8 { dst_w, dst_h };
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
@@ -3459,11 +3583,7 @@ impl WorkerGpu {
             self.bind_group_expr("coal-expr-rgb-bg", &slab.buffer, slot, &slot.out_buf);
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row: dst_w,
-            out_words,
-            output: CoalescedOutput::Rgba8,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3471,8 +3591,6 @@ impl WorkerGpu {
             pipe_kind: PipeKind::ExprRgbFormula,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3491,8 +3609,17 @@ impl WorkerGpu {
             ));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out_words = dst_w * dst_h * (slab.num_bands as usize);
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::RawF32 {
+            dst_w,
+            dst_h,
+            planes: slab.num_bands as usize,
+        };
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let params = ExprParams {
             src_w: slab.width,
@@ -3527,11 +3654,7 @@ impl WorkerGpu {
             self.bind_group_expr("coal-mb-f32-bg", &slab.buffer, slot, &slot.out_buf);
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row: dst_w,
-            out_words,
-            output: CoalescedOutput::RawF32,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3539,8 +3662,6 @@ impl WorkerGpu {
             pipe_kind: PipeKind::MbResampleF32,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3565,8 +3686,17 @@ impl WorkerGpu {
             ));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out_words = dst_w * dst_h * 3;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::RawF32 {
+            dst_w,
+            dst_h,
+            planes: 3,
+        };
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
         let params = ExprParams {
@@ -3604,11 +3734,7 @@ impl WorkerGpu {
             self.bind_group_expr("coal-expr-rgb-f32-bg", &slab.buffer, slot, &slot.out_buf);
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row: dst_w,
-            out_words,
-            output: CoalescedOutput::RawF32,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3616,8 +3742,6 @@ impl WorkerGpu {
             pipe_kind: PipeKind::ExprRgbF32,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3653,6 +3777,14 @@ impl WorkerGpu {
         }
         let needs_post_pass =
             !matches!(post, GpuSpecklePost::None) || (nb >= 3 && output != CoalescedOutput::RawF32);
+        if output == CoalescedOutput::IndexedU8
+            && (matches!(post, GpuSpecklePost::SarRgb)
+                || (matches!(post, GpuSpecklePost::None) && nb >= 3))
+        {
+            return Err(GpuError::Unsupported(
+                "speckle SAR-RGB / multiband RGB output does not support IndexedU8".into(),
+            ));
+        }
         if !needs_post_pass && output != CoalescedOutput::RawF32 && nb != 1 {
             return Err(GpuError::InvalidDimensions(
                 "visual speckle output requires 1 or >=3 bands (or post-op)".into(),
@@ -3666,9 +3798,13 @@ impl WorkerGpu {
             (GpuSpecklePost::None, CoalescedOutput::RawF32) => nb,
             _ => 1,
         };
-        let words_per_row = Self::words_per_row(dst_w, output);
-        let out_words = words_per_row * dst_h * out_channels;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
+        let pixels = PreparedPixels::from_format(output, dst_w, dst_h, out_channels);
+        slot.ensure_caps(
+            &self.device,
+            u_slice.len() / 4,
+            v_slice.len() / 4,
+            pixels.staging_words(),
+        )?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min[0], rescale_max[0]);
@@ -3717,11 +3853,7 @@ impl WorkerGpu {
             };
             return Ok(PreparedDispatch {
                 slot_idx,
-                dst_w,
-                dst_h,
-                words_per_row,
-                out_words,
-                output,
+                output: PreparedOutput::Pixels(pixels),
                 pre_passes: Vec::new(),
                 wg_x: (dst_w as u32).div_ceil(16),
                 wg_y: (dst_h as u32).div_ceil(16),
@@ -3729,8 +3861,6 @@ impl WorkerGpu {
                 pipe_kind,
                 bind_group,
                 pan_bind_group: None,
-                jpeg_pass: None,
-                stats_pass: None,
             });
         }
 
@@ -3804,31 +3934,34 @@ impl WorkerGpu {
 
         let bind_group =
             self.bind_group_expr("coal-speckle-post-bg", scratch_buf, slot, &slot.out_buf);
-        let (wg_x, pipe_kind) = match (&post, output) {
-            (GpuSpecklePost::SarRgb, CoalescedOutput::RawF32) => {
+        let (wg_x, pipe_kind) = match (&post, &pixels) {
+            (GpuSpecklePost::SarRgb, PreparedPixels::RawF32 { .. }) => {
                 ((dst_w as u32).div_ceil(16), PipeKind::SarRgbF32)
             }
-            (GpuSpecklePost::SarRgb, _) => {
+            (GpuSpecklePost::SarRgb, PreparedPixels::Rgba8 { .. }) => {
                 ((dst_w as u32).div_ceil(16), PipeKind::SarRgbFormula)
             }
-            (GpuSpecklePost::None, _) => ((dst_w as u32).div_ceil(16), PipeKind::RgbFormula),
-            (GpuSpecklePost::Expr(_), CoalescedOutput::Rgba8) => {
+            (GpuSpecklePost::None, PreparedPixels::Rgba8 { .. }) => {
+                ((dst_w as u32).div_ceil(16), PipeKind::RgbFormula)
+            }
+            (GpuSpecklePost::Expr(_), PreparedPixels::Rgba8 { .. }) => {
                 ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8)
             }
-            (GpuSpecklePost::Expr(_), CoalescedOutput::IndexedU8) => {
-                ((words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed)
+            (GpuSpecklePost::Expr(_), PreparedPixels::IndexedU8 { words_per_row, .. }) => {
+                ((*words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed)
             }
-            (GpuSpecklePost::Expr(_), CoalescedOutput::RawF32) => {
+            (GpuSpecklePost::Expr(_), PreparedPixels::RawF32 { .. }) => {
                 ((dst_w as u32).div_ceil(16), PipeKind::ExprF32)
+            }
+            _ => {
+                return Err(GpuError::Unsupported(
+                    "unsupported speckle post-op and output format combination".into(),
+                ));
             }
         };
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes,
             wg_x,
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3836,8 +3969,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: None,
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3877,13 +4008,20 @@ impl WorkerGpu {
         let pan_method = params.method.gpu_mode().ok_or_else(|| {
             GpuError::Unsupported("unsupported GPU pansharpen method".into())
         })?;
-        let out_channels = if output == CoalescedOutput::RawF32 { 3 } else { 1 };
-        let out_words = dst_w * dst_h * out_channels;
+        let pixels = if output == CoalescedOutput::RawF32 {
+            PreparedPixels::RawF32 {
+                dst_w,
+                dst_h,
+                planes: 3,
+            }
+        } else {
+            PreparedPixels::Rgba8 { dst_w, dst_h }
+        };
         slot.ensure_caps(
             &self.device,
             ms_u_slice.len() / 4,
             ms_v_slice.len() / 4,
-            out_words,
+            pixels.staging_words(),
         )?;
         slot.ensure_pan_caps(&self.device, pan_u_slice.len() / 4, pan_v_slice.len() / 4)?;
 
@@ -3960,11 +4098,7 @@ impl WorkerGpu {
         };
         Ok(PreparedDispatch {
             slot_idx,
-            dst_w,
-            dst_h,
-            words_per_row: dst_w,
-            out_words,
-            output,
+            output: PreparedOutput::Pixels(pixels),
             pre_passes: Vec::new(),
             wg_x: (dst_w as u32).div_ceil(16),
             wg_y: (dst_h as u32).div_ceil(16),
@@ -3972,8 +4106,6 @@ impl WorkerGpu {
             pipe_kind,
             bind_group,
             pan_bind_group: Some(pan_bind_group),
-            jpeg_pass: None,
-            stats_pass: None,
         })
     }
 
@@ -3983,13 +4115,13 @@ impl WorkerGpu {
         dispatch: &mut PreparedDispatch,
         quality: u8,
     ) -> Result<(), GpuError> {
-        if dispatch.output != CoalescedOutput::Rgba8 {
+        let PreparedOutput::Pixels(PreparedPixels::Rgba8 { dst_w, dst_h }) = dispatch.output else {
             return Err(GpuError::Unsupported(
                 "WithJpeg requires an inner Rgba8 job".into(),
             ));
-        }
-        let mcu_w = (dispatch.dst_w as u32).div_ceil(16);
-        let mcu_h = (dispatch.dst_h as u32).div_ceil(16);
+        };
+        let mcu_w = (dst_w as u32).div_ceil(16);
+        let mcu_h = (dst_h as u32).div_ceil(16);
         let jpeg_words = (mcu_w as usize) * (mcu_h as usize) * 192;
         slot.ensure_jpeg_caps(&self.device, jpeg_words)?;
         let jpeg_out_buf = slot
@@ -3998,8 +4130,8 @@ impl WorkerGpu {
             .ok_or_else(|| GpuError::BufferMap("jpeg output buffer not allocated".into()))?;
         let (_q_y, _q_c, inv_q) = crate::jpeg::build_inv_qtables(quality);
         let params = crate::jpeg::JpegParams {
-            width: dispatch.dst_w as u32,
-            height: dispatch.dst_h as u32,
+            width: dst_w as u32,
+            height: dst_h as u32,
             mcu_w,
             mcu_h,
         };
@@ -4018,9 +4150,11 @@ impl WorkerGpu {
                 jpeg_out_buf,
             ],
         );
-        dispatch.out_words = jpeg_words;
-        dispatch.output = CoalescedOutput::RawF32;
-        dispatch.jpeg_pass = Some((mcu_w, mcu_h, jpeg_bg));
+        dispatch.output = PreparedOutput::JpegCoeffs {
+            mcu_w,
+            mcu_h,
+            bind_group: jpeg_bg,
+        };
         Ok(())
     }
 
@@ -4032,15 +4166,17 @@ impl WorkerGpu {
         num_bins: usize,
         hist_range: Option<(f64, f64)>,
     ) -> Result<(), GpuError> {
-        let valid_inner = dispatch.output == CoalescedOutput::RawF32
-            && dispatch.wg_z == 1
-            && dispatch.out_words == dispatch.dst_w.saturating_mul(dispatch.dst_h);
-        if !valid_inner {
+        let PreparedOutput::Pixels(PreparedPixels::RawF32 {
+            dst_w,
+            dst_h,
+            planes: 1,
+        }) = dispatch.output
+        else {
             return Err(GpuError::Unsupported(
                 "WithStats requires an inner single-band RawF32 job".into(),
             ));
-        }
-        let len = dispatch.dst_w * dispatch.dst_h;
+        };
+        let len = dst_w * dst_h;
         let len_u32 = len as u32;
         let num_wg = len_u32.div_ceil(256 * 16).clamp(1, crate::stats::MAX_WG);
         let n_bins = num_bins.clamp(1, crate::stats::CDF_BINS) as u32;
@@ -4075,11 +4211,10 @@ impl WorkerGpu {
                 &sb.var_buf,
             ],
         );
-        let rb_words = std::mem::size_of::<crate::stats::ResolvedStats>() / 4;
-        let hb_words = 2 * crate::stats::CDF_BINS;
-        dispatch.out_words = rb_words + hb_words + (num_wg as usize);
-        dispatch.output = CoalescedOutput::RawF32;
-        dispatch.stats_pass = Some((num_wg, stats_bg));
+        dispatch.output = PreparedOutput::Stats {
+            num_wg,
+            bind_group: stats_bg,
+        };
         Ok(())
     }
 
@@ -4124,23 +4259,34 @@ impl WorkerGpu {
             }
         }
         // Pass 2 (fused VRAM-only): chain jpeg_dct.wgsl directly onto slot.out_buf -> slot.jpeg_out_buf
-        if prepared.iter().any(|j| j.jpeg_pass.is_some()) {
+        if prepared
+            .iter()
+            .any(|j| matches!(j.output, PreparedOutput::JpegCoeffs { .. }))
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cogzilla-coal-jpeg-pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.jpeg_pipeline.pipeline);
             for job in prepared {
-                if let Some((mcu_w, mcu_h, ref bg)) = job.jpeg_pass {
-                    pass.set_bind_group(0, bg, &[]);
+                if let PreparedOutput::JpegCoeffs {
+                    mcu_w,
+                    mcu_h,
+                    ref bind_group,
+                } = job.output
+                {
+                    pass.set_bind_group(0, bind_group, &[]);
                     pass.dispatch_workgroups(mcu_w, mcu_h, 1);
                 }
             }
         }
         // Pass 2b (fused VRAM-only): chain 3-stage stats.wgsl directly onto slot.out_buf
-        if prepared.iter().any(|j| j.stats_pass.is_some()) {
+        if prepared
+            .iter()
+            .any(|j| matches!(j.output, PreparedOutput::Stats { .. }))
+        {
             for job in prepared {
-                if job.stats_pass.is_some()
+                if matches!(job.output, PreparedOutput::Stats { .. })
                     && let Some(sb) = slots[job.slot_idx].stats_slot.as_ref()
                 {
                     encoder.clear_buffer(&sb.hist_buf, 0, None);
@@ -4153,8 +4299,12 @@ impl WorkerGpu {
                 });
                 pass.set_pipeline(&self.stats_pipeline.pipe_pass1);
                 for job in prepared {
-                    if let Some((num_wg, ref bg)) = job.stats_pass {
-                        pass.set_bind_group(0, bg, &[]);
+                    if let PreparedOutput::Stats {
+                        num_wg,
+                        ref bind_group,
+                    } = job.output
+                    {
+                        pass.set_bind_group(0, bind_group, &[]);
                         pass.dispatch_workgroups(num_wg, 1, 1);
                     }
                 }
@@ -4166,8 +4316,8 @@ impl WorkerGpu {
                 });
                 pass.set_pipeline(&self.stats_pipeline.pipe_finalize1);
                 for job in prepared {
-                    if let Some((_, ref bg)) = job.stats_pass {
-                        pass.set_bind_group(0, bg, &[]);
+                    if let PreparedOutput::Stats { ref bind_group, .. } = job.output {
+                        pass.set_bind_group(0, bind_group, &[]);
                         pass.dispatch_workgroups(1, 1, 1);
                     }
                 }
@@ -4179,58 +4329,68 @@ impl WorkerGpu {
                 });
                 pass.set_pipeline(&self.stats_pipeline.pipe_pass2);
                 for job in prepared {
-                    if let Some((num_wg, ref bg)) = job.stats_pass {
-                        pass.set_bind_group(0, bg, &[]);
+                    if let PreparedOutput::Stats {
+                        num_wg,
+                        ref bind_group,
+                    } = job.output
+                    {
+                        pass.set_bind_group(0, bind_group, &[]);
                         pass.dispatch_workgroups(num_wg, 1, 1);
                     }
                 }
             }
         }
         for job in prepared {
-            if let Some((num_wg, _)) = job.stats_pass {
-                if let Some(sb) = slots[job.slot_idx].stats_slot.as_ref() {
-                    let rb = std::mem::size_of::<crate::stats::ResolvedStats>() as u64;
-                    let hb = (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64;
-                    let vb = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
+            match &job.output {
+                PreparedOutput::Stats { num_wg, .. } => {
+                    if let Some(sb) = slots[job.slot_idx].stats_slot.as_ref() {
+                        let rb = (PreparedOutput::STATS_RESOLVED_WORDS * 4) as u64;
+                        let hb = (PreparedOutput::STATS_HIST_WORDS * 4) as u64;
+                        let vb = (*num_wg as usize * std::mem::size_of::<f32>()) as u64;
+                        encoder.copy_buffer_to_buffer(
+                            &sb.resolved_buf,
+                            0,
+                            staging_buf,
+                            job.staging_byte_off,
+                            rb,
+                        );
+                        encoder.copy_buffer_to_buffer(
+                            &sb.hist_buf,
+                            0,
+                            staging_buf,
+                            job.staging_byte_off + rb,
+                            hb,
+                        );
+                        encoder.copy_buffer_to_buffer(
+                            &sb.var_buf,
+                            0,
+                            staging_buf,
+                            job.staging_byte_off + rb + hb,
+                            vb,
+                        );
+                    }
+                }
+                PreparedOutput::JpegCoeffs { .. } => {
+                    if let Some(jpeg_buf) = slots[job.slot_idx].jpeg_out_buf.as_ref() {
+                        encoder.copy_buffer_to_buffer(
+                            jpeg_buf,
+                            0,
+                            staging_buf,
+                            job.staging_byte_off,
+                            job.output.staging_bytes() as u64,
+                        );
+                    }
+                }
+                PreparedOutput::Pixels(_) => {
                     encoder.copy_buffer_to_buffer(
-                        &sb.resolved_buf,
+                        &slots[job.slot_idx].out_buf,
                         0,
                         staging_buf,
                         job.staging_byte_off,
-                        rb,
-                    );
-                    encoder.copy_buffer_to_buffer(
-                        &sb.hist_buf,
-                        0,
-                        staging_buf,
-                        job.staging_byte_off + rb,
-                        hb,
-                    );
-                    encoder.copy_buffer_to_buffer(
-                        &sb.var_buf,
-                        0,
-                        staging_buf,
-                        job.staging_byte_off + rb + hb,
-                        vb,
+                        job.output.staging_bytes() as u64,
                     );
                 }
-                continue;
             }
-            let bytes = (job.out_words * 4) as u64;
-            let src_buf = if job.jpeg_pass.is_some()
-                && let Some(jpeg_buf) = slots[job.slot_idx].jpeg_out_buf.as_ref()
-            {
-                jpeg_buf
-            } else {
-                &slots[job.slot_idx].out_buf
-            };
-            encoder.copy_buffer_to_buffer(
-                src_buf,
-                0,
-                staging_buf,
-                job.staging_byte_off,
-                bytes,
-            );
         }
         encoder.finish()
     }
@@ -4257,14 +4417,12 @@ impl WorkerState {
         let depth = ring_depth.clamp(1, 4);
         let telemetry = Arc::new(CoalescerTelemetry::new());
         let frames: Vec<RingFrame> = (0..depth)
-            .map(|_| RingFrame::new(&gpu.device, &telemetry))
+            .map(|i| RingFrame::new(&gpu.device, &telemetry, i as u64))
             .collect();
-        let free_frames: VecDeque<usize> = (0..depth).collect();
         Self {
             gpu,
             frames,
-            in_flight_order: VecDeque::with_capacity(depth),
-            free_frames,
+            next_free_seq: depth as u64,
             wake_tx: None,
             telemetry,
         }
@@ -4283,7 +4441,7 @@ impl WorkerState {
     }
 
     /// Non-blocking submission of a batch into `frame_idx`. Returns `true` if work was submitted
-    /// to the GPU (so the caller should keep `frame_idx` in `in_flight_order`).
+    /// to the GPU (transitioning `frame_idx` from `FrameState::Free` to `FrameState::Mapping`).
     fn submit_batch(&mut self, frame_idx: usize, batch: Vec<PendingRequest>) -> bool {
         // Re-check cancellation right before GPU slot allocation and encoding so jobs cancelled
         // during the micro-batch wait window consume zero GPU work (#1627).
@@ -4326,6 +4484,14 @@ impl WorkerState {
             return false;
         }
         let frame = &mut self.frames[frame_idx];
+        if !matches!(frame.state, FrameState::Free(_)) {
+            for req in batch {
+                (req.reply)(Err(GpuError::DeviceError(
+                    "ring frame already in flight".into(),
+                )));
+            }
+            return false;
+        }
         while frame.slots.len() < batch.len() {
             match JobSlot::new(&gpu.device) {
                 Ok(slot) => frame.slots.push(slot),
@@ -4373,7 +4539,7 @@ impl WorkerState {
             match res {
                 Ok(dispatch) => {
                     let staging_byte_off = (total_staging_words * 4) as u64;
-                    total_staging_words += dispatch.out_words;
+                    total_staging_words += dispatch.output.staging_words();
                     prepared.push(dispatch.into_job(staging_byte_off, reply));
                 }
                 Err(e) => reply(Err(e)),
@@ -4384,19 +4550,34 @@ impl WorkerState {
             return false;
         }
 
-        if frame.staging_buf.is_none() || total_staging_words > frame.staging_words_cap {
+        let FrameState::Free(ref mut staging_opt) = frame.state else {
+            for job in prepared {
+                (job.reply)(Err(GpuError::DeviceError(
+                    "ring frame state changed unexpectedly".into(),
+                )));
+            }
+            return false;
+        };
+
+        let needs_alloc = staging_opt
+            .as_ref()
+            .is_none_or(|s| total_staging_words > s.words_cap);
+        if needs_alloc {
             let max_words = (gpu.device.limits().max_buffer_size / 4) as usize;
             let next_cap = total_staging_words
                 .next_power_of_two()
                 .min(max_words)
                 .max(total_staging_words);
-            let was_none = frame.staging_buf.is_none();
-            let old_bytes = (frame.staging_words_cap * 4) as u64;
-            let new_bytes = (next_cap * 4) as u64;
+            let was_none = staging_opt.is_none();
+            let old_bytes = staging_opt.as_ref().map_or(0, Staging::bytes);
             match Self::alloc_staging(&gpu.device, next_cap) {
                 Ok(buf) => {
-                    frame.staging_buf = Some(buf);
-                    frame.staging_words_cap = next_cap;
+                    let next_staging = Staging {
+                        buf,
+                        words_cap: next_cap,
+                    };
+                    let new_bytes = next_staging.bytes();
+                    *staging_opt = Some(next_staging);
                     self.telemetry.record_staging_event(if was_none {
                         StagingEvent::Allocate
                     } else {
@@ -4424,7 +4605,7 @@ impl WorkerState {
             return false;
         }
 
-        let Some(ref staging_buf) = frame.staging_buf else {
+        let Some(staging) = staging_opt.take() else {
             for job in prepared {
                 (job.reply)(Err(GpuError::DeviceError(
                     "staging buffer unavailable".into(),
@@ -4434,7 +4615,7 @@ impl WorkerState {
         };
 
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
-        let cmd = gpu.encode_batch(&frame.slots, staging_buf, &prepared);
+        let cmd = gpu.encode_batch(&frame.slots, &staging.buf, &prepared);
         let _sub_idx = gpu.queue.submit(Some(cmd));
         self.telemetry
             .batch_size
@@ -4442,7 +4623,7 @@ impl WorkerState {
         self.telemetry.ring_in_flight.fetch_add(1, Ordering::Relaxed);
 
         let total_bytes = (total_staging_words * 4) as u64;
-        let slice = staging_buf.slice(..total_bytes);
+        let slice = staging.buf.slice(..total_bytes);
         let (tx, map_rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
@@ -4459,37 +4640,48 @@ impl WorkerState {
             }
         });
         poller_guard.activate();
-        frame.in_flight = Some(InFlightBatch {
-            prepared,
-            total_bytes,
-            map_rx,
-            ready,
-            poller_guard,
-            map_started_at,
-            deadline: Instant::now() + gpu.readback_timeout,
-        });
+        frame.state = FrameState::Mapping {
+            staging,
+            batch: InFlightBatch {
+                prepared,
+                total_bytes,
+                map_rx,
+                ready,
+                poller_guard,
+                map_started_at,
+                deadline: Instant::now() + gpu.readback_timeout,
+            },
+        };
         true
     }
 
     /// Complete a single in-flight ring frame by waiting up to `timeout` for its `map_async`
     /// callback (driven by the shared `GpuCompletionPoller`). On timeout, device loss, or map
-    /// error, the staging buffer is best-effort unmapped and dropped so the frame can never be
-    /// reused while still mapped or pending-map.
-    fn finish_in_flight_frame(
+    /// error, the staging buffer is best-effort unmapped and discarded (`FrameState::Free(None)`)
+    /// so the frame can never be reused while still mapped or pending-map.
+    fn finish_mapping_frame(
         device: &wgpu::Device,
         frame: &mut RingFrame,
-        batch: InFlightBatch,
         timeout: Duration,
         health: &GpuHealth,
         telemetry: &CoalescerTelemetry,
     ) {
+        if !matches!(frame.state, FrameState::Mapping { .. }) {
+            return;
+        }
+        let FrameState::Mapping { staging, batch } =
+            std::mem::replace(&mut frame.state, FrameState::Free(None))
+        else {
+            return;
+        };
+
         struct InFlightDecrement<'a>(&'a CoalescerTelemetry);
         impl Drop for InFlightDecrement<'_> {
             fn drop(&mut self) {
                 self.0.ring_in_flight.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        let _in_flight_guard = InFlightDecrement(telemetry);
+        let in_flight_guard = InFlightDecrement(telemetry);
 
         let map_res = crate::wgpu_util::GpuCompletionPoller::wait_map_rx_classified(
             &batch.map_rx,
@@ -4508,16 +4700,15 @@ impl WorkerState {
                     MapWaitError::DeviceLost(_) => ReadbackFailureReason::DeviceLost,
                 };
                 telemetry.record_readback_failure(failure_reason);
-                // Unmap (best-effort) and drop the staging buffer so the next batch submitted
+                // Unmap (best-effort) and quarantine/drop staging so the next batch submitted
                 // into this ring frame allocates a fresh buffer instead of colliding with a
-                // still-mapped or pending-map buffer.
-                if let Some(old_buf) = frame.staging_buf.take() {
-                    let old_bytes = (frame.staging_words_cap * 4) as u64;
-                    safe_unmap(device, &old_buf);
-                    telemetry.record_staging_event(StagingEvent::Discard);
-                    telemetry.update_staging_bytes(old_bytes, 0);
-                }
-                frame.staging_words_cap = 0;
+                // still-mapped or pending-map buffer. `frame.state` remains `Free(None)`.
+                let old_bytes = staging.bytes();
+                safe_unmap(device, &staging.buf);
+                drop(staging);
+                telemetry.record_staging_event(StagingEvent::Discard);
+                telemetry.update_staging_bytes(old_bytes, 0);
+                drop(in_flight_guard);
                 match map_err.into_gpu_error() {
                     GpuError::DeviceLost(reason) => {
                         for job in batch.prepared {
@@ -4537,60 +4728,67 @@ impl WorkerState {
                     &COALESCER_READBACK_US_BOUNDS,
                     duration_to_us(batch.map_started_at.elapsed()),
                 );
-                let Some(ref staging_buf) = frame.staging_buf else {
-                    for job in batch.prepared {
-                        (job.reply)(Err(GpuError::BufferMap(
-                            "staging buffer missing after map".into(),
-                        )));
-                    }
-                    return;
-                };
+                let mut replies = Vec::with_capacity(batch.prepared.len());
                 {
-                    let _unmap = UnmapGuard(staging_buf);
-                    let slice = staging_buf.slice(..batch.total_bytes);
+                    let _unmap = UnmapGuard(&staging.buf);
+                    let slice = staging.buf.slice(..batch.total_bytes);
                     let mapped = slice.get_mapped_range();
                     for job in batch.prepared {
                         let start = job.staging_byte_off as usize;
-                        let len = job.out_words * 4;
-                        let bytes = &mapped[start..start + len];
-                        let out = match job.output {
-                            CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => bytes.to_vec(),
-                            CoalescedOutput::IndexedU8 => crate::wgpu_util::unpack_indexed_u8(
-                                bytes,
-                                job.dst_w,
-                                job.dst_h,
-                                job.words_per_row,
-                            ),
-                        };
-                        (job.reply)(Ok(out));
+                        let len = job.output.staging_bytes();
+                        let out = job.output.extract_bytes(&mapped[start..start + len]);
+                        replies.push((job.reply, out));
                     }
+                    // `mapped` drops before `_unmap` unmaps `staging.buf`.
                 }
                 let used_oversized_staging =
                     batch.total_bytes > (MAX_RETAINED_STAGING_WORDS as u64) * 4;
                 if frame.staging_shrink.record_completion(
-                    frame.staging_words_cap > MAX_RETAINED_STAGING_WORDS,
+                    staging.words_cap > MAX_RETAINED_STAGING_WORDS,
                     used_oversized_staging,
                 ) {
-                    let old_bytes = (frame.staging_words_cap * 4) as u64;
-                    frame.staging_buf = None;
-                    frame.staging_words_cap = 0;
+                    let old_bytes = staging.bytes();
+                    drop(staging);
                     telemetry.record_staging_event(StagingEvent::Shrink);
                     telemetry.update_staging_bytes(old_bytes, 0);
+                } else {
+                    frame.state = FrameState::Free(Some(staging));
                 }
                 for slot in &mut frame.slots {
                     slot.maybe_shrink_oversized(device);
                 }
+                drop(in_flight_guard);
+                for (reply, out) in replies {
+                    reply(Ok(out));
+                }
             }
         }
+    }
+
+    #[inline]
+    fn has_in_flight(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|f| matches!(f.state, FrameState::Mapping { .. }))
+    }
+
+    #[inline]
+    fn has_free_frame(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|f| matches!(f.state, FrameState::Free(_)))
     }
 
     /// Earliest remaining deadline across all in-flight ring frames, used to bound worker
     /// `recv_timeout` waits without relying on a hardcoded 50 ms poll interval.
     fn next_deadline_wait(&self) -> Duration {
         let now = Instant::now();
-        self.in_flight_order
+        self.frames
             .iter()
-            .filter_map(|&idx| self.frames[idx].in_flight.as_ref().map(|b| b.deadline))
+            .filter_map(|f| match &f.state {
+                FrameState::Mapping { batch, .. } => Some(batch.deadline),
+                FrameState::Free(_) => None,
+            })
             .min()
             .map(|dl| dl.saturating_duration_since(now))
             .unwrap_or(Duration::from_millis(50))
@@ -4619,42 +4817,59 @@ impl WorkerState {
     #[inline]
     fn has_free_interactive_frame(&self, allow_bulk_frame: bool) -> bool {
         if self.frames.len() <= 1 {
-            return !self.free_frames.is_empty();
+            return self.has_free_frame();
         }
         let bulk_idx = self.bulk_frame_idx();
-        self.free_frames
+        self.frames
             .iter()
-            .any(|&idx| allow_bulk_frame || idx != bulk_idx)
+            .enumerate()
+            .any(|(idx, f)| matches!(f.state, FrameState::Free(_)) && (allow_bulk_frame || idx != bulk_idx))
     }
 
-    fn take_free_interactive_frame(&mut self, allow_bulk_frame: bool) -> Option<usize> {
+    fn select_any_free_frame(&self) -> Option<usize> {
+        self.frames
+            .iter()
+            .enumerate()
+            .filter(|&(_, f)| matches!(f.state, FrameState::Free(_)))
+            .min_by_key(|&(_, f)| f.freed_seq)
+            .map(|(idx, _)| idx)
+    }
+
+    fn select_free_interactive_frame(&self, allow_bulk_frame: bool) -> Option<usize> {
         if self.frames.len() <= 1 {
-            return self.free_frames.pop_front();
+            return self.select_any_free_frame();
         }
         let bulk_idx = self.bulk_frame_idx();
-        if let Some(pos) = self.free_frames.iter().position(|&idx| idx != bulk_idx) {
-            return self.free_frames.remove(pos);
-        }
-        if allow_bulk_frame {
-            return self.free_frames.pop_front();
-        }
-        None
+        self.frames
+            .iter()
+            .enumerate()
+            .filter(|&(idx, f)| idx != bulk_idx && matches!(f.state, FrameState::Free(_)))
+            .min_by_key(|&(_, f)| f.freed_seq)
+            .map(|(idx, _)| idx)
+            .or_else(|| {
+                if allow_bulk_frame && matches!(self.frames[bulk_idx].state, FrameState::Free(_)) {
+                    Some(bulk_idx)
+                } else {
+                    None
+                }
+            })
     }
 
     #[inline]
     fn has_free_bulk_frame(&self) -> bool {
         let bulk_idx = self.bulk_frame_idx();
-        self.free_frames.contains(&bulk_idx)
+        matches!(
+            self.frames.get(bulk_idx).map(|f| &f.state),
+            Some(FrameState::Free(_))
+        )
     }
 
-    fn take_free_bulk_frame(&mut self) -> Option<usize> {
-        let bulk_idx = self.bulk_frame_idx();
-        let pos = self.free_frames.iter().position(|&idx| idx == bulk_idx)?;
-        self.free_frames.remove(pos)
+    fn select_free_bulk_frame(&self) -> Option<usize> {
+        self.has_free_bulk_frame().then(|| self.bulk_frame_idx())
     }
 
     fn drain_completed_inner(&mut self, wait_oldest: bool, count_ring_full: bool) -> usize {
-        if self.in_flight_order.is_empty() {
+        if !self.has_in_flight() {
             return 0;
         }
         let mut drained = 0usize;
@@ -4662,80 +4877,58 @@ impl WorkerState {
         let unhealthy = !self.gpu.health.is_healthy();
 
         // Pass 1: drain every frame that is already ready, expired, or unhealthy.
-        let mut i = 0usize;
-        while i < self.in_flight_order.len() {
-            let frame_idx = self.in_flight_order[i];
-            let (is_ready, expired, remaining) = self.frames[frame_idx]
-                .in_flight
-                .as_ref()
-                .map(|b| {
-                    (
-                        b.ready.load(Ordering::Acquire),
-                        now >= b.deadline,
-                        b.deadline.saturating_duration_since(now),
-                    )
-                })
-                .unwrap_or((true, true, Duration::ZERO));
-            if is_ready || expired || unhealthy {
-                self.in_flight_order.remove(i);
-                let frame = &mut self.frames[frame_idx];
-                if let Some(batch) = frame.in_flight.take() {
-                    Self::finish_in_flight_frame(
-                        &self.gpu.device,
-                        frame,
-                        batch,
-                        remaining,
-                        &self.gpu.health,
-                        &self.telemetry,
-                    );
+        for frame_idx in 0..self.frames.len() {
+            let ready_info = match &self.frames[frame_idx].state {
+                FrameState::Mapping { batch, .. } => {
+                    let is_ready = batch.ready.load(Ordering::Acquire);
+                    let expired = now >= batch.deadline;
+                    let remaining = batch.deadline.saturating_duration_since(now);
+                    (is_ready || expired || unhealthy).then_some(remaining)
                 }
-                self.free_frames.push_back(frame_idx);
+                FrameState::Free(_) => None,
+            };
+            if let Some(remaining) = ready_info {
+                Self::finish_mapping_frame(
+                    &self.gpu.device,
+                    &mut self.frames[frame_idx],
+                    remaining,
+                    &self.gpu.health,
+                    &self.telemetry,
+                );
+                self.frames[frame_idx].freed_seq = self.next_free_seq;
+                self.next_free_seq += 1;
                 drained += 1;
-            } else {
-                i += 1;
             }
         }
 
         // Pass 2: if caller needs a free slot (`wait_oldest`) and none drained yet, block on the
         // frame with the earliest deadline.
-        if drained == 0 && wait_oldest && !self.in_flight_order.is_empty() {
-            if count_ring_full && self.free_frames.is_empty() {
-                self.telemetry
-                    .ring_full_waits
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let now = Instant::now();
-            let earliest_pos = self
-                .in_flight_order
+        if drained == 0 && wait_oldest {
+            let earliest = self
+                .frames
                 .iter()
                 .enumerate()
-                .min_by_key(|&(_, &idx)| {
-                    self.frames[idx]
-                        .in_flight
-                        .as_ref()
-                        .map(|b| b.deadline)
-                        .unwrap_or(now)
+                .filter_map(|(idx, f)| match &f.state {
+                    FrameState::Mapping { batch, .. } => Some((idx, batch.deadline)),
+                    FrameState::Free(_) => None,
                 })
-                .map(|(pos, _)| pos)
-                .unwrap_or(0);
-            if let Some(frame_idx) = self.in_flight_order.remove(earliest_pos) {
-                let remaining = self.frames[frame_idx]
-                    .in_flight
-                    .as_ref()
-                    .map(|b| b.deadline.saturating_duration_since(now))
-                    .unwrap_or(Duration::ZERO);
-                let frame = &mut self.frames[frame_idx];
-                if let Some(batch) = frame.in_flight.take() {
-                    Self::finish_in_flight_frame(
-                        &self.gpu.device,
-                        frame,
-                        batch,
-                        remaining,
-                        &self.gpu.health,
-                        &self.telemetry,
-                    );
+                .min_by_key(|&(_, dl)| dl);
+            if let Some((frame_idx, deadline)) = earliest {
+                if count_ring_full && !self.has_free_frame() {
+                    self.telemetry
+                        .ring_full_waits
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                self.free_frames.push_back(frame_idx);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                Self::finish_mapping_frame(
+                    &self.gpu.device,
+                    &mut self.frames[frame_idx],
+                    remaining,
+                    &self.gpu.health,
+                    &self.telemetry,
+                );
+                self.frames[frame_idx].freed_seq = self.next_free_seq;
+                self.next_free_seq += 1;
                 drained += 1;
             }
         }
@@ -4923,14 +5116,14 @@ impl GpuCoalescer {
                         && if interactive_active {
                             state.has_free_bulk_frame()
                         } else {
-                            !state.free_frames.is_empty()
+                            state.has_free_frame()
                         };
 
                     if !can_interactive && !can_bulk {
                         if disconnected && interactive_q.is_empty() && bulk_q.is_empty() {
                             break;
                         }
-                        if state.in_flight_order.is_empty() {
+                        if !state.has_in_flight() {
                             // Idle: wait for the next incoming job or shutdown.
                             match rx.recv() {
                                 Ok(CoalescerMsg::Job(req)) => {
@@ -4951,7 +5144,7 @@ impl GpuCoalescer {
                             // first GPU frame to finish!) OR a new interactive job arrival so an
                             // interactive tile arriving while an interactive frame is free never
                             // blocks behind an in-flight bulk frame.
-                            if state.free_frames.is_empty()
+                            if !state.has_free_frame()
                                 && (!interactive_q.is_empty() || !bulk_q.is_empty())
                             {
                                 w_telemetry.ring_full_waits.fetch_add(1, Ordering::Relaxed);
@@ -5025,7 +5218,7 @@ impl GpuCoalescer {
                         {
                             let deadline = Instant::now() + window;
                             while batch.len() < max_batch && !split_hit {
-                                if !state.in_flight_order.is_empty() {
+                                if state.has_in_flight() {
                                     state.drain_completed(false);
                                 }
                                 let now = Instant::now();
@@ -5084,7 +5277,8 @@ impl GpuCoalescer {
                             continue;
                         }
                         interactive_streak = interactive_streak.saturating_add(1);
-                        let Some(idx) = state.take_free_interactive_frame(bulk_q.is_empty()) else {
+                        let Some(idx) = state.select_free_interactive_frame(bulk_q.is_empty())
+                        else {
                             // Unreachable because `can_interactive` was true, but stay safe.
                             while let Some(r) = batch.pop() {
                                 interactive_q.push_front(r);
@@ -5126,11 +5320,11 @@ impl GpuCoalescer {
                         }
                         interactive_streak = 0;
                         let frame_opt = if interactive_active {
-                            state.take_free_bulk_frame()
+                            state.select_free_bulk_frame()
                         } else {
                             state
-                                .take_free_bulk_frame()
-                                .or_else(|| state.free_frames.pop_front())
+                                .select_free_bulk_frame()
+                                .or_else(|| state.select_any_free_frame())
                         };
                         let Some(idx) = frame_opt else {
                             while let Some(r) = batch.pop() {
@@ -5148,17 +5342,16 @@ impl GpuCoalescer {
                     m_stat.fetch_max(k, Ordering::Relaxed);
 
                     let to_run = std::mem::take(&mut batch);
-                    if state.submit_batch(frame_idx, to_run) {
-                        state.in_flight_order.push_back(frame_idx);
-                    } else {
-                        state.free_frames.push_back(frame_idx);
+                    if !state.submit_batch(frame_idx, to_run) {
+                        state.frames[frame_idx].freed_seq = state.next_free_seq;
+                        state.next_free_seq += 1;
                     }
                     // For ring_depth == 1 (synchronous A/B baseline), complete immediately.
                     if ring_depth == 1 {
                         state.drain_completed(true);
                     }
                 }
-                while !state.in_flight_order.is_empty() {
+                while state.has_in_flight() {
                     state.drain_completed(true);
                 }
             })
@@ -5917,14 +6110,16 @@ mod tests {
         assert!(state.submit_batch(0, vec![req1]));
         // Poll so the real staging buffer actually becomes mapped (worst-case for reuse bug!).
         state.gpu.device.poll(wgpu::Maintain::Wait);
-        let mut in_flight = state.frames[0].in_flight.take().unwrap();
         // Replace map_rx with a channel whose sender stays alive so recv_timeout genuinely times out.
         let (_hold_tx, timeout_rx) = mpsc::channel();
-        in_flight.map_rx = timeout_rx;
-        WorkerState::finish_in_flight_frame(
+        if let FrameState::Mapping { ref mut batch, .. } = state.frames[0].state {
+            batch.map_rx = timeout_rx;
+        } else {
+            panic!("expected frame 0 to be Mapping");
+        }
+        WorkerState::finish_mapping_frame(
             &state.gpu.device,
             &mut state.frames[0],
-            in_flight,
             Duration::from_millis(5),
             &state.gpu.health,
             &state.telemetry,
@@ -5935,10 +6130,9 @@ mod tests {
             "expected BufferMap timeout error, got {err1:?}"
         );
         assert!(
-            state.frames[0].staging_buf.is_none(),
-            "timed-out staging buffer must be dropped so frame cannot be reused while mapped"
+            matches!(state.frames[0].state, FrameState::Free(None)),
+            "timed-out staging buffer must be dropped (Free(None)) so frame cannot be reused while mapped"
         );
-        assert_eq!(state.frames[0].staging_words_cap, 0);
         assert_eq!(
             state.telemetry.readback_failures[ReadbackFailureReason::Timeout.index()]
                 .load(Ordering::Relaxed),
@@ -5955,7 +6149,6 @@ mod tests {
         // buffer and succeed without "Buffer is still mapped" / "Buffer is already mapped".
         let (req2, rx2) = mk_req(Arc::clone(&slab));
         assert!(state.submit_batch(0, vec![req2]));
-        state.in_flight_order.push_back(0);
         assert_eq!(state.drain_completed(true), 1);
         let bytes2 = rx2.recv().unwrap().unwrap();
         assert_eq!(bytes2.len(), 4 * 4 * 4);
@@ -5965,14 +6158,16 @@ mod tests {
         let (req3, rx3) = mk_req(Arc::clone(&slab));
         assert!(state.submit_batch(0, vec![req3]));
         state.gpu.device.poll(wgpu::Maintain::Wait);
-        let mut in_flight3 = state.frames[0].in_flight.take().unwrap();
         let (err_tx, err_rx) = mpsc::channel();
         err_tx.send(Err(wgpu::BufferAsyncError)).unwrap();
-        in_flight3.map_rx = err_rx;
-        WorkerState::finish_in_flight_frame(
+        if let FrameState::Mapping { ref mut batch, .. } = state.frames[0].state {
+            batch.map_rx = err_rx;
+        } else {
+            panic!("expected frame 0 to be Mapping");
+        }
+        WorkerState::finish_mapping_frame(
             &state.gpu.device,
             &mut state.frames[0],
-            in_flight3,
             Duration::from_secs(1),
             &state.gpu.health,
             &state.telemetry,
@@ -5982,7 +6177,7 @@ mod tests {
             matches!(err3, GpuError::BufferMap(_)),
             "expected BufferMap error on BufferAsyncError, got {err3:?}"
         );
-        assert!(state.frames[0].staging_buf.is_none());
+        assert!(matches!(state.frames[0].state, FrameState::Free(None)));
         assert_eq!(
             state.telemetry.readback_failures[ReadbackFailureReason::MapError.index()]
                 .load(Ordering::Relaxed),
@@ -5996,7 +6191,6 @@ mod tests {
         // Reuse frame 0 once more and verify clean output.
         let (req4, rx4) = mk_req(slab);
         assert!(state.submit_batch(0, vec![req4]));
-        state.in_flight_order.push_back(0);
         assert_eq!(state.drain_completed(true), 1);
         let bytes4 = rx4.recv().unwrap().unwrap();
         assert_eq!(bytes4, bytes2);
@@ -6352,29 +6546,36 @@ mod tests {
             cancelled: None,
             enqueued_at: Instant::now(),
         };
-        let frame_idx = state.free_frames.pop_front().unwrap();
+        let frame_idx = state.select_any_free_frame().unwrap();
         assert!(state.submit_batch(frame_idx, vec![req]));
-        state.in_flight_order.push_back(frame_idx);
 
         // Simulate a permanently stalled frame with an already-expired deadline while another
         // ring frame is still free (so the worker only calls `drain_completed(false)`).
         let (_hold_tx, stalled_rx) = mpsc::channel();
-        {
-            let in_flight = state.frames[frame_idx].in_flight.as_mut().unwrap();
-            in_flight.map_rx = stalled_rx;
-            in_flight.ready.store(false, Ordering::Release);
-            in_flight.deadline = Instant::now() - Duration::from_millis(1);
+        if let FrameState::Mapping { ref mut batch, .. } = state.frames[frame_idx].state {
+            batch.map_rx = stalled_rx;
+            batch.ready.store(false, Ordering::Release);
+            batch.deadline = Instant::now() - Duration::from_millis(1);
+        } else {
+            panic!("expected frame to be Mapping");
         }
 
         assert_eq!(state.drain_completed(false), 1);
-        assert!(state.in_flight_order.is_empty());
-        assert_eq!(state.free_frames.len(), 2);
+        assert!(!state.has_in_flight());
+        assert_eq!(
+            state
+                .frames
+                .iter()
+                .filter(|f| matches!(f.state, FrameState::Free(_)))
+                .count(),
+            2
+        );
         let err = rx.recv().unwrap().unwrap_err();
         assert!(
             matches!(err, GpuError::BufferMap(_)),
             "expected BufferMap timeout on expired stalled frame, got {err:?}"
         );
-        assert!(state.frames[frame_idx].staging_buf.is_none());
+        assert!(matches!(state.frames[frame_idx].state, FrameState::Free(None)));
         assert_eq!(
             state.telemetry.readback_failures[ReadbackFailureReason::Timeout.index()]
                 .load(Ordering::Relaxed),
@@ -6503,7 +6704,14 @@ mod tests {
         assert_ne!(ref_a, ref_b, "sibling same-family jobs must have distinct outputs");
 
         let mut state = WorkerState::new(&ctx, 2);
-        assert_eq!(state.free_frames.len(), 2);
+        assert_eq!(
+            state
+                .frames
+                .iter()
+                .filter(|f| matches!(f.state, FrameState::Free(_)))
+                .count(),
+            2
+        );
 
         let (tx_a, rx_a) = mpsc::channel();
         let (tx_b, rx_b) = mpsc::channel();
@@ -6538,17 +6746,20 @@ mod tests {
             },
         ];
 
-        let frame0 = state.free_frames.pop_front().unwrap();
+        let frame0 = state.select_any_free_frame().unwrap();
         assert!(state.submit_batch(frame0, batch0), "batch0 must submit");
-        state.in_flight_order.push_back(frame0);
 
-        {
-            let in_flight0 = state.frames[frame0].in_flight.as_ref().unwrap();
-            assert_eq!(in_flight0.prepared.len(), 3, "cancelled job D must not be encoded");
-            let mut byte_lens: Vec<usize> =
-                in_flight0.prepared.iter().map(|j| j.out_words * 4).collect();
+        if let FrameState::Mapping { ref batch, .. } = state.frames[frame0].state {
+            assert_eq!(batch.prepared.len(), 3, "cancelled job D must not be encoded");
+            let mut byte_lens: Vec<usize> = batch
+                .prepared
+                .iter()
+                .map(|j| j.output.staging_bytes())
+                .collect();
             byte_lens.sort();
             assert_eq!(byte_lens, vec![64, 64, 108], "non-uniform staging sizes (64B vs 108B)");
+        } else {
+            panic!("expected frame0 to be Mapping");
         }
 
         // Pre-encode cancelled job D must fail immediately with Cancelled (never corrupting A/B/C).
@@ -6562,17 +6773,20 @@ mod tests {
         );
 
         // Hold frame0's completion notification so frame1 drains FIRST (out-of-order completion).
-        let saved_ready0 = Arc::clone(&state.frames[frame0].in_flight.as_ref().unwrap().ready);
-        let real_rx0 = {
-            let (_dummy_tx, dummy_rx) = mpsc::channel();
-            let in_flight = state.frames[frame0].in_flight.as_mut().unwrap();
-            in_flight.ready = Arc::new(AtomicBool::new(false));
-            std::mem::replace(&mut in_flight.map_rx, dummy_rx)
-        };
+        let (saved_ready0, real_rx0) =
+            if let FrameState::Mapping { ref mut batch, .. } = state.frames[frame0].state {
+                let saved = Arc::clone(&batch.ready);
+                let (_dummy_tx, dummy_rx) = mpsc::channel();
+                batch.ready = Arc::new(AtomicBool::new(false));
+                let real_rx = std::mem::replace(&mut batch.map_rx, dummy_rx);
+                (saved, real_rx)
+            } else {
+                panic!("expected frame0 to be Mapping");
+            };
 
         // Submit batch1 (Job E) on frame1 while frame0 is held.
         let (tx_e, rx_e) = mpsc::channel();
-        let frame1 = state.free_frames.pop_front().unwrap();
+        let frame1 = state.select_any_free_frame().unwrap();
         assert_ne!(frame0, frame1);
         assert!(state.submit_batch(
             frame1,
@@ -6583,7 +6797,6 @@ mod tests {
                 enqueued_at: Instant::now(),
             }],
         ));
-        state.in_flight_order.push_back(frame1);
 
         // Poll until frame1 drains while frame0 stays held (generous 10s budget for Lavapipe).
         let mut drained_f1 = 0usize;
@@ -6600,13 +6813,14 @@ mod tests {
             ref_e,
             "Job E on frame1 must receive its exact unique bytes"
         );
-        assert_eq!(state.free_frames.len(), 1, "frame1 must be returned to free_frames");
+        assert!(matches!(state.frames[frame1].state, FrameState::Free(Some(_))));
 
         // Now restore frame0's real readiness/receiver and drain frame0.
-        {
-            let in_flight = state.frames[frame0].in_flight.as_mut().unwrap();
-            in_flight.ready = saved_ready0;
-            in_flight.map_rx = real_rx0;
+        if let FrameState::Mapping { ref mut batch, .. } = state.frames[frame0].state {
+            batch.ready = saved_ready0;
+            batch.map_rx = real_rx0;
+        } else {
+            panic!("expected frame0 to still be Mapping");
         }
         assert_eq!(state.drain_completed(true), 1, "frame0 must drain cleanly");
         assert_eq!(
@@ -6622,21 +6836,28 @@ mod tests {
         assert_eq!(
             rx_c.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
             ref_c,
-            "Job C (8x8 IndexedU8) must receive its exact bytes"
+            "Job C (9x9 IndexedU8) must receive its exact bytes"
         );
-        assert!(state.in_flight_order.is_empty());
-        assert_eq!(state.free_frames.len(), 2);
+        assert!(!state.has_in_flight());
+        assert_eq!(
+            state
+                .frames
+                .iter()
+                .filter(|f| matches!(f.state, FrameState::Free(_)))
+                .count(),
+            2
+        );
 
-        // Explicitly recycle retired `frame0` (which was pushed back after `frame1`) for final
-        // sentinel Job F so we prove frame0 itself is reusable with zero stale state.
-        let first_free = state.free_frames.pop_front().unwrap();
-        let second_free = state.free_frames.pop_front().unwrap();
-        assert_eq!(first_free, frame1, "frame1 drained first and should be front of free_frames");
-        assert_eq!(second_free, frame0, "frame0 drained second and should be recycled next");
-        state.free_frames.push_back(first_free);
+        // Verify FIFO free-frame rotation: frame1 drained first so it is selected first,
+        // then explicitly recycle retired `frame0` for final sentinel Job F.
+        assert_eq!(
+            state.select_any_free_frame(),
+            Some(frame1),
+            "frame1 drained first and should rotate ahead of frame0"
+        );
         let (tx_f, rx_f) = mpsc::channel();
         assert!(state.submit_batch(
-            second_free,
+            frame0,
             vec![PendingRequest {
                 job: make_job_f32(slab_f, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_f.send(r); }),
@@ -6644,15 +6865,22 @@ mod tests {
                 enqueued_at: Instant::now(),
             }],
         ));
-        state.in_flight_order.push_back(second_free);
         assert_eq!(state.drain_completed(true), 1);
         assert_eq!(
             rx_f.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
             ref_f,
             "sentinel Job F on recycled slot must receive its exact bytes"
         );
-        assert!(state.in_flight_order.is_empty());
-        assert_eq!(state.free_frames.len(), 2, "zero leaked ring frames after sentinel");
+        assert!(!state.has_in_flight());
+        assert_eq!(
+            state
+                .frames
+                .iter()
+                .filter(|f| matches!(f.state, FrameState::Free(_)))
+                .count(),
+            2,
+            "zero leaked ring frames after sentinel"
+        );
         assert_eq!(
             state.telemetry.cancelled_before_submit.load(Ordering::Relaxed),
             1
@@ -6727,7 +6955,6 @@ mod tests {
                 },
             ]
         ));
-        state.in_flight_order.push_back(0);
         assert_eq!(state.drain_completed(true), 1);
         assert!(rx_bad.recv().unwrap().is_err());
         assert!(rx_ok.recv().unwrap().is_ok());
@@ -6764,7 +6991,6 @@ mod tests {
                     enqueued_at: Instant::now(),
                 }]
             ));
-            state.in_flight_order.push_back(0);
             assert_eq!(state.drain_completed(true), 1);
             assert!(rx_big.recv().unwrap().is_ok());
             assert_eq!(
@@ -6787,7 +7013,6 @@ mod tests {
                         enqueued_at: Instant::now(),
                     }]
                 ));
-                state.in_flight_order.push_back(0);
                 assert_eq!(state.drain_completed(true), 1);
                 assert!(rx_s.recv().unwrap().is_ok());
             }
@@ -7002,5 +7227,398 @@ mod tests {
             v: (0..512).map(|i| i as f32 * 1.5).collect(),
         };
         assert!(!sep_down.all_strips_unwidened(GpuColormapMode::Bilinear, 32));
+    }
+
+    #[test]
+    fn concurrent_submitters_enforce_max_pending_without_overshoot() {
+        use std::sync::Barrier;
+
+        let Some(ctx) = crate::context::test_gpu_context(
+            "concurrent_submitters_enforce_max_pending_without_overshoot",
+        ) else {
+            return;
+        };
+        let mut coalescer = GpuCoalescer::new(&ctx, 1, 0);
+        coalescer.max_pending = 4;
+        let coalescer = Arc::new(coalescer);
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).unwrap());
+        let mk_job = |s: Arc<GpuSlab>| CoalescedJob::Colormap {
+            slab: s,
+            plan: OwnedCoordPlan::Separable1D {
+                u: vec![0.0, 1.0, 2.0, 3.0],
+                v: vec![0.0, 1.0, 2.0, 3.0],
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0xFF00_00FF; 256],
+            output: CoalescedOutput::Rgba8,
+        };
+
+        // Park the worker inside a setup callback (after its permit is released);
+        // dropping `release_tx` unparks on unwind so the test can never deadlock.
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        coalescer
+            .submit_with_callback(mk_job(Arc::clone(&slab)), move |res| {
+                assert!(res.is_ok(), "setup job must succeed");
+                let _ = parked_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .expect("setup submit");
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must park in setup callback");
+
+        let threads = 16usize;
+        let start_barrier = Arc::new(Barrier::new(threads));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let coalescer = Arc::clone(&coalescer);
+                let slab = Arc::clone(&slab);
+                let start_barrier = Arc::clone(&start_barrier);
+                let accepted = Arc::clone(&accepted);
+                let rejected = Arc::clone(&rejected);
+                let done_tx = done_tx.clone();
+                s.spawn(move || {
+                    start_barrier.wait();
+                    let res = coalescer.submit_with_callback(mk_job(slab), move |out| {
+                        let _ = done_tx.send(out);
+                    });
+                    match res {
+                        Ok(()) => {
+                            accepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(GpuError::BufferMap(ref m)) if m.contains("queue full") => {
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(other) => panic!("unexpected submit error: {other:?}"),
+                    }
+                });
+            }
+        });
+        drop(done_tx);
+
+        // While worker is still parked: exactly 4 accepted, 12 QueueFull, 4 pending held.
+        assert_eq!(accepted.load(Ordering::Relaxed), 4);
+        assert_eq!(rejected.load(Ordering::Relaxed), 12);
+        let held_snap = coalescer.telemetry_snapshot();
+        assert_eq!(held_snap.pending_jobs, 4);
+        assert_eq!(
+            held_snap.rejections[CoalescerRejectionReason::QueueFull.index()],
+            12
+        );
+
+        // Release worker and verify all 4 accepted jobs drain cleanly to 0 pending.
+        let _ = release_tx.send(());
+        for _ in 0..4 {
+            let bytes = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("accepted job must complete")
+                .expect("accepted job must succeed");
+            assert_eq!(bytes.len(), 4 * 4 * 4);
+        }
+        assert_eq!(coalescer.telemetry_snapshot().pending_jobs, 0);
+    }
+
+    #[test]
+    fn mixed_output_batch_readback_and_shader_mismatch_guards() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "mixed_output_batch_readback_and_shader_mismatch_guards",
+        ) else {
+            return;
+        };
+
+        let lut = cogzilla_kernel::ColormapName::Viridis.lut();
+        let lut_u32 = pack_rgb_lut(&lut.rgb);
+
+        // 1. Odd-width IndexedU8 (9x7 -> words_per_row=3, unpadded=63 bytes).
+        let idx_data: Vec<f32> = (0..(9 * 7)).map(|i| i as f32).collect();
+        let idx_slab = Arc::new(GpuSlab::upload(&ctx.device, &idx_data, 9, 7, 9).unwrap());
+        let job_idx = CoalescedSubmission::from(CoalescedJob::Colormap {
+            slab: Arc::clone(&idx_slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..9).map(|i| i as f32).collect(),
+                v: (0..7).map(|i| i as f32).collect(),
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 62.0,
+            lut_u32,
+            output: CoalescedOutput::IndexedU8,
+        });
+
+        // 2. Multi-plane RawF32 with wg_z == 1 (ExprRgbF32 4x4 -> 3 planes, 192 bytes).
+        let mb_b0: Vec<f32> = (0..16).map(|i| 1.0 + i as f32).collect();
+        let mb_b1: Vec<f32> = (0..16).map(|i| 100.0 + i as f32).collect();
+        let mb_b2: Vec<f32> = (0..16).map(|i| 200.0 + i as f32).collect();
+        let mb_slab = Arc::new(
+            GpuMultiBandSlab::upload_bands(&ctx.device, &[&mb_b0, &mb_b1, &mb_b2], 4, 4, 4)
+                .unwrap(),
+        );
+        let job_mb_f32 = CoalescedSubmission::from(CoalescedJob::ExprRgbF32 {
+            slab: Arc::clone(&mb_slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: vec![0.0, 1.0, 2.0, 3.0],
+                v: vec![0.0, 1.0, 2.0, 3.0],
+            },
+            mode: GpuColormapMode::Nearest,
+            instrs: vec![
+                GpuInstr::load_band(0),
+                GpuInstr::load_band(1),
+                GpuInstr::load_band(2),
+            ],
+            lens: [1, 1, 1],
+        });
+
+        // 3. Fused JPEG coeffs (16x16 Rgba8 -> 1 MCU = 192 words = 768 bytes).
+        let jpeg_data: Vec<f32> = (0..256).map(|i| (i as f32) / 255.0).collect();
+        let jpeg_slab = Arc::new(GpuSlab::upload(&ctx.device, &jpeg_data, 16, 16, 16).unwrap());
+        let job_jpeg = CoalescedSubmission {
+            job: CoalescedJob::Colormap {
+                slab: Arc::clone(&jpeg_slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: (0..16).map(|i| i as f32).collect(),
+                    v: (0..16).map(|i| i as f32).collect(),
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32,
+                output: CoalescedOutput::Rgba8,
+            },
+            post: CoalescedPostPass::Jpeg { quality: 85 },
+        };
+
+        // 4. Fused Stats (4x4 RawF32 -> ResolvedStats + hist + exact num_wg variance words).
+        let stats_data: Vec<f32> = (1..=16).map(|i| i as f32 * 2.0).collect();
+        let stats_slab = Arc::new(GpuSlab::upload(&ctx.device, &stats_data, 4, 4, 4).unwrap());
+        let job_stats = CoalescedSubmission {
+            job: CoalescedJob::Colormap {
+                slab: Arc::clone(&stats_slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32,
+                output: CoalescedOutput::RawF32,
+            },
+            post: CoalescedPostPass::Stats {
+                nodata: None,
+                num_bins: 16,
+                hist_range: None,
+            },
+        };
+
+        // Serial ground truth.
+        let serial = GpuCoalescer::new(&ctx, 1, 0);
+        let ref_idx = serial.submit(CoalescedJob::Colormap {
+            slab: idx_slab,
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..9).map(|i| i as f32).collect(),
+                v: (0..7).map(|i| i as f32).collect(),
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 62.0,
+            lut_u32,
+            output: CoalescedOutput::IndexedU8,
+        }).unwrap();
+        let ref_mb_f32 = serial.submit(CoalescedJob::ExprRgbF32 {
+            slab: Arc::clone(&mb_slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: vec![0.0, 1.0, 2.0, 3.0],
+                v: vec![0.0, 1.0, 2.0, 3.0],
+            },
+            mode: GpuColormapMode::Nearest,
+            instrs: vec![
+                GpuInstr::load_band(0),
+                GpuInstr::load_band(1),
+                GpuInstr::load_band(2),
+            ],
+            lens: [1, 1, 1],
+        }).unwrap();
+        let ref_jpeg = serial.submit(CoalescedSubmission {
+            job: CoalescedJob::Colormap {
+                slab: jpeg_slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: (0..16).map(|i| i as f32).collect(),
+                    v: (0..16).map(|i| i as f32).collect(),
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32,
+                output: CoalescedOutput::Rgba8,
+            },
+            post: CoalescedPostPass::Jpeg { quality: 85 },
+        }).unwrap();
+        let ref_stats = serial.submit(CoalescedSubmission {
+            job: CoalescedJob::Colormap {
+                slab: Arc::clone(&stats_slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32,
+                output: CoalescedOutput::RawF32,
+            },
+            post: CoalescedPostPass::Stats {
+                nodata: None,
+                num_bins: 16,
+                hist_range: None,
+            },
+        }).unwrap();
+
+        // Execute all 4 heterogeneous outputs in ONE coalesced batch & staging buffer.
+        let mut state = WorkerState::new(&ctx, 1);
+        let (tx_idx, rx_idx) = mpsc::channel();
+        let (tx_mb, rx_mb) = mpsc::channel();
+        let (tx_jpeg, rx_jpeg) = mpsc::channel();
+        let (tx_stats, rx_stats) = mpsc::channel();
+        let batch = vec![
+            PendingRequest {
+                job: job_idx,
+                reply: Box::new(move |r| { let _ = tx_idx.send(r); }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            },
+            PendingRequest {
+                job: job_mb_f32,
+                reply: Box::new(move |r| { let _ = tx_mb.send(r); }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            },
+            PendingRequest {
+                job: job_jpeg,
+                reply: Box::new(move |r| { let _ = tx_jpeg.send(r); }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            },
+            PendingRequest {
+                job: job_stats,
+                reply: Box::new(move |r| { let _ = tx_stats.send(r); }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            },
+        ];
+        assert!(state.submit_batch(0, batch));
+        assert_eq!(state.drain_completed(true), 1);
+
+        let out_idx = rx_idx.recv().unwrap().unwrap();
+        let out_mb = rx_mb.recv().unwrap().unwrap();
+        let out_jpeg = rx_jpeg.recv().unwrap().unwrap();
+        let out_stats = rx_stats.recv().unwrap().unwrap();
+
+        assert_eq!(out_idx.len(), 9 * 7);
+        assert_eq!(out_idx, ref_idx);
+        // Independently verify row-1 pixel (0, 1) (value 9.0 / 62.0 * 255 -> 37) to prove
+        // per-row unpadding removed the 3 padding bytes after the 9-pixel first row.
+        assert_eq!(out_idx[9], 37);
+        assert_eq!(out_mb.len(), 4 * 4 * 3 * 4);
+        assert_eq!(out_mb, ref_mb_f32);
+        assert_eq!(out_jpeg.len(), 192 * 4);
+        assert_eq!(out_jpeg, ref_jpeg);
+        assert_eq!(out_stats, ref_stats);
+        let decoded = crate::stats::decode_stats_readback(&out_stats, 16, 16, None, &[]);
+        assert_eq!(decoded.valid_pixels, 16);
+        assert!((decoded.min.unwrap() - 2.0).abs() < 1e-5);
+        assert!((decoded.max.unwrap() - 32.0).abs() < 1e-5);
+
+        // Verify the 2 shader-mismatch guards return GpuError::Unsupported.
+        let err_horizon_f32 = serial
+            .submit(CoalescedJob::Terrain {
+                slab: stats_slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                alg: DemAlgorithm::ShadedRelief {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    blend_intensity: 0.5,
+                    multidirectional: false,
+                    cast_shadows: true,
+                    ambient_svf: 0.0,
+                    shadow_radius: 8,
+                    penumbra_deg: 0.0,
+                },
+                pixel_size_x_m: 10.0,
+                pixel_size_y_m: 10.0,
+                rescale_min: 0.0,
+                rescale_max: 100.0,
+                lut_u32,
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_horizon_f32, GpuError::Unsupported(_)),
+            "horizon-lit ShadedRelief with RawF32 must return Unsupported, got {err_horizon_f32:?}"
+        );
+
+        let err_speckle_sar_idx = serial
+            .submit(CoalescedJob::Speckle {
+                slab: Arc::clone(&mb_slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                alg: SpeckleAlgorithm::Lee {
+                    window: 3,
+                    looks: 1.0,
+                    to_db: false,
+                },
+                post: GpuSpecklePost::SarRgb,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                lut_u32,
+                formula: GpuColorFormula::from_gamma_sigmoidal_sat(None, None, None),
+                output: CoalescedOutput::IndexedU8,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_speckle_sar_idx, GpuError::Unsupported(_)),
+            "Speckle SarRgb with IndexedU8 must return Unsupported, got {err_speckle_sar_idx:?}"
+        );
+
+        let err_speckle_rgb_idx = serial
+            .submit(CoalescedJob::Speckle {
+                slab: mb_slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                alg: SpeckleAlgorithm::Lee {
+                    window: 3,
+                    looks: 1.0,
+                    to_db: false,
+                },
+                post: GpuSpecklePost::None,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                lut_u32,
+                formula: GpuColorFormula::from_gamma_sigmoidal_sat(None, None, None),
+                output: CoalescedOutput::IndexedU8,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_speckle_rgb_idx, GpuError::Unsupported(_)),
+            "Speckle multiband RGB with IndexedU8 must return Unsupported, got {err_speckle_rgb_idx:?}"
+        );
     }
 }
