@@ -1445,7 +1445,7 @@ mod tests {
             ..ZarrRenderOpts::default()
         };
 
-        // Ceil via unstyled NPY (return_mask=true: plane 0 has values with NaN->0, plane 1 has mask)
+        // Ceil via unstyled NPY (return_mask=true: plane 0 preserves NaN for absent float pixels, plane 1 has mask)
         let spec_ceil = ZarrRenderSpec {
             alg: Some(ZarrAlg::Ceil),
             ..ZarrRenderSpec::default()
@@ -1460,7 +1460,7 @@ mod tests {
             .collect();
         assert_eq!(vals[0], 2.0);
         assert_eq!(vals[1], 4.0);
-        assert_eq!(vals[2], 0.0);
+        assert!(vals[2].is_nan());
         assert_eq!(vals[3], 0.0);
         assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
 
@@ -1479,7 +1479,7 @@ mod tests {
             .collect();
         assert_eq!(vals[0], 1.0);
         assert_eq!(vals[1], 3.0);
-        assert_eq!(vals[2], 0.0);
+        assert!(vals[2].is_nan());
         assert_eq!(vals[3], -1.0);
         assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
 
@@ -1498,7 +1498,7 @@ mod tests {
             .collect();
         assert_eq!(vals[0], 0.0);
         assert_eq!(vals[1], 255.0);
-        assert_eq!(vals[2], 0.0);
+        assert!(vals[2].is_nan());
         assert_eq!(vals[3], 0.0);
         assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
 
@@ -1517,7 +1517,7 @@ mod tests {
             .collect();
         assert!((vals[0] - 3.4).abs() < 1e-5);
         assert!((vals[1] - 8.6).abs() < 1e-5);
-        assert_eq!(vals[2], 0.0);
+        assert!(vals[2].is_nan());
         assert!((vals[3] - 0.4).abs() < 1e-5);
         assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
 

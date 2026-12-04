@@ -888,10 +888,107 @@ mod npy_typed_tests {
         assert_eq!(body(&values, SampleType::Int16, None, true), le!(i16, 1, 0, -2, 32767, 32767, -32768, 32767, 32767));
         assert_eq!(body(&values, SampleType::Uint32, None, true), le!(u32, 1, 0, 0, 70000, u32::MAX, 0, u32::MAX, u32::MAX));
         assert_eq!(body(&values, SampleType::Int32, None, true), le!(i32, 1, 0, -2, 70000, i32::MAX, i32::MIN, i32::MAX, i32::MAX));
-        assert_eq!(body(&values, SampleType::Float32, None, true), le!(f32, 1.9, 0.0, -2.9, 70000.0, f32::MAX, f32::MIN, f32::MAX, f32::MAX));
-        assert_eq!(body(&values, SampleType::Float64, None, true), le!(f64, f64::from(1.9f32), 0.0, f64::from(-2.9f32), 70000.0, f64::MAX, f64::MIN, f64::MAX, f64::MAX));
+        let f32_masked: Vec<f32> = body(&values, SampleType::Float32, None, true)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32_masked[0], 1.9);
+        assert!(f32_masked[1].is_nan());
+        assert_eq!(&f32_masked[2..], &[-2.9, 70000.0, f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
+        let f64_masked: Vec<f64> = body(&values, SampleType::Float64, None, true)
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f64_masked[0], f64::from(1.9f32));
+        assert!(f64_masked[1].is_nan());
+        assert_eq!(&f64_masked[2..], &[f64::from(-2.9f32), 70000.0, f64::MAX, f64::MIN, f64::MAX, f64::MAX]);
         assert_eq!(body(&values, SampleType::Uint16, None, false), le!(u16, 1, 0, 0, 65535));
-        assert_eq!(body(&values, SampleType::Float32, None, false), le!(f32, 1.9, 0.0, -2.9, 70000.0));
+        let f32_unmasked: Vec<f32> = body(&values, SampleType::Float32, None, false)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32_unmasked[0], 1.9);
+        assert!(f32_unmasked[1].is_nan());
+        assert_eq!(&f32_unmasked[2..], &[-2.9, 70000.0]);
+    }
+
+    #[test]
+    fn encode_npy_typed_absent_none_writes_nan_for_floats_1654() {
+        let values = [0.0f32, f32::NAN, -2.5];
+
+        // Float16: absent=None writes canonical quiet NaN (0x7E00), preserving 0.0 distinctly.
+        for mask in [false, true] {
+            let b = body(&values, SampleType::Float16, None, mask);
+            let words: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(words[0], 0x0000, "Float16 0.0 must stay 0.0 (mask={mask})");
+            assert_eq!(words[1], 0x7E00, "Float16 absent must be canonical NaN (mask={mask})");
+            assert_ne!(words[1], words[0]);
+            if mask {
+                assert_eq!(&words[3..], &[0x7BFF, 0xFBFF, 0x7BFF]);
+            }
+        }
+
+        // Float32: absent=None writes NaN, preserving 0.0 distinctly.
+        for mask in [false, true] {
+            let b = body(&values, SampleType::Float32, None, mask);
+            let vals: Vec<f32> = b
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(vals[0], 0.0, "Float32 0.0 must stay 0.0 (mask={mask})");
+            assert!(vals[1].is_nan(), "Float32 absent must be NaN (mask={mask})");
+            assert_eq!(vals[2], -2.5);
+            if mask {
+                assert_eq!(&vals[3..], &[f32::MAX, f32::MIN, f32::MAX]);
+            }
+        }
+
+        // Float64: absent=None writes NaN, preserving 0.0 distinctly.
+        for mask in [false, true] {
+            let b = body(&values, SampleType::Float64, None, mask);
+            let vals: Vec<f64> = b
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(vals[0], 0.0, "Float64 0.0 must stay 0.0 (mask={mask})");
+            assert!(vals[1].is_nan(), "Float64 absent must be NaN (mask={mask})");
+            assert_eq!(vals[2], -2.5);
+            if mask {
+                assert_eq!(&vals[3..], &[f64::MAX, f64::MIN, f64::MAX]);
+            }
+        }
+
+        // Integer types with absent=None still write 0.
+        assert_eq!(body(&values, SampleType::Uint8, None, false), [0, 0, 0]);
+        assert_eq!(
+            body(&values, SampleType::Int16, None, false),
+            [0i16.to_le_bytes(), 0i16.to_le_bytes(), (-2i16).to_le_bytes()].concat()
+        );
+        assert_eq!(
+            body(&values, SampleType::Int32, None, false),
+            [0i32.to_le_bytes(), 0i32.to_le_bytes(), (-2i32).to_le_bytes()].concat()
+        );
+
+        // Explicit absent=Some(-9999.0) is honored for float types.
+        let f16_fill: Vec<u16> = body(&values, SampleType::Float16, Some(-9999.0), false)
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(f16_fill[0], 0x0000);
+        assert_eq!(f16_fill[1], cogzilla_codec::f32_to_f16_bits(-9999.0));
+        let f32_fill: Vec<f32> = body(&values, SampleType::Float32, Some(-9999.0), false)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32_fill, [0.0, -9999.0, -2.5]);
+        let f64_fill: Vec<f64> = body(&values, SampleType::Float64, Some(-9999.0), false)
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f64_fill, [0.0, -9999.0, -2.5]);
     }
 
     #[test]

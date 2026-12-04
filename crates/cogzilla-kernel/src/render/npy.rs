@@ -144,7 +144,9 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 /// A `.npy` array of `bands` planes of `height` by `width`, written in the dtype of `kind`
 /// from CHW float32 `values` in which NaN marks a value that is not there.
 ///
-/// A value that is not there is written as `absent`, or as zero without one. Integers take
+/// A value that is not there is written as `absent`, or without one as `NaN` for
+/// floating-point/complex types (`kind.storable_range().is_none()`) and zero for integer
+/// and boolean types. Integers take
 /// the value truncated toward zero and held to the type's range (a NaN `absent` is zero);
 /// the float types hold an infinity to their largest finite number. With `mask`, one more
 /// plane follows the bands, as rio-tiler's `ImageData.mask` is: the type's largest number
@@ -170,7 +172,14 @@ pub fn encode_npy_typed(
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
     let mut out = Vec::with_capacity(hdr.len() + planes * pixels * kind.bytes_per_sample());
     out.extend_from_slice(&hdr);
-    let absent = f64::from(absent.unwrap_or(0.0));
+    let absent = absent.map_or(
+        if kind.storable_range().is_none() {
+            f64::NAN
+        } else {
+            0.0
+        },
+        f64::from,
+    );
     let data = &values[..(bands * pixels).min(values.len())];
     let vals = data
         .iter()
