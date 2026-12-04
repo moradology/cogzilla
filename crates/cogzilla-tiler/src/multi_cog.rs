@@ -828,6 +828,10 @@ impl<S: CogBlockStore> MultiCogReader<S> {
 }
 
 impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> crate::plan::DatasetInfo {
         let Some(primary) = self.cogs.first() else {
             return crate::plan::DatasetInfo {
