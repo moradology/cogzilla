@@ -94,11 +94,11 @@ pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>,
         .map_err(param_error)
 }
 
-pub(in crate::http) struct MosaicQuery {
+pub(super) struct MosaicQuery {
     pub(super) assets: Vec<AssetSpec>,
     pub(super) asset_as_band: bool,
     pub(super) limits: SearchLimits,
-    pub(in crate::http) resampling: ResampleMode,
+    pub(super) resampling: ResampleMode,
     pub(super) reproject: ResampleMode,
     pub(super) lookup: Lookup,
     pub(super) selection: Option<Selection>,
@@ -107,7 +107,7 @@ pub(in crate::http) struct MosaicQuery {
 
 pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<ResampleMode, Resp> {
     match query_value(pairs, name) {
-        None => Ok(crate::http::query::spec::DEFAULT_RESAMPLE),
+        None => Ok(ResampleMode::Nearest),
         Some(method) => resample_method(name, method).ok_or_else(|| invalid_param("query", name, "Input should be a resampling method")),
     }
 }
@@ -120,7 +120,7 @@ pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
     validate_tileset_format(pairs).map(param_error)
 }
 
-pub(in crate::http) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
+pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
     check_mosaic_query_inner(pq, pairs, None)
 }
 
@@ -436,6 +436,7 @@ mod tests {
             render_query_error(&pairs("resampling=cubic&pixel_selection=median&color_formula=Gamma%20RGB%201.5&colormap_name=viridis"))
                 .is_none()
         );
+        assert!(render_query_error(&pairs("rescale=[0,10]&rescale=[[0,10],[20,30]]")).is_none());
         assert_eq!(
             render_query_error(&pairs("pixel_selection=bogus")).unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY

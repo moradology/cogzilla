@@ -447,7 +447,7 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
 pub(crate) use cogzilla_tiler::deps::catalog::cql2::looks_like_rfc3339_datetime;
 
 pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
-    crate::http::query::spec::ResampleModeSet::Raster.parse_exact(raw)
+    crate::http::query::spec::ParamDialect::Raster.parse_resample(raw)
 }
 
 #[cfg(feature = "pgstac")]
@@ -455,10 +455,10 @@ pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str)
     if parameter == "reproject" {
         match method {
             "gauss" | "cubicspline" => None,
-            _ => crate::http::query::spec::ResampleModeSet::Raster.parse_exact(method),
+            _ => crate::http::query::spec::ParamDialect::Raster.parse_resample(method),
         }
     } else {
-        crate::http::query::spec::ResampleModeSet::PgRead.parse_exact(method)
+        crate::http::query::spec::ParamDialect::PgRenderCheck.parse_resample(method)
     }
 }
 

@@ -595,8 +595,20 @@ pub fn validate_render_query(
     }
     for (key, value) in pairs {
         let wrong = match key.as_str() {
-            "rescale" => (!crate::http::query::spec::RangeSyntax::is_valid_pg_rescale(value))
-                .then_some(("rescale", "Input should be a range, as min,max")),
+            "rescale" => {
+                let pair = |v: &Value| {
+                    v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
+                };
+                let good = if value.trim_start().starts_with('[') {
+                    serde_json::from_str::<Value>(value).is_ok_and(|v| {
+                        pair(&v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(pair))
+                    })
+                } else {
+                    let parts: Vec<&str> = value.split(',').collect();
+                    parts.len() == 2 && parts.iter().all(|p| py_number(p).is_some())
+                };
+                (!good).then_some(("rescale", "Input should be a range, as min,max"))
+            }
             "resampling" => (!is_valid_resample("resampling", value))
                 .then_some(("resampling", "Input should be a resampling method")),
             "reproject" => (!is_valid_resample("reproject", value))

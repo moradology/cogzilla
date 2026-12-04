@@ -91,7 +91,7 @@ fn zarr_extra_params() -> Vec<Value> {
     ])
 }
 
-use crate::http::query::spec::{ParamDialect, RenderParam};
+use crate::http::query::spec::{ParamDialect, return_mask_param};
 
 fn common_band_render_params() -> Vec<Value> {
     let mut out = ps(&[
@@ -100,16 +100,16 @@ fn common_band_render_params() -> Vec<Value> {
         P::Str("nodata", "Override internal nodata value (number or 'nan')"),
         P::Bool("unscale", "Apply dataset internal scale/offset"),
     ]);
-    out.push(RenderParam::Resampling.to_openapi_param(ParamDialect::Raster));
+    out.push(ParamDialect::Raster.resampling_param());
     out.push(P::Str("reproject", "Warp resampling method").to_json());
-    out.push(RenderParam::Rescale.to_openapi_param(ParamDialect::Raster));
+    out.push(ParamDialect::Raster.rescale_param());
     out.extend(ps(&[
         P::Str("color_formula", "rio-color formula (e.g. Gamma RGB 1.5)"),
         P::Str("colormap_name", "Named rio-tiler colormap"),
         P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
     ]));
-    out.push(RenderParam::ReturnMask.to_openapi_param(ParamDialect::Raster));
+    out.push(return_mask_param());
     out.extend(ps(&[
         P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
@@ -372,7 +372,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
-        ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Raster)], &ps(&[
+        ]), &[ParamDialect::Raster.resampling_param()], &ps(&[
             P::Str("reproject", "Warp resampling method"),
             P::Str("coord_crs", "CRS of lon,lat coordinates (default EPSG:4326)"),
         ])]), "application/json");
@@ -436,7 +436,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let pts_p = concat(&[&extra, &ps(&[
         P::Str("bidx", "Comma-separated 1-based band indices"), P::Str("expression", pts_expr_desc),
         P::Str("coord_crs", "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"),
-    ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Point)], &ps(&[
+    ]), &[ParamDialect::Point.resampling_param()], &ps(&[
         P::Bool("unscale", "Apply TIFF/Zarr scale & offset"), P::Str("nodata", "Override nodata sentinel"),
     ])]);
     post(paths, format!("{prefix}/points"), tag, format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"),
@@ -573,8 +573,11 @@ pub(crate) fn pgstac_paths() -> Value {
     ]);
     let pick = |names: &[&str], dialect: ParamDialect| -> Vec<Value> {
         names.iter().map(|name| {
-            if let Some(rp) = RenderParam::from_name(name) {
-                return rp.to_openapi_param(dialect);
+            match *name {
+                "resampling" => return dialect.resampling_param(),
+                "rescale" => return dialect.rescale_param(),
+                "return_mask" => return return_mask_param(),
+                _ => {}
             }
             pool.iter().find(|p| p["name"] == *name).unwrap_or_else(|| panic!("no pgSTAC parameter {name}")).clone()
         }).collect()
@@ -847,7 +850,7 @@ pub fn build_openapi_spec() -> Value {
         P::Arr("sel", "string", "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
         P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
         P::Str("coord_crs", "CRS of input coordinates (e.g. EPSG:3857)"),
-    ]), &[RenderParam::Resampling.to_openapi_param(ParamDialect::Point)], &ps(&[
+    ]), &[ParamDialect::Point.resampling_param()], &ps(&[
         P::Str("nodata", "Override internal nodata value"), P::Bool("unscale", "Apply dataset internal scale/offset"),
         P::Str("f", "Response format (json or ndjson)"),
     ])]);
