@@ -16,53 +16,63 @@ use crate::backend::{
     CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
 };
 
-/// Slice all requested items out of a fetched coalesced span response into `results`.
+/// Slice one requested item out of a fetched coalesced span response using EOF-aware clamping.
 ///
-/// When `resp.total_size` is known, each item's expected length is clamped to
+/// When `resp.total_size` is known, the item's expected length is clamped to
 /// `min(item.len, total.saturating_sub(item.offset))`: genuine EOF overlap returns the bytes up
 /// to EOF and items wholly past EOF return empty, while a response shorter than the known
 /// expected length fails with retryable [`IoError::Transport`] instead of silently returning
 /// truncated `Ok(Bytes)` (#1685). When `resp.total_size` is unknown (`None`), preserves the
 /// existing clean-EOF slicing convention.
-fn slice_coalesced_span_items(
+pub(crate) fn slice_coalesced_span_item(
+    uri: &str,
+    span_start: u64,
+    span_end: u64,
+    item: TileByteReq,
+    resp: &RangeResponse,
+) -> Result<Bytes, IoError> {
+    let bytes = &resp.bytes;
+    let rel_start =
+        usize::try_from(item.offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
+    let expected_len = match resp.total_size {
+        Some(total) => {
+            usize::try_from(u64::from(item.len).min(total.saturating_sub(item.offset)))
+                .unwrap_or(usize::MAX)
+        }
+        None => item.len as usize,
+    };
+    if expected_len == 0 {
+        return Ok(Bytes::new());
+    }
+    let rel_end = rel_start.saturating_add(expected_len);
+    if rel_start <= bytes.len() && rel_end <= bytes.len() {
+        Ok(bytes.slice(rel_start..rel_end))
+    } else if resp.total_size.is_none() {
+        let s = rel_start.min(bytes.len());
+        Ok(bytes.slice(s..bytes.len()))
+    } else {
+        Err(IoError::Transport(format!(
+            "short multi-range response for {}: item at offset {}..{} expected {expected_len} bytes (total_size={:?}), span {}..{} returned {} bytes",
+            crate::error::redact_http_url(uri),
+            item.offset,
+            item.offset.saturating_add(u64::from(item.len)),
+            resp.total_size,
+            span_start,
+            span_end,
+            bytes.len(),
+        )))
+    }
+}
+
+/// Slice all requested items out of a fetched coalesced span response into `results`.
+pub(crate) fn slice_coalesced_span_items(
     uri: &str,
     span: CoalescedSpan,
     resp: &RangeResponse,
     results: &mut [Bytes],
 ) -> Result<(), IoError> {
-    let bytes = &resp.bytes;
     for item in span.items {
-        let rel_start =
-            usize::try_from(item.offset.saturating_sub(span.start)).unwrap_or(usize::MAX);
-        let expected_len = match resp.total_size {
-            Some(total) => usize::try_from(
-                u64::from(item.len).min(total.saturating_sub(item.offset)),
-            )
-            .unwrap_or(usize::MAX),
-            None => item.len as usize,
-        };
-        if expected_len == 0 {
-            results[item.slot] = Bytes::new();
-            continue;
-        }
-        let rel_end = rel_start.saturating_add(expected_len);
-        if rel_start <= bytes.len() && rel_end <= bytes.len() {
-            results[item.slot] = bytes.slice(rel_start..rel_end);
-        } else if resp.total_size.is_none() {
-            let s = rel_start.min(bytes.len());
-            results[item.slot] = bytes.slice(s..bytes.len());
-        } else {
-            return Err(IoError::Transport(format!(
-                "short multi-range response for {}: item at offset {}..{} expected {expected_len} bytes (total_size={:?}), span {}..{} returned {} bytes",
-                crate::error::redact_http_url(uri),
-                item.offset,
-                item.offset.saturating_add(u64::from(item.len)),
-                resp.total_size,
-                span.start,
-                span.end,
-                bytes.len(),
-            )));
-        }
+        results[item.slot] = slice_coalesced_span_item(uri, span.start, span.end, item, resp)?;
     }
     Ok(())
 }
