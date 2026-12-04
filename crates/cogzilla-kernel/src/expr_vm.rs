@@ -244,7 +244,11 @@ pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     let ay = y.abs();
     let max_v = ax.max(ay);
     if max_v == 0.0 {
-        return y.atan2(x);
+        return if x.is_sign_negative() {
+            core::f32::consts::PI.copysign(y)
+        } else {
+            y
+        };
     }
     let z = ax.min(ay) / max_v;
     let mut r = fast_atan_unit_f32(z);
@@ -1430,7 +1434,13 @@ fn eval_ops_scalar(
                         f32::NAN
                     } else {
                         let r = a % b;
-                        if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                        if r == 0.0 {
+                            0.0_f32.copysign(b)
+                        } else if (r < 0.0) != (b < 0.0) {
+                            r + b
+                        } else {
+                            r
+                        }
                     };
                 }
                 Op::Pow => {
@@ -1909,7 +1919,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = r2[i];
-                        dst[i] = if d.abs() < 1e-12 { f32::NAN } else { r1[i] / d };
+                        dst[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { r1[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1945,7 +1955,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1989,7 +1999,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Div => {
-                    if c.abs() < 1e-12 {
+                    if c.abs() < DIV_EPSILON {
                         lhs.fill(f32::NAN);
                     } else {
                         for v in lhs.iter_mut() {
@@ -2142,7 +2152,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let rhs = &hi[0];
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 Op::ModPow2(c) => {
@@ -2160,11 +2170,17 @@ fn eval_ops_row_with_slice<const N: usize>(
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < 1e-12 {
+                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
                             f32::NAN
                         } else {
                             let r = a % b;
-                            if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                            if r == 0.0 {
+                                0.0_f32.copysign(b)
+                            } else if (r < 0.0) != (b < 0.0) {
+                                r + b
+                            } else {
+                                r
+                            }
                         };
                     }
                 }
@@ -2770,9 +2786,13 @@ impl VmCompiler {
                         Ok(false)
                     }
                     BinaryOp::Mod => {
+                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in `[1.0, 2^104]`
+                        // (`1e30 < 2^104`): `c >= 1.0` ensures `a / c` never overflows on large `a`
+                        // (e.g. `1e30 % 2^-39`), and `c <= 2^104` ensures `c * floor(a / c)` never
+                        // overflows on `a = -f32::MAX`.
                         match self.ops.last() {
                             Some(&Op::PushConst(c))
-                                if c >= DIV_EPSILON
+                                if (1.0..=1.0e30).contains(&c)
                                     && c.is_normal()
                                     && c.to_bits() & 0x007f_ffff == 0 =>
                             {
@@ -2913,14 +2933,7 @@ impl VmCompiler {
         has_radius: bool,
         args: &[Expr<'_>],
     ) -> Result<bool, String> {
-        if has_radius {
-            if args.len() != 2 {
-                return Err(format!("'{name}' requires 2 arguments (expr, radius)"));
-            }
-        } else if args.len() != 1 {
-            return Err(format!("'{name}' takes 1 argument (expr)"));
-        }
-
+        // Arity already validated by `ExprDialect::TileF32::resolve_call`.
         let radius: u8 = if has_radius {
             match args[1] {
                 Expr::Num {
@@ -3800,17 +3813,72 @@ mod tests {
         prog.eval_row(&[b1], &mut out);
         assert!(out.iter().all(|v| v.is_nan()), "expected all NaN, got {out:?}");
 
-        // Must match dynamic `b1 % b2` with b2 = 9.094947e-13.
+        // Constant `% c` must agree bit-for-bit with dynamic `b1 % b2` on both scalar and row
+        // paths, including fractional powers of two (`1e30 % 2^-39` must not overflow `a / c`),
+        // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats.
         let dyn_prog = ExprProgram::compile("b1 % b2").unwrap();
-        assert!(dyn_prog.eval(&[1.5, 9.094947e-13]).is_nan());
-
-        // 2^-39 = 1.8189894e-12 >= 1e-12 may still use Op::ModPow2 and stays finite.
-        let ok_pow2 = ExprProgram::compile("b1 % 1.8189894e-12").unwrap();
-        assert!(
-            matches!(ok_pow2.ops.last(), Some(Op::ModPow2(_))),
-            "pow2 >= 1e-12 should still use Op::ModPow2, got {:?}",
-            ok_pow2.ops
-        );
-        assert!(ok_pow2.eval(&[1.5]).is_finite());
+        let samples = [
+            0.0f32,
+            -0.0,
+            4.0,
+            -4.0,
+            -256.0,
+            1.5,
+            -1.5,
+            1e30,
+            -1e30,
+            f32::MAX,
+            -f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        for (expr, c, expect_pow2) in [
+            ("b1 % 4", 4.0f32, true),
+            ("b1 % 256", 256.0f32, true),
+            ("b1 % 0.25", 0.25f32, false),
+            ("b1 % 1.8189894e-12", 1.8189894e-12f32, false),
+            ("b1 % 9.094947e-13", 9.094947e-13f32, false),
+        ] {
+            let cp = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                matches!(cp.ops.last(), Some(Op::ModPow2(_))),
+                expect_pow2,
+                "{expr}: ops={:?}",
+                cp.ops
+            );
+            let mut row_const = [0.0f32; 13];
+            let mut row_dyn = [0.0f32; 13];
+            let c_row = [c; 13];
+            cp.eval_row::<13>(&[samples], &mut row_const);
+            dyn_prog.eval_row::<13>(&[samples, c_row], &mut row_dyn);
+            for (i, &a) in samples.iter().enumerate() {
+                let sc = cp.eval(&[a]);
+                let sd = dyn_prog.eval(&[a, c]);
+                assert_eq!(sc.is_nan(), sd.is_nan(), "{expr} on {a}: const={sc} dyn={sd}");
+                assert_eq!(
+                    row_const[i].is_nan(),
+                    row_dyn[i].is_nan(),
+                    "{expr} row on {a}: const={} dyn={}",
+                    row_const[i],
+                    row_dyn[i]
+                );
+                if !sc.is_nan() {
+                    assert_eq!(
+                        sc.to_bits(),
+                        sd.to_bits(),
+                        "{expr} scalar bits on {a}: const={sc} (0x{:08x}) vs dyn={sd} (0x{:08x})",
+                        sc.to_bits(),
+                        sd.to_bits()
+                    );
+                    assert_eq!(
+                        row_const[i].to_bits(),
+                        row_dyn[i].to_bits(),
+                        "{expr} row bits on {a}: const={} vs dyn={}",
+                        row_const[i],
+                        row_dyn[i]
+                    );
+                }
+            }
+        }
     }
 }

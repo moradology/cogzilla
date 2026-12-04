@@ -289,7 +289,11 @@ fn eval_expr_vm_range(
                     stack[sp - 1u] = nan_f32();
                 } else {
                     let r = fmod_f32(a, b);
-                    stack[sp - 1u] = select(r, r + b, r != 0.0 && (r < 0.0) != (b < 0.0));
+                    if (r == 0.0) {
+                        stack[sp - 1u] = select(0.0, -0.0, b < 0.0);
+                    } else {
+                        stack[sp - 1u] = select(r, r + b, (r < 0.0) != (b < 0.0));
+                    }
                 }
             }
             case 32u: { // ModPow2 (floored remainder by constant power of two in imm_f32)

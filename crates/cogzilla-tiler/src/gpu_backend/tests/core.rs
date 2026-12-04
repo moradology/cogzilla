@@ -248,10 +248,35 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 .collect();
             let cpu_v = prog.eval(&slot_vals);
             let gpu_v = gpu_f32[i];
-            if cpu_v.is_nan() {
-                assert!(gpu_v.is_nan(), "{expr} px {i}: cpu=NaN gpu={gpu_v}");
-            } else {
+            assert_eq!(
+                cpu_v.is_nan(),
+                gpu_v.is_nan(),
+                "{expr} px {i}: cpu={cpu_v} gpu={gpu_v}"
+            );
+            if !cpu_v.is_nan() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
+            }
+        }
+        // Pin exact IEEE-754 bit patterns for all four signed-zero `arctan2` quadrants
+        // (`(+0,+0)`, `(+0,-0)`, `(-0,+0)`, `(-0,-0)` at edge indices 1..=4).
+        if expr == "arctan2(b1, b2)" {
+            let expected_bits = [
+                (1usize, 0.0f32),
+                (2, std::f32::consts::PI),
+                (3, -0.0f32),
+                (4, -std::f32::consts::PI),
+            ];
+            for (idx, expected) in expected_bits {
+                let gpu_v = gpu_f32[idx];
+                assert_eq!(
+                    gpu_v.to_bits(),
+                    expected.to_bits(),
+                    "arctan2 signed-zero px {idx} ({}, {}): expected={expected} (0x{:08x}) gpu={gpu_v} (0x{:08x})",
+                    b1_vals[idx],
+                    b2_vals[idx],
+                    expected.to_bits(),
+                    gpu_v.to_bits()
+                );
             }
         }
         // Mesa Lavapipe's SPIR-V GLSL.std.450 Asin/Acos polynomial approximation has
