@@ -134,6 +134,7 @@ pub(crate) fn render_style_output_bands(style: &RenderStyle) -> usize {
 }
 
 /// Estimate peak transient working bytes for a bbox render (`None` on `u64` overflow).
+#[cfg(test)]
 pub(crate) fn estimate_bbox_working_bytes(
     width: u32,
     height: u32,
@@ -142,6 +143,26 @@ pub(crate) fn estimate_bbox_working_bytes(
     widen_to_f64: bool,
     return_mask: bool,
 ) -> Option<u64> {
+    estimate_bbox_working_bytes_with_mask_width(
+        width,
+        height,
+        style,
+        use_exact_f64,
+        widen_to_f64,
+        if return_mask { 1 } else { 0 },
+    )
+}
+
+/// Estimate peak transient working bytes with an explicit mask element width in bytes
+/// (`0` = no mask, `1` = 8-bit visual mask, `4` = `.npy` f32 mask plane, `8` = `.npy` f64 mask plane).
+pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
+    width: u32,
+    height: u32,
+    style: &RenderStyle,
+    use_exact_f64: bool,
+    widen_to_f64: bool,
+    mask_elem_bytes: usize,
+) -> Option<u64> {
     let est_w = width.clamp(1, 4096) as usize;
     let est_h = height.clamp(1, 4096) as usize;
     let est_px = est_w.saturating_mul(est_h);
@@ -149,7 +170,11 @@ pub(crate) fn estimate_bbox_working_bytes(
     let est_elem_bytes: usize = if use_exact_f64 { 8 } else { 4 };
     let render_plane_bytes =
         cogzilla_raster::checked_working_bytes(&[est_px, est_bands, est_elem_bytes])?;
-    let mask_bytes = if return_mask { est_px as u64 } else { 0 };
+    let mask_bytes = if mask_elem_bytes > 0 {
+        cogzilla_raster::checked_working_bytes(&[est_px, mask_elem_bytes])?
+    } else {
+        0
+    };
     // Exact f64 path allocates two f64 coordinate maps (`2 * 8 * est_px`) alongside the sample plane.
     let coord_map_bytes = if use_exact_f64 {
         (est_px as u64).checked_mul(16)?
@@ -285,13 +310,22 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         let use_exact_f64 = exact_f64_bands.is_some();
         let widen_to_f64 =
             !use_exact_f64 && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
-        let est_working_bytes = estimate_bbox_working_bytes(
+        let mask_elem_bytes = if !return_mask {
+            0
+        } else {
+            match format {
+                OutputFormat::Npy => 4,
+                OutputFormat::NpyF64 => 8,
+                _ => 1,
+            }
+        };
+        let est_working_bytes = estimate_bbox_working_bytes_with_mask_width(
             width,
             height,
             bands,
             use_exact_f64,
             widen_to_f64,
-            return_mask,
+            mask_elem_bytes,
         )
         .ok_or_else(|| {
             TilerError::Work(engine.working_mem.reject_too_large_at(

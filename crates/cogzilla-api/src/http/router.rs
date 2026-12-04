@@ -92,6 +92,35 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
 /// so large JSON/GeoJSON/SVG/HTML/TIFF responses never stall async worker threads.
 const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
+/// Payloads at or above this byte size acquire a nonblocking bulk-compression slot so concurrent
+/// large-body compressions cannot saturate `heavy_cpu_sem` or blow host RSS.
+const LARGE_COMPRESS_THRESHOLD: usize = 1024 * 1024;
+
+/// Maximum uncompressed response body size eligible for in-memory HTTP gzip/Brotli compression.
+/// Defaults to 16 MiB (overridable via `COGZILLA_MAX_COMPRESS_BYTES`; `0` disables the cap).
+/// Larger binary arrays (e.g. 256 MiB 4096² `.npy` exports) are served identity with `Vary`.
+fn max_compress_body_bytes() -> usize {
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        std::env::var("COGZILLA_MAX_COMPRESS_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16 * 1024 * 1024)
+    })
+}
+
+fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::env::var("COGZILLA_MAX_BULK_COMPRESS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
 fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
     match enc {
         PreferredEncoding::Brotli => cogzilla_tiler::deps::codec::compress_brotli(raw).ok().map(|b| (b, "br")),
@@ -411,10 +440,29 @@ where
             let (mut parts, body) = resp.into_parts();
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
-            let compressed = if !already_compressed_tiff && raw.len() >= 500 {
+            let max_comp = max_compress_body_bytes();
+            let within_comp_cap = max_comp == 0 || raw.len() <= max_comp;
+            let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
+                // Nonblocking bulkhead for >= 1 MiB bodies so large-body compression never
+                // saturates `heavy_cpu_sem` or piles up duplicate multi-megabyte buffers.
+                let large_comp_permit = if raw.len() >= LARGE_COMPRESS_THRESHOLD {
+                    let p = Arc::clone(large_compress_sem()).try_acquire_owned().ok();
+                    if p.is_none() {
+                        engine
+                            .http_telemetry
+                            .record_compression_denial(crate::engine::OptionalDenialReason::Busy);
+                    }
+                    p
+                } else {
+                    None
+                };
+                let large_comp_allowed =
+                    raw.len() < LARGE_COMPRESS_THRESHOLD || large_comp_permit.is_some();
                 // Best-effort transient working-memory reservation for large compression buffers;
                 // skips compression gracefully on pressure without inflating 503/413 counters (#1755).
-                let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
+                let comp_lease = if !large_comp_allowed {
+                    None
+                } else if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
                     let lease = engine.tiler.working_mem.try_acquire_optional(raw.len() as u64);
                     if lease.is_none() {
                         let reason = if (raw.len() as u64) > engine.tiler.working_mem.limit_bytes() {
@@ -435,6 +483,7 @@ where
                         p.ignore_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
+                    let _large_comp_permit = large_comp_permit;
                     compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit, Some(lease)).await
                 } else {
                     None
