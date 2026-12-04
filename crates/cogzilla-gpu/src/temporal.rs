@@ -869,10 +869,9 @@ impl GpuTemporalReducer {
         );
         if res.is_err() {
             self.staging_buf = staging_buf;
-        }
-        self.grid_active = false;
-        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
-        if res.is_ok() {
+        } else {
+            self.grid_active = false;
+            let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
             self.maybe_shrink_oversized(used_oversized);
         }
         res

@@ -1260,27 +1260,15 @@ impl GpuBackend {
         }
     }
 
-    /// Deterministic `Auto` minimum pixel cutoff for standalone GPU JPEG encoding (`1024×1024`
-    /// on unified memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always
-    /// produce identical JPEG bytes/ETags regardless of concurrent load.
+    /// Deterministic `Auto` minimum pixel cutoff for GPU JPEG encoding (`1024×1024` on unified
+    /// memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always produce
+    /// identical JPEG bytes/ETags across both fused and standalone paths.
     #[inline]
-    fn standalone_jpeg_auto_min_pixels(&self) -> usize {
+    fn jpeg_auto_min_pixels(&self) -> usize {
         if self.ctx.info.unified_memory {
             1024 * 1024
         } else {
             512 * 512
-        }
-    }
-
-    /// Deterministic `Auto` minimum pixel cutoff for fused GPU JPEG encoding (`1024×1024` on
-    /// unified memory / Apple GPUs, `256×256` on discrete GPUs) so identical tiles always
-    /// produce identical JPEG bytes/ETags while preserving discrete GPU speedups.
-    #[inline]
-    fn fused_jpeg_auto_min_pixels(&self) -> usize {
-        if self.ctx.info.unified_memory {
-            1024 * 1024
-        } else {
-            256 * 256
         }
     }
 
@@ -1303,7 +1291,7 @@ impl GpuBackend {
             && dst_h <= 65535
             && self.allow_deterministic_gpu(
                 dst_w.saturating_mul(dst_h),
-                self.standalone_jpeg_auto_min_pixels(),
+                self.jpeg_auto_min_pixels(),
             )
             && let Ok(mut enc) = self.jpeg.lock()
             && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
@@ -1326,9 +1314,7 @@ impl GpuBackend {
         match self.policy.override_mode {
             PolicyOverride::Never => false,
             PolicyOverride::Always => true,
-            PolicyOverride::Auto => {
-                dst_w.saturating_mul(dst_h) >= self.fused_jpeg_auto_min_pixels()
-            }
+            PolicyOverride::Auto => dst_w.saturating_mul(dst_h) >= self.jpeg_auto_min_pixels(),
         }
     }
 
@@ -1340,7 +1326,7 @@ impl GpuBackend {
             && dst_h <= 65535
             && self.allow_deterministic_gpu(
                 dst_w.saturating_mul(dst_h),
-                self.fused_jpeg_auto_min_pixels(),
+                self.jpeg_auto_min_pixels(),
             )
         {
             return Some(quality);

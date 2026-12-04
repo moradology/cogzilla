@@ -1867,7 +1867,7 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     );
 
     // 4. Fused JPEG under Auto uses a deterministic fixed pixel cutoff (1024×1024 unified /
-    // 256×256 discrete) so identical tiles always produce identical JPEG bytes/ETags.
+    // 512×512 discrete) so identical tiles always produce identical JPEG bytes/ETags.
     assert!(gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }).is_none());
     assert_eq!(
         gpu.fallback_snapshot().fallbacks[below_idx],
@@ -1882,7 +1882,7 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     let (fused_w, fused_h) = if gpu.ctx.info.unified_memory {
         (1024, 1024)
     } else {
-        (256, 256)
+        (512, 512)
     };
     assert_eq!(
         gpu.fused_jpeg_quality(fused_w, fused_h, OutputFormat::Jpeg { quality: 85 }),
@@ -1942,7 +1942,17 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         OutputFormat::Jpeg { quality: 85 },
         false,
     );
-    assert!(jpg.starts_with(&[0xff, 0xd8]), "CPU JPEG fallback must still return valid JFIF");
+    let expected_cpu_jpg = crate::encode::encode_rgba_output(
+        8,
+        8,
+        &tiny_rgba,
+        OutputFormat::Jpeg { quality: 85 },
+        false,
+    );
+    assert_eq!(
+        jpg, expected_cpu_jpg,
+        "CPU JPEG fallback must match active build's CPU encoder output"
+    );
     assert_eq!(
         override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
         before_never + 4,
