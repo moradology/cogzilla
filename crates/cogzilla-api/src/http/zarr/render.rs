@@ -408,7 +408,7 @@ pub(super) fn resolve_zarr_tile_size(
         }
         None => {
             if q.common.has_explicit_tile_size() {
-                q.zp.tilesize.unwrap_or(q.common.tile_size)
+                q.common.tile_size
             } else {
                 base_tile_size
             }

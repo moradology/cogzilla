@@ -698,11 +698,7 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
 
     if route_applies_algorithm(segs) {
         if let Some(input) = &pq.algorithm_params_unread {
-            let body = serde_json::json!({"detail": [{
-                "type": "value_error", "loc": ["query", "algorithm_params"],
-                "msg": "Value error, invalid JSON content", "input": input,
-            }]});
-            return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body.to_string()), "application/json"));
+            return Some(crate::http::query::invalid_algorithm_params_422(input));
         }
         if let Some(msg) = pq.algorithm_error.as_deref() {
             return Some(json_error_resp(StatusCode::BAD_REQUEST, msg));

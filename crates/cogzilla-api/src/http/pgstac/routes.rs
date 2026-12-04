@@ -86,10 +86,7 @@ fn check_algorithm_params(rest: &[&str], pq: &ParsedQuery) -> Option<Resp> {
         if rest == ["WMTSCapabilities.xml"] {
             return Some(detail(StatusCode::BAD_REQUEST, "invalid JSON content in algorithm_params"));
         }
-        return Some(json_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &json!({ "detail": [{ "type": "value_error", "loc": ["query", "algorithm_params"], "msg": "Value error, invalid JSON content", "input": input }] }),
-        ));
+        return Some(crate::http::query::invalid_algorithm_params_422(input));
     }
     pq.algorithm_error.as_ref().map(|msg| detail(StatusCode::BAD_REQUEST, msg.clone()))
 }

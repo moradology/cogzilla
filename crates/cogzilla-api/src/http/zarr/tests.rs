@@ -455,12 +455,12 @@ fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
     }
 
     // 6. sel=a=1,b=2 comma-splitting parity with STAC without breaking ranges or multi-value lists.
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").zp.sel, vec!["a=1", "b=2"]);
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").common.zarr_sel, vec!["a=1", "b=2"]);
     assert_eq!(
-        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").zp.sel,
+        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").common.zarr_sel,
         vec!["time=2024-01-01..2024-01-05"]
     );
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").zp.sel, vec!["band=1,2"]);
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").common.zarr_sel, vec!["band=1,2"]);
 }
 
 #[tokio::test]
