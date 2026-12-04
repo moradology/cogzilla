@@ -339,6 +339,54 @@ impl GpuBackend {
     }
 }
 
+pub(crate) enum PreparedGpuBboxPost {
+    RawF32,
+    Rgba {
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    StyledIndexed {
+        dst_w: usize,
+        dst_h: usize,
+        rgb_lut: [[u8; 3]; 256],
+    },
+}
+
+/// Owned GPU bbox job prepared under CPU permits so the caller can drop CPU/heavy permits
+/// before asynchronously awaiting the coalescer result.
+pub(crate) struct PreparedGpuBboxJob {
+    pub(super) job: CoalescedJob,
+    pub(super) post: PreparedGpuBboxPost,
+}
+
+pub(crate) enum CompletedGpuBboxPost {
+    RawF32,
+    Rgba {
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    StyledIndexed {
+        dst_w: usize,
+        dst_h: usize,
+        rgb_lut: [[u8; 3]; 256],
+    },
+    JpegCoeffs {
+        dst_w: usize,
+        dst_h: usize,
+        quality: u8,
+    },
+}
+
+/// Readback payload returned by [`GpuBackend::await_prepared_bbox_job`], ready for CPU encoding.
+pub(crate) struct CompletedGpuBboxJob {
+    pub(super) raw: Vec<u8>,
+    pub(super) post: CompletedGpuBboxPost,
+}
+
 struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
@@ -1144,6 +1192,103 @@ impl GpuBackend {
             return None;
         }
         self.map_gpu_result(self.coalescer.submit(job))
+    }
+
+    pub(crate) async fn await_prepared_bbox_job(
+        &self,
+        prepared: PreparedGpuBboxJob,
+    ) -> Option<CompletedGpuBboxJob> {
+        let (_active, _guard) = self.enter_in_flight();
+        match prepared.post {
+            PreparedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => {
+                if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
+                    let coeffs = self
+                        .submit_coalesced_async(CoalescedJob::WithJpeg {
+                            inner: Box::new(prepared.job),
+                            quality,
+                        })
+                        .await?;
+                    return Some(CompletedGpuBboxJob {
+                        raw: coeffs,
+                        post: CompletedGpuBboxPost::JpegCoeffs {
+                            dst_w,
+                            dst_h,
+                            quality,
+                        },
+                    });
+                }
+                let raw = self.submit_coalesced_async(prepared.job).await?;
+                Some(CompletedGpuBboxJob {
+                    raw,
+                    post: CompletedGpuBboxPost::Rgba {
+                        dst_w,
+                        dst_h,
+                        format,
+                        return_mask,
+                    },
+                })
+            }
+            PreparedGpuBboxPost::StyledIndexed {
+                dst_w,
+                dst_h,
+                rgb_lut,
+            } => {
+                let raw = self.submit_coalesced_async(prepared.job).await?;
+                Some(CompletedGpuBboxJob {
+                    raw,
+                    post: CompletedGpuBboxPost::StyledIndexed {
+                        dst_w,
+                        dst_h,
+                        rgb_lut,
+                    },
+                })
+            }
+            PreparedGpuBboxPost::RawF32 => {
+                let raw = self.submit_coalesced_async(prepared.job).await?;
+                Some(CompletedGpuBboxJob {
+                    raw,
+                    post: CompletedGpuBboxPost::RawF32,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn finish_prepared_bbox_job(&self, completed: CompletedGpuBboxJob) -> Bytes {
+        match completed.post {
+            CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
+            CompletedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => {
+                if format == OutputFormat::RawRgba {
+                    Bytes::from(completed.raw)
+                } else {
+                    self.encode_rgba_output(dst_w, dst_h, &completed.raw, format, return_mask)
+                }
+            }
+            CompletedGpuBboxPost::StyledIndexed {
+                dst_w,
+                dst_h,
+                rgb_lut,
+            } => encode_indexed_u8_png(&completed.raw, dst_w as u32, dst_h as u32, &rgb_lut),
+            CompletedGpuBboxPost::JpegCoeffs {
+                dst_w,
+                dst_h,
+                quality,
+            } => Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
+                &completed.raw,
+                dst_w as u32,
+                dst_h as u32,
+                quality,
+            )),
+        }
     }
 
     async fn submit_coalesced_async(&self, job: CoalescedJob) -> Option<Vec<u8>> {

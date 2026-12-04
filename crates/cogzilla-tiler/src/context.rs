@@ -520,8 +520,31 @@ pub struct TilerContext<S: CogBlockStore> {
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     heavy_lane_sem: Arc<tokio::sync::Semaphore>,
+    /// Bounded early-admission bulkhead for large bulk bbox exports (`w * h > 512 * 512`),
+    /// independent of the transient working-memory ceiling so raising `COGZILLA_MAX_WORKING_MEM_MB`
+    /// cannot flood CPU/GPU queues with unbounded concurrent 4K exports. `None` when disabled
+    /// via `COGZILLA_MAX_BULK_EXPORTS=0`.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    bulk_export_sem: Option<Arc<tokio::sync::Semaphore>>,
     /// Shared transient working-memory budget (#1746).
     pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+}
+
+/// RAII permit for an admitted bulk bbox export (`w * h > 512 * 512`).
+#[derive(Debug)]
+pub struct BulkExportPermit {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn default_bulk_export_permits() -> Option<usize> {
+    if let Ok(raw) = std::env::var("COGZILLA_MAX_BULK_EXPORTS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return (n > 0).then_some(n);
+        }
+    }
+    Some((default_cpu_render_permits() / 3).clamp(2, 4))
 }
 
 impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
@@ -618,6 +641,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
                 cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
             )),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            bulk_export_sem: default_bulk_export_permits()
+                .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
             working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
         }
     }
@@ -847,6 +873,33 @@ impl<S: CogBlockStore> TilerContext<S> {
                 apply_mask,
             )
             .await
+    }
+
+    /// Nonblocking early admission for large bulk bbox exports (`w * h > 512 * 512`).
+    /// Fails fast with `WorkError::Busy` (HTTP 503) when all bulk slots are occupied.
+    pub fn try_acquire_bulk_export_permit(
+        &self,
+        est_bytes: u64,
+    ) -> Result<BulkExportPermit, TilerError> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let permit = match &self.bulk_export_sem {
+                Some(sem) => Some(Arc::clone(sem).try_acquire_owned().map_err(|_| {
+                    TilerError::Work(cogzilla_raster::WorkError::Busy {
+                        needed: est_bytes,
+                        available: 0,
+                        limit: self.working_mem.limit_bytes(),
+                    })
+                })?),
+                None => None,
+            };
+            Ok(BulkExportPermit { _permit: permit })
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let _ = est_bytes;
+            Ok(BulkExportPermit {})
+        }
     }
 
     /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (sized via

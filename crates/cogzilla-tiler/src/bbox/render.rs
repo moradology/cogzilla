@@ -309,6 +309,16 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
         (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
     });
+    let bulk_gpu_async_inputs = (w * h > 512 * 512 && fused_stats.is_none()).then(|| {
+        gpu_ctx.as_ref().map(|g| {
+            (
+                g.clone(),
+                planar_bands.clone(),
+                band_scale_offsets.clone(),
+                asset_decode_masks.clone(),
+            )
+        })
+    }).flatten();
 
     let render_cpu = move |coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
@@ -517,6 +527,282 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let lut_owned = custom_lut.cloned();
         let cf_owned = color_formula.cloned();
         let stats_owned = fused_stats.map(|(o, d)| (o.clone(), d.to_string()));
+        if let Some((
+            (gpu, stats, primary_id, asset_ids),
+            planar_bands_async,
+            band_scale_offsets_async,
+            asset_decode_masks_p1,
+        )) = bulk_gpu_async_inputs
+        {
+            let visual_bands_owned: RenderStyle = match &bands_owned {
+                RenderStyle::SingleBand {
+                    band_1based,
+                    rescale,
+                    colormap,
+                } => {
+                    let source_cog = if cogs.len() == 1 {
+                        Some(&cogs[0])
+                    } else {
+                        cogs.get(band_1based.saturating_sub(1) as usize)
+                    };
+                    let eff_rescale = source_cog.map_or(*rescale, |c| {
+                        crate::output::select::apply_miniswhite_visual_rescale(
+                            c,
+                            *rescale,
+                            *colormap,
+                            format,
+                            lut_owned.is_some(),
+                        )
+                    });
+                    RenderStyle::SingleBand {
+                        band_1based: *band_1based,
+                        rescale: eff_rescale,
+                        colormap: *colormap,
+                    }
+                }
+                other => other.clone(),
+            };
+            let is_float_format = matches!(
+                format,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
+            let is_rgba_out = matches!(
+                format,
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Jpeg { .. }
+                    | OutputFormat::RawRgba
+            );
+            let planar_bands_p1 = planar_bands_async.clone();
+            let band_scale_offsets_p1 = band_scale_offsets_async.clone();
+            let gpu_p1 = Arc::clone(&gpu);
+            let bands_p1 = bands_owned.clone();
+            let visual_p1 = visual_bands_owned.clone();
+            let lut_p1 = lut_owned.clone();
+            let cf_p1 = cf_owned.clone();
+
+            enum BulkGpuPhase1 {
+                AwaitGpu {
+                    prepared: crate::gpu::PreparedGpuBboxJob,
+                    is_float: bool,
+                    coord_map: BboxCoordMap,
+                    cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+                    continuous_alpha: Option<Vec<f32>>,
+                },
+                Done(Result<BboxRenderOutput, TilerError>),
+            }
+
+            let phase1 = engine
+                .run_heavy_cpu(move || {
+                    let apply_source_unscale = unscale
+                        && (bands_p1.needs_source_unscale(format)
+                            || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
+                    let continuous_alpha;
+                    let prepared_opt = {
+                        let sampler = BboxSampler::new(BboxSamplerParams {
+                            w,
+                            h,
+                            ifd_width,
+                            ifd_height,
+                            ifd_tile_width,
+                            ifd_tile_height,
+                            tx0,
+                            ty0,
+                            grid_w,
+                            grid_h,
+                            num_cogs,
+                            is_single_planar,
+                            planar_bands: &planar_bands_p1,
+                            band_scale_offsets: &band_scale_offsets_p1,
+                            apply_source_unscale,
+                            nodata_override,
+                            resample,
+                            footprint_sx,
+                            footprint_sy,
+                            widen_kernel,
+                            native_dem_dxy,
+                            dlx,
+                            dly,
+                            ground_meters_scale,
+                            is_geographic_crs,
+                            coord_map: &coord_map,
+                            cog_tiles: &cog_tiles,
+                        });
+                        continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
+                        if is_float_format {
+                            let gpu_format = match format {
+                                OutputFormat::RawF64 => OutputFormat::RawF32,
+                                OutputFormat::NpyF64 => OutputFormat::Npy,
+                                other => other,
+                            };
+                            let dispatcher = GpuBboxDispatcher {
+                                gpu: &gpu_p1,
+                                sampler: &sampler,
+                                coords: coord_map.as_gpu_source(w, h),
+                                primary_id,
+                                asset_ids: &asset_ids,
+                                asset_decode_masks: &asset_decode_masks_p1,
+                                ifd_idx,
+                                decode_mask,
+                                format: gpu_format,
+                                return_mask,
+                                custom_lut: lut_p1.as_ref(),
+                                color_formula: cf_p1.as_ref(),
+                            };
+                            dispatcher.try_prepare_f32(&bands_p1)
+                        } else if is_rgba_out && continuous_alpha.is_none() {
+                            let dispatcher = GpuBboxDispatcher {
+                                gpu: &gpu_p1,
+                                sampler: &sampler,
+                                coords: coord_map.as_gpu_source(w, h),
+                                primary_id,
+                                asset_ids: &asset_ids,
+                                asset_decode_masks: &asset_decode_masks_p1,
+                                ifd_idx,
+                                decode_mask,
+                                format,
+                                return_mask,
+                                custom_lut: lut_p1.as_ref(),
+                                color_formula: cf_p1.as_ref(),
+                            };
+                            dispatcher.try_prepare_rgba(&visual_p1)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(prepared) = prepared_opt {
+                        BulkGpuPhase1::AwaitGpu {
+                            prepared,
+                            is_float: is_float_format,
+                            coord_map,
+                            cog_tiles,
+                            continuous_alpha,
+                        }
+                    } else {
+                        BulkGpuPhase1::Done(render_cpu(
+                            coord_map,
+                            cog_tiles,
+                            &bands_p1,
+                            lut_p1.as_ref(),
+                            cf_p1.as_ref(),
+                            None,
+                        ))
+                    }
+                })
+                .await;
+
+            match phase1 {
+                BulkGpuPhase1::Done(res) => return res,
+                BulkGpuPhase1::AwaitGpu {
+                    prepared,
+                    is_float,
+                    coord_map,
+                    cog_tiles,
+                    continuous_alpha,
+                } => {
+                    // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
+                    let completed = gpu.await_prepared_bbox_job(prepared).await;
+                    // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
+                    return engine
+                        .run_heavy_cpu(move || {
+                            if let Some(completed) = completed {
+                                stats
+                                    .gpu_dispatches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let bytes = if is_float {
+                                    let raw = gpu.finish_prepared_bbox_job(completed);
+                                    encode_f32_float_sink(
+                                        raw,
+                                        bands_owned.output_bands(),
+                                        h,
+                                        w,
+                                        format,
+                                        continuous_alpha.as_deref(),
+                                        return_mask,
+                                    )?
+                                } else {
+                                    gpu.finish_prepared_bbox_job(completed)
+                                };
+                                return Ok(BboxRenderOutput::Bytes(
+                                    bytes,
+                                    crate::plan::RenderPath::Gpu,
+                                ));
+                            }
+                            let apply_source_unscale = unscale
+                                && (bands_owned.needs_source_unscale(format)
+                                    || lut_owned
+                                        .as_ref()
+                                        .is_some_and(CustomColormap::uses_direct_lookup));
+                            let sampler = BboxSampler::new(BboxSamplerParams {
+                                w,
+                                h,
+                                ifd_width,
+                                ifd_height,
+                                ifd_tile_width,
+                                ifd_tile_height,
+                                tx0,
+                                ty0,
+                                grid_w,
+                                grid_h,
+                                num_cogs,
+                                is_single_planar,
+                                planar_bands: &planar_bands_async,
+                                band_scale_offsets: &band_scale_offsets_async,
+                                apply_source_unscale,
+                                nodata_override,
+                                resample,
+                                footprint_sx,
+                                footprint_sy,
+                                widen_kernel,
+                                native_dem_dxy,
+                                dlx,
+                                dly,
+                                ground_meters_scale,
+                                is_geographic_crs,
+                                coord_map: &coord_map,
+                                cog_tiles: &cog_tiles,
+                            });
+                            if is_float {
+                                let raw = render_cpu_raw_f32(
+                                    &sampler,
+                                    &bands_owned,
+                                    lut_owned.as_ref(),
+                                );
+                                Ok(BboxRenderOutput::Bytes(
+                                    encode_f32_float_sink(
+                                        raw,
+                                        bands_owned.output_bands(),
+                                        h,
+                                        w,
+                                        format,
+                                        continuous_alpha.as_deref(),
+                                        return_mask,
+                                    )?,
+                                    crate::plan::RenderPath::FusedCpu,
+                                ))
+                            } else {
+                                Ok(BboxRenderOutput::Bytes(
+                                    render_cpu_rgba(
+                                        &sampler,
+                                        &visual_bands_owned,
+                                        format,
+                                        return_mask,
+                                        lut_owned.as_ref(),
+                                        cf_owned.as_ref(),
+                                        continuous_alpha.as_deref(),
+                                    ),
+                                    crate::plan::RenderPath::FusedCpu,
+                                ))
+                            }
+                        })
+                        .await;
+                }
+            }
+        }
+
         engine
             .run_heavy_cpu(move || {
                 render_cpu(

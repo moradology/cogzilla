@@ -43,6 +43,12 @@ impl StubSlabCache {
     }
 }
 
+/// Zero-cost CPU-only stub for `PreparedGpuBboxJob`.
+pub(crate) struct PreparedGpuBboxJob;
+
+/// Zero-cost CPU-only stub for `CompletedGpuBboxJob`.
+pub(crate) struct CompletedGpuBboxJob;
+
 /// CPU-only stub for `GpuBackend`: [`Self::try_init`] always returns `None`.
 #[derive(Debug, Default)]
 pub struct GpuBackend {
@@ -368,6 +374,29 @@ impl GpuBackend {
         _spec: &SpeckleTileSpec<'_>,
     ) -> Option<Bytes> {
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare_bbox_job(
+        &self,
+        _coords: BboxCoordSource<'_>,
+        _bands: &GpuBboxBands<'_>,
+        _out: &GpuBboxOutput<'_>,
+    ) -> Option<PreparedGpuBboxJob> {
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) async fn await_prepared_bbox_job(
+        &self,
+        _prepared: PreparedGpuBboxJob,
+    ) -> Option<CompletedGpuBboxJob> {
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish_prepared_bbox_job(&self, _completed: CompletedGpuBboxJob) -> Bytes {
+        Bytes::new()
     }
 
     #[cfg(feature = "zarr")]

@@ -279,9 +279,9 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         None
     };
 
-    // Reserve peak transient working memory (render planes + mask + encoded output overlap)
-    // upfront before bulk tile I/O and allocation (#1755, #1759).
-    let _work_lease = if reserve_working_mem {
+    // Early bounded bulk-export admission + working-memory reservation upfront before bulk tile
+    // I/O and allocation (#1755, #1759).
+    let (_bulk_export_permit, _work_lease) = if reserve_working_mem {
         let use_exact_f64 = exact_f64_bands.is_some();
         let widen_to_f64 =
             !use_exact_f64 && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
@@ -299,15 +299,21 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 u64::MAX,
             ))
         })?;
-        if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        let bulk_permit = if width.saturating_mul(height) > 512 * 512 {
+            Some(engine.try_acquire_bulk_export_permit(est_working_bytes)?)
+        } else {
+            None
+        };
+        let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
             engine
                 .working_mem
                 .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, est_working_bytes)?
         } else {
             cogzilla_raster::WorkingMemoryLease::inert()
-        }
+        };
+        (bulk_permit, lease)
     } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
+        (None, cogzilla_raster::WorkingMemoryLease::inert())
     };
 
     if let Some(b1) = exact_f64_bands {

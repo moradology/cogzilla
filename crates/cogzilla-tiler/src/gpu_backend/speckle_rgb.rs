@@ -699,22 +699,20 @@ impl GpuBackend {
         self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
     }
 
-    /// Attempt GPU-accelerated multi-band planar `(num_bands, dst_h, dst_w)` Float32 resampling
-    /// for `.npy`, Float32 `.tif`, and `.f32` scientific ML tensor cubes (`1..=8` bands).
-    pub(super) fn try_render_bbox_multiband_f32(
+    pub(super) fn prepare_bbox_multiband_f32(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         let gpu_mode = map_resample_on(resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         let nb = srcs.len();
         if dst_w == 0 || dst_h == 0 || nb == 0 || nb > 8 {
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
@@ -727,14 +725,25 @@ impl GpuBackend {
             },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
-        let raw = self
-            .coalescer
-            .submit(CoalescedJob::MultiBandF32 {
-                slab,
-                plan,
-                mode: gpu_mode,
-            })
-            .ok()?;
+        Some(CoalescedJob::MultiBandF32 {
+            slab,
+            plan,
+            mode: gpu_mode,
+        })
+    }
+
+    /// Attempt GPU-accelerated multi-band planar `(num_bands, dst_h, dst_w)` Float32 resampling
+    /// for `.npy`, Float32 `.tif`, and `.f32` scientific ML tensor cubes (`1..=8` bands).
+    pub(super) fn try_render_bbox_multiband_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let job = self.prepare_bbox_multiband_f32(cache_key, coords, srcs, resample, active)?;
+        let raw = self.submit_coalesced_sync(job)?;
         Some(Bytes::from(raw))
     }
 
