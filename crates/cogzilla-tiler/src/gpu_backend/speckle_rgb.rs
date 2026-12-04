@@ -247,7 +247,7 @@ impl GpuBackend {
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0
             || dst_h == 0
             || srcs.is_empty()
@@ -262,18 +262,13 @@ impl GpuBackend {
             return None;
         }
         let gpu_post = Self::translate_speckle_post(speckle.post)?;
-        let (active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            PolicyGate {
-                op: GpuOp::SpeckleWindowed,
-                dst_pixels: dst_w * dst_h * srcs.len(),
-                coord_upload_bytes,
-                readback_bytes: 12 * 1024,
-                active,
-            },
-        )?;
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
+        {
+            return None;
+        }
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Speckle {

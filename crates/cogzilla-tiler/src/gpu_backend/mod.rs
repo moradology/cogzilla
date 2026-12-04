@@ -314,6 +314,32 @@ impl GpuBackend {
         decision.use_gpu
     }
 
+    /// Deterministic policy gate for operations whose GPU vs CPU outputs differ in
+    /// representation (1024-bin GPU statistics approximation, GPU vs CPU JPEG bytes/ETags):
+    /// - `PolicyOverride::Never` -> record `PolicyForcedCpu` decline and return `false`.
+    /// - `PolicyOverride::Always` -> return `true` (hard shader caps must already be checked).
+    /// - `PolicyOverride::Auto` -> deterministic `pixels >= min_pixels` cutoff alone, so
+    ///   dynamic `DispatchPolicy` calibration, cache state, and concurrent load cannot flip results.
+    #[inline]
+    pub(super) fn allow_deterministic_gpu(&self, pixels: usize, min_pixels: usize) -> bool {
+        match self.policy.override_mode {
+            PolicyOverride::Never => {
+                self.policy_declines[GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => {
+                if pixels < min_pixels {
+                    self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn map_gpu_result<T>(&self, res: Result<T, GpuError>) -> Option<T> {
         match res {
@@ -1234,8 +1260,9 @@ impl GpuBackend {
         }
     }
 
-    /// Measured `Auto` minimum pixel cutoff for standalone GPU JPEG encoding (`1024×1024` on
-    /// unified memory / Metal, `512×512` on discrete / Vulkan) so small tiles stay on CPU.
+    /// Deterministic `Auto` minimum pixel cutoff for standalone GPU JPEG encoding (`1024×1024`
+    /// on unified memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always
+    /// produce identical JPEG bytes/ETags regardless of concurrent load.
     #[inline]
     fn standalone_jpeg_auto_min_pixels(&self) -> usize {
         if self.ctx.info.unified_memory {
@@ -1245,32 +1272,21 @@ impl GpuBackend {
         }
     }
 
-    fn jpeg_dispatch_request(&self, dst_w: usize, dst_h: usize, fused_vram: bool) -> DispatchRequest {
-        let pixels = dst_w.saturating_mul(dst_h);
-        let mcu_bytes = dst_w
-            .div_ceil(16)
-            .saturating_mul(dst_h.div_ceil(16))
-            .saturating_mul(192 * 4);
-        let active = self.in_flight();
-        let (batch_size, in_flight) = if fused_vram {
-            let eff = active.max(1);
-            (eff.min(32), (eff - 1) / 32)
+    /// Deterministic `Auto` minimum pixel cutoff for fused GPU JPEG encoding (`1024×1024` on
+    /// unified memory / Apple GPUs, `256×256` on discrete GPUs) so identical tiles always
+    /// produce identical JPEG bytes/ETags while preserving discrete GPU speedups.
+    #[inline]
+    fn fused_jpeg_auto_min_pixels(&self) -> usize {
+        if self.ctx.info.unified_memory {
+            1024 * 1024
         } else {
-            (1, active)
-        };
-        DispatchRequest {
-            op: GpuOp::Jpeg,
-            dst_pixels: pixels,
-            upload_bytes: if fused_vram { 0 } else { pixels.saturating_mul(4) },
-            readback_bytes: mcu_bytes,
-            batch_size,
-            in_flight,
+            256 * 256
         }
     }
 
     /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`
-    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) when [`DispatchPolicy`] (`GpuOp::Jpeg`)
-    /// selects GPU offload.
+    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) via deterministic size cutoffs under
+    /// `Auto` (or `Always`/`Never` overrides).
     pub fn encode_rgba_output(
         &self,
         dst_w: usize,
@@ -1285,31 +1301,35 @@ impl GpuBackend {
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.standalone_jpeg_auto_min_pixels(),
+            )
+            && let Ok(mut enc) = self.jpeg.lock()
+            && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
         {
-            let below_auto_cutoff = self.policy.override_mode == PolicyOverride::Auto
-                && dst_w.saturating_mul(dst_h) < self.standalone_jpeg_auto_min_pixels();
-            if !below_auto_cutoff
-                && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, false))
-                && let Ok(mut enc) = self.jpeg.lock()
-                && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
-            {
-                return Bytes::from(jpg);
-            }
+            return Bytes::from(jpg);
         }
         crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }
 
     /// Non-recording query used when estimating readback bytes before the primary dispatch gate.
     fn would_use_fused_jpeg(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> bool {
-        matches!(format, OutputFormat::Jpeg { .. })
-            && dst_w > 0
-            && dst_h > 0
-            && dst_w <= 65535
-            && dst_h <= 65535
-            && self
-                .policy
-                .decide(&self.jpeg_dispatch_request(dst_w, dst_h, true))
-                .use_gpu
+        if !matches!(format, OutputFormat::Jpeg { .. })
+            || dst_w == 0
+            || dst_h == 0
+            || dst_w > 65535
+            || dst_h > 65535
+        {
+            return false;
+        }
+        match self.policy.override_mode {
+            PolicyOverride::Never => false,
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => {
+                dst_w.saturating_mul(dst_h) >= self.fused_jpeg_auto_min_pixels()
+            }
+        }
     }
 
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
@@ -1318,7 +1338,10 @@ impl GpuBackend {
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
-            && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, true))
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.fused_jpeg_auto_min_pixels(),
+            )
         {
             return Some(quality);
         }

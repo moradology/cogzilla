@@ -1815,13 +1815,14 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         "256x256 stats under Auto must stay on CPU via BelowSizeThreshold"
     );
 
-    // 2. Tiny weighted zonal stats -> declined by DispatchPolicy(GpuOp::WeightedStats).
-    let tiny_px = vec![1.0f32; 64];
-    let covs = vec![1.0f32; 64];
-    let row_areas = vec![1.0f32; 8];
+    // 2. Small 100×100 weighted zonal stats stays on CPU under Auto via deterministic cutoff
+    // (never routed through dynamic DispatchPolicy).
+    let poly_px = vec![1.0f32; 100 * 100];
+    let covs = vec![1.0f32; 100 * 100];
+    let row_areas = vec![1.0f32; 100];
     let cfg = WeightedZonalConfig {
         covs: &covs,
-        win_w: 8,
+        win_w: 100,
         row_areas: &row_areas,
         area_weighted: false,
         cov_eps: 0.0,
@@ -1831,14 +1832,18 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         percentiles: &[50.0],
     };
     assert!(
-        gpu.try_reduce_weighted_zonal_stats(&[tiny_px.as_slice()], &cfg)
+        gpu.try_reduce_weighted_zonal_stats(&[poly_px.as_slice()], &cfg)
             .is_none()
     );
-    let after_wstats = gpu.fallback_snapshot().policy_declines[decline_idx];
     assert_eq!(
-        after_wstats,
-        before + 1,
-        "GpuOp::WeightedStats decline must be recorded"
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 2,
+        "100x100 weighted zonal stats under Auto must stay on CPU via BelowSizeThreshold"
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().policy_declines[decline_idx],
+        before,
+        "weighted zonal stats must not use dynamic DispatchPolicy cost routing"
     );
 
     // 3. Tiny 2-scene simple mosaic -> declined by DispatchPolicy(GpuOp::MosaicSimple).
@@ -1857,36 +1862,80 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     let after_mosaic = gpu.fallback_snapshot().policy_declines[decline_idx];
     assert_eq!(
         after_mosaic,
-        after_wstats + 1,
+        before + 1,
         "GpuOp::MosaicSimple decline must be recorded"
     );
 
-    // 4. Tiny fused JPEG -> declined by DispatchPolicy(GpuOp::Jpeg).
+    // 4. Fused JPEG under Auto uses a deterministic fixed pixel cutoff (1024×1024 unified /
+    // 256×256 discrete) so identical tiles always produce identical JPEG bytes/ETags.
     assert!(gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }).is_none());
-    let after_jpeg = gpu.fallback_snapshot().policy_declines[decline_idx];
     assert_eq!(
-        after_jpeg,
-        after_mosaic + 1,
-        "GpuOp::Jpeg decline must be recorded"
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 3,
+        "tiny fused JPEG under Auto must stay on CPU via BelowSizeThreshold"
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().policy_declines[decline_idx],
+        after_mosaic,
+        "fused JPEG must not flip on dynamic DispatchPolicy load estimates"
+    );
+    let (fused_w, fused_h) = if gpu.ctx.info.unified_memory {
+        (1024, 1024)
+    } else {
+        (256, 256)
+    };
+    assert_eq!(
+        gpu.fused_jpeg_quality(fused_w, fused_h, OutputFormat::Jpeg { quality: 85 }),
+        Some(85),
+        "fused JPEG at deterministic Auto cutoff must select GPU"
     );
 
-    // 5. PolicyOverride::Never observes policy decline on Stats and standalone Jpeg too.
-    let mut never_backend = Arc::try_unwrap(gpu).expect("unique backend");
-    never_backend.policy.override_mode = PolicyOverride::Never;
+    // 5. PolicyOverride::Never observes PolicyForcedCpu on Stats, weighted stats, and JPEG,
+    // while PolicyOverride::Always overrides the deterministic cutoff.
+    let tiny_px = vec![1.0f32; 64];
+    let mut override_backend = Arc::try_unwrap(gpu).expect("unique backend");
+    override_backend.policy.override_mode = PolicyOverride::Always;
+    assert_eq!(
+        override_backend.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }),
+        Some(85),
+        "PolicyOverride::Always must force fused GPU JPEG even below Auto cutoff"
+    );
+
+    override_backend.policy.override_mode = PolicyOverride::Never;
     let forced_cpu_idx = GpuPolicyDeclineReason::PolicyForcedCpu.index();
-    let before_never = never_backend.fallback_snapshot().policy_declines[forced_cpu_idx];
+    let before_never = override_backend.fallback_snapshot().policy_declines[forced_cpu_idx];
     assert!(
-        never_backend
+        override_backend
             .try_reduce_f32_stats(&tiny_px, None, 10, None, &[50.0])
             .is_none()
     );
     assert_eq!(
-        never_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
         before_never + 1,
-        "GpuOp::Stats must route through decide_gpu"
+        "PolicyOverride::Never must decline f32 stats"
+    );
+    assert!(
+        override_backend
+            .try_reduce_weighted_zonal_stats(&[poly_px.as_slice()], &cfg)
+            .is_none()
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 2,
+        "PolicyOverride::Never must decline weighted zonal stats"
+    );
+    assert!(
+        override_backend
+            .fused_jpeg_quality(fused_w, fused_h, OutputFormat::Jpeg { quality: 85 })
+            .is_none()
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 3,
+        "PolicyOverride::Never must decline fused GPU JPEG"
     );
     let tiny_rgba = vec![128u8; 8 * 8 * 4];
-    let jpg = never_backend.encode_rgba_output(
+    let jpg = override_backend.encode_rgba_output(
         8,
         8,
         &tiny_rgba,
@@ -1895,9 +1944,9 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     );
     assert!(jpg.starts_with(&[0xff, 0xd8]), "CPU JPEG fallback must still return valid JFIF");
     assert_eq!(
-        never_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
-        before_never + 2,
-        "standalone GpuOp::Jpeg must route through decide_gpu"
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 4,
+        "PolicyOverride::Never must decline standalone GPU JPEG"
     );
 }
 

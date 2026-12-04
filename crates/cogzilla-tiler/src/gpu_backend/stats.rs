@@ -9,13 +9,12 @@ use cogzilla_kernel::{BandSource, SpectralExpr};
 
 use super::*;
 
-const STATS_READBACK_BYTES: usize = 12 * 1024;
-
 impl GpuBackend {
-    /// Measured `Auto` minimum pixel cutoff for GPU band statistics so small rasters (e.g.
-    /// 256×256 `f32` ramps) stay on CPU, preserving exact `unique` counts (> 1024 CDF bins).
+    /// Deterministic `Auto` minimum pixel cutoff for unmasked / bbox / speckle GPU band
+    /// statistics (`512×1024` on unified memory / Apple GPUs, `512×512` on discrete GPUs) so
+    /// small rasters stay on exact CPU and large rasters never flip non-deterministically.
     #[inline]
-    fn stats_auto_min_pixels(&self) -> usize {
+    pub(super) fn stats_auto_min_pixels(&self) -> usize {
         if self.ctx.info.unified_memory {
             512 * 1024
         } else {
@@ -47,7 +46,7 @@ impl GpuBackend {
     }
 
     /// Compute GPU-accelerated band statistics, histogram, and percentiles for `f32` rasters,
-    /// gated by [`DispatchPolicy`] (`GpuOp::Stats`) before acquiring the reducer lock.
+    /// gated deterministically by pixel cutoff under `Auto` (and `Always`/`Never` overrides).
     pub fn try_reduce_f32_stats(
         &self,
         pixels: &[f32],
@@ -64,12 +63,6 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if self.policy.override_mode == PolicyOverride::Auto
-            && pixels.len() < self.stats_auto_min_pixels()
-        {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
-            return None;
-        }
         let nodata_f32 = match nodata {
             None => None,
             Some(nd) if nd.is_nan() => Some(f32::NAN),
@@ -79,14 +72,7 @@ impl GpuBackend {
                 return None;
             }
         };
-        if !self.decide_gpu(&DispatchRequest {
-            op: GpuOp::Stats,
-            dst_pixels: pixels.len(),
-            upload_bytes: pixels.len().saturating_mul(4),
-            readback_bytes: STATS_READBACK_BYTES,
-            batch_size: 1,
-            in_flight: self.in_flight(),
-        }) {
+        if !self.allow_deterministic_gpu(pixels.len(), self.stats_auto_min_pixels()) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.stats)?;
@@ -95,7 +81,7 @@ impl GpuBackend {
 
     /// Single-submit GPU weighted zonal statistics across one or more aligned bands sharing
     /// the same analytical coverage mask `covs` and normalized per-row areas `row_areas`,
-    /// gated by [`DispatchPolicy`] (`GpuOp::WeightedStats`) before acquiring the reducer lock.
+    /// gated deterministically by pixel cutoff under `Auto` (`512×512` unified / `256×256` discrete).
     pub fn try_reduce_weighted_zonal_stats(
         &self,
         bands: &[&[f32]],
@@ -113,16 +99,12 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        let nb = bands.len();
-        if !self.decide_gpu(&DispatchRequest {
-            op: GpuOp::WeightedStats,
-            dst_pixels: cfg.covs.len().saturating_mul(nb),
-            upload_bytes: cfg.covs.len().saturating_mul(nb + 1).saturating_mul(4),
-            readback_bytes: nb.saturating_mul(STATS_READBACK_BYTES),
-            // Single full submission floor for the entire multi-band weighted request.
-            batch_size: 1,
-            in_flight: self.in_flight(),
-        }) {
+        let min_px = if self.ctx.info.unified_memory {
+            512 * 512
+        } else {
+            256 * 256
+        };
+        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -144,7 +126,8 @@ impl GpuBackend {
 
     /// 1-pass fused GPU expression VM + single-submit weighted zonal statistics across `E`
     /// expressions sharing `1..=8` raw input bands, analytical coverage `covs`, and normalized
-    /// per-row areas `row_areas`. Enforces the `1..=8` band hard cap BEFORE `decide_gpu`.
+    /// per-row areas `row_areas`. Enforces the `1..=8` band hard cap BEFORE policy checks,
+    /// and gates `Auto` deterministically (`512×512` unified for 1 expr, `256×256` otherwise).
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         raw_bands: &[&[f32]],
@@ -163,20 +146,12 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        let ne = exprs.len();
-        if !self.decide_gpu(&DispatchRequest {
-            op: GpuOp::WeightedStats,
-            dst_pixels: cfg.covs.len().saturating_mul(ne),
-            upload_bytes: cfg
-                .covs
-                .len()
-                .saturating_mul(raw_bands.len() + 1)
-                .saturating_mul(4),
-            readback_bytes: ne.saturating_mul(STATS_READBACK_BYTES),
-            // Single full submission floor for the entire multi-expression weighted request.
-            batch_size: 1,
-            in_flight: self.in_flight(),
-        }) {
+        let min_px = if self.ctx.info.unified_memory && exprs.len() < 2 {
+            512 * 512
+        } else {
+            256 * 256
+        };
+        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -207,29 +182,18 @@ impl GpuBackend {
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if self.policy.override_mode == PolicyOverride::Auto
-            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
         {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
-            cache_key,
-            src,
-            PolicyGate {
-                op: GpuOp::Stats,
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes: STATS_READBACK_BYTES,
-                active,
-            },
-        )?;
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Colormap {
@@ -283,7 +247,7 @@ impl GpuBackend {
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if srcs.is_empty() || srcs.len() > 8 {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
@@ -292,24 +256,13 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if self.policy.override_mode == PolicyOverride::Auto
-            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
         {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            PolicyGate {
-                op: GpuOp::Stats,
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes: STATS_READBACK_BYTES,
-                active,
-            },
-        )?;
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Expr {
@@ -347,29 +300,18 @@ impl GpuBackend {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if self.policy.override_mode == PolicyOverride::Auto
-            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
         {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
-            cache_key,
-            src,
-            PolicyGate {
-                op: dem_policy_op(gpu_alg, gpu_mode),
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes: STATS_READBACK_BYTES,
-                active,
-            },
-        )?;
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Terrain {
@@ -413,29 +355,19 @@ impl GpuBackend {
         }
         gpu_alg.gpu_mode()?;
         let instrs = Self::compile_expr_to_gpu(expr.prog)?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if self.policy.override_mode == PolicyOverride::Auto
-            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
         {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            expr.cache_key,
-            expr.srcs,
-            PolicyGate {
-                op: dem_policy_op(gpu_alg, gpu_mode),
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes: STATS_READBACK_BYTES,
-                active,
-            },
-        )?;
+        let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) =
+            self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::TerrainFromExpr {
