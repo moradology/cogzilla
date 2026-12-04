@@ -387,6 +387,9 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let unsupported = |k: &str, msg: String| {
         QueryParseError::with_kind(k.to_string(), QueryErrorKind::UnsupportedParam, msg)
     };
+    let only_on = |k: &str, routes: &str| {
+        unsupported(k, format!("parameter '{k}' is only supported on {routes}"))
+    };
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
     let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles");
     let route = |name: &str| {
@@ -401,45 +404,31 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         && segs
             .last()
             .is_some_and(|s| s.ends_with(".geojson") || s.ends_with(".mvt") || s.ends_with(".pbf"));
+    let is_sized_route = route("preview")
+        || route("bbox")
+        || route("feature")
+        || route("contours")
+        || is_ogc_map
+        || route("statistics");
     if family != "colorMaps"
         && let Some(k) = has(&["orientation"])
     {
-        return Err(unsupported(
-            k,
-            format!("parameter '{k}' is only supported on /colorMaps routes"),
-        ));
+        return Err(only_on(k, "/colorMaps routes"));
     }
-    if !(route("preview")
-        || route("bbox")
-        || route("feature")
-        || route("contours")
-        || is_ogc_map
-        || route("wms")
-        || route("statistics")
-        || family == "colorMaps")
+    if !(is_sized_route || route("wms") || family == "colorMaps")
         && let Some(k) = has(&["width", "height"])
     {
-        return Err(unsupported(
+        return Err(only_on(
             k,
-            format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
-            ),
+            "preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes",
         ));
     }
-    if !(route("preview")
-        || route("bbox")
-        || route("feature")
-        || route("contours")
-        || is_vector_tile
-        || is_ogc_map
-        || route("statistics"))
+    if !(is_sized_route || is_vector_tile)
         && let Some(k) = has(&["dst_crs"])
     {
-        return Err(unsupported(
+        return Err(only_on(
             k,
-            format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
-            ),
+            "preview, bbox, feature, contours, map, and statistics routes",
         ));
     }
     if !(route("bounds")
@@ -450,38 +439,28 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || is_tileset_meta)
         && let Some(k) = has(&["crs"])
     {
-        return Err(unsupported(
+        return Err(only_on(
             k,
-            format!(
-                "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
-            ),
+            "bounds, info, contours, tiles, map, and wms routes",
         ));
     }
     if route("statistics") || route("asset_statistics") {
         if let Some(k) = has(&["algorithm"])
             && !(segs[0] == "cog" || (segs[0] == "stac" && route("statistics")))
         {
-            return Err(unsupported(
-                k,
-                format!("parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"),
-            ));
+            return Err(only_on(k, "/cog/statistics and /stac/statistics routes"));
         }
         if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson" | "zarr")
             || (segs[0] == "stac" && route("statistics")))
             && let Some(k) = has(&["expression", "expr", "index"])
         {
-            return Err(unsupported(
+            return Err(only_on(
                 k,
-                format!(
-                    "parameter '{k}' is only supported on /cog/statistics, /stac/statistics, and mosaic statistics routes"
-                ),
+                "/cog/statistics, /stac/statistics, and mosaic statistics routes",
             ));
         }
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
-        return Err(unsupported(
-            k,
-            format!("parameter '{k}' is only supported on statistics routes"),
-        ));
+        return Err(only_on(k, "statistics routes"));
     }
     if route("point") || route("points") || route("profile") {
         if let Some(k) = has(&["algorithm"]) {
@@ -503,17 +482,8 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
             format!("parameter '{k}' is not supported on this route"),
         ));
     }
-    if route("bbox")
-        && segs.len() >= 4
-        && let Some(k) = has(&["width", "height"])
-    {
-        return Err(unsupported(
-            k,
-            format!("parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"),
-        ));
-    }
-    if (route("preview") || route("feature"))
-        && segs.len() >= 3
+    if ((route("bbox") && segs.len() >= 4)
+        || ((route("preview") || route("feature")) && segs.len() >= 3))
         && let Some(k) = has(&["width", "height"])
     {
         return Err(unsupported(
@@ -528,11 +498,9 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     ) && !is_tileset_meta
     {
         if let Some(k) = has(&["minzoom", "maxzoom", "tile_format", "tile_scale"]) {
-            return Err(unsupported(
+            return Err(only_on(
                 k,
-                format!(
-                    "parameter '{k}' is only supported on tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes"
-                ),
+                "tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes",
             ));
         }
     } else if let (Some(minz), Some(maxz)) = (pq.minzoom, pq.maxzoom)
@@ -546,8 +514,17 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     Ok(())
 }
 
-/// Strip TileJSON/WMTS-only query parameters so they are not forwarded into tile URL templates.
-pub fn filter_tile_template_query(raw_query: &str) -> String {
+/// Parse an untrimmed case-insensitive boolean token (`true`/`1`/`yes`/`on`/`t`/`y`, etc.).
+pub(crate) fn parse_bool_token(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "t" | "y" => Some(true),
+        "false" | "0" | "no" | "off" | "f" | "n" => Some(false),
+        _ => None,
+    }
+}
+
+/// Strip TileJSON/WMTS-only query parameters plus `extra_drop`, preserving retained fragments byte-for-byte.
+pub(crate) fn filter_tile_query(raw_query: &str, extra_drop: &[&str]) -> String {
     raw_query
         .split('&')
         .filter(|pair| {
@@ -555,11 +532,17 @@ pub fn filter_tile_template_query(raw_query: &str) -> String {
             !pair.is_empty()
                 && !matches!(
                     k.as_ref(),
-                    "minzoom" | "maxzoom" | "tile_format" | "tile_scale" | "use_epsg" | "zooms"
+                    "minzoom" | "maxzoom" | "tile_format" | "tile_scale"
                 )
+                && !extra_drop.contains(&k.as_ref())
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Strip TileJSON/WMTS-only query parameters so they are not forwarded into tile URL templates.
+pub fn filter_tile_template_query(raw_query: &str) -> String {
+    filter_tile_query(raw_query, &["use_epsg", "zooms"])
 }
 
 /// Parameters for [`apply_tilejson_overrides`].
@@ -592,18 +575,7 @@ pub fn apply_tilejson_overrides(
         raw_query,
     } = *params;
     let origin = super::normalize_http_origin(host);
-    let filtered_query: String = raw_query
-        .split('&')
-        .filter(|pair| {
-            let k = query_key(pair.split('=').next().unwrap_or(""));
-            !pair.is_empty()
-                && !matches!(
-                    k.as_ref(),
-                    "minzoom" | "maxzoom" | "tile_format" | "tile_scale"
-                )
-        })
-        .collect::<Vec<_>>()
-        .join("&");
+    let filtered_query = filter_tile_query(raw_query, &[]);
     let scale_suffix = match tile_scale {
         Some(sc) if sc > 1 => format!("@{sc}x"),
         _ => String::new(),

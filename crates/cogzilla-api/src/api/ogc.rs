@@ -3,8 +3,6 @@
 pub use cogzilla_tiler::deps::raster::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
-use super::parsing::{filter_tile_template_query, query_key};
-
 /// Parameters for [`build_ogc_tileset_json`].
 #[derive(Debug, Clone, Copy)]
 pub struct OgcTilesetParams<'a> {
@@ -35,11 +33,7 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
     } else {
         format!("?{raw_query}")
     };
-    let tile_q: String = filter_tile_template_query(raw_query)
-        .split('&')
-        .filter(|pair| !pair.is_empty() && query_key(pair.split('=').next().unwrap_or("")) != "crs")
-        .collect::<Vec<_>>()
-        .join("&");
+    let tile_q = super::parsing::filter_tile_query(raw_query, &["use_epsg", "zooms", "crs"]);
     let tile_q_suffix = if tile_q.is_empty() {
         String::new()
     } else {

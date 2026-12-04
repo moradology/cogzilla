@@ -260,12 +260,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             _ => bad(&format!("expected {k} in 1..=4096")),
         },
         "tile_format" => {
-            let raw_fmt = percent_decode(v).trim().to_ascii_lowercase();
-            let fmt = match raw_fmt.as_str() {
-                "geotiff" => "tif".to_string(),
-                "raw_f32" => "f32".to_string(),
-                _ => raw_fmt,
-            };
+            let fmt = super::types::decode_format_alias(v);
             if !fmt.is_empty()
                 && (parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
             {
