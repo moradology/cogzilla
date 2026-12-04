@@ -99,7 +99,7 @@ impl ZarrHierarchy {
             let attrs = fetch_v2_attrs(store, "").await?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Group(GroupMeta { attributes: attrs }));
-            let unlistable_groups = walk_v2_group(store, "", &mut nodes).await?;
+            let unlistable_groups = walk_root_group(store, ZarrVersion::V2, &mut nodes).await?;
             let open_mode = if unlistable_groups.is_empty() {
                 OpenMode::V2Walked
             } else {
@@ -222,7 +222,7 @@ impl ZarrHierarchy {
         }
 
         // Unconsolidated v3: walk child directories
-        let unlistable_groups = walk_v3_group(store, "", &mut nodes).await?;
+        let unlistable_groups = walk_root_group(store, ZarrVersion::V3, &mut nodes).await?;
         let open_mode = if unlistable_groups.is_empty() {
             OpenMode::V3Walked
         } else {
@@ -811,31 +811,15 @@ pub const MAX_HIERARCHY_NODES: usize = 4_096;
 /// Maximum cumulative raw metadata bytes retained during unconsolidated hierarchy discovery (#1687).
 pub const MAX_HIERARCHY_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
-async fn walk_v3_group(
+async fn walk_root_group(
     store: &dyn ZarrStore,
-    prefix: &str,
+    version: ZarrVersion,
     nodes: &mut BTreeMap<String, ZarrNode>,
 ) -> Result<BTreeSet<String>, ZarrError> {
     walk_group_bounded(
         store,
-        ZarrVersion::V3,
-        prefix,
-        nodes,
-        MAX_HIERARCHY_NODES,
-        MAX_HIERARCHY_METADATA_BYTES,
-    )
-    .await
-}
-
-async fn walk_v2_group(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<BTreeSet<String>, ZarrError> {
-    walk_group_bounded(
-        store,
-        ZarrVersion::V2,
-        prefix,
+        version,
+        "",
         nodes,
         MAX_HIERARCHY_NODES,
         MAX_HIERARCHY_METADATA_BYTES,
@@ -1099,31 +1083,6 @@ impl ZarrStore for MemoryStore {
             }
         };
         Box::pin(async move { res })
-    }
-
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        _demanded_chunks: usize,
-        _total_inner_chunks: usize,
-        _uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
-        Box::pin(async move {
-            let Some((raw, total_size, validator)) = self
-                .get_suffix_with_size_and_validator(key, index_bytes)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(raw.len() as u64);
-            Ok(Some(crate::store::ShardIndexTail {
-                raw,
-                start,
-                total_size,
-                validator,
-            }))
-        })
     }
 
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
@@ -1588,31 +1547,6 @@ impl ZarrStore for FsStore {
                 Ok(Some((buf, total_size, Some(val))))
             })
             .await
-        })
-    }
-
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        _demanded_chunks: usize,
-        _total_inner_chunks: usize,
-        _uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
-        Box::pin(async move {
-            let Some((raw, total_size, validator)) = self
-                .get_suffix_with_size_and_validator(key, index_bytes)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(raw.len() as u64);
-            Ok(Some(crate::store::ShardIndexTail {
-                raw,
-                start,
-                total_size,
-                validator,
-            }))
         })
     }
 

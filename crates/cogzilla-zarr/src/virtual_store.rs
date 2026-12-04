@@ -930,12 +930,257 @@ impl<S, R> VirtualZarrStore<S, R> {
     }
 }
 
-impl<S: ZarrStore, R: VirtualChunkResolver> VirtualZarrStore<S, R> {
-    async fn resolve_target(&self, key: &str) -> Result<ChunkTarget, ZarrError> {
-        match self.resolver.resolve_chunk(key).await? {
-            Some(loc) => Ok(ChunkTarget::from(loc)),
-            None => Ok(ChunkTarget::StoreKey(key.to_string())),
+/// Implement the 10 resolved-read [`ZarrStore`] methods by delegating to a private
+/// `self.prepare_read(key)` hook returning `(&dyn ZarrStore, &str, impl Future<Output = Result<Option<ChunkTarget>, ZarrError>>)`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_resolved_reads {
+    () => {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_get(self, backing, logical_key, target).await
+            })
         }
+
+        fn get_range<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            end: u64,
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_range(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    start,
+                    end,
+                )
+                .await
+            })
+        }
+
+        fn get_range_with_validator<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            end: u64,
+        ) -> $crate::hierarchy::BoxFuture<
+            'a,
+            Result<Option<$crate::store::RangeWithValidator>, $crate::ZarrError>,
+        > {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_range_with_validator(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    start,
+                    end,
+                )
+                .await
+            })
+        }
+
+        fn get_range_validated<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            end: u64,
+            validator: Option<&'a str>,
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_range_validated(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    start,
+                    end,
+                    validator,
+                )
+                .await
+            })
+        }
+
+        fn size<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Option<u64>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_size(self, backing, logical_key, target).await
+            })
+        }
+
+        fn get_suffix_with_size<'a>(
+            &'a self,
+            key: &'a str,
+            suffix_bytes: u64,
+        ) -> $crate::hierarchy::BoxFuture<
+            'a,
+            Result<Option<$crate::store::SuffixWithSize>, $crate::ZarrError>,
+        > {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_suffix_with_size(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    suffix_bytes,
+                )
+                .await
+            })
+        }
+
+        fn get_suffix_with_size_and_validator<'a>(
+            &'a self,
+            key: &'a str,
+            suffix_bytes: u64,
+        ) -> $crate::hierarchy::BoxFuture<
+            'a,
+            Result<Option<$crate::store::SuffixWithSizeAndValidator>, $crate::ZarrError>,
+        > {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_suffix_with_size_and_validator(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    suffix_bytes,
+                )
+                .await
+            })
+        }
+
+        fn get_shard_index_tail<'a>(
+            &'a self,
+            key: &'a str,
+            index_bytes: u64,
+            demanded_chunks: usize,
+            total_inner_chunks: usize,
+            uncompressed_shard_bytes: u64,
+        ) -> $crate::hierarchy::BoxFuture<
+            'a,
+            Result<Option<$crate::store::ShardIndexTail>, $crate::ZarrError>,
+        > {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    return Ok(None);
+                };
+                $crate::virtual_store::fetch_target_shard_index_tail(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    index_bytes,
+                    demanded_chunks,
+                    total_inner_chunks,
+                    uncompressed_shard_bytes,
+                )
+                .await
+            })
+        }
+
+        fn get_ranges_for_key<'a>(
+            &'a self,
+            key: &'a str,
+            ranges: &'a [(u64, u64)],
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    $crate::virtual_store::check_ranges_overflow(logical_key, ranges)?;
+                    return Ok(vec![None; ranges.len()]);
+                };
+                $crate::virtual_store::fetch_target_ranges_for_key(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    ranges,
+                )
+                .await
+            })
+        }
+
+        fn get_ranges_for_key_validated<'a>(
+            &'a self,
+            key: &'a str,
+            ranges: &'a [(u64, u64)],
+            validator: Option<&'a str>,
+        ) -> $crate::hierarchy::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, $crate::ZarrError>> {
+            let (backing, logical_key, target_fut) = self.prepare_read(key);
+            Box::pin(async move {
+                let Some(target) = target_fut.await? else {
+                    $crate::virtual_store::check_ranges_overflow(logical_key, ranges)?;
+                    return Ok(vec![None; ranges.len()]);
+                };
+                $crate::virtual_store::fetch_target_ranges_for_key_validated(
+                    self,
+                    backing,
+                    logical_key,
+                    target,
+                    ranges,
+                    validator,
+                )
+                .await
+            })
+        }
+    };
+}
+
+impl<S: ZarrStore, R: VirtualChunkResolver> VirtualZarrStore<S, R> {
+    fn prepare_read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> (
+        &'a dyn ZarrStore,
+        &'a str,
+        impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
+    ) {
+        (
+            &self.inner,
+            key,
+            async move {
+                match self.resolver.resolve_chunk(key).await? {
+                    Some(loc) => Ok(Some(ChunkTarget::from(loc))),
+                    None => Ok(Some(ChunkTarget::StoreKey(key.to_string()))),
+                }
+            },
+        )
     }
 }
 
@@ -964,13 +1209,6 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
         self.inner.put_decoded_chunk_at(key, generation, bytes);
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_get(self, &self.inner, key, target).await
-        })
-    }
-
     fn get_resolved_store_key<'a>(
         &'a self,
         key: &'a str,
@@ -978,127 +1216,7 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
         self.inner.get(key)
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_range(self, &self.inner, key, target, start, end).await
-        })
-    }
-
-    fn get_range_with_validator<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_range_with_validator(self, &self.inner, key, target, start, end).await
-        })
-    }
-
-    fn get_range_validated<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_range_validated(self, &self.inner, key, target, start, end, validator)
-                .await
-        })
-    }
-
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_size(self, &self.inner, key, target).await
-        })
-    }
-
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_suffix_with_size(self, &self.inner, key, target, suffix_bytes).await
-        })
-    }
-
-    fn get_suffix_with_size_and_validator<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_suffix_with_size_and_validator(
-                self,
-                &self.inner,
-                key,
-                target,
-                suffix_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        demanded_chunks: usize,
-        total_inner_chunks: usize,
-        uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_shard_index_tail(
-                self,
-                &self.inner,
-                key,
-                target,
-                index_bytes,
-                demanded_chunks,
-                total_inner_chunks,
-                uncompressed_shard_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_ranges_for_key(self, &self.inner, key, target, ranges).await
-        })
-    }
-
-    fn get_ranges_for_key_validated<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let target = self.resolve_target(key).await?;
-            fetch_target_ranges_for_key_validated(self, &self.inner, key, target, ranges, validator)
-                .await
-        })
-    }
+    crate::impl_resolved_reads!();
 
     fn list_dir<'a>(
         &'a self,

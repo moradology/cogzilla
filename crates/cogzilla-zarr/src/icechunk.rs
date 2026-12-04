@@ -23,15 +23,8 @@ use serde_json::{Map, Value};
 use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
-use crate::store::{
-    RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
-};
 use crate::virtual_store::{
-    ChunkLocation, ChunkTarget, VirtualChunkResolver, check_ranges_overflow, fetch_target_get,
-    fetch_target_range, fetch_target_range_validated, fetch_target_range_with_validator,
-    fetch_target_ranges_for_key, fetch_target_ranges_for_key_validated,
-    fetch_target_shard_index_tail, fetch_target_size, fetch_target_suffix_with_size,
-    fetch_target_suffix_with_size_and_validator, is_local_or_non_remote_uri,
+    ChunkLocation, ChunkTarget, VirtualChunkResolver, fetch_target_get, is_local_or_non_remote_uri,
 };
 use crate::{ArrayMeta, GroupMeta};
 
@@ -1193,22 +1186,39 @@ fn parse_u32_coords(tail: &str) -> Option<Vec<u32>> {
         .collect::<Option<Vec<u32>>>()
 }
 
+fn parse_native_target(key: &str) -> Option<ChunkTarget> {
+    let rest = key.trim_matches('/').strip_prefix("__icechunk_native__/")?;
+    let mut parts = rest.splitn(3, '/');
+    let (cid, off_s, len_s) = (parts.next()?, parts.next()?, parts.next()?);
+    let (offset, length) = (off_s.parse::<u64>().ok()?, len_s.parse::<u64>().ok()?);
+    Some(ChunkTarget::StoreByteRange {
+        key: format!("chunks/{cid}"),
+        offset,
+        length,
+    })
+}
+
 impl IcechunkStore {
+    fn decoded_cache_key(&self, key: &str) -> String {
+        format!("icechunk/{}/{}/{key}", self.snapshot_id(), self.config_fingerprint)
+    }
+
+    fn prepare_read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> (
+        &'a dyn ZarrStore,
+        &'a str,
+        impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
+    ) {
+        (self.backing.as_ref(), key, self.resolve_target(key))
+    }
+
     async fn resolve_target(&self, key: &str) -> Result<Option<ChunkTarget>, ZarrError> {
-        let norm = key.trim_matches('/');
-        if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
-            let mut parts = rest.splitn(3, '/');
-            if let (Some(cid), Some(off_s), Some(len_s)) =
-                (parts.next(), parts.next(), parts.next())
-                && let (Ok(offset), Ok(length)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
-            {
-                return Ok(Some(ChunkTarget::StoreByteRange {
-                    key: format!("chunks/{cid}"),
-                    offset,
-                    length,
-                }));
-            }
+        if let Some(target) = parse_native_target(key) {
+            return Ok(Some(target));
         }
+        let norm = key.trim_matches('/');
         if norm.ends_with("/zarr.json") || norm == "zarr.json" {
             let node_path = norm.strip_suffix("/zarr.json").unwrap_or("");
             if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
@@ -1293,49 +1303,22 @@ impl ZarrStore for IcechunkStore {
     }
 
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.get_decoded_chunk(&scoped)
+        self.backing.get_decoded_chunk(&self.decoded_cache_key(key))
     }
 
     fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.get_decoded_chunk_at(&scoped, generation)
+        self.backing
+            .get_decoded_chunk_at(&self.decoded_cache_key(key), generation)
     }
 
     fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.put_decoded_chunk(&scoped, bytes);
+        self.backing
+            .put_decoded_chunk(&self.decoded_cache_key(key), bytes);
     }
 
     fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
         self.backing
-            .put_decoded_chunk_at(&scoped, generation, bytes);
-    }
-
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_get(self, self.backing.as_ref(), key, target).await
-        })
+            .put_decoded_chunk_at(&self.decoded_cache_key(key), generation, bytes);
     }
 
     fn get_resolved_store_key<'a>(
@@ -1343,183 +1326,14 @@ impl ZarrStore for IcechunkStore {
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
-            let norm = key.trim_matches('/');
-            if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
-                let mut parts = rest.splitn(3, '/');
-                if let (Some(cid), Some(off_s), Some(len_s)) =
-                    (parts.next(), parts.next(), parts.next())
-                    && let (Ok(offset), Ok(length)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
-                {
-                    let target = ChunkTarget::StoreByteRange {
-                        key: format!("chunks/{cid}"),
-                        offset,
-                        length,
-                    };
-                    return fetch_target_get(self, self.backing.as_ref(), key, target).await;
-                }
+            if let Some(target) = parse_native_target(key) {
+                return fetch_target_get(self, self.backing.as_ref(), key, target).await;
             }
             self.backing.get(key).await
         })
     }
 
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_range(self, self.backing.as_ref(), key, target, start, end).await
-        })
-    }
-
-    fn get_range_with_validator<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_range_with_validator(self, self.backing.as_ref(), key, target, start, end)
-                .await
-        })
-    }
-
-    fn get_range_validated<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_range_validated(
-                self,
-                self.backing.as_ref(),
-                key,
-                target,
-                start,
-                end,
-                validator,
-            )
-            .await
-        })
-    }
-
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_size(self, self.backing.as_ref(), key, target).await
-        })
-    }
-
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_suffix_with_size(self, self.backing.as_ref(), key, target, suffix_bytes)
-                .await
-        })
-    }
-
-    fn get_suffix_with_size_and_validator<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_suffix_with_size_and_validator(
-                self,
-                self.backing.as_ref(),
-                key,
-                target,
-                suffix_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_shard_index_tail<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        demanded_chunks: usize,
-        total_inner_chunks: usize,
-        uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                return Ok(None);
-            };
-            fetch_target_shard_index_tail(
-                self,
-                self.backing.as_ref(),
-                key,
-                target,
-                index_bytes,
-                demanded_chunks,
-                total_inner_chunks,
-                uncompressed_shard_bytes,
-            )
-            .await
-        })
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                check_ranges_overflow(key, ranges)?;
-                return Ok(vec![None; ranges.len()]);
-            };
-            fetch_target_ranges_for_key(self, self.backing.as_ref(), key, target, ranges).await
-        })
-    }
-
-    fn get_ranges_for_key_validated<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-        validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(target) = self.resolve_target(key).await? else {
-                check_ranges_overflow(key, ranges)?;
-                return Ok(vec![None; ranges.len()]);
-            };
-            fetch_target_ranges_for_key_validated(
-                self,
-                self.backing.as_ref(),
-                key,
-                target,
-                ranges,
-                validator,
-            )
-            .await
-        })
-    }
+    crate::impl_resolved_reads!();
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
@@ -1589,6 +1403,7 @@ fn node_to_v3_json(group: &GroupMeta) -> Value {
 pub mod tests {
     use super::*;
     use crate::hierarchy::MemoryStore;
+    use crate::store::RangeWithValidator;
 
     // Minimal back-to-front spec FlatBuffers builder for Icechunk test fixtures.
     // Every `FbOff` stores byte distance from the buffer end (`buf.len() - pos`).
