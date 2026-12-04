@@ -1267,9 +1267,10 @@ fn resolve_mosaic_stats_bands(
     } else {
         for &b in opts.bidx {
             if b == 0 || b > data_bands {
-                return Err(TilerError::BadRequest(format!(
-                    "band index b{b} out of range (dataset has {data_bands} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b),
+                    usize::from(data_bands),
+                ));
             }
         }
         opts.bidx.to_vec()

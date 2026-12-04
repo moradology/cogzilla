@@ -313,9 +313,7 @@ pub fn apply_point_filters(
             (Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()));
         for &b in bidx {
             if b == 0 || (b as usize) > n_bands {
-                return Err(TilerError::BadRequest(format!(
-                    "bidx {b} out of range (dataset has {n_bands} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(usize::from(b), n_bands));
             }
             let i = (b - 1) as usize;
             f_vals.push(vals[i].clone());

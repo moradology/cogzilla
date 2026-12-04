@@ -780,7 +780,7 @@ pub async fn query_mosaic_tile_assets(
         query_scenes_3857(mosaic, b, &list_params, None).await?
     } else {
         let tms_def = cogzilla_tms::lookup_tms(tms)
-            .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            .ok_or_else(|| TilerError::unknown_tms(tms))?;
         let tb = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(|| {
             TilerError::NotFound(format!(
                 "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"

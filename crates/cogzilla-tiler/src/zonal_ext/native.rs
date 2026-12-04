@@ -423,10 +423,10 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     if let Some(b) = opts.bidx.as_deref() {
         for &b1 in b {
             if b1 == 0 || b1 > full.samples_per_pixel {
-                return Err(TilerError::BadRequest(format!(
-                    "band index b{b1} out of range (dataset has {} bands)",
-                    full.samples_per_pixel
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b1),
+                    usize::from(full.samples_per_pixel),
+                ));
             }
         }
     }
