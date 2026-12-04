@@ -2868,9 +2868,9 @@ impl VmCompiler {
                     ("max" | "maximum", 2) => (Op::Max, false),
                     ("clip", 3) => (Op::Clip, false),
                     ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
-                    ("bitand", 2) => (Op::BitAnd, false),
-                    ("bitor", 2) => (Op::BitOr, false),
-                    ("xor" | "bitxor", 2) => (Op::BitXor, false),
+                    ("bitand", 2) => (Op::BitAnd, arg_bools[0] && arg_bools[1]),
+                    ("bitor", 2) => (Op::BitOr, arg_bools[0] && arg_bools[1]),
+                    ("xor" | "bitxor", 2) => (Op::BitXor, arg_bools[0] && arg_bools[1]),
                     ("bitnot", 1) => (Op::BitNotInt, false),
                     ("shl", 2) => (Op::Shl, false),
                     ("shr", 2) => (Op::Shr, false),
@@ -3683,5 +3683,86 @@ mod tests {
             retained <= MAX_STAGE_SCRATCH_BYTES,
             "STAGE_SCRATCH retained {retained} bytes, exceeding cap {MAX_STAGE_SCRATCH_BYTES}"
         );
+    }
+
+    #[test]
+    fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
+        use crate::point_expr::Program as PointProgram;
+
+        // Boolean operands: `~` must lower to logical NOT (`Op::BitNot`) and match `point_expr`.
+        let logical_cases: &[(&str, [f32; 2], f32)] = &[
+            ("~bitand(b1 > 0, b2 > 0)", [1.0, 1.0], 0.0),
+            ("~bitand(b1 > 0, b2 > 0)", [1.0, 0.0], 1.0),
+            ("~bitand(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~bitor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~bitor(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~xor(b1 > 0, b2 > 0)", [1.0, 1.0], 1.0),
+            ("~xor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~xor(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~bitxor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~bitxor(b1 > 0, b2 > 0)", [1.0, 1.0], 1.0),
+        ];
+
+        for &(expr, bands, expected) in logical_cases {
+            let vm = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                vm.ops.last(),
+                Some(&Op::BitNot),
+                "expected Op::BitNot for boolean `{expr}`, got {:?}",
+                vm.ops
+            );
+            let vm_val = vm.eval(&bands);
+            assert_eq!(vm_val, expected, "expr_vm mismatch for `{expr}` on {bands:?}");
+
+            let pt = PointProgram::parse(expr, 2).unwrap();
+            let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+            assert_eq!(
+                f64::from(vm_val),
+                pt_val,
+                "point_expr parity mismatch for `{expr}` on {bands:?}"
+            );
+        }
+
+        // Operator vs function-call equivalence.
+        for bands in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+            assert_eq!(
+                ExprProgram::compile("~bitand(b1 > 0, b2 > 0)").unwrap().eval(&bands),
+                ExprProgram::compile("~((b1 > 0) & (b2 > 0))").unwrap().eval(&bands)
+            );
+            assert_eq!(
+                ExprProgram::compile("~bitor(b1 > 0, b2 > 0)").unwrap().eval(&bands),
+                ExprProgram::compile("~((b1 > 0) | (b2 > 0))").unwrap().eval(&bands)
+            );
+        }
+
+        // Non-boolean (and mixed) operands: `~` must lower to bitwise integer NOT (`Op::BitNotInt`)
+        // and match `point_expr`.
+        let bitwise_cases: &[(&str, [f32; 2], f32)] = &[
+            ("~bitand(b1, b2)", [6.0, 3.0], -3.0),     // ~(6 & 3) = ~2 = -3
+            ("~bitor(b1, b2)", [6.0, 3.0], -8.0),      // ~(6 | 3) = ~7 = -8
+            ("~xor(b1, b2)", [6.0, 3.0], -6.0),        // ~(6 ^ 3) = ~5 = -6
+            ("~bitxor(b1, b2)", [6.0, 3.0], -6.0),     // ~(6 ^ 3) = ~5 = -6
+            ("~bitand(b1 > 0, b2)", [1.0, 3.0], -2.0), // ~(1 & 3) = ~1 = -2
+        ];
+
+        for &(expr, bands, expected) in bitwise_cases {
+            let vm = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                vm.ops.last(),
+                Some(&Op::BitNotInt),
+                "expected Op::BitNotInt for non-boolean `{expr}`, got {:?}",
+                vm.ops
+            );
+            let vm_val = vm.eval(&bands);
+            assert_eq!(vm_val, expected, "expr_vm mismatch for `{expr}` on {bands:?}");
+
+            let pt = PointProgram::parse(expr, 2).unwrap();
+            let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+            assert_eq!(
+                f64::from(vm_val),
+                pt_val,
+                "point_expr parity mismatch for `{expr}` on {bands:?}"
+            );
+        }
     }
 }
