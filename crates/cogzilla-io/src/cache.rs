@@ -1156,4 +1156,125 @@ mod tests {
         assert!(matches!(f_live.as_mut().poll(&mut cx2), Poll::Ready(())));
         assert_eq!(wake_dropped.0.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
+        let cache = Arc::new(SingleflightBlockCache::new(8 * BLOCK_BYTES));
+
+        // 1. Complete + clear (peek_state == None): waiter's take_outcome() still returns its
+        //    exact tile, and a newer flight on the same key starts clean without leaking stale
+        //    outcomes in either direction.
+        let tile1 = block();
+        let tile2 = block();
+        let LookupResult::Owner(f1) = cache.acquire(key(20)) else {
+            panic!("expected Owner for f1");
+        };
+        let guard1 = cache.guard(key(20), f1);
+        let LookupResult::Wait(w1) = cache.acquire(key(20)) else {
+            panic!("expected Wait for w1");
+        };
+        assert!(w1.take_outcome().is_none());
+
+        guard1.complete(tile1.clone());
+        cache.clear();
+        assert!(cache.peek_state(&key(20)).is_none());
+        match w1.take_outcome() {
+            Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &tile1)),
+            other => panic!("expected Ok(tile1) after clear, got {other:?}"),
+        }
+
+        // Start a replacement flight on the same key and complete it with tile2.
+        let LookupResult::Owner(f2) = cache.acquire(key(20)) else {
+            panic!("expected Owner for f2");
+        };
+        let guard2 = cache.guard(key(20), f2);
+        let LookupResult::Wait(w2) = cache.acquire(key(20)) else {
+            panic!("expected Wait for w2");
+        };
+        assert!(w2.take_outcome().is_none(), "new flight must not inherit f1 outcome");
+        guard2.complete(tile2.clone());
+        match w2.take_outcome() {
+            Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &tile2)),
+            other => panic!("expected Ok(tile2), got {other:?}"),
+        }
+        match w1.take_outcome() {
+            Some(Ok(got)) => assert!(
+                Arc::ptr_eq(&got, &tile1),
+                "w1 must retain tile1 and never observe f2's outcome"
+            ),
+            other => panic!("expected Ok(tile1), got {other:?}"),
+        }
+
+        // 2. Detached complete & detached fail: when a stale flight has been replaced in the map
+        //    by a live flight, completing or failing the stale guard populates only the stale
+        //    flight's take_outcome(), leaves the live flight untouched with outcome == None, and
+        //    does not charge cache bytes for a detached completion.
+        cache.clear();
+        let LookupResult::Owner(stale_ok) = cache.acquire(key(21)) else {
+            panic!("expected Owner");
+        };
+        let stale_ok_guard = cache.guard(key(21), stale_ok);
+        let LookupResult::Wait(stale_ok_waiter) = cache.acquire(key(21)) else {
+            panic!("expected Wait");
+        };
+        let _ = cache.map.remove(&key(21));
+        let LookupResult::Owner(live_flight) = cache.acquire(key(21)) else {
+            panic!("expected Owner for live replacement");
+        };
+        let live_guard = cache.guard(key(21), live_flight.clone());
+
+        let detached_tile = block();
+        stale_ok_guard.complete(detached_tile.clone());
+        match stale_ok_waiter.take_outcome() {
+            Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &detached_tile)),
+            other => panic!("expected Ok(detached_tile), got {other:?}"),
+        }
+        assert!(live_flight.take_outcome().is_none());
+        assert_eq!(cache.current_bytes(), 0, "detached complete must not charge budget");
+        match cache.peek_state(&key(21)) {
+            Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_flight)),
+            other => panic!("expected live_flight still active, got {other:?}"),
+        }
+        drop(live_guard);
+        assert!(live_flight.take_outcome().is_none());
+        assert!(cache.peek_state(&key(21)).is_none());
+
+        // 3. Detached fail with live replacement.
+        let LookupResult::Owner(stale_err) = cache.acquire(key(22)) else {
+            panic!("expected Owner");
+        };
+        let stale_err_guard = cache.guard(key(22), stale_err);
+        let LookupResult::Wait(stale_err_waiter) = cache.acquire(key(22)) else {
+            panic!("expected Wait");
+        };
+        let _ = cache.map.remove(&key(22));
+        let LookupResult::Owner(live_flight2) = cache.acquire(key(22)) else {
+            panic!("expected Owner for live replacement");
+        };
+        let live_guard2 = cache.guard(key(22), live_flight2.clone());
+
+        stale_err_guard.fail(Arc::new(IoError::HttpStatus {
+            status: 502,
+            url: "https://example.com/detached.tif".into(),
+        }));
+        match stale_err_waiter.take_outcome() {
+            Some(Err(err)) => assert!(matches!(err.root(), IoError::HttpStatus { status: 502, .. })),
+            other => panic!("expected Err(502) on detached flight, got {other:?}"),
+        }
+        assert!(live_flight2.take_outcome().is_none());
+        match cache.peek_state(&key(22)) {
+            Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_flight2)),
+            other => panic!("expected live_flight2 still active, got {other:?}"),
+        }
+        live_guard2.complete(tile2.clone());
+        match live_flight2.take_outcome() {
+            Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &tile2)),
+            other => panic!("expected Ok(tile2) on live_flight2, got {other:?}"),
+        }
+        // Stale waiter still sees its own 502 error, not live_flight2's tile.
+        match stale_err_waiter.take_outcome() {
+            Some(Err(err)) => assert!(matches!(err.root(), IoError::HttpStatus { status: 502, .. })),
+            other => panic!("expected stale waiter to keep Err(502), got {other:?}"),
+        }
+    }
 }
