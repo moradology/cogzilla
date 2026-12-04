@@ -1658,3 +1658,183 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     assert_eq!(rgba[center + 3], 255);
     assert!((rgba[center] as i32 - 128).abs() <= 2, "got {}", rgba[center]);
 }
+
+#[tokio::test]
+async fn wasm_zarr_subsecond_cf_time_first_latest_and_rolling_update_1995() {
+    let store = WasmByteStore::new();
+    let base = "https://example.test/subsecond_cf.zarr";
+
+    let zarr_json = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": {},
+        "consolidated_metadata": {
+            "kind": "inline",
+            "must_understand": false,
+            "metadata": {
+                "latitude": {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [4],
+                    "data_type": "float64",
+                    "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                    "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                    "fill_value": "NaN",
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "dimension_names": ["latitude"],
+                    "attributes": { "standard_name": "latitude" }
+                },
+                "longitude": {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [4],
+                    "data_type": "float64",
+                    "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                    "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                    "fill_value": "NaN",
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "dimension_names": ["longitude"],
+                    "attributes": { "standard_name": "longitude" }
+                },
+                "time": {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [2],
+                    "data_type": "float64",
+                    "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2] } },
+                    "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                    "fill_value": "NaN",
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "dimension_names": ["time"],
+                    "attributes": {
+                        "units": "seconds since 2024-01-01T00:00:00Z",
+                        "calendar": "proleptic_gregorian"
+                    }
+                },
+                "temp": {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [2, 4, 4],
+                    "data_type": "float32",
+                    "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4, 4] } },
+                    "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                    "fill_value": "NaN",
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "dimension_names": ["time", "latitude", "longitude"],
+                    "attributes": {}
+                }
+            }
+        }
+    });
+    store.insert_remote(
+        format!("{base}/zarr.json"),
+        Bytes::from(serde_json::to_vec(&zarr_json).unwrap()),
+    );
+
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-135.0_f64, -45.0, 45.0, 135.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let times_v1: Vec<u8> = [0.0_f64, 0.25_f64]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let slice0: Vec<u8> = vec![10.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let slice1_v1: Vec<u8> = vec![200.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+
+    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/time/c/0"), Bytes::from(times_v1));
+    store.insert_remote(format!("{base}/temp/c/0/0/0"), Bytes::from(slice0));
+    store.insert_remote(format!("{base}/temp/c/1/0/0"), Bytes::from(slice1_v1));
+
+    let engine = WasmEngine::new(store.clone());
+    engine.set_zarr_latest_ttl(std::time::Duration::ZERO);
+
+    // `time=latest` must pin index 1 (0.25 s) directly rather than round-tripping through
+    // whole-second `00:00:00` and accidentally selecting index 0 (#1995).
+    let meta_latest = engine
+        .open_zarr(base, "temp", &["time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_latest.time_steps, 2);
+    assert_eq!(meta_latest.selected_time_idx, 1);
+
+    let meta_first = engine
+        .open_zarr(base, "temp", &["time=first".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_first.selected_time_idx, 0);
+
+    let center = (128 * 256 + 128) * 4;
+    let latest_opts = ZarrRenderOptions {
+        variable: "temp".into(),
+        sel: vec!["time=latest".into()],
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let latest_rgba = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &latest_opts)
+        .await
+        .unwrap();
+    assert_eq!(latest_rgba[center + 3], 255);
+    assert!(
+        (latest_rgba[center] as i32 - 200).abs() <= 2,
+        "time=latest must render slice 1 (~200), got {}",
+        latest_rgba[center]
+    );
+
+    let first_opts = ZarrRenderOptions {
+        variable: "temp".into(),
+        sel: vec!["time=first".into()],
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let first_rgba = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &first_opts)
+        .await
+        .unwrap();
+    assert_eq!(first_rgba[center + 3], 255);
+    assert!(
+        (first_rgba[center] as i32 - 10).abs() <= 2,
+        "time=first must render slice 0 (~10), got {}",
+        first_rgba[center]
+    );
+
+    // Sub-second rolling update: advance index 1 from 0.25 s to 0.40 s (both round to 00:00:00)
+    // and update slice 1 payload from 200.0 to 250.0. Freshness fingerprint must detect the
+    // exact f64 change and invalidate cached chunks.
+    let times_v2: Vec<u8> = [0.0_f64, 0.40_f64]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let slice1_v2: Vec<u8> = vec![250.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    store.insert_remote(format!("{base}/time/c/0"), Bytes::from(times_v2));
+    store.insert_remote(format!("{base}/temp/c/1/0/0"), Bytes::from(slice1_v2));
+
+    let rolled_rgba = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &latest_opts)
+        .await
+        .unwrap();
+    assert_eq!(rolled_rgba[center + 3], 255);
+    assert!(
+        (rolled_rgba[center] as i32 - 250).abs() <= 2,
+        "sub-second rolling update must invalidate cache and render ~250, got {}",
+        rolled_rgba[center]
+    );
+}

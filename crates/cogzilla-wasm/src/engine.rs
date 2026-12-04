@@ -12,10 +12,10 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CfTimeUnits, CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader,
-    InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
-    RenderPlan, RenderStyle, ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat,
-    ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader, InMemoryCatalog, IoError,
+    MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
+    ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError,
+    ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -499,12 +499,33 @@ type EngineLock<T> = std::sync::RwLock<T>;
 /// Maximum number of `(url, variable, sel)` Zarr readers retained per [`WasmEngine`] (#1686).
 pub(crate) const MAX_WASM_OPENED_ZARR_ENTRIES: usize = 64;
 
+/// Exact native coordinate value retained in [`ResolvedDimFingerprint`] so sub-second numeric
+/// or 64-bit integer rolling updates are detected without lossy string formatting (#1995).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedCoordValue {
+    F64Bits(u64),
+    I64(i64),
+    U64(u64),
+    Str(String),
+}
+
+/// Per-dimension freshness fingerprint for dynamic (`latest`) selectors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedDimFingerprint {
+    dim: String,
+    coord_len: usize,
+    idx: usize,
+    value: ResolvedCoordValue,
+    units: Option<String>,
+    calendar: Option<String>,
+}
+
 struct CachedZarr {
     reader: Arc<ZarrReader<WasmByteStore>>,
     meta: ZarrMetadata,
-    /// `(dim, coord_len, resolved_value)` tuples for dynamic (`latest`) selectors, used to
-    /// skip `zarr_caches` invalidation when revalidation confirms the store has not advanced.
-    resolved_fingerprint: Vec<(String, usize, String)>,
+    /// Freshness fingerprints for dynamic (`latest`) selectors, used to skip `zarr_caches`
+    /// invalidation when revalidation confirms the store has not advanced.
+    resolved_fingerprint: Vec<ResolvedDimFingerprint>,
     fetched_at: FreshnessClock,
     last_used: AtomicU64,
 }
@@ -1265,12 +1286,15 @@ impl WasmEngine {
         }
 
         let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
-        let mut resolved_sel = parsed_sel.explicit_sel;
-        let mut resolved_fingerprint = Vec::new();
+        let resolved_sel = parsed_sel.explicit_sel;
+        let mut resolved_isel: Vec<(String, u64)> = Vec::new();
+        let mut resolved_fingerprint: Vec<ResolvedDimFingerprint> = Vec::new();
+        let mut probed_reloaded_keys: Vec<String> = Vec::new();
 
         if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {
-            // Expand WASM `dim=latest` / `dim=first` shorthands to coordinate values and
-            // delegate all selector parsing and dimension pinning to `ZarrOpenOpts`.
+            // Resolve WASM `dim=latest` / `dim=first` shorthands to exact 0-based indices and pin
+            // them directly via `ZarrOpenOpts::isel` (avoiding lossy whole-second CF timestamp
+            // round-trips, #1995) while delegating remaining explicit selectors to `ZarrOpenOpts::sel`.
             //
             // For dynamic (`latest`) selectors:
             // 1. Probe through a fresh temporary `ZarrCaches` so updated consolidated metadata
@@ -1336,7 +1360,7 @@ impl WasmEngine {
                         format!("failed to read coordinate values for dimension '{dim}': {e}"),
                     )
                 })?;
-                let (val_str, coord_len) = match &vals {
+                let (idx, coord_len, coord_val) = match &vals {
                     CoordValues::Numeric(nums) => {
                         let idx = if is_latest {
                             resolve_latest_numeric_index(dim, nums)?
@@ -1348,15 +1372,12 @@ impl WasmEngine {
                             0
                         };
                         let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v),
-                            None => format!("{v}"),
+                        let bits = if v == 0.0 {
+                            0.0_f64.to_bits()
+                        } else {
+                            v.to_bits()
                         };
-                        (formatted, nums.len())
+                        (idx, nums.len(), ResolvedCoordValue::F64Bits(bits))
                     }
                     CoordValues::Int64(nums) => {
                         let idx = if is_latest {
@@ -1368,16 +1389,7 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v as f64),
-                            None => v.to_string(),
-                        };
-                        (formatted, nums.len())
+                        (idx, nums.len(), ResolvedCoordValue::I64(nums[idx]))
                     }
                     CoordValues::Uint64(nums) => {
                         let idx = if is_latest {
@@ -1389,16 +1401,7 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v as f64),
-                            None => v.to_string(),
-                        };
-                        (formatted, nums.len())
+                        (idx, nums.len(), ResolvedCoordValue::U64(nums[idx]))
                     }
                     CoordValues::String(strs) => {
                         let idx = if is_latest {
@@ -1410,13 +1413,33 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        (strs[idx].clone(), strs.len())
+                        (idx, strs.len(), ResolvedCoordValue::Str(strs[idx].clone()))
                     }
                 };
                 if is_dynamic {
-                    resolved_fingerprint.push((dim.to_string(), coord_len, val_str.clone()));
+                    let units = coord_meta
+                        .attributes
+                        .get("units")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let calendar = coord_meta
+                        .attributes
+                        .get("calendar")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    resolved_fingerprint.push(ResolvedDimFingerprint {
+                        dim: dim.to_string(),
+                        coord_len,
+                        idx,
+                        value: coord_val,
+                        units,
+                        calendar,
+                    });
                 }
-                resolved_sel.push(format!("{dim}={val_str}"));
+                resolved_isel.push((dim.to_string(), idx as u64));
+            }
+            if is_dynamic {
+                probed_reloaded_keys = probe_store.take_probe_reloaded_keys();
             }
         }
 
@@ -1446,12 +1469,16 @@ impl WasmEngine {
             }
             // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
             // store whose prior revision may still be cached in `SharedFetchPool`, mark the store
-            // prefix for reload-once so reused chunk URLs bypass stale shared/HTTP caches (#1888).
-            self.ctx.store.mark_prefix_needs_reload(&base_url);
+            // prefix for reload-once so reused chunk URLs bypass stale shared/HTTP caches (#1888),
+            // while preserving the keys already freshly reloaded during the probe above.
+            self.ctx
+                .store
+                .mark_prefix_needs_reload_with_revalidated(&base_url, &probed_reloaded_keys);
         }
 
         let open_opts = ZarrOpenOpts {
             sel: resolved_sel,
+            isel: resolved_isel,
             require_pinned: true,
             decode_times: true,
             ..ZarrOpenOpts::default()

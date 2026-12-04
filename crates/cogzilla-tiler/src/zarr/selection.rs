@@ -1,6 +1,6 @@
 //! Zarr algorithm specs, non-spatial slice resolution, temporal reduction planning, and window reads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
@@ -318,6 +318,7 @@ pub struct ZarrNonSpatialSliceParams<'a, Z: ZarrStore> {
     pub rank: usize,
     pub dims: &'a ArrangedDims,
     pub sel_params: &'a [String],
+    pub isel_params: &'a [(String, u64)],
     pub bidx_0based: Option<u64>,
     pub decode_times: bool,
 }
@@ -342,6 +343,7 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
         rank,
         dims,
         sel_params,
+        isel_params,
         bidx_0based,
         decode_times,
     } = *params;
@@ -376,6 +378,28 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
         }
     }
 
+    let mut isel_by_dim: BTreeMap<&str, u64> = BTreeMap::new();
+    for (dim, idx) in isel_params {
+        if !selectable.contains(&dim.as_str()) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "unknown or spatial dimension {:?} in isel (selectable non-spatial dimensions: {:?})",
+                    dim, selectable
+                ),
+            });
+        }
+        if specs.iter().any(|s| s.dim == *dim) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("dimension {dim:?} specified in both 'sel' and 'isel'"),
+            });
+        }
+        if isel_by_dim.insert(dim.as_str(), *idx).is_some() {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("duplicate dimension {dim:?} in 'isel'"),
+            });
+        }
+    }
+
     if rank == 2 {
         return Ok(Vec::new());
     }
@@ -384,12 +408,26 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
     let mut missing: Vec<(String, u64)> = Vec::new();
 
     for ns in &dims.non_spatial {
+        let matched_isel = ns
+            .name
+            .as_deref()
+            .and_then(|dname| isel_by_dim.get(dname).copied().map(|idx| (dname, idx)));
         let matched_spec = ns
             .name
             .as_deref()
             .and_then(|dname| specs.iter().find(|s| s.dim == dname));
 
-        if let Some(spec) = matched_spec {
+        if let Some((dim, idx)) = matched_isel {
+            if idx >= ns.len {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "isel index {idx} out of bounds for dimension {dim:?} of length {}",
+                        ns.len
+                    ),
+                });
+            }
+            pinned.push((ns.axis, idx));
+        } else if let Some(spec) = matched_spec {
             let dim = &spec.dim;
             let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
             let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
@@ -830,6 +868,7 @@ pub struct ZarrSelectionParams<'a, Z: ZarrStore> {
     pub group: &'a GroupView<'a>,
     pub sel_var: &'a SelectedVariable<'a>,
     pub sel_params: &'a [String],
+    pub isel_params: &'a [(String, u64)],
     pub bidx_0based: Option<u64>,
     pub decode_times: bool,
     pub temporal_op: Option<&'a str>,
@@ -854,6 +893,7 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
         group,
         sel_var,
         sel_params,
+        isel_params,
         bidx_0based,
         decode_times,
         temporal_op,
@@ -877,12 +917,19 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
             rank: sel_var.meta.rank(),
             dims: &sel_var.dims,
             sel_params,
+            isel_params,
             bidx_0based,
             decode_times,
         })
         .await?;
         return Ok(ZarrBandSelection::Single(pinned));
     };
+
+    if !isel_params.is_empty() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "direct index pinning ('isel') is not supported with 'temporal_op'".into(),
+        });
+    }
 
     let resolved = resolve_temporal_axis_and_slices(
         store,
@@ -1522,6 +1569,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
             })
@@ -1538,6 +1586,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["x=0.5".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
             })
@@ -1554,6 +1603,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["time=0..2".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
             })
@@ -1578,6 +1628,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
             })
@@ -1593,6 +1644,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: Some(2),
                 decode_times: true,
             })
@@ -1609,6 +1661,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["time=2024-01-03".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
             })
@@ -1625,6 +1678,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["time=0".to_string(), "time=2".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: false,
             })
@@ -1649,6 +1703,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["time=10".to_string(), "level=200".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: false,
             })
@@ -1665,6 +1720,7 @@ mod tests {
                 rank: sv.meta.rank(),
                 dims: &sv.dims,
                 sel_params: &["time=10".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: false,
             })
@@ -1687,12 +1743,62 @@ mod tests {
                 rank: sv1.meta.rank(),
                 dims: &sv1.dims,
                 sel_params: &["time=20".to_string()],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: false,
             })
             .await
             .unwrap();
             assert_eq!(pinned1, vec![(0, 2), (1, 0)]);
+
+            // Direct `isel_params` pinning works alongside `sel_params` and validates bounds/conflicts.
+            let pinned_mixed = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
+                store: &store,
+                hierarchy: &h,
+                group: &g,
+                var_name: &sv.name,
+                rank: sv.meta.rank(),
+                dims: &sv.dims,
+                sel_params: &["level=200".to_string()],
+                isel_params: &[("time".to_string(), 2)],
+                bidx_0based: None,
+                decode_times: false,
+            })
+            .await
+            .unwrap();
+            assert_eq!(pinned_mixed, vec![(0, 2), (1, 1)]);
+
+            let err_oob = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
+                store: &store,
+                hierarchy: &h,
+                group: &g,
+                var_name: &sv.name,
+                rank: sv.meta.rank(),
+                dims: &sv.dims,
+                sel_params: &["level=100".to_string()],
+                isel_params: &[("time".to_string(), 99)],
+                bidx_0based: None,
+                decode_times: false,
+            })
+            .await
+            .unwrap_err();
+            assert!(err_oob.to_string().contains("out of bounds"));
+
+            let err_conflict = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
+                store: &store,
+                hierarchy: &h,
+                group: &g,
+                var_name: &sv.name,
+                rank: sv.meta.rank(),
+                dims: &sv.dims,
+                sel_params: &["time=10".to_string(), "level=100".to_string()],
+                isel_params: &[("time".to_string(), 1)],
+                bidx_0based: None,
+                decode_times: false,
+            })
+            .await
+            .unwrap_err();
+            assert!(err_conflict.to_string().contains("both 'sel' and 'isel'"));
         }
 
         // -------------------------------------------------------------------
@@ -2008,6 +2114,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: None,
@@ -2025,6 +2132,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: Some(1),
                 decode_times: true,
                 temporal_op: None,
@@ -2043,6 +2151,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: Some("mean"),
@@ -2068,6 +2177,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: Some("harmonic_amp"),
@@ -2092,6 +2202,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: Some("count_above"),
@@ -2108,6 +2219,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: Some("count_above"),
@@ -2168,6 +2280,7 @@ mod tests {
                 group: &g,
                 sel_var: &sv,
                 sel_params: &[],
+                isel_params: &[],
                 bidx_0based: None,
                 decode_times: true,
                 temporal_op: Some("mean"),

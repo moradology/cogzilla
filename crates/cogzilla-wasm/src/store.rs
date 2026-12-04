@@ -134,13 +134,25 @@ struct PrefixReloadState {
 }
 
 impl PrefixReloadState {
+    #[cfg(test)]
     fn mark_prefix(&mut self, base_url: &str) {
+        self.mark_prefix_with_revalidated(base_url, &[]);
+    }
+
+    fn mark_prefix_with_revalidated(&mut self, base_url: &str, revalidated_keys: &[String]) {
         let Some(prefix) = normalize_reload_prefix(base_url) else {
             return;
         };
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
         let rev = self.next_revision;
-        self.prefixes.insert(prefix, PrefixReloadEntry::new(rev));
+        let mut entry = PrefixReloadEntry::new(rev);
+        for key in revalidated_keys {
+            let uri = key.split('\0').next().unwrap_or(key);
+            if uri_matches_prefix(uri, &prefix) {
+                entry.record_revalidated(key);
+            }
+        }
+        self.prefixes.insert(prefix, entry);
         if self.prefixes.len() > MAX_RELOAD_PREFIXES
             && let Some(oldest_key) = self
                 .prefixes
@@ -301,6 +313,7 @@ mod imp {
         coalescer: WasmRangeCoalescer,
         cache_reload: bool,
         reload_prefixes: Rc<RefCell<PrefixReloadState>>,
+        probe_reloaded: Option<Rc<RefCell<Vec<String>>>>,
     }
 
     async fn read_blob_slice(
@@ -343,6 +356,21 @@ mod imp {
                 coalescer: self.coalescer.clone(),
                 cache_reload: true,
                 reload_prefixes: Rc::clone(&self.reload_prefixes),
+                probe_reloaded: Some(Rc::new(RefCell::new(Vec::new()))),
+            }
+        }
+
+        /// Return and clear the revalidation keys fetched via this `with_cache_reload()` handle.
+        pub fn take_probe_reloaded_keys(&self) -> Vec<String> {
+            self.probe_reloaded
+                .as_ref()
+                .map(|keys| std::mem::take(&mut *keys.borrow_mut()))
+                .unwrap_or_default()
+        }
+
+        fn record_probe_reloaded(&self, reval_key: &str) {
+            if let Some(ref keys) = self.probe_reloaded {
+                keys.borrow_mut().push(reval_key.to_string());
             }
         }
 
@@ -350,7 +378,19 @@ mod imp {
         /// sends `cache: "reload"` once (refreshing `SharedFetchPool` / browser HTTP caches
         /// after a dynamic `latest` rollover) before returning to normal cached fetches.
         pub fn mark_prefix_needs_reload(&self, base_url: &str) {
-            self.reload_prefixes.borrow_mut().mark_prefix(base_url);
+            self.mark_prefix_needs_reload_with_revalidated(base_url, &[]);
+        }
+
+        /// Like [`Self::mark_prefix_needs_reload`], pre-marking `revalidated_keys` that were
+        /// already freshly fetched with `cache: "reload"` during the probe.
+        pub fn mark_prefix_needs_reload_with_revalidated(
+            &self,
+            base_url: &str,
+            revalidated_keys: &[String],
+        ) {
+            self.reload_prefixes
+                .borrow_mut()
+                .mark_prefix_with_revalidated(base_url, revalidated_keys);
             if let Some(prefix) = normalize_reload_prefix(base_url) {
                 self.in_flight.borrow_mut().detach_prefix(&prefix);
             }
@@ -630,6 +670,8 @@ mod imp {
                     }
                     if let Some(ref ticket) = reload_ticket {
                         store.mark_revalidated(&reval_key, ticket);
+                    } else if store.cache_reload {
+                        store.record_probe_reloaded(&reval_key);
                     }
                     return Ok(rr);
                 }
@@ -861,6 +903,8 @@ mod imp {
                         }
                         if let Some(ref ticket) = reload_ticket {
                             store.mark_revalidated(&reval_key, ticket);
+                        } else if store.cache_reload {
+                            store.record_probe_reloaded(&reval_key);
                         }
                     }
                     return Ok(res);
@@ -913,6 +957,8 @@ mod imp {
                     let size = reload_inner.get_size_with_signal(&uri_owned, None).await?;
                     if let Some(ref ticket) = reload_ticket {
                         store.mark_revalidated(&reval_key, ticket);
+                    } else if store.cache_reload {
+                        store.record_probe_reloaded(&reval_key);
                     }
                     return Ok(size);
                 }
@@ -975,6 +1021,8 @@ mod imp {
                     }
                     if let Some(ref ticket) = reload_ticket {
                         store.mark_revalidated(&uri_owned, ticket);
+                    } else if store.cache_reload {
+                        store.record_probe_reloaded(&uri_owned);
                     }
                     return Ok(bytes);
                 }
@@ -1023,6 +1071,7 @@ mod imp {
         cache_reload: bool,
         reload_uris: Arc<RwLock<Vec<String>>>,
         reload_prefixes: Arc<RwLock<PrefixReloadState>>,
+        probe_reloaded: Option<Arc<RwLock<Vec<String>>>>,
     }
 
     impl WasmByteStore {
@@ -1035,6 +1084,7 @@ mod imp {
                 cache_reload: false,
                 reload_uris: Arc::new(RwLock::new(Vec::new())),
                 reload_prefixes: Arc::new(RwLock::new(PrefixReloadState::default())),
+                probe_reloaded: None,
             }
         }
 
@@ -1049,16 +1099,43 @@ mod imp {
                 cache_reload: true,
                 reload_uris: Arc::clone(&self.reload_uris),
                 reload_prefixes: Arc::clone(&self.reload_prefixes),
+                probe_reloaded: Some(Arc::new(RwLock::new(Vec::new()))),
+            }
+        }
+
+        /// Return and clear the revalidation keys fetched via this `with_cache_reload()` handle.
+        pub fn take_probe_reloaded_keys(&self) -> Vec<String> {
+            self.probe_reloaded
+                .as_ref()
+                .map(|keys| std::mem::take(&mut *keys.write().unwrap_or_else(|e| e.into_inner())))
+                .unwrap_or_default()
+        }
+
+        fn record_probe_reloaded(&self, reval_key: &str) {
+            if let Some(ref keys) = self.probe_reloaded {
+                keys.write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(reval_key.to_string());
             }
         }
 
         /// Mark a store base URL prefix so the next fetch of each URL under that prefix
         /// sends `cache: "reload"` once before returning to normal cached fetches.
         pub fn mark_prefix_needs_reload(&self, base_url: &str) {
+            self.mark_prefix_needs_reload_with_revalidated(base_url, &[]);
+        }
+
+        /// Like [`Self::mark_prefix_needs_reload`], pre-marking `revalidated_keys` that were
+        /// already freshly fetched with `cache: "reload"` during the probe.
+        pub fn mark_prefix_needs_reload_with_revalidated(
+            &self,
+            base_url: &str,
+            revalidated_keys: &[String],
+        ) {
             self.reload_prefixes
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .mark_prefix(base_url);
+                .mark_prefix_with_revalidated(base_url, revalidated_keys);
         }
 
         /// Clear all active per-prefix reload-once state.
@@ -1215,6 +1292,8 @@ mod imp {
                     .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
                 if let Some(ref ticket) = reload_ticket {
                     store.mark_revalidated(&reval_key, ticket);
+                } else if store.cache_reload {
+                    store.record_probe_reloaded(&reval_key);
                 }
                 Ok(rr)
             }
@@ -1253,6 +1332,8 @@ mod imp {
                         .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
                     if let Some(ref ticket) = reload_ticket {
                         store.mark_revalidated(&reval_key, ticket);
+                    } else if store.cache_reload {
+                        store.record_probe_reloaded(&reval_key);
                     }
                 }
                 Ok(res)
@@ -1286,6 +1367,8 @@ mod imp {
                 let size = store.inner.get_size(&uri_owned).await?;
                 if let Some(ref ticket) = reload_ticket {
                     store.mark_revalidated(&reval_key, ticket);
+                } else if store.cache_reload {
+                    store.record_probe_reloaded(&reval_key);
                 }
                 Ok(size)
             }
@@ -1322,6 +1405,8 @@ mod imp {
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 if let Some(ref ticket) = reload_ticket {
                     store.mark_revalidated(&uri_owned, ticket);
+                } else if store.cache_reload {
+                    store.record_probe_reloaded(&uri_owned);
                 }
                 Ok(bytes)
             }

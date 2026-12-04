@@ -168,6 +168,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let selection = if opts.temporal_op.is_some()
             || opts.require_pinned
             || !opts.sel.is_empty()
+            || !opts.isel.is_empty()
             || opts.bidx_0based.is_some()
         {
             resolve_zarr_selection(&ZarrSelectionParams {
@@ -176,6 +177,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 group: &grp,
                 sel_var: &sel_var,
                 sel_params: &opts.sel,
+                isel_params: &opts.isel,
                 bidx_0based: opts.bidx_0based,
                 decode_times: opts.decode_times,
                 temporal_op: opts.temporal_op.as_deref(),

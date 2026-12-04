@@ -640,6 +640,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
                 group: &lvl_group,
                 sel_var: &lvl_var,
                 sel_params: sel,
+                isel_params: &[],
                 bidx_0based: bidx,
                 decode_times,
                 temporal_op,

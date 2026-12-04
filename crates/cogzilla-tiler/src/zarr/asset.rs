@@ -44,6 +44,9 @@ pub struct ZarrOpenOpts {
     /// Non-spatial dimension selectors in `"dim=value"` or `"dim=start..end"` range syntax
     /// (default: empty).
     pub sel: Vec<String>,
+    /// Direct 0-based index selectors `[(dim_name, index)]` pinning non-spatial dimensions
+    /// without coordinate label lookup (default: empty).
+    pub isel: Vec<(String, u64)>,
     /// Optional 0-based index along the first unpinned non-spatial dimension when not selected
     /// via `sel` (default: `None`).
     pub bidx_0based: Option<u64>,
@@ -78,6 +81,7 @@ impl Default for ZarrOpenOpts {
         Self {
             icechunk_ref: IcechunkRef::Default,
             sel: Vec::new(),
+            isel: Vec::new(),
             bidx_0based: None,
             decode_times: false,
             temporal_op: None,
@@ -325,6 +329,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
             rank: sel_var.meta.rank(),
             dims: &sel_var.dims,
             sel_params: sel,
+            isel_params: &[],
             bidx_0based,
             decode_times,
         })
