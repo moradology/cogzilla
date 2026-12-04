@@ -202,15 +202,15 @@ fn zonal_weighted_reducers_match_exact_bitmap_with_nodata_stripe_and_off_raster(
     let got_count = stats["count"].as_f64().unwrap();
     let got_sum = stats["sum"].as_f64().unwrap();
     let got_mean = stats["mean"].as_f64().unwrap();
-    let got_valid_px = stats["valid_pixels"].as_f64().unwrap().round() as u64;
-    let got_masked_px = stats["masked_pixels"].as_f64().unwrap().round() as u64;
+    let got_valid_px = stats["valid_pixels"].as_f64().unwrap();
+    let got_masked_px = stats["masked_pixels"].as_f64().unwrap();
     let got_valid_pct = stats["valid_percent"].as_f64().unwrap();
 
     assert!((got_count - exp_count).abs() < 1e-10, "count: got={got_count} exp={exp_count}");
     assert!((got_sum - exp_sum).abs() < 1e-9, "sum: got={got_sum} exp={exp_sum}");
     assert!((got_mean - exp_mean).abs() < 1e-10, "mean: got={got_mean} exp={exp_mean}");
-    assert_eq!(got_valid_px, exp_valid_px, "valid_pixels");
-    assert_eq!(got_masked_px, exp_masked_px, "masked_pixels");
+    assert_eq!(got_valid_px, exp_valid_px as f64, "valid_pixels must be exact without rounding");
+    assert_eq!(got_masked_px, exp_masked_px as f64, "masked_pixels must be exact without rounding");
     assert!(
         (got_valid_pct - exp_valid_pct).abs() < 1e-6,
         "valid_percent: got={got_valid_pct} exp={exp_valid_pct}"
@@ -228,17 +228,30 @@ fn zonal_disjoint_vs_duplicate_quarter_cell_strips_contract() {
     let w_disjoint = assert_weight_plane_exact("disjoint_strips", &disjoint, 0, 0, 8, 8);
     assert!((w_disjoint[2 * 8 + 2] - 0.5).abs() < 1e-12);
 
-    // Duplicate overlapping quarter-cell strips inside cell (2,2):
-    // True geometric union is 0.25; `rasterize_exact_coverage` documents clamped per-part addition
-    // (coverage.rs:1068) so duplicate partial parts sum to min(1.0, 0.25 + 0.25) = 0.5.
-    let duplicate = vec![
-        vec![rect_ring(2.0, 2.0, 2.25, 3.0)],
-        vec![rect_ring(2.0, 2.0, 2.25, 3.0)],
+    // Duplicate overlapping 0.75-width strips inside cell (2,2):
+    // True geometric union is 0.75; `rasterize_exact_coverage` documents clamped per-part addition
+    // (coverage.rs:1068) so duplicate partial parts saturate at min(1.0, 0.75 + 0.75) = 1.0!
+    let duplicate_sat = vec![
+        vec![rect_ring(2.0, 2.0, 2.75, 3.0)],
+        vec![rect_ring(2.0, 2.0, 2.75, 3.0)],
     ];
-    let w_dup = rasterize_exact_coverage(&duplicate, &[], &[], 0, 0, 8, 8);
+    let w_dup = rasterize_exact_coverage(&duplicate_sat, &[], &[], 0, 0, 8, 8);
     assert!(
-        (w_dup[2 * 8 + 2] - 0.5).abs() < 1e-12,
-        "clamped-addition multipart contract pin: expected 0.5, got {}",
+        (w_dup[2 * 8 + 2] - 1.0).abs() < 1e-12,
+        "clamped-addition multipart saturation pin: expected 1.0, got {}",
         w_dup[2 * 8 + 2]
     );
+
+    // Non-quarter-grid analytic triangle [(0,0), (1,0), (0,0.2)] inside cell (0,0):
+    // exact area = 0.5 * 1.0 * 0.2 = 0.1 (catches any 4x4 center-sampling approximation!).
+    let tri = vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 0.2), (0.0, 0.0)]];
+    let w_tri = rasterize_exact_coverage(&[tri], &[], &[], 0, 0, 2, 2);
+    assert!(
+        (w_tri[0] - 0.1).abs() < 1e-12,
+        "analytic triangle area in cell (0,0) must be exact 0.1, got {}",
+        w_tri[0]
+    );
+    assert_eq!(w_tri[1], 0.0);
+    assert_eq!(w_tri[2], 0.0);
+    assert_eq!(w_tri[3], 0.0);
 }

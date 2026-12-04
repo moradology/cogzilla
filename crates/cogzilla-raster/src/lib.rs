@@ -69,6 +69,8 @@ pub mod pansharpen;
 #[allow(unsafe_code)]
 pub mod slab;
 pub mod speckle;
+#[doc(hidden)]
+pub mod telemetry;
 pub mod temporal;
 pub mod text;
 pub mod vocab;
@@ -91,7 +93,8 @@ pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
 pub use work::{
-    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySnapshot,
+    WorkError, WorkingMemoryBudget, WorkingMemoryDenialSnapshot, WorkingMemoryLease,
+    WorkingMemorySite, WorkingMemorySiteDenialSnapshot, WorkingMemorySnapshot,
     checked_working_bytes,
 };
 

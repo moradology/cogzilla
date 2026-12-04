@@ -423,6 +423,82 @@ impl GpuCompletionPoller {
         guard.release();
         res
     }
+}
+
+/// Classified outcome of waiting on a `map_async` completion channel.
+#[derive(Debug)]
+pub(crate) enum MapWaitError {
+    Timeout(Duration),
+    Map(wgpu::BufferAsyncError),
+    CallbackDropped,
+    DeviceLost(GpuError),
+}
+
+impl MapWaitError {
+    pub(crate) fn into_gpu_error(self) -> GpuError {
+        match self {
+            Self::Timeout(timeout) => {
+                GpuError::BufferMap(format!("GPU staging readback timed out after {timeout:?}"))
+            }
+            Self::Map(e) => GpuError::BufferMap(e.to_string()),
+            Self::CallbackDropped => {
+                GpuError::BufferMap("GPU map_async callback dropped before completion".into())
+            }
+            Self::DeviceLost(e) => e,
+        }
+    }
+}
+
+impl GpuCompletionPoller {
+    /// Wait on a `map_async` completion channel with deadline + device-health checks,
+    /// returning a structured [`MapWaitError`] for telemetry classification.
+    pub(crate) fn wait_map_rx_classified(
+        rx: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        timeout: Duration,
+        health: &GpuHealth,
+    ) -> Result<(), MapWaitError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            health.check().map_err(MapWaitError::DeviceLost)?;
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Err(MapWaitError::Map(e));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Err(MapWaitError::CallbackDropped);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(MapWaitError::Timeout(timeout));
+            }
+            let wait = (deadline - now).min(WAIT_HEALTH_SLICE);
+            match rx.recv_timeout(wait) {
+                Ok(Ok(())) => {
+                    // Recheck health after wake so explicit device teardown racing with
+                    // map completion cannot reach `get_mapped_range()` on a destroyed buffer.
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Err(MapWaitError::Map(e));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    health.check().map_err(MapWaitError::DeviceLost)?;
+                    return Err(MapWaitError::CallbackDropped);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
 
     /// Wait on a `map_async` completion channel with deadline + device-health checks.
     pub(crate) fn wait_map_rx(
@@ -430,53 +506,7 @@ impl GpuCompletionPoller {
         timeout: Duration,
         health: &GpuHealth,
     ) -> Result<(), GpuError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            health.check()?;
-            match rx.try_recv() {
-                Ok(Ok(())) => {
-                    health.check()?;
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    health.check()?;
-                    return Err(GpuError::BufferMap(e.to_string()));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    health.check()?;
-                    return Err(GpuError::BufferMap(
-                        "GPU map_async callback dropped before completion".into(),
-                    ));
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(GpuError::BufferMap(format!(
-                    "GPU staging readback timed out after {timeout:?}"
-                )));
-            }
-            let wait = (deadline - now).min(WAIT_HEALTH_SLICE);
-            match rx.recv_timeout(wait) {
-                Ok(Ok(())) => {
-                    // Recheck health after wake so explicit device teardown racing with
-                    // map completion cannot reach `get_mapped_range()` on a destroyed buffer.
-                    health.check()?;
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    health.check()?;
-                    return Err(GpuError::BufferMap(e.to_string()));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    health.check()?;
-                    return Err(GpuError::BufferMap(
-                        "GPU map_async callback dropped before completion".into(),
-                    ));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            }
-        }
+        Self::wait_map_rx_classified(rx, timeout, health).map_err(MapWaitError::into_gpu_error)
     }
 
     /// Synchronously map `staging_buf[..byte_len]` for reading via the shared completion poller,
@@ -659,5 +689,54 @@ mod tests {
         sync_guard.release();
         sync_guard.activate();
         assert_eq!(state.0.lock().unwrap().pending, 0);
+    }
+
+    #[test]
+    fn wait_map_rx_classified_distinguishes_all_outcomes() {
+        let health = GpuHealth::new();
+
+        // Ok
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert!(
+            GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
+                .is_ok()
+        );
+
+        // Map error
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(wgpu::BufferAsyncError)).unwrap();
+        let err =
+            GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
+                .expect_err("map error must fail");
+        assert!(matches!(err, MapWaitError::Map(_)), "got {err:?}");
+
+        // Callback dropped
+        let (tx, rx) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+        drop(tx);
+        let err =
+            GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
+                .expect_err("dropped callback must fail");
+        assert!(matches!(err, MapWaitError::CallbackDropped), "got {err:?}");
+
+        // Timeout
+        let (_tx, rx) = mpsc::channel();
+        let err =
+            GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(20), &health)
+                .expect_err("pending channel must time out");
+        assert!(matches!(err, MapWaitError::Timeout(_)), "got {err:?}");
+
+        // Device lost
+        let lost_health = GpuHealth::new();
+        lost_health.mark_unhealthy("simulated lost");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        let err = GpuCompletionPoller::wait_map_rx_classified(
+            &rx,
+            Duration::from_millis(50),
+            &lost_health,
+        )
+        .expect_err("unhealthy device must fail even with ready callback");
+        assert!(matches!(err, MapWaitError::DeviceLost(_)), "got {err:?}");
     }
 }

@@ -3,20 +3,23 @@
 //! Traces real bytes from a versioned HTTP/1.1 range server through `CogStore` -> `BlockCache` ->
 //! `TileCache` -> conditional `If-None-Match` GETs under deterministic channel barriers (zero
 //! sleeps or TTL races):
-//! 1. Schedule A (Mid-range-read origin swap -> `412 Precondition Failed`):
-//!    Pauses a range GET for Generation A at a barrier, swaps the origin to Generation B, releases
-//!    the barrier so the origin returns `412`, and verifies the server revalidates cleanly and
-//!    returns 100% Generation B pixels (never a torn A+B mix).
-//! 2. Schedule B (Detached in-flight tile render vs scoped invalidation + `If-None-Match`):
-//!    Pauses a cold render of Generation A mid-flight, swaps origin to Generation B, triggers
-//!    scoped invalidation (`store.invalidate_uri` + `tile_cache.evict_uris`), renders Generation B,
-//!    then releases Generation A's stale render. Asserts A never clobbers B, `If-None-Match: A`
-//!    returns `200 OK` with Generation B pixels, and `If-None-Match: B` returns `304 Not Modified`
-//!    from a genuine warm `TileCache` hit.
+//! 1. Schedule 1 (Cross-block tear check + `412 Precondition Failed`):
+//!    Warms block 0 of Generation A, then requests the full `z=10` tile spanning BOTH cached
+//!    block 0 and uncached blocks 1..15. Pauses a data-block Range read at a barrier, swaps origin
+//!    to Generation B so the origin returns `412`, and verifies EVERY pixel in the single response
+//!    belongs to Generation B (`40..=55`, zero Gen A `10..=25` pixels -> zero cross-block tear).
+//! 2. Schedule 2 (Genuine successful late-A completion vs scoped invalidation + `If-None-Match`):
+//!    Captures Generation A's validated `206` bytes *before* pausing at the barrier, swaps origin
+//!    to Generation B, runs scoped invalidation, renders Generation B (bounded by a 5s diagnostic
+//!    timeout), then releases Generation A's already-fetched bytes so A completes with `200 OK`
+//!    carrying Gen A's pixels. Asserts A never clobbers B in `TileCache`, and snapshots `hits`/
+//!    `misses` *before* the first post-release GET (`If-None-Match: A` -> `200 OK` Gen B from a
+//!    warm hit; `If-None-Match: B` -> `304 Not Modified` from a warm hit).
 
 use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
@@ -27,25 +30,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-fn build_gen_cog(base_tile: TileCoord, gen_base: u8, tile_dim: u32) -> Vec<u8> {
+fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
     let tiles_per_side = 1024 / tile_dim;
-    let total_tiles = (tiles_per_side * tiles_per_side) as usize;
+    let n_blocks = (tiles_per_side * tiles_per_side) as u8;
     let tile_px = (tile_dim * tile_dim) as usize;
-    // Different tile_dim (256 vs 512) gives Gen A and Gen B distinct TIFF layouts and byte
-    // offsets, so a torn header-A / data-B read can never accidentally match a clean Gen B read.
-    // Assign the bottom-right tile `gen_base + 15` regardless of layout so `(12, 655, 1583)` has
-    // deterministic expected value `25` (Gen A) vs `55` (Gen B).
-    let blocks: Vec<Vec<u8>> = (0..total_tiles)
-        .map(|i| {
-            let v = if i + 1 == total_tiles {
-                gen_base + 15
-            } else {
-                gen_base + (i as u8)
-            };
-            vec![v; tile_px]
-        })
-        .collect();
+    // 1024x1024 uncompressed (1 MiB total, well above the initial header prefetch) so non-leading
+    // blocks always issue fresh HTTP Range GETs. Distinct tile sizes (256 vs 512) between Gen A
+    // and Gen B ensure a header-A + data-B tear cannot masquerade as a clean B read.
+    let blocks: Vec<Vec<u8>> = (0..n_blocks).map(|i| vec![gen_base + i; tile_px]).collect();
     GeoTiffBuilder::new(1024, 1024)
         .geo_bbox(3857, [min_x, min_y, max_x, max_y])
         .tiled(tile_dim, tile_dim)
@@ -54,42 +47,65 @@ fn build_gen_cog(base_tile: TileCoord, gen_base: u8, tile_dim: u32) -> Vec<u8> {
         .build()
 }
 
-fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
+/// Strict NPY decoder: validates magic, `(2, H, W)` shape, `|u1` dtype, exact payload length,
+/// and non-empty valid mask before returning band 0.
+fn parse_u8_npy_band0(npy: &[u8], expected_h: usize, expected_w: usize) -> Vec<u8> {
     assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
     let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+    let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("UTF-8 NPY header");
+    let expected_shape = format!("(2, {expected_h}, {expected_w})");
+    assert!(
+        hdr.contains(&expected_shape) && hdr.contains("|u1"),
+        "unexpected NPY header: {hdr}"
+    );
+    let plane_len = expected_h * expected_w;
     let body = &npy[10 + hdr_len..];
-    assert_eq!(body.len() % 2, 0, "expected (2, H, W) band+mask body");
-    body[..body.len() / 2].to_vec()
+    assert_eq!(
+        body.len(),
+        2 * plane_len,
+        "NPY payload length mismatch: got {}, expected {}",
+        body.len(),
+        2 * plane_len
+    );
+    let mask = &body[plane_len..];
+    assert!(
+        mask.iter().all(|&m| m > 0),
+        "expected all pixels valid in mask plane"
+    );
+    body[..plane_len].to_vec()
+}
+
+struct BarrierArm {
+    min_range_start: u64,
+    /// When `true`, snapshot the origin's validated bytes BEFORE pausing at the barrier so the
+    /// paused request finishes with a genuine `206` from the old generation after release.
+    snapshot_before_wait: bool,
 }
 
 struct BarrierGate {
-    /// Only pause Range requests matching this byte offset threshold (skips header reads).
-    min_range_start: u64,
-    /// When `true`, snapshot origin bytes *before* pausing so a released stale reader actually
-    /// receives Generation A bytes after origin swaps to Generation B (Schedule 2).
-    snapshot_before_pause: bool,
-    armed: Mutex<bool>,
+    armed: Mutex<Option<BarrierArm>>,
     entered: Notify,
     release: Notify,
 }
 
 impl BarrierGate {
-    fn new(min_range_start: u64, snapshot_before_pause: bool) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            min_range_start,
-            snapshot_before_pause,
-            armed: Mutex::new(false),
+            armed: Mutex::new(None),
             entered: Notify::new(),
             release: Notify::new(),
         })
     }
 
-    async fn arm(&self) {
-        *self.armed.lock().await = true;
+    async fn arm(&self, min_range_start: u64, snapshot_before_wait: bool) {
+        *self.armed.lock().await = Some(BarrierArm {
+            min_range_start,
+            snapshot_before_wait,
+        });
     }
 
     async fn wait_entered(&self) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.notified())
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
             .await
             .expect("timed out waiting for BarrierRangeServer gate to be entered");
     }
@@ -112,20 +128,31 @@ struct BarrierRangeServer {
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// Read a complete HTTP/1.1 request header block through `\r\n\r\n` (bounded at 16 KiB).
+async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+}
+
 impl BarrierRangeServer {
-    async fn start(
-        initial_data: Vec<u8>,
-        initial_etag: &str,
-        min_range_start: u64,
-        snapshot_before_pause: bool,
-    ) -> Self {
+    async fn start(initial_data: Vec<u8>, initial_etag: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = Arc::new(RwLock::new(VersionedOrigin {
             data: initial_data,
             etag: initial_etag.to_string(),
         }));
-        let gate = BarrierGate::new(min_range_start, snapshot_before_pause);
+        let gate = BarrierGate::new();
         let status_412_count = Arc::new(AtomicU64::new(0));
 
         let origin_c = Arc::clone(&origin);
@@ -141,14 +168,9 @@ impl BarrierRangeServer {
                 let gate_s = Arc::clone(&gate_c);
                 let c412_s = Arc::clone(&c412);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(n) = sock.read(&mut buf).await else {
+                    let Some(req) = read_http_headers(&mut sock).await else {
                         return;
                     };
-                    if n == 0 {
-                        return;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
                     let mut method = "GET";
                     let mut range: Option<(u64, u64)> = None;
                     let mut if_match: Option<String> = None;
@@ -172,41 +194,42 @@ impl BarrierRangeServer {
                         }
                     }
 
-                    // Optionally snapshot origin bytes before pausing (Schedule 2: stale reader
-                    // holds Gen A bytes in flight while origin swaps to Gen B).
-                    let pre_snap = if gate_s.snapshot_before_pause {
+                    // Check if this Range read trips the armed barrier.
+                    let matched_arm = if let Some((start, _)) = range {
+                        let mut armed = gate_s.armed.lock().await;
+                        if let Some(arm) = armed.as_ref()
+                            && start >= arm.min_range_start
+                        {
+                            armed.take()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Snapshot BEFORE waiting when Schedule 2 wants a genuine late-A `206` response.
+                    let pre_snap = if let Some(ref arm) = matched_arm
+                        && arm.snapshot_before_wait
+                    {
                         let g = origin_s.read().await;
                         Some((g.data.clone(), g.etag.clone()))
                     } else {
                         None
                     };
 
-                    // Pause deterministically if armed and this is a data-block Range read.
-                    if let Some((start, _)) = range
-                        && start >= gate_s.min_range_start
-                    {
-                        let should_pause = {
-                            let mut armed = gate_s.armed.lock().await;
-                            if *armed {
-                                *armed = false;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_pause {
-                            gate_s.entered.notify_one();
-                            gate_s.release.notified().await;
-                        }
+                    if matched_arm.is_some() {
+                        gate_s.entered.notify_one();
+                        gate_s.release.notified().await;
                     }
 
-                    let (data_owned, etag) = if let Some(snap) = pre_snap {
+                    let (data, etag) = if let Some(snap) = pre_snap {
                         snap
                     } else {
-                        let guard = origin_s.read().await;
-                        (guard.data.clone(), guard.etag.clone())
+                        let g = origin_s.read().await;
+                        (g.data.clone(), g.etag.clone())
                     };
-                    let total = data_owned.len() as u64;
+                    let total = data.len() as u64;
 
                     // Enforce strong `If-Match` precondition -> 412 on generation mismatch!
                     if let Some(im) = if_match.as_deref()
@@ -231,7 +254,7 @@ impl BarrierRangeServer {
 
                     if let Some((s, e)) = range {
                         let end = e.min(total.saturating_sub(1));
-                        let slice = &data_owned[s as usize..=end as usize];
+                        let slice = &data[s as usize..=end as usize];
                         let hdr = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
                             slice.len()
@@ -243,7 +266,7 @@ impl BarrierRangeServer {
                             "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
                         );
                         let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&data_owned).await;
+                        let _ = sock.write_all(&data).await;
                     }
                 });
             }
@@ -289,53 +312,57 @@ fn cache_generation_linearizability_412_range_and_inflight_invalidation() {
 
 async fn cache_generation_linearizability_impl() {
     let base = TileCoord { z: 10, x: 163, y: 395 };
-    // Distinct TIFF layouts (256x256 16-tile vs 512x512 4-tile) so a torn header-A/data-B read
-    // can never accidentally produce clean Gen B pixels.
-    let cog_a = build_gen_cog(base, 10, 256); // block 0 = 10, bottom-right block 15 = 25
-    let cog_b = build_gen_cog(base, 40, 512); // block 0 = 40, bottom-right block 3  = 55
-    assert_ne!(cog_a.len(), cog_b.len(), "Gen A and Gen B must have distinct layouts/sizes");
+    let cog_a = build_gen_cog(base, 256, 10); // 4x4 = 16 blocks of 256x256 (10..=25)
+    let cog_b = build_gen_cog(base, 512, 40); // 2x2 = 4 blocks of 512x512 (40..=43)
+    assert_ne!(
+        cog_a.len(),
+        cog_b.len(),
+        "distinct tile layouts (256 vs 512) prevent header-A + data-B tears from passing as clean B"
+    );
 
     // -------------------------------------------------------------------------
-    // Schedule 1: Pause a validated data-block Range read (offset >= 64 KiB) mid-flight ->
-    // swap origin to B -> origin returns 412 Precondition Failed -> server recovers cleanly
-    // with 100% B pixels.
+    // Schedule 1: Warm block 0 of Gen A, then request the full z=10 parent tile spanning BOTH
+    // cached block 0 and uncached blocks 1..15. Trigger `412 Precondition Failed` mid-read and
+    // verify EVERY pixel in the single response belongs to Gen B (40..=55) — zero cross-block tear!
     // -------------------------------------------------------------------------
-    let srv1 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 65536, false).await;
+    let srv1 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"").await;
     let store1 = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine1 = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::clone(&store1),
         32 * 1024 * 1024,
     ));
 
-    // Warm generation A on top-left z=12 child tile (block 0 -> pixel value 10).
-    // base=(10, 163, 395) -> z=12 top-left = (12, 652, 1580), bottom-right = (12, 655, 1583).
-    let uri_t1 = format!("/cog/tiles/WebMercatorQuad/12/652/1580.npy?url={}", srv1.url);
-    let r_a1 = get(&engine1, &uri_t1).await;
-    assert_eq!(r_a1.status, StatusCode::OK);
-    let px_a1 = parse_u8_npy_band0(&r_a1.body);
-    assert!(px_a1.iter().all(|&v| v == 10), "expected Gen A block 0 (10)");
+    // Warm Gen A block 0 (z=12 top-left child tile -> pixel value 10).
+    let uri_blk0 = format!("/cog/tiles/WebMercatorQuad/12/652/1580.npy?url={}", srv1.url);
+    let r_a0 = get(&engine1, &uri_blk0).await;
+    assert_eq!(r_a0.status, StatusCode::OK);
+    assert!(parse_u8_npy_band0(&r_a0.body, 256, 256).iter().all(|&v| v == 10));
 
-    // Arm barrier for bottom-right z=12 child tile (block 15 -> Gen A = 25, Gen B = 55).
-    srv1.gate.arm().await;
-    let uri_t2 = format!("/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={}", srv1.url);
+    // Arm barrier for a non-leading data block (offset >= 65536) on the z=10 tile that spans
+    // ALL 16 blocks (including cached block 0 + uncached block 15), evaluating If-Match AFTER swap!
+    srv1.gate.arm(65_536, false).await;
+    let uri_full = format!(
+        "/cog/tiles/WebMercatorQuad/10/163/395.npy?url={}&resampling=nearest",
+        srv1.url
+    );
     let eng_c = Arc::clone(&engine1);
-    let uri_t2_c = uri_t2.clone();
-    let inflight_t2 = tokio::spawn(async move { get(&eng_c, &uri_t2_c).await });
+    let uri_full_c = uri_full.clone();
+    let inflight_full = tokio::spawn(async move { get(&eng_c, &uri_full_c).await });
 
-    // Wait until tile 2's Range read is paused inside the mock server.
     srv1.gate.wait_entered().await;
-    // Swap origin to Generation B while tile 2 holds Generation A's strong ETag!
     srv1.swap(cog_b.clone(), "\"gen-b\"").await;
-    // Release the paused Range read -> origin sees If-Match: "gen-a" != "gen-b" -> 412!
     srv1.gate.release_one();
 
-    let r_t2 = inflight_t2.await.unwrap();
-    assert_eq!(r_t2.status, StatusCode::OK, "server must recover from 412 cleanly");
-    let px_t2 = parse_u8_npy_band0(&r_t2.body);
+    let r_full = inflight_full.await.unwrap();
+    assert_eq!(r_full.status, StatusCode::OK, "server must recover from 412 cleanly");
+    let px_full = parse_u8_npy_band0(&r_full.body, 256, 256);
     assert!(
-        px_t2.iter().all(|&v| v == 55),
-        "Schedule 1: tile 2 must contain 100% Gen B block 15 (55), never torn A/B"
+        px_full.iter().all(|&v| (40..=43).contains(&v)),
+        "Schedule 1: full tile spanning cached block 0 and bottom-right must contain 100% Gen B (40..=43), never a torn A+B mix!"
     );
+    // Confirm both top-left (block 0 = 40) and bottom-right (block 3 = 43) are present from Gen B.
+    assert_eq!(px_full[10 * 256 + 10], 40, "top-left corner must be refreshed Gen B block 0 (40)");
+    assert_eq!(px_full[245 * 256 + 245], 43, "bottom-right corner must be Gen B block 3 (43)");
     assert!(
         srv1.status_412_count.load(Ordering::Relaxed) >= 1,
         "Schedule 1 must have actually observed a 412 Precondition Failed"
@@ -343,19 +370,16 @@ async fn cache_generation_linearizability_impl() {
     srv1.abort();
 
     // -------------------------------------------------------------------------
-    // Schedule 2: Detached in-flight cold render of A (holding real Gen A bytes via
-    // snapshot_before_pause=true) vs scoped invalidation + B render + conditional GET
-    // (`If-None-Match: A` -> 200 B, `If-None-Match: B` -> 304 warm hit).
+    // Schedule 2: Genuine successful late-A completion vs scoped invalidation + B render +
+    // conditional GET (`If-None-Match: A` -> 200 B warm hit, `If-None-Match: B` -> 304 warm hit).
     // -------------------------------------------------------------------------
-    let srv2 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 65536, true).await;
+    let srv2 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"").await;
     let store2 = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine2 = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::clone(&store2),
         32 * 1024 * 1024,
     ));
 
-    // Use bottom-right tile (block 15: Gen A = 25, Gen B = 55) so clearing BlockCache forces
-    // a real HTTP Range GET (not served from initial header prefetch).
     let uri_s2 = format!("/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={}", srv2.url);
     let r_warm_a = get(&engine2, &uri_s2).await;
     assert_eq!(r_warm_a.status, StatusCode::OK);
@@ -363,43 +387,51 @@ async fn cache_generation_linearizability_impl() {
         .header("etag")
         .expect("tile response must carry ETag")
         .to_string();
-    assert!(parse_u8_npy_band0(&r_warm_a.body).iter().all(|&v| v == 25));
+    assert!(parse_u8_npy_band0(&r_warm_a.body, 256, 256).iter().all(|&v| v == 25));
     engine2.tile_cache.clear();
     store2.cache.clear();
     store2.raw_cache.clear();
 
-    // Arm barrier and start a cold render of A that pauses inside the data-block read.
-    srv2.gate.arm().await;
+    // Arm barrier with `snapshot_before_wait = true` so `slow_a` gets a genuine `206` with Gen A's
+    // bytes after release and tries to publish a successful stale-A tile into `TileCache`!
+    srv2.gate.arm(65_536, true).await;
     let eng2_c = Arc::clone(&engine2);
     let uri_s2_c = uri_s2.clone();
     let slow_a = tokio::spawn(async move { get(&eng2_c, &uri_s2_c).await });
     srv2.gate.wait_entered().await;
 
-    // While A is paused mid-flight: swap origin to B, run scoped invalidation, render B!
+    // While A is paused mid-flight: swap origin to B, run scoped invalidation, render B (with
+    // diagnostic 5s timeout so a bug leaving B joined to A fails cleanly instead of hanging!).
     srv2.swap(cog_b.clone(), "\"gen-b\"").await;
     store2.invalidate_uri(&srv2.url, None);
     engine2.tile_cache.evict_uris(&[srv2.url.as_str()]);
 
-    let r_b = get(&engine2, &uri_s2).await;
+    let r_b = tokio::time::timeout(Duration::from_secs(5), get(&engine2, &uri_s2))
+        .await
+        .expect("Gen B render must not block on detached Gen A flight");
     assert_eq!(r_b.status, StatusCode::OK);
     let etag_b = r_b.header("etag").expect("Gen B ETag").to_string();
     assert_ne!(etag_a, etag_b, "Gen A and Gen B tile ETags must differ");
-    assert!(
-        parse_u8_npy_band0(&r_b.body).iter().all(|&v| v == 55),
-        "Gen B render must return 100% Gen B block 15 (55)"
-    );
+    assert!(parse_u8_npy_band0(&r_b.body, 256, 256).iter().all(|&v| v == 43));
 
-    // Release slow A -> it actually finishes with Gen A bytes (25), yet its stale completion
-    // MUST NEVER clobber B in TileCache!
+    // Release slow A -> assert A actually succeeded with Gen A's pixels (25), proving a genuine
+    // successful late-A completion attempted to publish without clobbering B in `TileCache`!
     srv2.gate.release_one();
-    let r_slow_a = slow_a.await.unwrap();
-    assert_eq!(r_slow_a.status, StatusCode::OK, "slow A must complete cleanly");
+    let r_slow_a = tokio::time::timeout(Duration::from_secs(5), slow_a)
+        .await
+        .expect("slow_a join timeout")
+        .unwrap();
+    assert_eq!(r_slow_a.status, StatusCode::OK, "detached slow_a must finish cleanly");
     assert!(
-        parse_u8_npy_band0(&r_slow_a.body).iter().all(|&v| v == 25),
-        "slow A must have actually carried Gen A bytes (25) across the barrier"
+        parse_u8_npy_band0(&r_slow_a.body, 256, 256).iter().all(|&v| v == 25),
+        "detached slow_a must have completed with genuine Gen A pixels (25)"
     );
 
-    // Conditional GET with stale `If-None-Match: etag_a` must return 200 OK with Gen B pixels!
+    // Snapshot hit/miss counters BEFORE the FIRST post-release GET so an evicted B entry cannot
+    // be silently repaired before the 304 check!
+    let hits_before = engine2.tile_cache.hits.load(Ordering::Relaxed);
+    let misses_before = engine2.tile_cache.misses.load(Ordering::Relaxed);
+
     let r_stale_inm = get_hdrs(&engine2, &uri_s2, &[("if-none-match", &etag_a)]).await;
     assert_eq!(
         r_stale_inm.status,
@@ -407,13 +439,20 @@ async fn cache_generation_linearizability_impl() {
         "If-None-Match: A after invalidation must return 200 OK (not 304)"
     );
     assert!(
-        parse_u8_npy_band0(&r_stale_inm.body).iter().all(|&v| v == 55),
-        "If-None-Match: A must return 100% Gen B pixels (55)"
+        parse_u8_npy_band0(&r_stale_inm.body, 256, 256).iter().all(|&v| v == 43),
+        "If-None-Match: A must return 100% Gen B pixels (43), never clobbered by late A"
+    );
+    assert_eq!(
+        engine2.tile_cache.hits.load(Ordering::Relaxed),
+        hits_before + 1,
+        "first post-release GET must be a warm TileCache hit on B"
+    );
+    assert_eq!(
+        engine2.tile_cache.misses.load(Ordering::Relaxed),
+        misses_before,
+        "first post-release GET must not suffer a TileCache miss"
     );
 
-    // Conditional GET with fresh `If-None-Match: etag_b` must return 304 from a genuine warm hit!
-    let hits_before = engine2.tile_cache.hits.load(Ordering::Relaxed);
-    let misses_before = engine2.tile_cache.misses.load(Ordering::Relaxed);
     let r_fresh_inm = get_hdrs(&engine2, &uri_s2, &[("if-none-match", &etag_b)]).await;
     assert_eq!(
         r_fresh_inm.status,
@@ -422,8 +461,8 @@ async fn cache_generation_linearizability_impl() {
     );
     assert_eq!(
         engine2.tile_cache.hits.load(Ordering::Relaxed),
-        hits_before + 1,
-        "304 must be served from a genuine warm TileCache hit"
+        hits_before + 2,
+        "304 must also be served from a genuine warm TileCache hit"
     );
     assert_eq!(
         engine2.tile_cache.misses.load(Ordering::Relaxed),

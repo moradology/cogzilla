@@ -13,7 +13,7 @@
     --text: #e6e9ee; --muted: #98a1b0; --accent: #5fd08a;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; height: 100dvh; margin: 0; }
   body { display: flex; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
   aside {
     width: 356px; flex: none; display: flex; flex-direction: column;
@@ -127,14 +127,66 @@
   #export-bar button.primary { background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent); }
   #export-bar button:disabled { opacity: 0.45; cursor: not-allowed; }
   #export-status { font-size: 11px; color: #f0a35e; min-height: 15px; }
+  #stac-panel {
+    display: none; flex-direction: column; gap: 6px; margin-top: 8px; padding: 9px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+    font-size: 11.5px; flex: none;
+  }
+  #stac-panel.active { display: flex; }
+  #stac-panel .stac-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  #stac-panel .stac-row.full { grid-template-columns: 1fr; }
+  #stac-panel label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); font-size: 10.5px; }
+  #stac-panel input, #stac-panel select {
+    width: 100%; padding: 4px 6px; border-radius: 5px; font-size: 11.5px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text); outline: none;
+  }
+  #stac-panel input:focus, #stac-panel select:focus { border-color: var(--accent); }
+  #stac-panel .stac-actions { display: flex; gap: 6px; margin-top: 2px; }
+  #stac-panel button {
+    flex: 1; padding: 5px 8px; border-radius: 5px; font-size: 11.5px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer;
+  }
+  #stac-panel button.primary {
+    background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent);
+  }
+  #stac-panel button[aria-pressed="true"] {
+    background: rgba(240,163,94,0.2); border-color: #f0a35e; color: #f0a35e;
+  }
+  #stac-draw-box {
+    position: absolute; z-index: 6; display: none; pointer-events: none;
+    border: 2px solid #5fd08a; background: rgba(95,208,138,0.16);
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
+  }
+  #mapwrap.drawing-box, #mapwrap.drawing-box canvas { cursor: crosshair !important; touch-action: none !important; user-select: none; -webkit-user-select: none; }
+  #stac-summary { color: var(--text); font-size: 11px; min-height: 15px; }
+  #stac-scenes {
+    list-style: none; margin: 0; padding: 0; max-height: 156px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 3px; font-family: ui-monospace, monospace; font-size: 11px;
+  }
+  #stac-scenes li {
+    flex: none; padding: 4px 7px; border-radius: 4px; background: var(--panel); color: var(--muted);
+    line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+    border: 1px solid transparent;
+  }
+  #stac-scenes li:hover { border-color: var(--accent); color: var(--text); }
+  #stac-panel .stac-toggle {
+    flex-direction: row; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); cursor: pointer;
+  }
+  #stac-panel .stac-toggle input { width: auto; margin: 0; }
+  #stac-scenes li b { color: var(--accent); margin-right: 4px; }
   #status { margin-top: 6px; font-size: 11.5px; color: #f0a35e; min-height: 16px; flex: none; }
   @media (max-width: 780px) {
     body { flex-direction: column-reverse; overflow: hidden; }
-    #mapwrap { flex: none; width: 100%; height: 50vh; min-height: 280px; }
+    #mapwrap { flex: none; width: 100%; height: 48dvh; min-height: 240px; }
     aside {
       width: 100%; flex: 1; min-height: 0; border-right: none;
-      border-top: 1px solid var(--line); padding: 10px 12px 14px;
+      border-top: 1px solid var(--line); padding: 10px 12px 18px;
+      overflow-y: auto; -webkit-overflow-scrolling: touch;
     }
+    #demos { max-height: 150px; min-height: 88px; }
+    #stac-panel input, #stac-panel select { font-size: 16px; padding: 6px 8px; }
+    #stac-panel button { min-height: 36px; font-size: 13px; }
+    #stac-scenes { max-height: 140px; }
     .tag { display: none; }
     #hud { top: 8px; left: 8px; right: 50px; gap: 8px; padding: 6px 9px; flex-wrap: wrap; }
     #hud b { font-size: 13px; }
@@ -149,12 +201,80 @@
   <input id="search" type="search" placeholder="Filter demos (zarr, mosaic, sar, ndvi, tpi…)" autocomplete="off" />
   <div id="cats"></div>
   <div id="demos"></div>
+  <section id="stac-panel" aria-label="STAC Catalog Mosaic Controls">
+    <div class="stac-row full">
+      <label>Catalog Preset
+        <select id="stac-preset">
+          <option value="earth-search-puget">Earth Search · Sentinel-2 (Puget Sound)</option>
+          <option value="earth-search-sf">Earth Search · Sentinel-2 (SF Bay)</option>
+          <option value="local-seeded">Local Seeded Overlap (reproducible)</option>
+        </select>
+      </label>
+    </div>
+    <div class="stac-row full">
+      <label>STAC API URL
+        <input id="stac-url" type="text" value="https://earth-search.aws.element84.com/v1" />
+      </label>
+    </div>
+    <div class="stac-row">
+      <label>Collection
+        <input id="stac-collection" type="text" value="sentinel-2-l2a" />
+      </label>
+      <label>Asset
+        <input id="stac-asset" type="text" value="visual" />
+      </label>
+    </div>
+    <div class="stac-row">
+      <label>Start Date
+        <input id="stac-start" type="date" value="2025-07-01" />
+      </label>
+      <label>End Date
+        <input id="stac-end" type="date" value="2025-08-31" />
+      </label>
+    </div>
+    <div class="stac-row">
+      <label>Compositing
+        <select id="stac-comp">
+          <option value="first">first (newest scene)</option>
+          <option value="p25">p25 (25th percentile)</option>
+          <option value="median">median</option>
+          <option value="lowest">lowest</option>
+          <option value="highest">highest</option>
+          <option value="mean">mean</option>
+          <option value="medoid">medoid</option>
+        </select>
+      </label>
+      <label>Max Scenes
+        <input id="stac-max" type="number" min="1" max="32" value="8" />
+      </label>
+    </div>
+    <div class="stac-row">
+      <label>BBox (W,S,E,N)
+        <input id="stac-bbox" type="text" value="-122.55,47.45,-122.15,47.75" />
+      </label>
+      <label>Max Cloud % (optional)
+        <input id="stac-cloud" type="number" min="0" max="100" placeholder="any" />
+      </label>
+    </div>
+    <div class="stac-actions">
+      <button id="stac-draw" type="button" aria-pressed="false">Draw Box</button>
+      <button id="stac-use-viewport" type="button">Viewport</button>
+      <button id="stac-run" type="button" class="primary">Search</button>
+    </div>
+    <label class="stac-toggle">
+      <input id="stac-footprints" type="checkbox" checked />
+      Show STAC item footprints (hover a scene to highlight)
+    </label>
+    <div id="stac-summary"></div>
+    <ol id="stac-scenes"></ol>
+  </section>
   <div id="dropzone">Drop any local <code>.tif</code> GeoTIFF here (zero upload)</div>
   <div id="status">Loading WebAssembly module…</div>
 </aside>
 <div id="mapwrap">
   <div id="map"></div>
   <div id="map-compare"></div>
+  <div id="stac-draw-box"></div>
   <div id="divider" title="Drag to compare"></div>
   <div id="cmp-left" class="cmp-label"></div>
   <div id="cmp-right" class="cmp-label"></div>
@@ -201,6 +321,14 @@
 
 <script type="module">
 import { createCogzillaEngine } from './worker-pool.js';
+import {
+  STAC_PRESETS,
+  buildFootprintsGeoJson,
+  discoverStacScenes,
+  buildStacMosaicSpec,
+  createCatalogRequestGuard,
+  normalizeBbox,
+} from './stac-catalog.js';
 
 const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
 const DEM_CANYON  = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n37w113/USGS_13_n37w113.tif';
@@ -445,6 +573,12 @@ const DEMOS = [
     compareBaseline: { label: 'Cloudy Pass (Sep 16)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
     view: PUGET, tags: 'mosaic medoid spectral multi-scene sentinel-2 puget',
   },
+  {
+    id: 'stac-mosaic', cat: 'mosaic', badge: 'STAC', kind: 'stac',
+    name: 'STAC Catalog Mosaic',
+    desc: 'Discover dated scenes from any public STAC API and composite COGs in WASM (first vs p25)',
+    tags: 'stac earth search sentinel-2 catalog mosaic first p25 percentile dynamic search',
+  },
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -540,14 +674,18 @@ function releaseConfig(cfgId) {
   void engine.dropOptions(prev.handle);
 }
 
-async function attachRasterLayer(targetMap, spec, meta) {
+async function attachRasterLayer(targetMap, spec, meta, isCurrent = null) {
+  const kind = spec.kind || 'cog';
+  const optsJson = JSON.stringify(spec.opts || {});
+  const handle = await engine.compileOptions(kind, optsJson);
+  if (isCurrent && !isCurrent()) {
+    void engine.dropOptions(handle);
+    return false;
+  }
   if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
   if (targetMap.getSource('cog')) targetMap.removeSource('cog');
   releaseConfig(mapLayerCfgIds.get(targetMap));
   const id = 'c' + (++cfgCounter);
-  const kind = spec.kind || 'cog';
-  const optsJson = JSON.stringify(spec.opts || {});
-  const handle = await engine.compileOptions(kind, optsJson);
   activeConfigs.set(id, { kind, url: spec.url, handle });
   mapLayerCfgIds.set(targetMap, id);
   targetMap.addSource('cog', {
@@ -564,6 +702,7 @@ async function attachRasterLayer(targetMap, spec, meta) {
     source: 'cog',
     paint: { 'raster-opacity': spec.kind === 'zarr' ? 0.78 : 1.0 },
   });
+  return true;
 }
 
 async function setCompare(on) {
@@ -606,12 +745,404 @@ divider.addEventListener('pointermove', (e) => {
 });
 divider.addEventListener('pointerup', () => { dragging = false; });
 
+function clearRasterLayer(targetMap) {
+  if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
+  if (targetMap.getSource('cog')) targetMap.removeSource('cog');
+  releaseConfig(mapLayerCfgIds.get(targetMap));
+  mapLayerCfgIds.delete(targetMap);
+}
+
+const catalogGuard = createCatalogRequestGuard();
+let lastCatalogState = { status: 'idle', scenes: [], spec: null, error: null, searchId: null };
+let demoSelectionGen = 0;
+
+function viewportBbox() {
+  const b = map.getBounds();
+  return [
+    Number(b.getWest().toFixed(5)),
+    Number(b.getSouth().toFixed(5)),
+    Number(b.getEast().toFixed(5)),
+    Number(b.getNorth().toFixed(5)),
+  ];
+}
+
+function clearStacFootprints() {
+  if (map.getLayer('stac-search-bbox-line')) map.removeLayer('stac-search-bbox-line');
+  if (map.getSource('stac-search-bbox')) map.removeSource('stac-search-bbox');
+  if (map.getLayer('stac-footprints-hi')) map.removeLayer('stac-footprints-hi');
+  if (map.getLayer('stac-footprints-line')) map.removeLayer('stac-footprints-line');
+  if (map.getSource('stac-footprints')) map.removeSource('stac-footprints');
+}
+
+function updateStacSearchBoxOverlay(bbox) {
+  if (map.getLayer('stac-search-bbox-line')) map.removeLayer('stac-search-bbox-line');
+  if (map.getSource('stac-search-bbox')) map.removeSource('stac-search-bbox');
+  if (!Array.isArray(bbox) || bbox.length !== 4) return;
+  const [w, s, e, n] = bbox;
+  map.addSource('stac-search-bbox', {
+    type: 'geojson',
+    data: {
+      type: 'Feature',
+      geometry: { type: 'Polygon', coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] },
+    },
+  });
+  map.addLayer({
+    id: 'stac-search-bbox-line',
+    type: 'line',
+    source: 'stac-search-bbox',
+    paint: { 'line-color': '#f0a35e', 'line-width': 2, 'line-opacity': 0.9 },
+  });
+}
+
+function updateStacFootprints(scenes, searchBbox = null) {
+  clearStacFootprints();
+  if ($('stac-footprints').checked && scenes && scenes.length) {
+    const fc = buildFootprintsGeoJson(scenes);
+    if (fc.features.length) {
+      map.addSource('stac-footprints', { type: 'geojson', data: fc });
+      map.addLayer({
+        id: 'stac-footprints-line',
+        type: 'line',
+        source: 'stac-footprints',
+        paint: { 'line-color': '#5fd08a', 'line-width': 1.25, 'line-opacity': 0.55, 'line-dasharray': [3, 2] },
+      });
+      map.addLayer({
+        id: 'stac-footprints-hi',
+        type: 'line',
+        source: 'stac-footprints',
+        filter: ['==', ['get', 'id'], ''],
+        paint: { 'line-color': '#ffffff', 'line-width': 2.5, 'line-opacity': 0.95 },
+      });
+    }
+  }
+  updateStacSearchBoxOverlay(searchBbox);
+}
+
+function highlightStacFootprint(sceneId) {
+  if (!map.getLayer('stac-footprints-hi')) return;
+  map.setFilter('stac-footprints-hi', ['==', ['get', 'id'], sceneId || '']);
+}
+
+function renderStacSceneList(scenes, pixelSelection, missingAssetCount) {
+  const list = $('stac-scenes');
+  list.innerHTML = '';
+  if (!scenes.length) {
+    $('stac-summary').textContent = missingAssetCount
+      ? `0 renderable scenes (${missingAssetCount} matched without asset "${$('stac-asset').value.trim()}").`
+      : '0 scenes matched this area and date range.';
+    return;
+  }
+  const orderNote = pixelSelection === 'first' ? 'newest first' : `${pixelSelection} over all ${scenes.length}`;
+  $('stac-summary').textContent = `${scenes.length} scene${scenes.length === 1 ? '' : 's'} (${orderNote})`;
+  scenes.forEach((sc, idx) => {
+    const li = document.createElement('li');
+    li.title = sc.href;
+    const num = document.createElement('b');
+    num.textContent = `${idx + 1}.`;
+    const metaParts = [];
+    if (sc.datetime) metaParts.push(sc.datetime.slice(0, 10));
+    if (sc.cloudCover !== null && sc.cloudCover !== undefined) metaParts.push(`${Math.round(sc.cloudCover)}%☁`);
+    const suffix = metaParts.length ? ` (${metaParts.join(' · ')})` : '';
+    li.append(num, document.createTextNode(`${sc.id}${suffix}`));
+    li.addEventListener('mouseenter', () => highlightStacFootprint(sc.id));
+    li.addEventListener('mouseleave', () => highlightStacFootprint(''));
+    li.addEventListener('click', () => {
+      if (sc.bbox) {
+        map.fitBounds([[sc.bbox[0], sc.bbox[1]], [sc.bbox[2], sc.bbox[3]]], { padding: 40, animate: true });
+      }
+    });
+    list.append(li);
+  });
+}
+
+function applyStacPreset(presetId) {
+  const preset = STAC_PRESETS.find((p) => p.id === presetId) || STAC_PRESETS[0];
+  $('stac-preset').value = preset.id;
+  $('stac-url').value = preset.catalogUrl.startsWith('/')
+    ? location.origin + preset.catalogUrl
+    : preset.catalogUrl;
+  $('stac-collection').value = preset.collection;
+  $('stac-asset').value = preset.assetKey;
+  $('stac-start').value = preset.startDate || '';
+  $('stac-end').value = preset.endDate || '';
+  $('stac-bbox').value = preset.bbox.join(',');
+  $('stac-max').value = String(preset.maxScenes || 8);
+  $('stac-cloud').value = preset.maxCloudCover === null || preset.maxCloudCover === undefined
+    ? ''
+    : String(preset.maxCloudCover);
+}
+
+async function runStacSearch({ fitView = true } = {}) {
+  const req = catalogGuard.begin();
+  const catalogUrl = $('stac-url').value.trim();
+  const collection = $('stac-collection').value.trim();
+  const assetKey = $('stac-asset').value.trim();
+  const startDate = $('stac-start').value;
+  const endDate = $('stac-end').value;
+  const compositing = $('stac-comp').value;
+  const maxScenes = Number($('stac-max').value) || 8;
+  const cloudRaw = $('stac-cloud').value.trim();
+  const maxCloudCover = cloudRaw === '' ? null : Number(cloudRaw);
+
+  let bbox;
+  try {
+    bbox = normalizeBbox($('stac-bbox').value);
+  } catch (err) {
+    lastCatalogState = { status: 'error', scenes: [], spec: null, error: String(err.message || err), searchId: null };
+    clearRasterLayer(map);
+    clearStacFootprints();
+    $('stac-scenes').innerHTML = '';
+    $('stac-summary').textContent = lastCatalogState.error;
+    status(lastCatalogState.error);
+    return lastCatalogState;
+  }
+
+  status(`Searching STAC (${collection}, ${compositing})…`);
+  $('stac-summary').textContent = 'Searching catalog…';
+
+  let discovery;
+  try {
+    discovery = await discoverStacScenes({
+      catalogUrl,
+      collection,
+      bbox,
+      startDate,
+      endDate,
+      assetKey,
+      compositing,
+      maxScenes,
+      maxCloudCover,
+      signal: req.signal,
+    });
+  } catch (err) {
+    if (!req.isCurrent() || err?.name === 'AbortError') {
+      return lastCatalogState;
+    }
+    const msg = `Catalog error: ${err?.message || err}`;
+    lastCatalogState = { status: 'error', scenes: [], spec: null, error: msg, searchId: null };
+    clearRasterLayer(map);
+    clearStacFootprints();
+    $('stac-scenes').innerHTML = '';
+    $('stac-summary').textContent = msg;
+    status(msg);
+    return lastCatalogState;
+  }
+
+  // Strictly ignore stale completions if filters changed while the catalog request was in flight.
+  if (!req.isCurrent()) return lastCatalogState;
+
+  renderStacSceneList(discovery.scenes, compositing, discovery.missingAssetCount);
+  const spec = buildStacMosaicSpec(discovery.scenes, {
+    compositing,
+    reproject: 'bilinear',
+  });
+
+  if (!spec) {
+    clearRasterLayer(map);
+    clearStacFootprints();
+    const emptyMsg = discovery.missingAssetCount
+      ? `No scenes contain asset "${assetKey}" (${discovery.missingAssetCount} matched without it).`
+      : 'No scenes matched this area and date range.';
+    lastCatalogState = {
+      status: 'empty',
+      scenes: [],
+      spec: null,
+      error: null,
+      searchId: discovery.searchId,
+    };
+    status(emptyMsg);
+    return lastCatalogState;
+  }
+
+  status(`Opening ${discovery.scenes.length} COG${discovery.scenes.length === 1 ? '' : 's'} in WASM (${compositing})…`);
+  let meta;
+  try {
+    const metas = await Promise.all(
+      spec.urls.map(async (u) => {
+        try {
+          return await engine.openCog(u);
+        } catch (err) {
+          throw new Error(`${u}: ${err?.message || err}`);
+        }
+      }),
+    );
+    let unionBounds = spec.bounds ? [...spec.bounds] : null;
+    let minzoom = Infinity;
+    let maxzoom = 0;
+    for (const m of metas) {
+      if (Array.isArray(m?.bounds) && m.bounds.length === 4) {
+        if (!unionBounds) {
+          unionBounds = [...m.bounds];
+        } else {
+          unionBounds[0] = Math.min(unionBounds[0], m.bounds[0]);
+          unionBounds[1] = Math.min(unionBounds[1], m.bounds[1]);
+          unionBounds[2] = Math.max(unionBounds[2], m.bounds[2]);
+          unionBounds[3] = Math.max(unionBounds[3], m.bounds[3]);
+        }
+      }
+      if (Number.isFinite(m?.minzoom)) minzoom = Math.min(minzoom, m.minzoom);
+      if (Number.isFinite(m?.maxzoom)) maxzoom = Math.max(maxzoom, m.maxzoom);
+    }
+    meta = {
+      ...metas[0],
+      bounds: unionBounds || metas[0]?.bounds,
+      minzoom: Number.isFinite(minzoom) ? minzoom : (metas[0]?.minzoom || 0),
+      maxzoom: maxzoom || metas[0]?.maxzoom || 14,
+    };
+  } catch (err) {
+    if (!req.isCurrent()) return lastCatalogState;
+    const msg = `Asset unreadable (${err?.message || err}). Ensure the COG host allows CORS + HTTP Range requests.`;
+    lastCatalogState = {
+      status: 'asset_error',
+      scenes: discovery.scenes,
+      spec,
+      error: msg,
+      searchId: discovery.searchId,
+    };
+    clearRasterLayer(map);
+    clearStacFootprints();
+    status(msg);
+    return lastCatalogState;
+  }
+
+  if (!req.isCurrent()) return lastCatalogState;
+
+  const layerBounds = spec.bounds || meta.bounds;
+  const attached = await attachRasterLayer(map, spec, { ...meta, bounds: layerBounds }, req.isCurrent);
+  if (!attached || !req.isCurrent()) return lastCatalogState;
+
+  updateStacFootprints(discovery.scenes, bbox);
+  map.setTerrain(null);
+  if (map.getSource('dem')) map.removeSource('dem');
+  if (fitView) {
+    const viewBounds = bbox || layerBounds;
+    if (viewBounds) {
+      map.fitBounds(
+        [[viewBounds[0], viewBounds[1]], [viewBounds[2], viewBounds[3]]],
+        { padding: 40, pitch: 0, bearing: 0, animate: false },
+      );
+    }
+  }
+  status('');
+  lastCatalogState = {
+    status: 'ready',
+    scenes: discovery.scenes,
+    spec,
+    error: null,
+    searchId: discovery.searchId,
+  };
+  return lastCatalogState;
+}
+
+let drawingBox = false;
+let drawStart = null;
+let drawPointerId = null;
+const drawBoxEl = $('stac-draw-box');
+const mapWrapEl = $('mapwrap');
+
+function setDrawBoxMode(on) {
+  drawingBox = Boolean(on);
+  drawStart = null;
+  drawPointerId = null;
+  drawBoxEl.style.display = 'none';
+  $('stac-draw').setAttribute('aria-pressed', String(drawingBox));
+  mapWrapEl.classList.toggle('drawing-box', drawingBox);
+  if (drawingBox) {
+    map.dragPan.disable();
+    if (map.touchZoomRotate) map.touchZoomRotate.disable();
+    status('Drag on the map to draw a STAC search box (Esc to cancel)…');
+  } else {
+    map.dragPan.enable();
+    if (map.touchZoomRotate) map.touchZoomRotate.enable();
+    if ($('status').textContent.startsWith('Drag on the map')) status('');
+  }
+}
+
+$('stac-draw').addEventListener('click', () => setDrawBoxMode(!drawingBox));
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && drawingBox) setDrawBoxMode(false);
+});
+mapWrapEl.addEventListener('pointerdown', (e) => {
+  if (!drawingBox || drawPointerId !== null) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (e.target.closest('#hud, .maplibregl-ctrl-top-right, .maplibregl-ctrl-bottom-right')) return;
+  e.preventDefault();
+  drawPointerId = e.pointerId;
+  const rect = mapWrapEl.getBoundingClientRect();
+  drawStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  drawBoxEl.style.left = `${drawStart.x}px`;
+  drawBoxEl.style.top = `${drawStart.y}px`;
+  drawBoxEl.style.width = '0px';
+  drawBoxEl.style.height = '0px';
+  drawBoxEl.style.display = 'block';
+  try { mapWrapEl.setPointerCapture(e.pointerId); } catch {}
+});
+mapWrapEl.addEventListener('pointermove', (e) => {
+  if (!drawingBox || !drawStart || e.pointerId !== drawPointerId) return;
+  e.preventDefault();
+  const rect = mapWrapEl.getBoundingClientRect();
+  const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+  drawBoxEl.style.left = `${Math.min(drawStart.x, curX)}px`;
+  drawBoxEl.style.top = `${Math.min(drawStart.y, curY)}px`;
+  drawBoxEl.style.width = `${Math.abs(curX - drawStart.x)}px`;
+  drawBoxEl.style.height = `${Math.abs(curY - drawStart.y)}px`;
+});
+function finishDrawBox(e, commit) {
+  if (!drawingBox || !drawStart || e.pointerId !== drawPointerId) return;
+  try { mapWrapEl.releasePointerCapture(e.pointerId); } catch {}
+  const rect = mapWrapEl.getBoundingClientRect();
+  const endX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const endY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+  const start = drawStart;
+  setDrawBoxMode(false);
+  if (!commit || Math.abs(endX - start.x) < 6 || Math.abs(endY - start.y) < 6) return;
+  const p1 = map.unproject([Math.min(start.x, endX), Math.max(start.y, endY)]);
+  const p2 = map.unproject([Math.max(start.x, endX), Math.min(start.y, endY)]);
+  const drawn = [
+    Number(Math.max(-180, p1.lng).toFixed(5)),
+    Number(Math.max(-90, p1.lat).toFixed(5)),
+    Number(Math.min(180, p2.lng).toFixed(5)),
+    Number(Math.min(90, p2.lat).toFixed(5)),
+  ];
+  $('stac-bbox').value = drawn.join(',');
+  void runStacSearch({ fitView: false });
+}
+mapWrapEl.addEventListener('pointerup', (e) => finishDrawBox(e, true));
+mapWrapEl.addEventListener('pointercancel', (e) => finishDrawBox(e, false));
+
+$('stac-preset').addEventListener('change', () => {
+  setDrawBoxMode(false);
+  applyStacPreset($('stac-preset').value);
+  void runStacSearch({ fitView: true });
+});
+$('stac-use-viewport').addEventListener('click', () => {
+  setDrawBoxMode(false);
+  $('stac-bbox').value = viewportBbox().join(',');
+  void runStacSearch({ fitView: false });
+});
+$('stac-run').addEventListener('click', () => {
+  setDrawBoxMode(false);
+  void runStacSearch({ fitView: true });
+});
+$('stac-footprints').addEventListener('change', () => {
+  let activeBbox = null;
+  try { activeBbox = normalizeBbox($('stac-bbox').value); } catch {}
+  updateStacFootprints(lastCatalogState.scenes, activeBbox);
+});
+for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-collection', 'stac-max', 'stac-cloud']) {
+  $(id).addEventListener('change', () => void runStacSearch({ fitView: false }));
+}
+
 async function showDemo(d) {
+  const myDemoGen = ++demoSelectionGen;
+  const isCurrentDemo = () => myDemoGen === demoSelectionGen;
   activeDemo = d;
   document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
   const cmpBtn = $('compare-btn');
   cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
   if (compareOn && !d.compareBaseline) await setCompare(false);
+  if (!isCurrentDemo()) return;
   const canExport = d.kind !== 'zarr';
   $('export-btn').classList.toggle('visible', canExport);
   if (!canExport) {
@@ -619,9 +1150,22 @@ async function showDemo(d) {
     $('export-btn').setAttribute('aria-pressed', 'false');
   }
 
+  const isStac = d.kind === 'stac';
+  $('stac-panel').classList.toggle('active', isStac);
+  if (isStac) {
+    await runStacSearch({ fitView: true });
+    return;
+  }
+  catalogGuard.cancel();
+  setDrawBoxMode(false);
+  clearStacFootprints();
+
   status(`Opening ${d.name}…`);
   try {
     const meta = await openLayerSpec(d);
+    if (!isCurrentDemo()) return;
+    const attached = await attachRasterLayer(map, d, meta, isCurrentDemo);
+    if (!attached || !isCurrentDemo()) return;
     status('');
     map.setTerrain(null);
     if (map.getSource('dem')) map.removeSource('dem');
@@ -631,8 +1175,6 @@ async function showDemo(d) {
     } else if (meta.bounds) {
       map.fitBounds([[meta.bounds[0], meta.bounds[1]], [meta.bounds[2], meta.bounds[3]]], { padding: 40, pitch: 0, bearing: 0, animate: false });
     }
-
-    await attachRasterLayer(map, d, meta);
 
     if (d.terrain) {
       releaseConfig(activeDemCfgId);
@@ -755,6 +1297,12 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
   if (!sourceDemo || sourceDemo.kind === 'zarr') {
     throw new Error('COG export is available for COG, derived, and mosaic layers');
   }
+  const isStac = sourceDemo.kind === 'stac';
+  const targetUrl = isStac ? lastCatalogState?.spec?.url : sourceDemo.url;
+  const targetOpts = isStac ? (lastCatalogState?.spec?.opts || {}) : (sourceDemo.opts || {});
+  if (!targetUrl) {
+    throw new Error('Run a STAC search first so there is an active mosaic to export');
+  }
   if (exportAbort) exportAbort.abort();
   exportAbort = new AbortController();
   const ac = exportAbort;
@@ -764,7 +1312,7 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
   const mode = $('ex-mode').value || 'product';
   const b = map.getBounds();
   const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
-  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...(sourceDemo.opts || {}) };
+  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...targetOpts };
   const request = {
     bounds,
     bounds_crs: 'EPSG:4326',
@@ -780,7 +1328,7 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
   $('ex-cancel').disabled = false;
   $('export-status').textContent = 'Exporting COG in worker…';
   try {
-    const res = await engine.exportCog(sourceDemo.url, request, {
+    const res = await engine.exportCog(targetUrl, request, {
       signal: ac.signal,
       onProgress: ({ stage, fraction }) => {
         $('export-status').textContent = `Exporting (${stage} · ${Math.round(fraction * 100)}%)…`;
@@ -832,6 +1380,31 @@ $('ex-save').addEventListener('click', () => { void exportCurrentView({ download
 $('ex-cancel').addEventListener('click', () => { if (exportAbort) exportAbort.abort(); });
 $('ex-reopen').addEventListener('click', () => { void reopenLastExport().catch((e) => { $('export-status').textContent = String(e); }); });
 
+const urlParams = new URLSearchParams(location.search);
+applyStacPreset(urlParams.get('preset') || 'earth-search-puget');
+if (urlParams.get('catalog')) $('stac-url').value = urlParams.get('catalog');
+if (urlParams.get('collection')) $('stac-collection').value = urlParams.get('collection');
+if (urlParams.get('asset')) $('stac-asset').value = urlParams.get('asset');
+if (urlParams.get('start')) $('stac-start').value = urlParams.get('start');
+if (urlParams.get('end')) $('stac-end').value = urlParams.get('end');
+if (urlParams.get('comp')) $('stac-comp').value = urlParams.get('comp');
+if (urlParams.get('bbox')) $('stac-bbox').value = urlParams.get('bbox');
+if (urlParams.get('max_scenes')) $('stac-max').value = urlParams.get('max_scenes');
+if (urlParams.get('max_cloud')) $('stac-cloud').value = urlParams.get('max_cloud');
+
+window.__cogzillaDemo = {
+  engine,
+  applyStacPreset,
+  runStacSearch,
+  getLastCatalogState: () => lastCatalogState,
+  async renderCurrentTileRgba(z, x, y) {
+    const cfgId = mapLayerCfgIds.get(map);
+    const cfg = cfgId ? activeConfigs.get(cfgId) : null;
+    if (!cfg) throw new Error('no active raster layer');
+    return await engine.renderTileRgba(cfg.url, z, x, y, cfg.handle);
+  },
+};
+
 window.__cogzillaExport = {
   engine,
   exportCurrentView,
@@ -844,7 +1417,15 @@ window.__cogzillaExport = {
   },
 };
 
-map.once('load', () => showDemo(DEMOS.find((d) => d.id === 'shaded-relief') || DEMOS[0]));
+map.once('load', () => {
+  const requested = urlParams.get('demo');
+  const initial =
+    (requested === 'stac' && DEMOS.find((d) => d.id === 'stac-mosaic'))
+    || (requested && DEMOS.find((d) => d.id === requested))
+    || DEMOS.find((d) => d.id === 'shaded-relief')
+    || DEMOS[0];
+  void showDemo(initial);
+});
 </script>
 </body>
 </html>

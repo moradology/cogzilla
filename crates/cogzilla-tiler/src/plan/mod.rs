@@ -1,6 +1,9 @@
 //! Read options, render plans, vector extraction specs, and dataset metadata primitives.
 
 pub mod dims;
+pub(crate) mod grid;
+pub(crate) mod op;
+pub(crate) mod stack;
 #[cfg(feature = "mosaic")]
 pub mod temporal;
 #[cfg(feature = "server-compat")]
@@ -471,97 +474,37 @@ impl RenderStyle {
         }
     }
 
+    /// Zero-allocation borrowed operation view shared with [`crate::cog::BandRequest`].
+    #[inline]
+    pub(crate) fn op_view(&self) -> op::StyleOpView<'_> {
+        op::StyleOpView::from_style(self)
+    }
+
     /// Internal algorithmic halo in pixels required for stencil/focal/horizon/speckle/pansharpen
     /// stages before cropping back to the exact `GeoBox` dimensions.
+    #[inline]
     pub fn halo_pixels(&self, pixel_size_m: f64) -> usize {
-        match self {
-            Self::SingleBand { .. }
-            | Self::Rgb { .. }
-            | Self::Spectral { .. }
-            | Self::SarRgb { .. }
-            | Self::LuptonRgb { .. }
-            | Self::MultiBand { .. }
-            | Self::Complex { .. } => 0,
-            Self::ExprVm { prog, .. } => prog.halo_pixels(),
-            Self::ExprRgb { progs, .. } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            Self::ExprMulti { progs } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            Self::Dem {
-                algorithm, math, ..
-            }
-            | Self::Terrain {
-                algorithm, math, ..
-            } => {
-                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
-                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
-            }
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            Self::ComplexCoherence { window, .. } => usize::from(*window / 2),
-            Self::Pansharpen { params, .. } => params.hpm_halo(),
-            Self::Vector { math, .. } => math.as_ref().map_or(0, ExprProgram::halo_pixels),
-        }
+        self.op_view().halo_pixels(pixel_size_m)
     }
 
     /// Output band count of this style (`3` for RGB/Terrain/SarRgb, `N` for multi-band, `1` otherwise).
+    #[inline]
     pub fn output_bands(&self) -> usize {
-        match self {
-            Self::Rgb { .. }
-            | Self::SarRgb { .. }
-            | Self::LuptonRgb { .. }
-            | Self::Pansharpen { .. }
-            | Self::Terrain { .. }
-            | Self::ExprRgb { .. } => 3,
-            Self::Dem { algorithm, .. } => algorithm.output_channels(),
-            Self::MultiBand { bands_1based } => bands_1based.len().max(1),
-            Self::ExprMulti { progs } => progs.len().max(1),
-            Self::Speckle {
-                post, bands_1based, ..
-            } => {
-                if matches!(post, Some(SpectralExpr::SarRgb)) {
-                    3
-                } else if post.is_some() {
-                    1
-                } else {
-                    bands_1based.len().max(1)
-                }
-            }
-            _ => 1,
-        }
+        self.op_view().output_bands()
     }
 
     /// Extra destination pixels around each side needed for spatial neighbourhood stencils
     /// (`Dem`, `Speckle`, `ComplexCoherence`, or `Expr*` with focal/gradient operators).
+    #[inline]
     pub fn halo_out_px(&self) -> usize {
-        match self {
-            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
-                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
-            }
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            Self::ComplexCoherence { window, .. } => (*window as usize) / 2,
-            Self::ExprVm { prog, .. } => prog.halo_pixels(),
-            Self::ExprRgb { progs, .. } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            Self::ExprMulti { progs } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            _ => 0,
-        }
+        self.op_view().halo_out_px(None)
     }
 
     /// Extra destination pixels around each side after resolving world-space DEM parameters
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
+    #[inline]
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
-        match self {
-            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
-                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
-                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
-            }
-            _ => self.halo_out_px(),
-        }
+        self.op_view().halo_out_px(Some(pixel_size_m))
     }
 
     /// Returns `true` when `unscale` must be applied per-sample in `BandSource` (rather than
@@ -569,29 +512,13 @@ impl RenderStyle {
     /// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
     #[inline]
     pub fn needs_source_unscale(&self, format: OutputFormat) -> bool {
-        matches!(
-            format,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        ) || !matches!(self, Self::SingleBand { .. } | Self::Rgb { .. })
+        self.op_view().needs_source_unscale(format)
     }
 
     /// Whether this style draws one value per pixel under the grayscale map: a grey picture.
+    #[inline]
     pub fn draws_one_grey_band(&self) -> bool {
-        match self {
-            Self::SingleBand { colormap: ColormapName::Grayscale, .. }
-            | Self::Complex { colormap: ColormapName::Grayscale, .. }
-            | Self::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
-            | Self::Spectral { colormap: ColormapName::Grayscale, .. }
-            | Self::ExprVm { colormap: ColormapName::Grayscale, .. }
-            | Self::Dem { colormap: ColormapName::Grayscale, .. } => true,
-            Self::Speckle {
-                post,
-                bands_1based,
-                colormap: ColormapName::Grayscale,
-                ..
-            } => !matches!(post, Some(SpectralExpr::SarRgb)) && (post.is_some() || bands_1based.len() == 1),
-            _ => false,
-        }
+        self.op_view().draws_one_grey_band()
     }
 }
 

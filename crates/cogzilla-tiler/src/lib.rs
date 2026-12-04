@@ -161,6 +161,7 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
+pub(crate) mod work;
 pub(crate) mod zonal_native;
 
 // Public domain modules.
@@ -173,6 +174,7 @@ pub mod band_stats;
 pub mod bbox;
 pub mod cog;
 pub mod contours;
+pub mod dispatch;
 pub mod encode;
 pub mod geo;
 pub mod metadata;
@@ -318,6 +320,7 @@ pub use crate::cog_reader::CogReader;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
 pub use crate::context::{TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes};
+pub use crate::dispatch::{ExecutionReceipt, GpuDecision, PathChoice};
 pub use crate::encode::{
     encode_f32_plane_png, encode_f32_plane_rgba, encode_npy_f32_planes, encode_rgba_output,
     raster_content_type,
@@ -326,6 +329,8 @@ pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};
 pub use cogzilla_raster::WorkError;
 pub use crate::gpu_impl::GpuBackend;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use crate::gpu_impl::{GpuFallbackReason, GpuFallbackSnapshot, GpuPolicyDeclineReason};
 #[cfg(feature = "mosaic")]
 pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]

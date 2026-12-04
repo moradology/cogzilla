@@ -428,15 +428,14 @@ impl GpuBackend {
             GpuPixelOutput::IndexedU8 => tile_size * tile_size,
             GpuPixelOutput::Rgba8 => tile_size * tile_size * 4,
         };
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: gpu_mode.to_policy_op(),
             dst_pixels: tile_size * tile_size,
             upload_bytes,
             readback_bytes: per_tile_bytes.saturating_mul(batch_size),
             batch_size,
             in_flight: self.in_flight.load(Ordering::Relaxed) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
 
@@ -466,11 +465,8 @@ impl GpuBackend {
 
         let lut = style.colormap.lut();
         let lut_u32 = pack_rgb_lut(&lut.rgb);
-        let raw = self
-            .batcher
-            .lock()
-            .ok()?
-            .render_batch(
+        let raw = self.map_gpu_result(
+            self.lock_or_fallback(&self.batcher)?.render_batch(
                 &slab,
                 &slices,
                 BatchRenderOptions {
@@ -480,8 +476,8 @@ impl GpuBackend {
                     lut_rgba_u32: &lut_u32,
                     output: out_kind,
                 },
-            )
-            .ok()?;
+            ),
+        )?;
 
         if raw.len() != per_tile_bytes * batch_size {
             return None;

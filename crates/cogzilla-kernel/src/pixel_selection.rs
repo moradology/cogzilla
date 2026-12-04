@@ -249,8 +249,10 @@ enum State<T> {
     Kept(Vec<T>),
     /// `quality_high` and `quality_low`: full scene tuple for the highest/lowest
     /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`),
-    /// together with the validated scalar quality-score program.
-    Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program },
+    /// together with the validated scalar quality-score program and the number of
+    /// input bands `program` indexes (normally `bands`, or raw scene bands when an
+    /// expression transforms the output planes before folding).
+    Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program, score_bands: usize },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
     Moments { sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
@@ -281,6 +283,20 @@ impl<T: Sample> Fold<T> {
         integer: bool,
         quality_expr: Option<&str>,
     ) -> Result<Self, PixelSelectionError> {
+        Self::try_new_with_score_bands(method, bands, bands, pixels, integer, quality_expr)
+    }
+
+    /// Construct a validated [`Fold`] where `quality_expr` (for `quality_high` / `quality_low`)
+    /// indexes `score_bands` separate raw scene bands while the fold accumulates `bands` output
+    /// planes. For non-quality methods `score_bands` is ignored.
+    pub fn try_new_with_score_bands(
+        method: Selection,
+        bands: usize,
+        score_bands: usize,
+        pixels: usize,
+        integer: bool,
+        quality_expr: Option<&str>,
+    ) -> Result<Self, PixelSelectionError> {
         let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
         let len = bands * pixels;
         let state = match method {
@@ -291,7 +307,7 @@ impl<T: Sample> Fold<T> {
                         method.name()
                     )));
                 };
-                let program = crate::point_expr::Program::parse(expr_str, bands)
+                let program = crate::point_expr::Program::parse(expr_str, score_bands)
                     .map_err(PixelSelectionError)?;
                 if program.len() != 1 {
                     return Err(PixelSelectionError(
@@ -302,6 +318,7 @@ impl<T: Sample> Fold<T> {
                     kept: vec![T::NAN; len],
                     scores: vec![f64::NAN; pixels],
                     program,
+                    score_bands,
                 }
             }
             _ => {
@@ -493,33 +510,15 @@ impl<T: Sample> Fold<T> {
                     }
                 }
             }
-            State::Scored { kept, scores, program } => {
+            State::Scored { kept, scores, program, score_bands } => {
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
                 let bands = self.bands;
                 let scene: Vec<T> = scene.take(kept.len()).collect();
-                if scene.len() != kept.len() {
+                if scene.len() != kept.len() || *score_bands != bands {
                     return;
                 }
-                let mut px_bands = vec![f64::NAN; bands];
-                for i in 0..pixels {
-                    for (b, slot) in px_bands.iter_mut().enumerate() {
-                        let v = scene[b * pixels + i];
-                        *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
-                    }
-                    let score = program.eval(0, &px_bands);
-                    if score.is_finite() {
-                        let better = scores[i].is_nan()
-                            || if high { score > scores[i] } else { score < scores[i] };
-                        if better {
-                            scores[i] = score;
-                            for b in 0..bands {
-                                let at = b * pixels + i;
-                                kept[at] = scene[at];
-                            }
-                        }
-                    }
-                }
+                Self::score_and_keep(high, pixels, bands, *score_bands, &scene, &scene, kept, scores, program);
             }
             State::Moments { sum, squares, count } => {
                 let track_sq = !squares.is_empty();
@@ -549,6 +548,70 @@ impl<T: Sample> Fold<T> {
                 for (n, v) in counts.iter_mut().zip(scene) {
                     if !v.is_nan() {
                         *n = n.add(T::ONE);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take one scene whose `quality_expr` is evaluated on separate `score_scene` planes
+    /// (`score_bands * pixels`, band-major) while `scene` (`bands * pixels`) provides the
+    /// output values kept for winning pixels. For non-quality methods this delegates to
+    /// [`Fold::add`].
+    pub fn add_with_score_planes(&mut self, scene: impl Iterator<Item = T>, score_scene: &[T]) {
+        match &mut self.state {
+            State::Scored { kept, scores, program, score_bands } => {
+                self.scenes += 1;
+                let high = self.method != Selection::QualityLow;
+                let pixels = self.pixels;
+                let bands = self.bands;
+                let scene: Vec<T> = scene.take(kept.len()).collect();
+                if scene.len() != kept.len() || score_scene.len() != *score_bands * pixels {
+                    return;
+                }
+                Self::score_and_keep(
+                    high,
+                    pixels,
+                    bands,
+                    *score_bands,
+                    &scene,
+                    score_scene,
+                    kept,
+                    scores,
+                    program,
+                );
+            }
+            _ => self.add(scene),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_and_keep(
+        high: bool,
+        pixels: usize,
+        bands: usize,
+        score_bands: usize,
+        scene: &[T],
+        score_scene: &[T],
+        kept: &mut [T],
+        scores: &mut [f64],
+        program: &crate::point_expr::Program,
+    ) {
+        let mut px_bands = vec![f64::NAN; score_bands];
+        for i in 0..pixels {
+            for (b, slot) in px_bands.iter_mut().enumerate() {
+                let v = score_scene[b * pixels + i];
+                *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
+            }
+            let score = program.eval(0, &px_bands);
+            if score.is_finite() {
+                let better = scores[i].is_nan()
+                    || if high { score > scores[i] } else { score < scores[i] };
+                if better {
+                    scores[i] = score;
+                    for b in 0..bands {
+                        let at = b * pixels + i;
+                        kept[at] = scene[at];
                     }
                 }
             }

@@ -140,6 +140,54 @@ fn mvt_clipping_concave_u_polygon_splits_into_two_disjoint_exteriors() {
 }
 
 #[test]
+fn mvt_clipping_point_contact_pinch_and_boundary_touching_hole_rotation_invariance() {
+    // 1. Point-contact pinch: vertex `(4,0)` lands strictly inside clip boundary edge `(1,0)->(7,0)`.
+    let pinch = vec![
+        [1.0, -2.0],
+        [7.0, -2.0],
+        [7.0, 6.0],
+        [6.0, 6.0],
+        [4.0, 0.0],
+        [2.0, 6.0],
+        [1.0, 6.0],
+        [1.0, -2.0],
+    ];
+    let pinch_cmds = encode_polygons_mvt(&[vec![pinch]], 8, 0);
+    let pinch_rings = decode_mvt_polygon_rings(&pinch_cmds);
+    assert_eq!(
+        pinch_rings.len(),
+        2,
+        "point-contact pinch along y=0 must split into 2 disjoint CW lobes, got {pinch_rings:?}"
+    );
+    for r in &pinch_rings {
+        assert!(shoelace_2x_i64(r) > 0, "each pinched lobe must be CW: {r:?}");
+    }
+
+    // 2. Widened U with a hole whose first vertex quantizes onto the bottom edge midpoint `(5, 10)`:
+    // emitting the hole must NOT depend on which vertex starts the hole ring!
+    let wide_u = vec![
+        [1.0, -2.0],
+        [15.0, -2.0],
+        [15.0, 10.0],
+        [11.0, 10.0],
+        [11.0, -1.0],
+        [9.0, -1.0],
+        [9.0, 10.0],
+        [1.0, 10.0],
+        [1.0, -2.0],
+    ];
+    let hole_v0 = vec![[5.0, 9.8], [6.0, 7.0], [4.0, 7.0], [5.0, 9.8]];
+    let hole_v1 = vec![[6.0, 7.0], [4.0, 7.0], [5.0, 9.8], [6.0, 7.0]];
+
+    let rings_v0 = decode_mvt_polygon_rings(&encode_polygons_mvt(&[vec![wide_u.clone(), hole_v0]], 16, 0));
+    let rings_v1 = decode_mvt_polygon_rings(&encode_polygons_mvt(&[vec![wide_u, hole_v1]], 16, 0));
+
+    let hole_count = |rs: &[Vec<[i32; 2]>]| rs.iter().filter(|r| shoelace_2x_i64(r) < 0).count();
+    assert_eq!(hole_count(&rings_v0), 1, "hole starting on quantized edge midpoint must be preserved: {rings_v0:?}");
+    assert_eq!(hole_count(&rings_v1), 1, "rotated hole must also be preserved: {rings_v1:?}");
+}
+
+#[test]
 fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
     // 8x8 categorical grid:
     // - Class 1: outer ring [1..7, 1..7] with a 3x3 hole [2..5, 2..5]
@@ -304,4 +352,48 @@ fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
         1,
         "edge-snapped hole must not be silently dropped, got {rings:?}"
     );
+}
+
+#[test]
+fn mvt_narrow_mouthed_bay_stays_open_as_hole_not_solid_exterior() {
+    // Reviewer reproduction: valid simple polygon whose narrow bay mouth (y 9.8..10.2 at x=2)
+    // snaps to the single integer vertex (2, 10) while the top notch at (16, 0) triggers
+    // bridge/pinch splitting. The bay triangle (10,6)-(10,14)-(2,10) is a VOID and must be
+    // emitted as a CCW interior hole (never reversed into a solid CW exterior that fills the bay).
+    let poly = vec![vec![
+        [2.0, -4.0],
+        [30.0, -4.0],
+        [30.0, 20.0],
+        [20.0, 20.0],
+        [16.0, 0.0],
+        [12.0, 20.0],
+        [2.0, 20.0],
+        [2.0, 10.2],
+        [10.0, 14.0],
+        [10.0, 6.0],
+        [2.0, 9.8],
+        [2.0, -4.0],
+    ]];
+    let cmds = encode_polygons_mvt(&[poly], 32, 0);
+    let rings = decode_mvt_polygon_rings(&cmds);
+    let exteriors: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
+    let holes: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
+    assert!(!exteriors.is_empty(), "expected solid exterior components, got {rings:?}");
+    assert_eq!(
+        holes.len(),
+        1,
+        "pinched bay void must be emitted as 1 CCW hole, not flipped to an exterior; rings={rings:?}"
+    );
+
+    // Net signed coverage at (8.0, 10.0) inside the bay must be 0 (open void, NOT filled!).
+    let cov_at = |px: f64, py: f64| -> i32 {
+        rings
+            .iter()
+            .filter(|r| point_in_ring(px, py, r))
+            .map(|r| if shoelace_2x_i64(r) > 0 { 1 } else { -1 })
+            .sum()
+    };
+    assert_eq!(cov_at(8.0, 10.0), 0, "narrow-mouthed bay must stay open (cov=0), got rings={rings:?}");
+    assert_eq!(cov_at(25.0, 10.0), 1, "right solid body must be covered");
+    assert_eq!(cov_at(5.0, 18.0), 1, "left solid body outside bay must be covered");
 }

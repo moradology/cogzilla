@@ -21,7 +21,8 @@ use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 use crate::resample::GpuSlab;
-use crate::wgpu_util::{create_buffer_checked, safe_unmap, with_error_scopes};
+use crate::wgpu_util::{MapWaitError, create_buffer_checked, safe_unmap, with_error_scopes};
+use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
 #[repr(C)]
@@ -784,12 +785,213 @@ pub struct CoalescerStats {
     pub max_batch_seen: usize,
 }
 
+/// Inclusive upper bounds (in jobs) for `cogzilla_gpu_coalescer_batch_size`.
+pub const COALESCER_BATCH_SIZE_BOUNDS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+/// Inclusive upper bounds (in microseconds) for `cogzilla_gpu_coalescer_queue_wait_seconds`.
+pub const COALESCER_QUEUE_WAIT_US_BOUNDS: [u64; 16] = [
+    25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000,
+    500_000, 1_000_000, 5_000_000,
+];
+
+/// Inclusive upper bounds (in microseconds) for `cogzilla_gpu_coalescer_readback_seconds`.
+pub const COALESCER_READBACK_US_BOUNDS: [u64; 20] = [
+    50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+    1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000, 120_000_000,
+];
+
+/// Reason a job submission was rejected at admission in [`GpuCoalescer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum CoalescerRejectionReason {
+    Unhealthy = 0,
+    AdapterBufferLimit = 1,
+    QueueFull = 2,
+    WorkerUnavailable = 3,
+}
+
+impl CoalescerRejectionReason {
+    pub const ALL: [Self; 4] = [
+        Self::Unhealthy,
+        Self::AdapterBufferLimit,
+        Self::QueueFull,
+        Self::WorkerUnavailable,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unhealthy => "unhealthy",
+            Self::AdapterBufferLimit => "adapter_buffer_limit",
+            Self::QueueFull => "queue_full",
+            Self::WorkerUnavailable => "worker_unavailable",
+        }
+    }
+}
+
+/// Lifecycle transition of a ring frame's staging buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum StagingEvent {
+    Allocate = 0,
+    Grow = 1,
+    Shrink = 2,
+    Discard = 3,
+    AllocationFailed = 4,
+}
+
+impl StagingEvent {
+    pub const ALL: [Self; 5] = [
+        Self::Allocate,
+        Self::Grow,
+        Self::Shrink,
+        Self::Discard,
+        Self::AllocationFailed,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allocate => "allocate",
+            Self::Grow => "grow",
+            Self::Shrink => "shrink",
+            Self::Discard => "discard",
+            Self::AllocationFailed => "allocation_failed",
+        }
+    }
+}
+
+/// Classified reason a ring frame's `map_async` readback failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ReadbackFailureReason {
+    Timeout = 0,
+    MapError = 1,
+    CallbackDropped = 2,
+    DeviceLost = 3,
+}
+
+impl ReadbackFailureReason {
+    pub const ALL: [Self; 4] = [
+        Self::Timeout,
+        Self::MapError,
+        Self::CallbackDropped,
+        Self::DeviceLost,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::MapError => "map_error",
+            Self::CallbackDropped => "callback_dropped",
+            Self::DeviceLost => "device_lost",
+        }
+    }
+}
+
+/// Lock-free atomic telemetry accumulator shared between `WorkerState` and `GpuCoalescer`.
+struct CoalescerTelemetry {
+    batch_size: AtomicHistogram<7>,
+    queue_wait_us: AtomicHistogram<16>,
+    readback_us: AtomicHistogram<20>,
+    cancelled_before_submit: AtomicU64,
+    rejections: [AtomicU64; 4],
+    staging_splits: AtomicU64,
+    ring_full_waits: AtomicU64,
+    staging_events: [AtomicU64; 5],
+    readback_failures: [AtomicU64; 4],
+    ring_in_flight: AtomicUsize,
+    staging_bytes: AtomicU64,
+    staging_peak_bytes: AtomicU64,
+}
+
+impl CoalescerTelemetry {
+    fn new() -> Self {
+        Self {
+            batch_size: AtomicHistogram::new(),
+            queue_wait_us: AtomicHistogram::new(),
+            readback_us: AtomicHistogram::new(),
+            cancelled_before_submit: AtomicU64::new(0),
+            rejections: std::array::from_fn(|_| AtomicU64::new(0)),
+            staging_splits: AtomicU64::new(0),
+            ring_full_waits: AtomicU64::new(0),
+            staging_events: std::array::from_fn(|_| AtomicU64::new(0)),
+            readback_failures: std::array::from_fn(|_| AtomicU64::new(0)),
+            ring_in_flight: AtomicUsize::new(0),
+            staging_bytes: AtomicU64::new(0),
+            staging_peak_bytes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record_rejection(&self, reason: CoalescerRejectionReason) {
+        self.rejections[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_staging_event(&self, event: StagingEvent) {
+        self.staging_events[event.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_readback_failure(&self, reason: ReadbackFailureReason) {
+        self.readback_failures[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn update_staging_bytes(&self, old_bytes: u64, new_bytes: u64) {
+        let cur = self.staging_bytes.load(Ordering::Relaxed);
+        let next = cur.saturating_sub(old_bytes).saturating_add(new_bytes);
+        self.staging_bytes.store(next, Ordering::Relaxed);
+        self.staging_peak_bytes.fetch_max(next, Ordering::Relaxed);
+    }
+}
+
+/// Point-in-time snapshot of [`GpuCoalescer`] telemetry for `/metrics`.
+#[derive(Debug, Clone, Copy)]
+pub struct CoalescerTelemetrySnapshot {
+    pub batch_size: HistogramSnapshot<7>,
+    pub queue_wait_us: HistogramSnapshot<16>,
+    pub readback_us: HistogramSnapshot<20>,
+    pub cancelled_before_submit: u64,
+    pub rejections: [u64; 4],
+    pub staging_splits: u64,
+    pub ring_full_waits: u64,
+    pub staging_events: [u64; 5],
+    pub readback_failures: [u64; 4],
+    pub pending_jobs: usize,
+    pub pending_limit_jobs: usize,
+    pub ring_depth: usize,
+    pub ring_in_flight: usize,
+    pub staging_bytes: u64,
+    pub staging_peak_bytes: u64,
+    pub batch_staging_limit_bytes: u64,
+    pub window_seconds: f64,
+}
+
 type ReplyFn = Box<dyn FnOnce(Result<Vec<u8>, GpuError>) + Send>;
 
 struct PendingRequest {
     job: CoalescedJob,
     reply: ReplyFn,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    enqueued_at: Instant,
 }
 
 impl PendingRequest {
@@ -1383,6 +1585,7 @@ struct InFlightBatch {
     map_rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     ready: Arc<AtomicBool>,
     poller_guard: Arc<crate::wgpu_util::PendingMapGuard>,
+    map_started_at: Instant,
     deadline: Instant,
 }
 
@@ -1395,23 +1598,30 @@ struct RingFrame {
 }
 
 impl RingFrame {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, telemetry: &CoalescerTelemetry) -> Self {
         let init_cap = 512 * 512 * 4;
         match WorkerState::alloc_staging(device, init_cap) {
-            Ok(buf) => Self {
-                slots: Vec::new(),
-                staging_buf: Some(buf),
-                staging_words_cap: init_cap,
-                staging_idle_frames: 0,
-                in_flight: None,
-            },
-            Err(_) => Self {
-                slots: Vec::new(),
-                staging_buf: None,
-                staging_words_cap: 0,
-                staging_idle_frames: 0,
-                in_flight: None,
-            },
+            Ok(buf) => {
+                telemetry.record_staging_event(StagingEvent::Allocate);
+                telemetry.update_staging_bytes(0, (init_cap * 4) as u64);
+                Self {
+                    slots: Vec::new(),
+                    staging_buf: Some(buf),
+                    staging_words_cap: init_cap,
+                    staging_idle_frames: 0,
+                    in_flight: None,
+                }
+            }
+            Err(_) => {
+                telemetry.record_staging_event(StagingEvent::AllocationFailed);
+                Self {
+                    slots: Vec::new(),
+                    staging_buf: None,
+                    staging_words_cap: 0,
+                    staging_idle_frames: 0,
+                    in_flight: None,
+                }
+            }
         }
     }
 }
@@ -1475,6 +1685,7 @@ struct WorkerState {
     in_flight_order: VecDeque<usize>,
     free_frames: VecDeque<usize>,
     wake_tx: Option<mpsc::Sender<CoalescerMsg>>,
+    telemetry: Arc<CoalescerTelemetry>,
 }
 
 enum TerrainSource {
@@ -3783,7 +3994,10 @@ impl WorkerState {
     fn new(ctx: &GpuContext, ring_depth: usize) -> Self {
         let gpu = WorkerGpu::new(ctx);
         let depth = ring_depth.clamp(1, 4);
-        let frames: Vec<RingFrame> = (0..depth).map(|_| RingFrame::new(&gpu.device)).collect();
+        let telemetry = Arc::new(CoalescerTelemetry::new());
+        let frames: Vec<RingFrame> = (0..depth)
+            .map(|_| RingFrame::new(&gpu.device, &telemetry))
+            .collect();
         let free_frames: VecDeque<usize> = (0..depth).collect();
         Self {
             gpu,
@@ -3791,6 +4005,7 @@ impl WorkerState {
             in_flight_order: VecDeque::with_capacity(depth),
             free_frames,
             wake_tx: None,
+            telemetry,
         }
     }
 
@@ -3814,6 +4029,9 @@ impl WorkerState {
         let mut live = Vec::with_capacity(batch.len());
         for req in batch {
             if req.is_cancelled() {
+                self.telemetry
+                    .cancelled_before_submit
+                    .fetch_add(1, Ordering::Relaxed);
                 (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
             } else {
                 live.push(req);
@@ -3821,6 +4039,13 @@ impl WorkerState {
         }
         if live.is_empty() {
             return false;
+        }
+        let wait_now = Instant::now();
+        for req in &live {
+            self.telemetry.queue_wait_us.observe(
+                &COALESCER_QUEUE_WAIT_US_BOUNDS,
+                duration_to_us(wait_now.saturating_duration_since(req.enqueued_at)),
+            );
         }
         let mut batch = live;
         // Pack largest jobs into the lowest slot indices (`0..K`) so oversized transient crops
@@ -3900,12 +4125,23 @@ impl WorkerState {
                 .next_power_of_two()
                 .min(max_words)
                 .max(total_staging_words);
+            let was_none = frame.staging_buf.is_none();
+            let old_bytes = (frame.staging_words_cap * 4) as u64;
+            let new_bytes = (next_cap * 4) as u64;
             match Self::alloc_staging(&gpu.device, next_cap) {
                 Ok(buf) => {
                     frame.staging_buf = Some(buf);
                     frame.staging_words_cap = next_cap;
+                    self.telemetry.record_staging_event(if was_none {
+                        StagingEvent::Allocate
+                    } else {
+                        StagingEvent::Grow
+                    });
+                    self.telemetry.update_staging_bytes(old_bytes, new_bytes);
                 }
                 Err(e) => {
+                    self.telemetry
+                        .record_staging_event(StagingEvent::AllocationFailed);
                     let msg = e.to_string();
                     for job in prepared {
                         (job.reply)(Err(GpuError::DeviceError(msg.clone())));
@@ -3935,6 +4171,10 @@ impl WorkerState {
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
         let cmd = gpu.encode_batch(&frame.slots, staging_buf, &prepared);
         let _sub_idx = gpu.queue.submit(Some(cmd));
+        self.telemetry
+            .batch_size
+            .observe(&COALESCER_BATCH_SIZE_BOUNDS, prepared.len() as u64);
+        self.telemetry.ring_in_flight.fetch_add(1, Ordering::Relaxed);
 
         let total_bytes = (total_staging_words * 4) as u64;
         let slice = staging_buf.slice(..total_bytes);
@@ -3944,6 +4184,7 @@ impl WorkerState {
         let poller_guard = gpu.poller.prepare_pending();
         let cb_guard = Arc::clone(&poller_guard);
         let wake_cb = self.wake_tx.clone();
+        let map_started_at = Instant::now();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             cb_guard.release();
             let _ = tx.send(res);
@@ -3959,6 +4200,7 @@ impl WorkerState {
             map_rx,
             ready,
             poller_guard,
+            map_started_at,
             deadline: Instant::now() + gpu.readback_timeout,
         });
         true
@@ -3974,22 +4216,44 @@ impl WorkerState {
         batch: InFlightBatch,
         timeout: Duration,
         health: &GpuHealth,
+        telemetry: &CoalescerTelemetry,
     ) {
-        let map_res =
-            crate::wgpu_util::GpuCompletionPoller::wait_map_rx(&batch.map_rx, timeout, health);
+        struct InFlightDecrement<'a>(&'a CoalescerTelemetry);
+        impl Drop for InFlightDecrement<'_> {
+            fn drop(&mut self) {
+                self.0.ring_in_flight.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _in_flight_guard = InFlightDecrement(telemetry);
+
+        let map_res = crate::wgpu_util::GpuCompletionPoller::wait_map_rx_classified(
+            &batch.map_rx,
+            timeout,
+            health,
+        );
         // Always release the poller guard on exit so a timed-out/lost frame never leaves
         // `GpuCompletionPoller` spinning while wgpu still owns the callback's Arc clone.
         batch.poller_guard.release();
         match map_res {
-            Err(e) => {
+            Err(map_err) => {
+                let failure_reason = match &map_err {
+                    MapWaitError::Timeout(_) => ReadbackFailureReason::Timeout,
+                    MapWaitError::Map(_) => ReadbackFailureReason::MapError,
+                    MapWaitError::CallbackDropped => ReadbackFailureReason::CallbackDropped,
+                    MapWaitError::DeviceLost(_) => ReadbackFailureReason::DeviceLost,
+                };
+                telemetry.record_readback_failure(failure_reason);
                 // Unmap (best-effort) and drop the staging buffer so the next batch submitted
                 // into this ring frame allocates a fresh buffer instead of colliding with a
                 // still-mapped or pending-map buffer.
                 if let Some(old_buf) = frame.staging_buf.take() {
+                    let old_bytes = (frame.staging_words_cap * 4) as u64;
                     safe_unmap(device, &old_buf);
+                    telemetry.record_staging_event(StagingEvent::Discard);
+                    telemetry.update_staging_bytes(old_bytes, 0);
                 }
                 frame.staging_words_cap = 0;
-                match e {
+                match map_err.into_gpu_error() {
                     GpuError::DeviceLost(reason) => {
                         for job in batch.prepared {
                             (job.reply)(Err(GpuError::DeviceLost(reason.clone())));
@@ -4004,6 +4268,10 @@ impl WorkerState {
                 }
             }
             Ok(()) => {
+                telemetry.readback_us.observe(
+                    &COALESCER_READBACK_US_BOUNDS,
+                    duration_to_us(batch.map_started_at.elapsed()),
+                );
                 let Some(ref staging_buf) = frame.staging_buf else {
                     for job in batch.prepared {
                         (job.reply)(Err(GpuError::BufferMap(
@@ -4038,8 +4306,11 @@ impl WorkerState {
                     frame.staging_words_cap > MAX_RETAINED_STAGING_WORDS,
                     used_oversized_staging,
                 ) {
+                    let old_bytes = (frame.staging_words_cap * 4) as u64;
                     frame.staging_buf = None;
                     frame.staging_words_cap = 0;
+                    telemetry.record_staging_event(StagingEvent::Shrink);
+                    telemetry.update_staging_bytes(old_bytes, 0);
                 }
                 for slot in &mut frame.slots {
                     slot.maybe_shrink_oversized(device);
@@ -4065,6 +4336,14 @@ impl WorkerState {
     /// is true and no frame is ready yet, waits up to the earliest deadline across in-flight
     /// frames for a frame to complete or expire.
     fn drain_completed(&mut self, wait_oldest: bool) -> usize {
+        self.drain_completed_inner(wait_oldest, false)
+    }
+
+    fn drain_for_free_frame(&mut self) -> usize {
+        self.drain_completed_inner(true, true)
+    }
+
+    fn drain_completed_inner(&mut self, wait_oldest: bool, count_ring_full: bool) -> usize {
         if self.in_flight_order.is_empty() {
             return 0;
         }
@@ -4097,6 +4376,7 @@ impl WorkerState {
                         batch,
                         remaining,
                         &self.gpu.health,
+                        &self.telemetry,
                     );
                 }
                 self.free_frames.push_back(frame_idx);
@@ -4109,6 +4389,11 @@ impl WorkerState {
         // Pass 2: if caller needs a free slot (`wait_oldest`) and none drained yet, block on the
         // frame with the earliest deadline.
         if drained == 0 && wait_oldest && !self.in_flight_order.is_empty() {
+            if count_ring_full && self.free_frames.is_empty() {
+                self.telemetry
+                    .ring_full_waits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let now = Instant::now();
             let earliest_pos = self
                 .in_flight_order
@@ -4137,6 +4422,7 @@ impl WorkerState {
                         batch,
                         remaining,
                         &self.gpu.health,
+                        &self.telemetry,
                     );
                 }
                 self.free_frames.push_back(frame_idx);
@@ -4160,7 +4446,10 @@ pub struct GpuCoalescer {
     jobs_executed: Arc<AtomicU64>,
     max_batch_seen: Arc<AtomicUsize>,
     pending_count: Arc<AtomicUsize>,
+    telemetry: Arc<CoalescerTelemetry>,
     max_pending: usize,
+    ring_depth: usize,
+    window: Duration,
     max_frame_staging_bytes: u64,
     max_slot_storage_bytes: u64,
 }
@@ -4221,6 +4510,8 @@ impl GpuCoalescer {
 
         let mut state = WorkerState::new(ctx, ring_depth);
         state.wake_tx = Some(tx.clone());
+        let telemetry = Arc::clone(&state.telemetry);
+        let w_telemetry = Arc::clone(&telemetry);
         #[allow(clippy::expect_used)]
         let worker = std::thread::Builder::new()
             .name("cogzilla-gpu-coalescer".into())
@@ -4236,7 +4527,7 @@ impl GpuCoalescer {
                     // 2. If all ring frames are currently in flight, wait ONLY for the oldest
                     //    submission so the other (N-1) frames keep executing on the GPU.
                     if state.free_frames.is_empty() {
-                        state.drain_completed(true);
+                        state.drain_for_free_frame();
                         continue;
                     }
 
@@ -4249,6 +4540,9 @@ impl GpuCoalescer {
                                             req: PendingRequest|
                      -> bool {
                         if req.is_cancelled() {
+                            w_telemetry
+                                .cancelled_before_submit
+                                .fetch_add(1, Ordering::Relaxed);
                             (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
                             return true;
                         }
@@ -4256,6 +4550,7 @@ impl GpuCoalescer {
                         if !batch.is_empty()
                             && batch_bytes.saturating_add(req_bytes) > max_frame_staging_bytes
                         {
+                            w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
                             *deferred = Some(req);
                             return false;
                         }
@@ -4409,7 +4704,7 @@ impl GpuCoalescer {
                         if let Some(idx) = state.free_frames.pop_front() {
                             break idx;
                         }
-                        state.drain_completed(true);
+                        state.drain_for_free_frame();
                     };
                     let to_run = std::mem::take(&mut batch);
                     if state.submit_batch(frame_idx, to_run) {
@@ -4437,7 +4732,10 @@ impl GpuCoalescer {
             jobs_executed,
             max_batch_seen,
             pending_count,
+            telemetry,
             max_pending,
+            ring_depth,
+            window,
             max_frame_staging_bytes,
             max_slot_storage_bytes,
         }
@@ -4472,13 +4770,21 @@ impl GpuCoalescer {
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
-        self.health.check()?;
+        if let Err(e) = self.health.check() {
+            self.telemetry
+                .record_rejection(CoalescerRejectionReason::Unhealthy);
+            return Err(e);
+        }
         let Some(ref tx) = self.tx else {
+            self.telemetry
+                .record_rejection(CoalescerRejectionReason::WorkerUnavailable);
             return Err(GpuError::BufferMap("coalescer shut down".into()));
         };
         let (staging_bytes, slot_bytes) = job.estimated_staging_and_slot_bytes();
         if staging_bytes > self.max_frame_staging_bytes || slot_bytes > self.max_slot_storage_bytes
         {
+            self.telemetry
+                .record_rejection(CoalescerRejectionReason::AdapterBufferLimit);
             return Err(GpuError::InvalidDimensions(format!(
                 "coalesced job output ({staging_bytes} B staging / {slot_bytes} B slot) exceeds adapter buffer limit"
             )));
@@ -4506,6 +4812,8 @@ impl GpuCoalescer {
         let mut cur = self.pending_count.load(Ordering::Acquire);
         loop {
             if cur >= self.max_pending {
+                self.telemetry
+                    .record_rejection(CoalescerRejectionReason::QueueFull);
                 return Err(GpuError::BufferMap("coalescer queue full".into()));
             }
             match self.pending_count.compare_exchange_weak(
@@ -4530,10 +4838,13 @@ impl GpuCoalescer {
                 on_done(res);
             }),
             cancelled,
+            enqueued_at: Instant::now(),
         })));
         if send_res.is_err() {
             // `PendingRequest` (and `permit` inside its closure) was dropped on send failure,
             // automatically releasing the permit exactly once.
+            self.telemetry
+                .record_rejection(CoalescerRejectionReason::WorkerUnavailable);
             return Err(GpuError::BufferMap("coalescer worker exited".into()));
         }
         Ok(())
@@ -4556,6 +4867,38 @@ impl GpuCoalescer {
             batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
             jobs_executed: self.jobs_executed.load(Ordering::Relaxed),
             max_batch_seen: self.max_batch_seen.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Lock-free snapshot of coalescer histograms, lifecycle counters, and gauges.
+    pub fn telemetry_snapshot(&self) -> CoalescerTelemetrySnapshot {
+        CoalescerTelemetrySnapshot {
+            batch_size: self.telemetry.batch_size.snapshot(),
+            queue_wait_us: self.telemetry.queue_wait_us.snapshot(),
+            readback_us: self.telemetry.readback_us.snapshot(),
+            cancelled_before_submit: self
+                .telemetry
+                .cancelled_before_submit
+                .load(Ordering::Relaxed),
+            rejections: std::array::from_fn(|i| {
+                self.telemetry.rejections[i].load(Ordering::Relaxed)
+            }),
+            staging_splits: self.telemetry.staging_splits.load(Ordering::Relaxed),
+            ring_full_waits: self.telemetry.ring_full_waits.load(Ordering::Relaxed),
+            staging_events: std::array::from_fn(|i| {
+                self.telemetry.staging_events[i].load(Ordering::Relaxed)
+            }),
+            readback_failures: std::array::from_fn(|i| {
+                self.telemetry.readback_failures[i].load(Ordering::Relaxed)
+            }),
+            pending_jobs: self.pending_count.load(Ordering::Relaxed),
+            pending_limit_jobs: self.max_pending,
+            ring_depth: self.ring_depth,
+            ring_in_flight: self.telemetry.ring_in_flight.load(Ordering::Relaxed),
+            staging_bytes: self.telemetry.staging_bytes.load(Ordering::Relaxed),
+            staging_peak_bytes: self.telemetry.staging_peak_bytes.load(Ordering::Relaxed),
+            batch_staging_limit_bytes: self.max_frame_staging_bytes,
+            window_seconds: self.window.as_secs_f64(),
         }
     }
 }
@@ -5143,6 +5486,7 @@ mod tests {
                     let _ = tx.send(res);
                 }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             };
             (req, rx)
         };
@@ -5162,6 +5506,7 @@ mod tests {
             in_flight,
             Duration::from_millis(5),
             &state.gpu.health,
+            &state.telemetry,
         );
         let err1 = rx1.recv().unwrap().unwrap_err();
         assert!(
@@ -5173,6 +5518,17 @@ mod tests {
             "timed-out staging buffer must be dropped so frame cannot be reused while mapped"
         );
         assert_eq!(state.frames[0].staging_words_cap, 0);
+        assert_eq!(
+            state.telemetry.readback_failures[ReadbackFailureReason::Timeout.index()]
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            state.telemetry.staging_events[StagingEvent::Discard.index()].load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(state.telemetry.ring_in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(state.telemetry.staging_bytes.load(Ordering::Relaxed), 0);
 
         // Reuse the exact same ring frame 0 for a new batch — must allocate a fresh staging
         // buffer and succeed without "Buffer is still mapped" / "Buffer is already mapped".
@@ -5198,6 +5554,7 @@ mod tests {
             in_flight3,
             Duration::from_secs(1),
             &state.gpu.health,
+            &state.telemetry,
         );
         let err3 = rx3.recv().unwrap().unwrap_err();
         assert!(
@@ -5205,6 +5562,15 @@ mod tests {
             "expected BufferMap error on BufferAsyncError, got {err3:?}"
         );
         assert!(state.frames[0].staging_buf.is_none());
+        assert_eq!(
+            state.telemetry.readback_failures[ReadbackFailureReason::MapError.index()]
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            state.telemetry.staging_events[StagingEvent::Discard.index()].load(Ordering::Relaxed),
+            2
+        );
 
         // Reuse frame 0 once more and verify clean output.
         let (req4, rx4) = mk_req(slab);
@@ -5214,6 +5580,12 @@ mod tests {
         let bytes4 = rx4.recv().unwrap().unwrap();
         assert_eq!(bytes4, bytes2);
         assert!(ctx.is_healthy());
+        assert_eq!(
+            state.telemetry.staging_events[StagingEvent::Allocate.index()].load(Ordering::Relaxed),
+            3
+        );
+        assert_eq!(state.telemetry.readback_us.snapshot().total_count(), 2);
+        assert_eq!(state.telemetry.ring_in_flight.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -5336,6 +5708,7 @@ mod tests {
                 let _ = tx.send(res);
             }),
             cancelled: None,
+            enqueued_at: Instant::now(),
         };
         let frame_idx = state.free_frames.pop_front().unwrap();
         assert!(state.submit_batch(frame_idx, vec![req]));
@@ -5360,6 +5733,16 @@ mod tests {
             "expected BufferMap timeout on expired stalled frame, got {err:?}"
         );
         assert!(state.frames[frame_idx].staging_buf.is_none());
+        assert_eq!(
+            state.telemetry.readback_failures[ReadbackFailureReason::Timeout.index()]
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            state.telemetry.staging_events[StagingEvent::Discard.index()].load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(state.telemetry.ring_in_flight.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -5462,8 +5845,8 @@ mod tests {
         };
 
         let slab_a = make_unique_slab(100.0, 4);
-        let slab_b = make_unique_slab(500.0, 4); // same family & same size as A, distinct values!
-        let slab_c = make_unique_slab(200.0, 8); // different size (8x8 IndexedU8)
+        let slab_b = make_unique_slab(500.0, 4); // same family & same size (64B) as A, distinct values!
+        let slab_c = make_unique_slab(200.0, 9); // odd 9x9 IndexedU8 (108B staging != 64B, tests sort + non-4-multiple padding!)
         let slab_d = make_unique_slab(900.0, 4); // cancelled pre-encode
         let slab_e = make_unique_slab(300.0, 4); // frame 1 out-of-order batch
         let slab_f = make_unique_slab(700.0, 4); // reused-slot sentinel
@@ -5472,7 +5855,7 @@ mod tests {
         let serial = GpuCoalescer::new(&ctx, 1, 0);
         let ref_a = serial.submit(make_job_f32(Arc::clone(&slab_a), 4)).unwrap();
         let ref_b = serial.submit(make_job_f32(Arc::clone(&slab_b), 4)).unwrap();
-        let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 8)).unwrap();
+        let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 9)).unwrap();
         let ref_e = serial.submit(make_job_f32(Arc::clone(&slab_e), 4)).unwrap();
         let ref_f = serial.submit(make_job_f32(Arc::clone(&slab_f), 4)).unwrap();
         assert_ne!(ref_a, ref_b, "sibling same-family jobs must have distinct outputs");
@@ -5491,27 +5874,40 @@ mod tests {
                 job: make_job_f32(slab_a, 4),
                 reply: Box::new(move |r| { let _ = tx_a.send(r); }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             },
             PendingRequest {
                 job: make_job_f32(slab_d, 4),
                 reply: Box::new(move |r| { let _ = tx_d.send(r); }),
                 cancelled: Some(cancel_flag),
+                enqueued_at: Instant::now(),
             },
             PendingRequest {
-                job: make_job_idx8(slab_c, 8),
+                job: make_job_idx8(slab_c, 9),
                 reply: Box::new(move |r| { let _ = tx_c.send(r); }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             },
             PendingRequest {
                 job: make_job_f32(slab_b, 4),
                 reply: Box::new(move |r| { let _ = tx_b.send(r); }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             },
         ];
 
         let frame0 = state.free_frames.pop_front().unwrap();
         assert!(state.submit_batch(frame0, batch0), "batch0 must submit");
         state.in_flight_order.push_back(frame0);
+
+        {
+            let in_flight0 = state.frames[frame0].in_flight.as_ref().unwrap();
+            assert_eq!(in_flight0.prepared.len(), 3, "cancelled job D must not be encoded");
+            let mut byte_lens: Vec<usize> =
+                in_flight0.prepared.iter().map(|j| j.out_words * 4).collect();
+            byte_lens.sort();
+            assert_eq!(byte_lens, vec![64, 64, 108], "non-uniform staging sizes (64B vs 108B)");
+        }
 
         // Pre-encode cancelled job D must fail immediately with Cancelled (never corrupting A/B/C).
         let err_d = rx_d
@@ -5542,6 +5938,7 @@ mod tests {
                 job: make_job_f32(slab_e, 4),
                 reply: Box::new(move |r| { let _ = tx_e.send(r); }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             }],
         ));
         state.in_flight_order.push_back(frame1);
@@ -5602,6 +5999,7 @@ mod tests {
                 job: make_job_f32(slab_f, 4),
                 reply: Box::new(move |r| { let _ = tx_f.send(r); }),
                 cancelled: None,
+                enqueued_at: Instant::now(),
             }],
         ));
         state.in_flight_order.push_back(second_free);
@@ -5613,5 +6011,187 @@ mod tests {
         );
         assert!(state.in_flight_order.is_empty());
         assert_eq!(state.free_frames.len(), 2, "zero leaked ring frames after sentinel");
+        assert_eq!(
+            state.telemetry.cancelled_before_submit.load(Ordering::Relaxed),
+            1
+        );
+        let batch_snap = state.telemetry.batch_size.snapshot();
+        assert_eq!(batch_snap.total_count(), 3, "three actual submits (sizes 3, 1, 1)");
+        assert_eq!(batch_snap.sum, 5);
+        assert_eq!(state.telemetry.queue_wait_us.snapshot().total_count(), 5);
+        assert_eq!(state.telemetry.readback_us.snapshot().total_count(), 3);
+        assert_eq!(state.telemetry.ring_in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure",
+        ) else {
+            return;
+        };
+        let mut state = WorkerState::new(&ctx, 1);
+        let init_bytes = state.telemetry.staging_bytes.load(Ordering::Relaxed);
+        assert_eq!(init_bytes, (512 * 512 * 4 * 4) as u64);
+
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).unwrap());
+
+        // 1. Mixed batch with 1 invalid-dimension prep failure + 1 valid job:
+        //    actual submitted batch_size must record 1 (prepared.len()), not 2.
+        let (tx_bad, rx_bad) = mpsc::channel();
+        let (tx_ok, rx_ok) = mpsc::channel();
+        let bad_job = CoalescedJob::Colormap {
+            slab: Arc::clone(&slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: vec![],
+                v: vec![0.0],
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::Rgba8,
+        };
+        let small_job = |s: Arc<GpuSlab>| CoalescedJob::Colormap {
+            slab: s,
+            plan: OwnedCoordPlan::Separable1D {
+                u: vec![0.0, 1.0, 2.0, 3.0],
+                v: vec![0.0, 1.0, 2.0, 3.0],
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::Rgba8,
+        };
+        assert!(state.submit_batch(
+            0,
+            vec![
+                PendingRequest {
+                    job: bad_job,
+                    reply: Box::new(move |r| {
+                        let _ = tx_bad.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                },
+                PendingRequest {
+                    job: small_job(Arc::clone(&slab)),
+                    reply: Box::new(move |r| {
+                        let _ = tx_ok.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                },
+            ]
+        ));
+        state.in_flight_order.push_back(0);
+        assert_eq!(state.drain_completed(true), 1);
+        assert!(rx_bad.recv().unwrap().is_err());
+        assert!(rx_ok.recv().unwrap().is_ok());
+        assert_eq!(state.telemetry.batch_size.snapshot().total_count(), 1);
+        assert_eq!(state.telemetry.batch_size.snapshot().sum, 1);
+
+        // 2. Oversized staging grow (> MAX_RETAINED_STAGING_WORDS = 16M words = 64 MiB):
+        //    submit a 4097x4097 Rgba8 job (16_785_409 words > 16_777_216) to trigger Grow,
+        //    then run OVERSIZED_IDLE_SHRINK_FRAMES small jobs to trigger Shrink while peak stays high.
+        let big_dim = 4097usize;
+        let max_buf = ctx.device.limits().max_buffer_size;
+        if ((big_dim * big_dim * 4) as u64) <= max_buf / 2 {
+            let (tx_big, rx_big) = mpsc::channel();
+            assert!(state.submit_batch(
+                0,
+                vec![PendingRequest {
+                    job: CoalescedJob::Colormap {
+                        slab: Arc::clone(&slab),
+                        plan: OwnedCoordPlan::Separable1D {
+                            u: vec![0.0; big_dim],
+                            v: vec![0.0; big_dim],
+                        },
+                        mode: GpuColormapMode::Nearest,
+                        rescale_min: 0.0,
+                        rescale_max: 1.0,
+                        lut_u32: [0u32; 256],
+                        output: CoalescedOutput::Rgba8,
+                    },
+                    reply: Box::new(move |r| {
+                        let _ = tx_big.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                }]
+            ));
+            state.in_flight_order.push_back(0);
+            assert_eq!(state.drain_completed(true), 1);
+            assert!(rx_big.recv().unwrap().is_ok());
+            assert_eq!(
+                state.telemetry.staging_events[StagingEvent::Grow.index()].load(Ordering::Relaxed),
+                1
+            );
+            let peak = state.telemetry.staging_peak_bytes.load(Ordering::Relaxed);
+            assert!(peak > (MAX_RETAINED_STAGING_WORDS as u64) * 4);
+
+            for _ in 0..OVERSIZED_IDLE_SHRINK_FRAMES {
+                let (tx_s, rx_s) = mpsc::channel();
+                assert!(state.submit_batch(
+                    0,
+                    vec![PendingRequest {
+                        job: small_job(Arc::clone(&slab)),
+                        reply: Box::new(move |r| {
+                            let _ = tx_s.send(r);
+                        }),
+                        cancelled: None,
+                        enqueued_at: Instant::now(),
+                    }]
+                ));
+                state.in_flight_order.push_back(0);
+                assert_eq!(state.drain_completed(true), 1);
+                assert!(rx_s.recv().unwrap().is_ok());
+            }
+            assert_eq!(
+                state.telemetry.staging_events[StagingEvent::Shrink.index()]
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(state.telemetry.staging_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                state.telemetry.staging_peak_bytes.load(Ordering::Relaxed),
+                peak,
+                "peak staging bytes must be retained after idle shrink"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_telemetry_records_queue_full_rejection() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("coalescer_telemetry_records_queue_full_rejection")
+        else {
+            return;
+        };
+        let coalescer = GpuCoalescer::new(&ctx, 1, 0);
+        // Saturate pending_count to max_pending to exercise QueueFull without blocking the worker.
+        coalescer
+            .pending_count
+            .store(coalescer.max_pending, Ordering::Release);
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).unwrap());
+        let err = coalescer
+            .submit(CoalescedJob::Colormap {
+                slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0u32; 256],
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap_err();
+        assert!(matches!(err, GpuError::BufferMap(ref m) if m.contains("queue full")));
+        let snap = coalescer.telemetry_snapshot();
+        assert_eq!(snap.rejections[CoalescerRejectionReason::QueueFull.index()], 1);
+        coalescer.pending_count.store(0, Ordering::Release);
     }
 }

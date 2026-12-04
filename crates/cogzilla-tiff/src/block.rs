@@ -35,29 +35,163 @@ impl SidecarTileRange {
     }
 }
 
+/// One overlapping internal mask tile/strip slice contributing to a mismatched-grid data block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskOverlapPiece {
+    /// Linear tile/strip index within the mask IFD.
+    pub mask_idx: usize,
+    /// Byte offset from the start of the TIFF stream.
+    pub offset: u64,
+    /// Compressed byte length of the mask tile/strip.
+    pub len: u32,
+    /// Actual stored row count of this mask tile/strip (`< mask.tile_height` on partial final strip).
+    pub mask_rows: u32,
+    /// Source X origin inside the decoded mask tile.
+    pub src_x: u32,
+    /// Source Y origin inside the decoded mask tile.
+    pub src_y: u32,
+    /// Destination X origin inside the data block's validity buffer.
+    pub dst_x: u32,
+    /// Destination Y origin inside the data block's validity buffer.
+    pub dst_y: u32,
+    /// Width of the overlapping pixel rectangle to copy.
+    pub copy_w: u32,
+    /// Height of the overlapping pixel rectangle to copy.
+    pub copy_h: u32,
+}
+
+/// Resolution plan for an internal transparency mask IFD whose tile/strip grid may differ from
+/// the data IFD's tile/strip grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskBlockPlan {
+    /// Fast path: mask IFD shares the exact tile/strip geometry of the data IFD.
+    SameGrid(SidecarTileRange),
+    /// Mismatched grid where every overlapping mask tile is sparse (`byte_count == 0`) or the
+    /// data block lies outside the mask's valid image extent — 100% transparent, zero I/O needed.
+    SparseTransparent,
+    /// Mismatched grid requiring one or more overlapping mask tiles to be decoded and stitched
+    /// into a `(dst_width × dst_height)` validity buffer at data-block stride.
+    Stitched {
+        /// Width of the destination data block in pixels (`ifd.tile_width`).
+        dst_width: u32,
+        /// Stored height of the destination data block in pixels (`ifd.block_height(tile_idx)`).
+        dst_height: u32,
+        /// Populated (`byte_count > 0`) mask tile overlaps to fetch and copy. Sparse overlaps
+        /// are omitted because the stitched buffer is zero-initialized.
+        pieces: Vec<MaskOverlapPiece>,
+    },
+}
+
+impl MaskBlockPlan {
+    /// Stitch pre-decoded mask blocks (resolved by `mask_idx` via `get_decoded`) into a
+    /// `(dst_width × dst_height)` validity buffer (`0` = nodata, `255` = valid) at data-block
+    /// stride. Callers decoding multiple data tiles that overlap the same larger mask block
+    /// (e.g. a single-strip mask spanning many data tiles) can decode each `mask_idx` once and
+    /// share the decoded buffer across tiles.
+    pub fn stitch_from_decoded<'b>(
+        mask_ifd: &MaskIfdMeta,
+        dst_width: u32,
+        dst_height: u32,
+        pieces: &[MaskOverlapPiece],
+        mut get_decoded: impl FnMut(usize) -> Option<&'b [u8]>,
+    ) -> Result<Vec<u8>, CodecError> {
+        let dst_w = dst_width as usize;
+        let dst_h = dst_height as usize;
+        let src_w = mask_ifd.tile_width as usize;
+        let mut out = vec![0u8; dst_w.saturating_mul(dst_h)];
+        for piece in pieces {
+            let decoded = get_decoded(piece.mask_idx).ok_or_else(|| {
+                CodecError::Unsupported(
+                    "missing pre-decoded mask block for stitched internal mask".into(),
+                )
+            })?;
+            let copy_w = piece.copy_w as usize;
+            let copy_h = piece.copy_h as usize;
+            let src_x = piece.src_x as usize;
+            let src_y = piece.src_y as usize;
+            let dst_x = piece.dst_x as usize;
+            let dst_y = piece.dst_y as usize;
+            for row in 0..copy_h {
+                let s_off = (src_y + row).saturating_mul(src_w).saturating_add(src_x);
+                let d_off = (dst_y + row).saturating_mul(dst_w).saturating_add(dst_x);
+                if let (Some(src_slice), Some(dst_slice)) = (
+                    decoded.get(s_off..s_off.saturating_add(copy_w)),
+                    out.get_mut(d_off..d_off.saturating_add(copy_w)),
+                ) {
+                    dst_slice.copy_from_slice(src_slice);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode and stitch `piece_bytes` (aligned 1-to-1 with `pieces`) into a `(dst_width × dst_height)`
+    /// validity buffer (`0` = nodata, `255` = valid) at data-block stride.
+    pub fn decode_stitched(
+        mask_ifd: &MaskIfdMeta,
+        dst_width: u32,
+        dst_height: u32,
+        pieces: &[MaskOverlapPiece],
+        piece_bytes: &[&[u8]],
+    ) -> Result<Vec<u8>, CodecError> {
+        if pieces.len() != piece_bytes.len() {
+            return Err(CodecError::Unsupported(
+                "mismatched mask piece byte count for stitched internal mask decode".into(),
+            ));
+        }
+        let mut decoded_pieces = Vec::with_capacity(pieces.len());
+        for (piece, bytes) in pieces.iter().zip(piece_bytes.iter()) {
+            decoded_pieces.push(decode_mask_tile_rows(bytes, &mask_ifd.layout, piece.mask_rows)?);
+        }
+        let mut idx = 0usize;
+        Self::stitch_from_decoded(mask_ifd, dst_width, dst_height, pieces, |_| {
+            let slice = decoded_pieces.get(idx).map(Vec::as_slice);
+            idx += 1;
+            slice
+        })
+    }
+}
+
+/// Return `true` when `mask_ifd` shares the exact tile/strip block grid of `ifd`.
+#[inline]
+pub const fn mask_grid_matches_ifd(ifd: &IfdMeta, mask_ifd: &MaskIfdMeta) -> bool {
+    mask_ifd.tile_width == ifd.tile_width
+        && mask_ifd.tile_height == ifd.tile_height
+        && mask_ifd.tiles_across == ifd.tiles_across
+        && mask_ifd.tiles_down == ifd.tiles_down
+}
+
 /// Single source of truth for selecting which validity sidecar (if any) governs an [`IfdMeta`].
 ///
-/// When `apply_mask` is true and a matching internal `mask_ifd` is present, that mask IFD
+/// When `apply_mask` is true and an internal `mask_ifd` is present, that mask IFD
 /// exclusively governs validity (so a planar or chunky alpha band is neither fetched nor applied
 /// as a second validity mask, matching GDAL and ensuring `mask=255, alpha=0` remains valid).
 #[derive(Debug, Clone, Copy)]
 pub enum ValiditySidecar<'a> {
     /// No validity sidecar tile is required.
     None,
-    /// An internal transparency mask IFD (`NewSubfileType & 4 != 0`) with matching tile geometry.
+    /// An internal transparency mask IFD (`NewSubfileType & 4 != 0`), with matching or mismatched
+    /// tile/strip geometry.
     Mask(&'a MaskIfdMeta),
     /// A separate alpha plane in a `PlanarConfig::Planar` IFD (0-based plane index).
     PlanarAlpha(usize),
 }
 
 impl<'a> ValiditySidecar<'a> {
-    /// Resolve the sidecar tile byte range for linear tile index `tile_idx` in `ifd`.
+    /// Resolve the single-tile sidecar byte range for linear tile index `tile_idx` in `ifd`.
+    ///
+    /// For a [`Self::Mask`] whose tile/strip grid differs from `ifd`, returns
+    /// [`SidecarTileRange::NotApplicable`]; use [`Self::mask_block_plan`] to resolve all
+    /// overlapping mask tiles.
     #[inline]
     pub fn tile_range(&self, ifd: &IfdMeta, tile_idx: u32) -> SidecarTileRange {
         let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
         match *self {
             Self::None => SidecarTileRange::NotApplicable,
             Self::Mask(mask_ifd) => {
+                if !mask_grid_matches_ifd(ifd, mask_ifd) {
+                    return SidecarTileRange::NotApplicable;
+                }
                 let mask_idx = (tile_idx as usize) % per_plane;
                 let Some(&len) = mask_ifd.tile_byte_counts.get(mask_idx) else {
                     return SidecarTileRange::NotApplicable;
@@ -88,6 +222,100 @@ impl<'a> ValiditySidecar<'a> {
                     SidecarTileRange::Present { offset, len }
                 }
             }
+        }
+    }
+
+    /// Resolve the [`MaskBlockPlan`] for linear tile index `tile_idx` in `ifd` when `self` is
+    /// [`Self::Mask`]. Returns `None` for [`Self::None`] and [`Self::PlanarAlpha`].
+    pub fn mask_block_plan(&self, ifd: &IfdMeta, tile_idx: u32) -> Option<MaskBlockPlan> {
+        let mask_ifd = self.mask_ifd()?;
+        if mask_grid_matches_ifd(ifd, mask_ifd) {
+            return Some(MaskBlockPlan::SameGrid(self.tile_range(ifd, tile_idx)));
+        }
+        if ifd.tiles_across == 0
+            || ifd.tiles_down == 0
+            || ifd.tile_width == 0
+            || ifd.tile_height == 0
+            || mask_ifd.tiles_across == 0
+            || mask_ifd.tiles_down == 0
+            || mask_ifd.tile_width == 0
+            || mask_ifd.tile_height == 0
+        {
+            return Some(MaskBlockPlan::SparseTransparent);
+        }
+        let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+        let local_idx = (tile_idx as usize) % per_plane;
+        let dtx = (local_idx as u32) % ifd.tiles_across;
+        let dty = (local_idx as u32) / ifd.tiles_across;
+        let dx0 = dtx.saturating_mul(ifd.tile_width);
+        let dy0 = dty.saturating_mul(ifd.tile_height);
+        let dx1 = dx0
+            .saturating_add(ifd.tile_width)
+            .min(ifd.width)
+            .min(mask_ifd.width);
+        let dy1 = dy0
+            .saturating_add(ifd.tile_height)
+            .min(ifd.height)
+            .min(mask_ifd.height);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            return Some(MaskBlockPlan::SparseTransparent);
+        }
+
+        let mtx0 = dx0 / mask_ifd.tile_width;
+        let mtx1 = ((dx1 - 1) / mask_ifd.tile_width).min(mask_ifd.tiles_across - 1);
+        let mty0 = dy0 / mask_ifd.tile_height;
+        let mty1 = ((dy1 - 1) / mask_ifd.tile_height).min(mask_ifd.tiles_down - 1);
+
+        let mut pieces = Vec::new();
+        for mty in mty0..=mty1 {
+            let my0 = mty.saturating_mul(mask_ifd.tile_height);
+            let my1 = my0.saturating_add(mask_ifd.tile_height);
+            let iy0 = dy0.max(my0);
+            let iy1 = dy1.min(my1);
+            if iy0 >= iy1 {
+                continue;
+            }
+            for mtx in mtx0..=mtx1 {
+                let mx0 = mtx.saturating_mul(mask_ifd.tile_width);
+                let mx1 = mx0.saturating_add(mask_ifd.tile_width);
+                let ix0 = dx0.max(mx0);
+                let ix1 = dx1.min(mx1);
+                if ix0 >= ix1 {
+                    continue;
+                }
+                let mask_idx =
+                    (mty as usize).saturating_mul(mask_ifd.tiles_across as usize) + (mtx as usize);
+                let Some(&len) = mask_ifd.tile_byte_counts.get(mask_idx) else {
+                    continue;
+                };
+                if len == 0 {
+                    continue;
+                }
+                let Some(&offset) = mask_ifd.tile_offsets.get(mask_idx) else {
+                    continue;
+                };
+                pieces.push(MaskOverlapPiece {
+                    mask_idx,
+                    offset,
+                    len,
+                    mask_rows: mask_ifd.block_height(mask_idx),
+                    src_x: ix0 - mx0,
+                    src_y: iy0 - my0,
+                    dst_x: ix0 - dx0,
+                    dst_y: iy0 - dy0,
+                    copy_w: ix1 - ix0,
+                    copy_h: iy1 - iy0,
+                });
+            }
+        }
+        if pieces.is_empty() {
+            Some(MaskBlockPlan::SparseTransparent)
+        } else {
+            Some(MaskBlockPlan::Stitched {
+                dst_width: ifd.tile_width,
+                dst_height: ifd.block_height(tile_idx),
+                pieces,
+            })
         }
     }
 
@@ -126,16 +354,19 @@ impl IfdMeta {
 
     /// Select the governing [`ValiditySidecar`] for this IFD.
     ///
-    /// When `apply_mask` is `true`, a matching internal `mask_ifd` takes exclusive precedence
-    /// over any planar alpha plane.
+    /// When `apply_mask` is `true`, an internal `mask_ifd` takes exclusive precedence over any
+    /// planar or chunky alpha band (whether its tile/strip grid matches `self` or requires
+    /// mismatched-grid stitching).
     #[inline]
     pub fn validity_sidecar(&self, apply_mask: bool) -> ValiditySidecar<'_> {
         if !apply_mask {
             return ValiditySidecar::None;
         }
         if let Some(mask_ifd) = self.mask_ifd.as_deref()
-            && mask_ifd.tile_width == self.tile_width
-            && mask_ifd.tile_height == self.tile_height
+            && mask_ifd.tile_width > 0
+            && mask_ifd.tile_height > 0
+            && mask_ifd.tiles_across > 0
+            && mask_ifd.tiles_down > 0
         {
             return ValiditySidecar::Mask(mask_ifd);
         }
@@ -156,7 +387,9 @@ impl IfdMeta {
 /// [`Self::decode`] or [`Self::decode_from_slice`].
 #[derive(Debug, Clone, Copy)]
 pub struct TiffBlock<'a> {
+    ifd: &'a IfdMeta,
     ifd_index: usize,
+    tile_idx: u32,
     coord: (u32, u32),
     band: BandIndex,
     range: ByteRange,
@@ -168,6 +401,7 @@ pub struct TiffBlock<'a> {
     stored_rows: u32,
     mask_rows: u32,
     sparse_mask: bool,
+    mismatched_mask: bool,
     nodata: Option<SampleValue>,
 }
 
@@ -259,18 +493,79 @@ impl<'a> TiffBlock<'a> {
         opts
     }
 
+    /// Resolve the [`MaskBlockPlan`] for this block if it is governed by an internal transparency
+    /// mask IFD (`ValiditySidecar::Mask`).
+    #[inline]
+    pub fn mask_block_plan(&self) -> Option<MaskBlockPlan> {
+        self.sidecar.mask_block_plan(self.ifd, self.tile_idx)
+    }
+
+    /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and
+    /// externally fetched mismatched-grid internal mask piece bytes (aligned 1-to-1 with
+    /// `MaskBlockPlan::Stitched::pieces` from [`Self::mask_block_plan`]).
+    pub fn decode_with_mask_pieces(
+        &self,
+        sample_bytes: &[u8],
+        piece_bytes: &[&[u8]],
+    ) -> Result<DecodedTiffBand, CodecError> {
+        let opts = self.decode_options();
+        let decoded = decode_block(sample_bytes, self.layout, &opts)?;
+        let mask = match (self.sidecar, self.mask_block_plan()) {
+            (
+                ValiditySidecar::Mask(mask_ifd),
+                Some(MaskBlockPlan::Stitched {
+                    dst_width,
+                    dst_height,
+                    pieces,
+                }),
+            ) => Some(MaskBlockPlan::decode_stitched(
+                mask_ifd,
+                dst_width,
+                dst_height,
+                &pieces,
+                piece_bytes,
+            )?),
+            (_, Some(MaskBlockPlan::SparseTransparent)) => None,
+            (ValiditySidecar::Mask(_), Some(MaskBlockPlan::SameGrid(_))) => {
+                return Err(CodecError::Unsupported(
+                    "same-grid internal mask block; use decode() with single mask_bytes".into(),
+                ));
+            }
+            _ => None,
+        };
+        let block_band = match self.layout.planar_config {
+            PlanarConfig::Chunky => self.band,
+            PlanarConfig::Planar => BandIndex::new(1).ok_or_else(|| {
+                CodecError::Unsupported("invalid planar block band index".into())
+            })?,
+        };
+        Ok(DecodedTiffBand {
+            block: decoded,
+            block_band,
+            mask,
+            all_masked: self.sparse_mask,
+        })
+    }
+
     /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and optional
     /// `mask_bytes` (for [`Self::sidecar_range`], carrying either internal transparency mask bytes
     /// from [`Self::mask_range`] or paired planar alpha-plane bytes).
     ///
     /// Returns [`CodecError::Unsupported`] if this block has a required validity sidecar range
     /// (`matches!(self.sidecar_range(), SidecarTileRange::Present { .. })`) and `mask_bytes` is
-    /// `None`.
+    /// `None`, or if this block requires mismatched-grid mask stitching (use
+    /// [`Self::decode_from_slice`] or [`Self::decode_with_mask_pieces`]).
     pub fn decode(
         &self,
         sample_bytes: &[u8],
         mask_bytes: Option<&[u8]>,
     ) -> Result<DecodedTiffBand, CodecError> {
+        if self.mismatched_mask && !self.sparse_mask {
+            return Err(CodecError::Unsupported(
+                "block has a mismatched-grid internal transparency mask; use decode_from_slice() or decode_with_mask_pieces()"
+                    .into(),
+            ));
+        }
         let opts = self.decode_options();
         let decoded = decode_block(sample_bytes, self.layout, &opts)?;
         let mask = match (self.sidecar, self.sidecar_range, mask_bytes) {
@@ -333,6 +628,24 @@ impl<'a> TiffBlock<'a> {
             required: self.range.end,
             available: bytes.len() as u64,
         })?;
+        if self.mismatched_mask
+            && !self.sparse_mask
+            && let Some(MaskBlockPlan::Stitched { pieces, .. }) = self.mask_block_plan()
+        {
+            let mut piece_slices = Vec::with_capacity(pieces.len());
+            for piece in &pieces {
+                let srange = ByteRange::from_offset_len(piece.offset, u64::from(piece.len))
+                    .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                let slice = srange.slice(bytes).ok_or(TiffError::NeedMoreBytes {
+                    required: srange.end,
+                    available: bytes.len() as u64,
+                })?;
+                piece_slices.push(slice);
+            }
+            return self
+                .decode_with_mask_pieces(sample_bytes, &piece_slices)
+                .map_err(TiffError::from);
+        }
         let sidecar_bytes = match self.sidecar_range {
             SidecarTileRange::Present { offset, len } => {
                 let srange = ByteRange::from_offset_len(offset, u64::from(len))
@@ -529,31 +842,52 @@ impl CogIndex {
         let stored_rows = ifd.block_height(tile_idx);
 
         let sidecar = ifd.validity_sidecar(true);
-        let sidecar_range = sidecar.tile_range(ifd, tile_idx);
         let mask_layout = sidecar.mask_ifd().map(|m| &m.layout);
-        let mask_rows = match sidecar {
-            ValiditySidecar::Mask(mask_ifd) => {
-                let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-                mask_ifd.block_height((tile_idx as usize) % per_plane)
+        let (sidecar_range, mask_range, mask_rows, sparse_mask, mismatched_mask) = match sidecar {
+            ValiditySidecar::Mask(mask_ifd) if !mask_grid_matches_ifd(ifd, mask_ifd) => {
+                match sidecar.mask_block_plan(ifd, tile_idx) {
+                    Some(MaskBlockPlan::SparseTransparent) => {
+                        (SidecarTileRange::SparseTransparent, None, 0, true, true)
+                    }
+                    Some(MaskBlockPlan::Stitched { pieces, .. }) => {
+                        for piece in &pieces {
+                            let _ = ByteRange::from_offset_len(piece.offset, u64::from(piece.len))
+                                .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                        }
+                        (SidecarTileRange::NotApplicable, None, 0, false, true)
+                    }
+                    _ => (SidecarTileRange::NotApplicable, None, 0, false, true),
+                }
             }
-            ValiditySidecar::PlanarAlpha(_) => stored_rows,
-            ValiditySidecar::None => 0,
-        };
-        let (mask_range, sparse_mask) = match (sidecar, sidecar_range) {
-            (ValiditySidecar::Mask(_), SidecarTileRange::Present { offset, len }) => {
-                let mrange = ByteRange::from_offset_len(offset, u64::from(len))
-                    .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
-                (Some(mrange), false)
+            _ => {
+                let sr = sidecar.tile_range(ifd, tile_idx);
+                let mrows = match sidecar {
+                    ValiditySidecar::Mask(mask_ifd) => {
+                        let per_plane =
+                            ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                        mask_ifd.block_height((tile_idx as usize) % per_plane)
+                    }
+                    ValiditySidecar::PlanarAlpha(_) => stored_rows,
+                    ValiditySidecar::None => 0,
+                };
+                let (mrange, smask) = match (sidecar, sr) {
+                    (ValiditySidecar::Mask(_), SidecarTileRange::Present { offset, len }) => {
+                        let mrange = ByteRange::from_offset_len(offset, u64::from(len))
+                            .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                        (Some(mrange), false)
+                    }
+                    (_, SidecarTileRange::Present { offset, len }) => {
+                        // Validate range arithmetic up front even though mask_range() is strictly for
+                        // internal transparency mask IFDs.
+                        let _ = ByteRange::from_offset_len(offset, u64::from(len))
+                            .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                        (None, false)
+                    }
+                    (_, SidecarTileRange::SparseTransparent) => (None, true),
+                    (_, SidecarTileRange::NotApplicable) => (None, false),
+                };
+                (sr, mrange, mrows, smask, false)
             }
-            (_, SidecarTileRange::Present { offset, len }) => {
-                // Validate range arithmetic up front even though mask_range() is strictly for
-                // internal transparency mask IFDs.
-                let _ = ByteRange::from_offset_len(offset, u64::from(len))
-                    .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
-                (None, false)
-            }
-            (_, SidecarTileRange::SparseTransparent) => (None, true),
-            (_, SidecarTileRange::NotApplicable) => (None, false),
         };
         let is_planar_alpha_band = ifd.planar_alpha_plane() == Some(band_zero as usize);
         let nodata = if is_planar_alpha_band {
@@ -563,7 +897,9 @@ impl CogIndex {
         };
 
         Ok(Some(TiffBlock {
+            ifd,
             ifd_index,
+            tile_idx,
             coord,
             band,
             range,
@@ -575,6 +911,7 @@ impl CogIndex {
             stored_rows,
             mask_rows,
             sparse_mask,
+            mismatched_mask,
             nodata,
         }))
     }
@@ -1010,5 +1347,239 @@ mod tests {
             Some(Sample { value: SampleValue::U8(0), valid: false }),
             "LERC-masked pixel in UInt8 LERC tile must be invalid"
         );
+    }
+
+    #[test]
+    #[allow(clippy::manual_is_multiple_of)]
+    fn tiff_block_mismatched_mask_grid_65x49_with_sparse_quadrant_and_edge_tiles() {
+        use crate::tags::*;
+
+        // 65x49 UInt16 image with 32x32 data tiles (3x2 = 6 tiles) and 16x16 1-bit internal mask
+        // tiles (5x4 = 20 tiles). Mask tile (mtx=1, mty=0) is sparse (byte_count == 0), covering
+        // x in 16..32, y in 0..16 inside data tile (0, 0).
+        // Valid pixels hold 7; masked pixels hold 900.
+        let (w, h) = (65u32, 49u32);
+        let (dtw, dth) = (32u32, 32u32);
+        let (mtw, mth) = (16u32, 16u32);
+        let (d_across, d_down) = (w.div_ceil(dtw), h.div_ceil(dth)); // 3 x 2 = 6
+        let (m_across, m_down) = (w.div_ceil(mtw), h.div_ceil(mth)); // 5 x 4 = 20
+
+        let expected_valid = |x: u32, y: u32| -> bool {
+            if x >= w || y >= h {
+                return false;
+            }
+            let mtx = x / mtw;
+            let mty = y / mth;
+            // Quadrant (1, 0) is sparse transparent (byte_count == 0).
+            if mtx == 1 && mty == 0 {
+                return false;
+            }
+            // Checkerboard per quadrant + edge pixels so every quadrant and edge tile is distinct.
+            match (mtx % 2, mty % 2) {
+                (0, 0) => (x + y) % 3 != 0,
+                (1, 0) => false,
+                (0, 1) => x % 2 == 0,
+                (1, 1) => y % 2 == 0,
+                _ => unreachable!(),
+            }
+        };
+
+        // Build uncompressed data tiles (32x32 u16 = 2048 bytes each).
+        let mut data_tiles: Vec<Vec<u8>> = Vec::with_capacity((d_across * d_down) as usize);
+        for dty in 0..d_down {
+            for dtx in 0..d_across {
+                let mut tile = Vec::with_capacity((dtw * dth * 2) as usize);
+                for ly in 0..dth {
+                    let y = dty * dth + ly;
+                    for lx in 0..dtw {
+                        let x = dtx * dtw + lx;
+                        let val: u16 = if expected_valid(x, y) { 7 } else { 900 };
+                        tile.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                data_tiles.push(tile);
+            }
+        }
+
+        // Build 1-bit MSB-first uncompressed mask tiles (16x16 / 8 = 32 bytes each; sparse for (1,0)).
+        let mut mask_tiles: Vec<Option<Vec<u8>>> = Vec::with_capacity((m_across * m_down) as usize);
+        for mty in 0..m_down {
+            for mtx in 0..m_across {
+                if mtx == 1 && mty == 0 {
+                    mask_tiles.push(None);
+                    continue;
+                }
+                let row_bytes = mtw.div_ceil(8) as usize;
+                let mut tile = vec![0u8; row_bytes * (mth as usize)];
+                for ly in 0..mth {
+                    let y = mty * mth + ly;
+                    for lx in 0..mtw {
+                        let x = mtx * mtw + lx;
+                        if expected_valid(x, y) {
+                            tile[(ly as usize) * row_bytes + (lx as usize) / 8] |=
+                                1u8 << (7 - (lx % 8));
+                        }
+                    }
+                }
+                mask_tiles.push(Some(tile));
+            }
+        }
+
+        // Assemble standard little-endian TIFF with IFD0 (data) -> IFD1 (1-bit internal mask).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+
+        let ifd0_entries = 11u16;
+        let ifd0_end = 8 + 2 + (ifd0_entries as usize) * 12 + 4;
+        let data_offs_pos = ifd0_end;
+        let data_counts_pos = data_offs_pos + data_tiles.len() * 4;
+        let mut cursor = data_counts_pos + data_tiles.len() * 4;
+        let mut data_offsets = Vec::with_capacity(data_tiles.len());
+        let mut data_counts = Vec::with_capacity(data_tiles.len());
+        for t in &data_tiles {
+            data_offsets.push(cursor as u32);
+            data_counts.push(t.len() as u32);
+            cursor += t.len();
+        }
+        let ifd1_off = cursor as u32;
+
+        let mut e0: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, dtw),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, dth),
+            (TAG_TILE_OFFSETS, TYPE_LONG, data_tiles.len() as u32, data_offs_pos as u32),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, data_tiles.len() as u32, data_counts_pos as u32),
+        ];
+        e0.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(e0.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in e0 {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&ifd1_off.to_le_bytes());
+        for off in &data_offsets {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        for cnt in &data_counts {
+            buf.extend_from_slice(&cnt.to_le_bytes());
+        }
+        for t in &data_tiles {
+            buf.extend_from_slice(t);
+        }
+        assert_eq!(buf.len(), ifd1_off as usize);
+
+        let ifd1_entries = 12u16;
+        let ifd1_end = buf.len() + 2 + (ifd1_entries as usize) * 12 + 4;
+        let mask_offs_pos = ifd1_end;
+        let mask_counts_pos = mask_offs_pos + mask_tiles.len() * 4;
+        let mut mcursor = mask_counts_pos + mask_tiles.len() * 4;
+        let mut mask_offsets = Vec::with_capacity(mask_tiles.len());
+        let mut mask_counts = Vec::with_capacity(mask_tiles.len());
+        for mt in &mask_tiles {
+            if let Some(bytes) = mt {
+                mask_offsets.push(mcursor as u32);
+                mask_counts.push(bytes.len() as u32);
+                mcursor += bytes.len();
+            } else {
+                mask_offsets.push(0);
+                mask_counts.push(0);
+            }
+        }
+        let mut e1: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4), // transparency mask
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 1),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4), // TransparencyMask
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, mtw),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, mth),
+            (TAG_TILE_OFFSETS, TYPE_LONG, mask_tiles.len() as u32, mask_offs_pos as u32),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, mask_tiles.len() as u32, mask_counts_pos as u32),
+        ];
+        e1.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(e1.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in e1 {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for off in &mask_offsets {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        for cnt in &mask_counts {
+            buf.extend_from_slice(&cnt.to_le_bytes());
+        }
+        for bytes in mask_tiles.iter().flatten() {
+            buf.extend_from_slice(bytes);
+        }
+
+        let idx = parse_cog(&buf).expect("parse 65x49 mismatched-grid masked TIFF");
+        assert!(matches!(idx.ifds[0].validity_sidecar(true), ValiditySidecar::Mask(_)));
+
+        // Verify single-arg decode() fails loud rather than silently dropping the mismatched mask.
+        let blk00 = idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .expect("tile (0,0)");
+        assert!(blk00.decode(blk00.range().slice(&buf).unwrap(), None).is_err());
+        match blk00.mask_block_plan() {
+            Some(MaskBlockPlan::Stitched { pieces, .. }) => {
+                // 3 non-sparse 16x16 quadrants overlap tile (0,0); quadrant (1,0) is sparse and omitted.
+                assert_eq!(pieces.len(), 3, "expected 3 populated mask pieces for tile (0,0)");
+            }
+            other => panic!("expected Stitched plan for tile (0,0), got {other:?}"),
+        }
+
+        // Verify EVERY pixel in all 6 data tiles (including partial edge tiles and sparse quadrant).
+        let mut valid_count = 0usize;
+        let mut masked_count = 0usize;
+        for dty in 0..d_down {
+            for dtx in 0..d_across {
+                let blk = idx
+                    .block(0, (dtx, dty), BandIndex::new(1).unwrap())
+                    .unwrap()
+                    .expect("populated data tile");
+                let dec = blk.decode_from_slice(&buf).expect("decode stitched tile");
+                for ly in 0..dth {
+                    let y = dty * dth + ly;
+                    for lx in 0..dtw {
+                        let x = dtx * dtw + lx;
+                        let px = (ly * dtw + lx) as usize;
+                        let sample = dec.sample(px).expect("pixel in tile");
+                        let exp_valid = expected_valid(x, y);
+                        assert_eq!(
+                            sample.valid, exp_valid,
+                            "validity mismatch at image ({x},{y}) in tile ({dtx},{dty})"
+                        );
+                        if x < w && y < h {
+                            if exp_valid {
+                                assert_eq!(sample.value, SampleValue::U16(7));
+                                valid_count += 1;
+                            } else {
+                                assert_eq!(sample.value, SampleValue::U16(900));
+                                masked_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(valid_count > 0 && masked_count > 0);
+        assert_eq!(valid_count + masked_count, (w * h) as usize);
     }
 }

@@ -11,6 +11,7 @@ use cogzilla_zonal::PolygonMask;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
+use crate::plan::stack::BoundPlanes;
 
 use super::coord_map::BboxCoordMap;
 use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
@@ -38,6 +39,7 @@ pub struct ResolvedCogGrid {
     pub planar_bands: Vec<u16>,
     pub single_cog: bool,
     pub src_bands_1based: Vec<u16>,
+    pub(crate) bound_planes: BoundPlanes,
 }
 
 impl ResolvedCogGrid {
@@ -47,49 +49,30 @@ impl ResolvedCogGrid {
         nodata_override: Option<f64>,
         apply_unscale: bool,
     ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f32, f32) {
-        let b1 = self.src_bands_1based[slot];
-        let b0 = b1.saturating_sub(1) as usize;
+        let grid_len = (self.grid_w * self.grid_h) as usize;
+        let Some(plane) = self.bound_planes.slot(slot) else {
+            return (vec![None; grid_len], 1.0, 0.0);
+        };
+        let b0 = plane.source_band.as_usize();
         let so = if !apply_unscale {
             (1.0, 0.0)
         } else {
-            let so_idx = if self.single_cog { b0 } else { slot };
+            let so_idx = if self.bound_planes.single_cog { b0 } else { slot };
             self.band_scale_offsets
                 .get(so_idx)
                 .copied()
                 .unwrap_or((1.0, 0.0))
         };
-        let grid_len = (self.grid_w * self.grid_h) as usize;
-        let refs = if !self.single_cog {
-            let extract_idx = if self.cog_tiles[slot]
+        let start = plane.tile_plane_offset.saturating_mul(grid_len);
+        let tiles = &self.cog_tiles[plane.asset_slot];
+        let refs = if start < tiles.len() {
+            let end = start.saturating_add(grid_len).min(tiles.len());
+            tiles[start..end]
                 .iter()
-                .flatten()
-                .any(|t| t.bands.len() <= b0)
-            {
-                0
-            } else {
-                b0
-            };
-            self.cog_tiles[slot]
-                .iter()
-                .map(|o| o.as_ref().and_then(|t| t.bands.get(extract_idx)))
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(plane.decoded_band_idx)))
                 .collect()
-        } else if self.is_single_planar {
-            let b0_u16 = b1.saturating_sub(1);
-            if let Some(pos) = self.planar_bands.iter().position(|&b| b == b0_u16) {
-                let start = pos * grid_len;
-                let end = (start + grid_len).min(self.cog_tiles[0].len());
-                self.cog_tiles[0][start..end]
-                    .iter()
-                    .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                    .collect()
-            } else {
-                vec![None; grid_len]
-            }
         } else {
-            self.cog_tiles[0]
-                .iter()
-                .map(|o| o.as_ref().and_then(|t| t.bands.get(b0)))
-                .collect()
+            vec![None; grid_len]
         };
         let _ = nodata_override;
         (refs, so.0, so.1)
@@ -140,6 +123,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
             crs: &crs,
             ifd_idx,
             bbox,
+            dst_affine: None,
             dst_crs,
             native_preview: false,
             w,
@@ -158,22 +142,10 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     .await?;
     let ifd = &primary.index.ifds[ifd_idx];
     let grid_len = (geom.grid_w * geom.grid_h) as usize;
-    let is_single_planar =
-        cogs.len() == 1 && ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
-    let mut planar_bands: Vec<u16> = Vec::new();
-    let cog_tiles = if cogs.len() == 1 {
-        let max_bands = ifd.samples_per_pixel;
-        for &b1 in src_bands_1based {
-            let b0 = b1.saturating_sub(1);
-            if b1 == 0 || b0 >= max_bands {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b1} out of range (dataset has {max_bands} bands)"
-                )));
-            }
-            if is_single_planar && !planar_bands.contains(&b0) {
-                planar_bands.push(b0);
-            }
-        }
+    let bound_planes = BoundPlanes::bind(cogs, ifd_idx, src_bands_1based)?;
+    let is_single_planar = bound_planes.is_single_planar;
+    let planar_bands: Vec<u16> = bound_planes.planar_bands.iter().map(|b| b.as_u16()).collect();
+    let cog_tiles = if bound_planes.single_cog {
         let planned_blocks = if is_single_planar {
             grid_len.saturating_mul(planar_bands.len().max(1))
         } else {
@@ -211,15 +183,8 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
         }
         let mut per_cog_indices: Vec<Vec<Option<u32>>> = Vec::with_capacity(cogs.len());
         for (slot, c) in cogs.iter().enumerate() {
-            let b1 = src_bands_1based[slot];
             let c_ifd = &c.index.ifds[ifd_idx];
-            let b0 = b1.saturating_sub(1);
-            if b1 == 0 || b0 >= c_ifd.samples_per_pixel {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b1} out of range (dataset has {} bands)",
-                    c_ifd.samples_per_pixel
-                )));
-            }
+            let b0 = bound_planes.slots[slot].source_band.as_u16();
             let plane = if c_ifd.planar_config == PlanarConfig::Planar {
                 b0
             } else {
@@ -279,8 +244,9 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
         band_scale_offsets,
         is_single_planar,
         planar_bands,
-        single_cog: cogs.len() == 1,
+        single_cog: bound_planes.single_cog,
         src_bands_1based: src_bands_1based.to_vec(),
+        bound_planes,
     }))
 }
 
@@ -304,6 +270,7 @@ mod tests {
     use crate::error::TilerError;
 
     use super::{ResolveCogGridRequest, ResolvedCogGrid, resolve_cog_grid_for_bbox};
+    use crate::plan::stack::BoundPlanes;
 
     fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
         assert_eq!(vals.len(), (w * h) as usize);
@@ -472,6 +439,20 @@ mod tests {
             planar_bands: vec![],
             single_cog: true,
             src_bands_1based: vec![1, 2, 3],
+            bound_planes: BoundPlanes {
+                slots: [1u16, 2, 3]
+                    .into_iter()
+                    .map(|b1| crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(b1, 3).unwrap(),
+                        tile_plane_offset: 0,
+                        decoded_band_idx: (b1 - 1) as usize,
+                    })
+                    .collect(),
+                planar_bands: vec![],
+                is_single_planar: false,
+                single_cog: true,
+            },
         };
 
         // Slot 0 -> band 1 (b0=0), apply_unscale=false ignores band_scale_offsets
@@ -531,6 +512,40 @@ mod tests {
             planar_bands: vec![2, 0], // band 3 at pos 0, band 1 at pos 1; band 2 absent
             single_cog: true,
             src_bands_1based: vec![3, 1, 2, 3],
+            bound_planes: BoundPlanes {
+                slots: vec![
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(3, 3).unwrap(),
+                        tile_plane_offset: 0,
+                        decoded_band_idx: 0,
+                    },
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(1, 3).unwrap(),
+                        tile_plane_offset: 1,
+                        decoded_band_idx: 0,
+                    },
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(2, 3).unwrap(),
+                        tile_plane_offset: usize::MAX,
+                        decoded_band_idx: 0,
+                    },
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(3, 3).unwrap(),
+                        tile_plane_offset: 0,
+                        decoded_band_idx: 0,
+                    },
+                ],
+                planar_bands: vec![
+                    crate::plan::stack::Band0::from_1based(3, 3).unwrap(),
+                    crate::plan::stack::Band0::from_1based(1, 3).unwrap(),
+                ],
+                is_single_planar: true,
+                single_cog: true,
+            },
         };
 
         // Slot 0 -> band 3 (b0=2, pos=0) -> tiles 0..2, scale_offsets[2]
@@ -592,6 +607,25 @@ mod tests {
             planar_bands: vec![],
             single_cog: false,
             src_bands_1based: vec![2, 2],
+            bound_planes: BoundPlanes {
+                slots: vec![
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 0,
+                        source_band: crate::plan::stack::Band0::from_1based(2, 2).unwrap(),
+                        tile_plane_offset: 0,
+                        decoded_band_idx: 1,
+                    },
+                    crate::plan::stack::PlaneSource {
+                        asset_slot: 1,
+                        source_band: crate::plan::stack::Band0::from_1based(2, 2).unwrap(),
+                        tile_plane_offset: 0,
+                        decoded_band_idx: 0,
+                    },
+                ],
+                planar_bands: vec![],
+                is_single_planar: false,
+                single_cog: false,
+            },
         };
 
         // Slot 0 uses scale_offsets[slot=0] (not b0=1) and extracts band index 1

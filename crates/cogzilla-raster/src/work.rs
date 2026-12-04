@@ -74,6 +74,86 @@ pub struct WorkingMemorySnapshot {
     pub rejected_too_large: u64,
 }
 
+/// Reservation call-site label for per-site working-memory denial telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum WorkingMemorySite {
+    Unspecified = 0,
+    BboxRender = 1,
+    MultiAssetPlanes = 2,
+    MixedGridBbox = 3,
+    Pansharpen = 4,
+    StatisticsPolygonPlanes = 5,
+    StatisticsCoverage = 6,
+    StatisticsChunkyBlocks = 7,
+    StatisticsPlanarBlocks = 8,
+    NativeZonal = 9,
+}
+
+impl WorkingMemorySite {
+    pub const ALL: [Self; 10] = [
+        Self::Unspecified,
+        Self::BboxRender,
+        Self::MultiAssetPlanes,
+        Self::MixedGridBbox,
+        Self::Pansharpen,
+        Self::StatisticsPolygonPlanes,
+        Self::StatisticsCoverage,
+        Self::StatisticsChunkyBlocks,
+        Self::StatisticsPlanarBlocks,
+        Self::NativeZonal,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::BboxRender => "bbox_render",
+            Self::MultiAssetPlanes => "multi_asset_planes",
+            Self::MixedGridBbox => "mixed_grid_bbox",
+            Self::Pansharpen => "pansharpen",
+            Self::StatisticsPolygonPlanes => "statistics_polygon_planes",
+            Self::StatisticsCoverage => "statistics_coverage",
+            Self::StatisticsChunkyBlocks => "statistics_chunky_blocks",
+            Self::StatisticsPlanarBlocks => "statistics_planar_blocks",
+            Self::NativeZonal => "native_zonal",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SiteDenials {
+    busy: AtomicU64,
+    too_large: AtomicU64,
+}
+
+impl SiteDenials {
+    fn new() -> Self {
+        Self {
+            busy: AtomicU64::new(0),
+            too_large: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Point-in-time denial counts for one [`WorkingMemorySite`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkingMemorySiteDenialSnapshot {
+    pub busy: u64,
+    pub too_large: u64,
+}
+
+/// Point-in-time per-site denial breakdown for [`WorkingMemoryBudget`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkingMemoryDenialSnapshot {
+    pub sites: [WorkingMemorySiteDenialSnapshot; 10],
+}
+
 /// Shared, lock-free transient working-memory budget.
 ///
 /// Construct one budget per host process / engine pool and share the same `Arc<WorkingMemoryBudget>`
@@ -86,6 +166,7 @@ pub struct WorkingMemoryBudget {
     peak_bytes: AtomicU64,
     rejected_busy: AtomicU64,
     rejected_too_large: AtomicU64,
+    site_denials: [SiteDenials; 10],
 }
 
 impl WorkingMemoryBudget {
@@ -97,6 +178,7 @@ impl WorkingMemoryBudget {
             peak_bytes: AtomicU64::new(0),
             rejected_busy: AtomicU64::new(0),
             rejected_too_large: AtomicU64::new(0),
+            site_denials: std::array::from_fn(|_| SiteDenials::new()),
         }
     }
 
@@ -149,6 +231,16 @@ impl WorkingMemoryBudget {
         }
     }
 
+    /// Capture a lock-free per-site denial breakdown for `/metrics`.
+    pub fn denial_snapshot(&self) -> WorkingMemoryDenialSnapshot {
+        WorkingMemoryDenialSnapshot {
+            sites: std::array::from_fn(|i| WorkingMemorySiteDenialSnapshot {
+                busy: self.site_denials[i].busy.load(Ordering::Relaxed),
+                too_large: self.site_denials[i].too_large.load(Ordering::Relaxed),
+            }),
+        }
+    }
+
     /// Best-effort reservation for optional optimizations (e.g. response compression) that can
     /// fall back gracefully without incrementing HTTP rejection counters (#1755).
     pub fn try_acquire_optional(self: &Arc<Self>, bytes: u64) -> Option<WorkingMemoryLease> {
@@ -191,13 +283,22 @@ impl WorkingMemoryBudget {
     /// - `bytes > limit_bytes` increments `rejected_too_large` and returns [`WorkError::TooLarge`].
     /// - Insufficient free headroom increments `rejected_busy` and returns [`WorkError::Busy`].
     pub fn try_acquire(self: &Arc<Self>, bytes: u64) -> Result<WorkingMemoryLease, WorkError> {
+        self.try_acquire_at(WorkingMemorySite::Unspecified, bytes)
+    }
+
+    /// Fail-fast reservation of `bytes` attributed to `site` for per-site denial telemetry.
+    pub fn try_acquire_at(
+        self: &Arc<Self>,
+        site: WorkingMemorySite,
+        bytes: u64,
+    ) -> Result<WorkingMemoryLease, WorkError> {
         if bytes == 0 {
             return Ok(WorkingMemoryLease {
                 budget: Some(Arc::clone(self)),
                 bytes: 0,
             });
         }
-        self.try_reserve_delta(bytes, bytes)?;
+        self.try_reserve_delta(site, bytes, bytes)?;
         Ok(WorkingMemoryLease {
             budget: Some(Arc::clone(self)),
             bytes,
@@ -208,21 +309,38 @@ impl WorkingMemoryBudget {
     /// `u64`) so `rejected_too_large` stays accurate even without calling `try_acquire` (#1759).
     #[inline]
     pub fn reject_too_large(&self, needed: u64) -> WorkError {
+        self.reject_too_large_at(WorkingMemorySite::Unspecified, needed)
+    }
+
+    /// Record a [`WorkError::TooLarge`] rejection attributed to `site`.
+    #[inline]
+    pub fn reject_too_large_at(&self, site: WorkingMemorySite, needed: u64) -> WorkError {
         self.rejected_too_large.fetch_add(1, Ordering::Relaxed);
+        self.site_denials[site.index()]
+            .too_large
+            .fetch_add(1, Ordering::Relaxed);
         WorkError::TooLarge {
             needed,
             limit: self.limit_bytes,
         }
     }
 
-    fn try_reserve_delta(&self, delta: u64, total_needed: u64) -> Result<(), WorkError> {
+    fn try_reserve_delta(
+        &self,
+        site: WorkingMemorySite,
+        delta: u64,
+        total_needed: u64,
+    ) -> Result<(), WorkError> {
         if total_needed > self.limit_bytes {
-            return Err(self.reject_too_large(total_needed));
+            return Err(self.reject_too_large_at(site, total_needed));
         }
         let mut cur = self.live_bytes.load(Ordering::Relaxed);
         loop {
             let Some(next) = cur.checked_add(delta) else {
                 self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                self.site_denials[site.index()]
+                    .busy
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(WorkError::Busy {
                     needed: total_needed,
                     available: self.limit_bytes.saturating_sub(cur),
@@ -231,6 +349,9 @@ impl WorkingMemoryBudget {
             };
             if next > self.limit_bytes {
                 self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                self.site_denials[site.index()]
+                    .busy
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(WorkError::Busy {
                     needed: total_needed,
                     available: self.limit_bytes.saturating_sub(cur),
@@ -300,7 +421,7 @@ impl WorkingMemoryLease {
         }
         let delta = target_bytes - self.bytes;
         if let Some(budget) = &self.budget {
-            budget.try_reserve_delta(delta, target_bytes)?;
+            budget.try_reserve_delta(WorkingMemorySite::Unspecified, delta, target_bytes)?;
         }
         self.bytes = target_bytes;
         Ok(())
@@ -480,5 +601,45 @@ mod tests {
     fn checked_working_bytes_handles_normal_and_overflow() {
         assert_eq!(checked_working_bytes(&[4096, 4096, 4]), Some(67_108_864));
         assert_eq!(checked_working_bytes(&[usize::MAX, 2]), None);
+    }
+
+    #[test]
+    fn per_site_denials_track_busy_too_large_growth_and_match_aggregates() {
+        let budget = Arc::new(WorkingMemoryBudget::new(1024));
+
+        // Zero-byte and successful reservations must not increment denials.
+        let _z = budget.try_acquire_at(WorkingMemorySite::BboxRender, 0).unwrap();
+        let mut lease = budget
+            .try_acquire_at(WorkingMemorySite::BboxRender, 700)
+            .unwrap();
+        assert_eq!(budget.denial_snapshot(), WorkingMemoryDenialSnapshot::default());
+
+        // Busy denial on tagged site.
+        assert!(matches!(
+            budget.try_acquire_at(WorkingMemorySite::NativeZonal, 500),
+            Err(WorkError::Busy { .. })
+        ));
+        // TooLarge denial on tagged site (direct + overflow helper).
+        assert!(matches!(
+            budget.try_acquire_at(WorkingMemorySite::Pansharpen, 2048),
+            Err(WorkError::TooLarge { .. })
+        ));
+        let _ = budget.reject_too_large_at(WorkingMemorySite::MixedGridBbox, u64::MAX);
+        // Failed lease growth uses Unspecified.
+        assert!(matches!(lease.try_grow_to(2048), Err(WorkError::TooLarge { .. })));
+
+        let snap = budget.snapshot();
+        let denials = budget.denial_snapshot();
+        assert_eq!(denials.sites[WorkingMemorySite::NativeZonal.index()].busy, 1);
+        assert_eq!(denials.sites[WorkingMemorySite::Pansharpen.index()].too_large, 1);
+        assert_eq!(denials.sites[WorkingMemorySite::MixedGridBbox.index()].too_large, 1);
+        assert_eq!(denials.sites[WorkingMemorySite::Unspecified.index()].too_large, 1);
+
+        let sum_busy: u64 = denials.sites.iter().map(|s| s.busy).sum();
+        let sum_too_large: u64 = denials.sites.iter().map(|s| s.too_large).sum();
+        assert_eq!(sum_busy, snap.rejected_busy);
+        assert_eq!(sum_too_large, snap.rejected_too_large);
+        drop(lease);
+        assert_eq!(budget.live_bytes(), 0);
     }
 }

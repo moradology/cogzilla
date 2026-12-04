@@ -105,18 +105,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let ts = req.tile_size as usize;
                 let n_px = ts * ts;
                 let mut vals = Vec::with_capacity(b1.len() * n_px);
-                let mut kind = cogzilla_raster::SampleType::Float64;
-                let mut first_kind = true;
+                let mut dtype_rule = crate::array_type::DtypeRule::empty();
                 for &band_1 in &b1 {
-                    let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
+                    let slot =
+                        crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                            .as_usize();
                     let cog = &cogs[slot];
                     let st = cog.index.full_res().sample_type;
-                    if first_kind {
-                        kind = st;
-                        first_kind = false;
-                    } else {
-                        kind = crate::array_type::wider_type(kind, st);
-                    }
+                    dtype_rule.insert(st);
                     let plane_bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
                         self,
                         cog,
@@ -154,6 +150,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                     return Ok((out.freeze(), RenderPath::FusedCpu));
                 }
+                let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
                 return Ok((
                     cogzilla_kernel::encode_npy_typed_f64(
                         &vals,
@@ -943,6 +940,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
+            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
+                .require_north_up("MultiCogReader::read")?;
             let bbox = geobox.bounds();
             let w = geobox.width;
             let h = geobox.height;
@@ -1268,6 +1267,16 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 });
             }
 
+            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
+                .require_north_up("MultiCogReader::render")?;
+
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.format, crate::plan::TilerOutputFormat::GeoTiff(_)) {
+                return Err(TilerError::NotImplemented(
+                    "GeoTIFF output encoding is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = crate::bbox::render_crs_bbox_style_with_ortho_and_path(
@@ -1292,24 +1301,17 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     },
                 )
                 .await?;
-                let is_derived = !matches!(
-                    plan.style,
-                    crate::plan::RenderStyle::SingleBand { .. }
-                        | crate::plan::RenderStyle::Rgb { .. }
-                        | crate::plan::RenderStyle::MultiBand { .. }
-                );
-                let out_nodata = if plan.unscale || is_derived {
-                    plan.nodata_override
-                } else {
-                    plan.nodata_override
-                        .or(cogs[0].index.nodata_f64)
-                        .or_else(|| cogs[0].index.nodata.map(f64::from))
-                };
                 let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    out_nodata,
+                    if plan.unscale {
+                        None
+                    } else {
+                        plan.nodata_override
+                            .or(cogs[0].index.nodata_f64)
+                            .or_else(|| cogs[0].index.nodata.map(f64::from))
+                    },
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,

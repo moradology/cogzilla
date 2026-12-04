@@ -31,6 +31,14 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cogzilla_tiler::deps::io::UpstreamWaitTracker;
+use cogzilla_tiler::deps::raster::telemetry::{AtomicHistogram, HistogramSnapshot};
+
+/// Shared inclusive upper bounds (in microseconds) for HTTP handler, probe, and AIMD
+/// local-work duration histograms.
+pub(crate) const HTTP_DURATION_US_BOUNDS: [u64; 20] = [
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 150_000, 250_000,
+    500_000, 600_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000,
+];
 
 /// Default idle window between gentle recovery steps toward `initial_limit` when `in_flight == 0`.
 const DEFAULT_IDLE_RECOVERY_INTERVAL_MS: i64 = 1_000;
@@ -167,6 +175,17 @@ impl WorkloadClass {
         Self::Tile
     }
 
+    pub const ALL: [Self; 3] = [Self::Tile, Self::Metadata, Self::Heavy];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Tile => 0,
+            Self::Metadata => 1,
+            Self::Heavy => 2,
+        }
+    }
+
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -203,6 +222,7 @@ struct ClassWindow {
     idle_recovery_interval_ms: i64,
     admitted: AtomicU64,
     rejected_429: AtomicU64,
+    local_work: AtomicHistogram<20>,
 }
 
 impl ClassWindow {
@@ -223,6 +243,7 @@ impl ClassWindow {
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
             admitted: AtomicU64::new(0),
             rejected_429: AtomicU64::new(0),
+            local_work: AtomicHistogram::new(),
         }
     }
 
@@ -280,6 +301,7 @@ impl ClassWindow {
         } else {
             self.increase_limit(epoch, prev_in_flight);
         }
+        self.local_work.observe(&HTTP_DURATION_US_BOUNDS, work_us);
     }
 
     fn maybe_recover_idle(&self, epoch: Instant) {
@@ -715,6 +737,12 @@ impl AimdLimiter {
 
     pub fn snapshot_class(&self, class: WorkloadClass) -> AimdSnapshot {
         self.window(class).snapshot(self.enabled, self.epoch)
+    }
+
+    /// Lock-free snapshot of AIMD local-work feedback histogram and target latency (µs) for `class`.
+    pub(crate) fn latency_snapshot_class(&self, class: WorkloadClass) -> (HistogramSnapshot<20>, u64) {
+        let w = self.window(class);
+        (w.local_work.snapshot(), w.target_us)
     }
 
     /// Aggregate snapshot across all workload classes (reporting primary `Tile` limit for

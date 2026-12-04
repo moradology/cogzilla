@@ -280,7 +280,8 @@ mod compat {
         assets
             .iter()
             .map(StacAssetLike::asset_sample_type)
-            .reduce(wider_type)
+            .collect::<crate::array_type::DtypeRule>()
+            .resolve()
             .unwrap_or(SampleType::Float32)
     }
 

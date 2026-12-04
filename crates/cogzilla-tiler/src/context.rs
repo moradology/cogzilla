@@ -655,8 +655,8 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Configure the maximum number of concurrent heavy CPU tile renders for this context.
     /// Clamped to at least 1 permit.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub fn with_cpu_render_permits(mut self, permits: usize) -> Self {
+    #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn with_cpu_render_permits(mut self, permits: usize) -> Self {
         let total = permits.max(1);
         self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
         self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(

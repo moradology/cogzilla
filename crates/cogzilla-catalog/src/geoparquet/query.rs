@@ -291,6 +291,13 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .unwrap_or_default();
 
         if use_early_exit {
+            let mut contributing: usize = 0;
+            let mut redundant: usize = 0;
+            let max_redundant: usize = if eff_scan_limit <= 1 {
+                0
+            } else {
+                (eff_scan_limit / 10).clamp(4, 16).min(eff_scan_limit - 1)
+            };
             // Scan surviving partitions in controlled waves so full coverage exits before opening
             // remaining partition footers.
             let mut offset = 0usize;
@@ -333,11 +340,19 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                             .await?;
                         for (_, scene, polys_opt) in rows {
                             if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                                if cov.add(polys) == 0 {
-                                    continue;
+                                // Keep a bounded ordered prefix of redundant scenes (so a nodata
+                                // hole in `A` can still be filled by `B` before `C`), without
+                                // letting deep stacks of edge-overlapping scenes starve
+                                // `eff_scan_limit` and drop the full-tile scene `C`.
+                                let newly_covered = cov.add(polys);
+                                if newly_covered > 0 {
+                                    contributing += 1;
+                                    scenes_fast.push(scene);
+                                } else if redundant < max_redundant {
+                                    redundant += 1;
+                                    scenes_fast.push(scene);
                                 }
-                                scenes_fast.push(scene);
-                                if cov.is_full() || scenes_fast.len() >= eff_scan_limit {
+                                if cov.is_full() || contributing >= eff_scan_limit {
                                     break 'part_waves;
                                 }
                             } else {
@@ -467,13 +482,24 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         }
 
         let mut out = Vec::new();
+        let mut contributing: usize = 0;
+        let mut redundant: usize = 0;
+        let max_redundant: usize = if eff_scan_limit <= 1 {
+            0
+        } else {
+            (eff_scan_limit / 10).clamp(4, 16).min(eff_scan_limit - 1)
+        };
         for (_, scene, polys_opt) in collected {
             if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                if cov.add(polys) == 0 {
-                    continue;
+                let newly_covered = cov.add(polys);
+                if newly_covered > 0 {
+                    contributing += 1;
+                    out.push(scene);
+                } else if redundant < max_redundant {
+                    redundant += 1;
+                    out.push(scene);
                 }
-                out.push(scene);
-                if cov.is_full() || out.len() >= eff_scan_limit {
+                if cov.is_full() || contributing >= eff_scan_limit {
                     break;
                 }
             } else {

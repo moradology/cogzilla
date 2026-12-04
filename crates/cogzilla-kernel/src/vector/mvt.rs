@@ -704,12 +704,23 @@ pub fn encode_polygons_mvt(
             ext.reverse();
         }
 
-        let ext_components = split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32);
+        let mut ext_components: Vec<Vec<[i32; 2]>> = Vec::new();
+        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
+        for comp in split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32) {
+            let area = shoelace_2x_i64(&comp);
+            if area > 0 {
+                ext_components.push(comp);
+            } else if area < 0 {
+                // A negative-area cycle split off from a CW exterior is a pinched-off void
+                // (e.g. a narrow-mouthed bay whose mouth snapped to a single vertex), which
+                // must be emitted as an interior hole rather than flipped into a solid exterior.
+                sanitized_holes.push(comp);
+            }
+        }
         if ext_components.is_empty() {
             continue;
         }
 
-        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
         for raw_hole in &poly[1..] {
             let clipped_hole = sutherland_hodgman_clip_ring(raw_hole, min_b, min_b, max_b, max_b);
             if clipped_hole.len() < 3 {
@@ -727,12 +738,12 @@ pub fn encode_polygons_mvt(
             if shoelace_2x_i64(&hole) > 0 {
                 hole.reverse();
             }
-            for mut h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
-                if shoelace_2x_i64(&h_comp) > 0 {
-                    h_comp.reverse();
-                }
-                if shoelace_2x_i64(&h_comp) < 0 {
+            for h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
+                let area = shoelace_2x_i64(&h_comp);
+                if area < 0 {
                     sanitized_holes.push(h_comp);
+                } else if area > 0 {
+                    ext_components.push(h_comp);
                 }
             }
         }
@@ -786,27 +797,9 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         return Vec::new();
     }
 
-    // Fast path: check if any clip boundary carries both forward and backward edges.
-    let mut has_pos = [false; 4]; // 0: y==min, 1: y==max, 2: x==min, 3: x==max
-    let mut has_neg = [false; 4];
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
-            if b[0] > a[0] { has_pos[0] = true; } else { has_neg[0] = true; }
-        } else if a[1] == max_i && b[1] == max_i && a[0] != b[0] {
-            if b[0] > a[0] { has_pos[1] = true; } else { has_neg[1] = true; }
-        } else if a[0] == min_i && b[0] == min_i && a[1] != b[1] {
-            if b[1] > a[1] { has_pos[2] = true; } else { has_neg[2] = true; }
-        } else if a[0] == max_i && b[0] == max_i && a[1] != b[1] {
-            if b[1] > a[1] { has_pos[3] = true; } else { has_neg[3] = true; }
-        }
-    }
-    if !(0..4).any(|k| has_pos[k] && has_neg[k]) {
-        return vec![ring.to_vec()];
-    }
-
-    // Collect all ring vertices on each of the 4 clip boundaries for subdivision.
+    // Collect all ring vertices on each of the 4 clip boundaries for subdivision AND fast-path
+    // detection of either opposing boundary edges (U-bridge) or an interior point-contact pinch
+    // (e.g. vertex `(4,0)` landing strictly inside boundary edge `(1,0)->(7,0)`).
     let mut on_y_min = BTreeSet::new();
     let mut on_y_max = BTreeSet::new();
     let mut on_x_min = BTreeSet::new();
@@ -816,6 +809,42 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         if y == max_i { on_y_max.insert(x); }
         if x == min_i { on_x_min.insert(y); }
         if x == max_i { on_x_max.insert(y); }
+    }
+
+    let mut needs_split = false;
+    let mut has_pos = [false; 4]; // 0: y==min, 1: y==max, 2: x==min, 3: x==max
+    let mut has_neg = [false; 4];
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
+            if b[0] > a[0] { has_pos[0] = true; } else { has_neg[0] = true; }
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+            if on_y_min.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
+                needs_split = true;
+            }
+        } else if a[1] == max_i && b[1] == max_i && a[0] != b[0] {
+            if b[0] > a[0] { has_pos[1] = true; } else { has_neg[1] = true; }
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+            if on_y_max.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
+                needs_split = true;
+            }
+        } else if a[0] == min_i && b[0] == min_i && a[1] != b[1] {
+            if b[1] > a[1] { has_pos[2] = true; } else { has_neg[2] = true; }
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            if on_x_min.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
+                needs_split = true;
+            }
+        } else if a[0] == max_i && b[0] == max_i && a[1] != b[1] {
+            if b[1] > a[1] { has_pos[3] = true; } else { has_neg[3] = true; }
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            if on_x_max.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
+                needs_split = true;
+            }
+        }
+    }
+    if !needs_split && !(0..4).any(|k| has_pos[k] && has_neg[k]) {
+        return vec![ring.to_vec()];
     }
 
     // Subdivide boundary edges and cancel opposing pairs `(u->v)` with `(v->u)`.
@@ -885,12 +914,23 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         }
     }
 
+    let emit_if_valid = |pts: &[[i32; 2]], out: &mut Vec<Vec<[i32; 2]>>| {
+        let clean = sanitize_int_ring(pts);
+        if clean.len() >= 3 && shoelace_2x_i64(&clean) != 0 {
+            out.push(clean);
+        }
+    };
+
     let max_steps = total_edges.saturating_add(1);
     let mut out = Vec::new();
+    let mut pos_map: std::collections::HashMap<[i32; 2], usize> = std::collections::HashMap::new();
     while let Some((&start, _)) = adj.iter().find(|(_, vs)| !vs.is_empty()) {
         let mut loop_pts = vec![start];
+        pos_map.clear();
+        pos_map.insert(start, 0);
         let mut cur = start;
         let mut guard = 0usize;
+        let mut closed = false;
         loop {
             guard += 1;
             if guard > max_steps {
@@ -901,21 +941,31 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
                 break;
             };
             if next == start {
+                closed = true;
                 break;
             }
+            // Pinch / figure-8 vertex: if `next` is already on the active walk at `pos`,
+            // split off the simple closed lobe `loop_pts[pos..]` in O(1) lookup so two lobes
+            // are emitted as disjoint simple rings rather than one self-touching figure-8!
+            if let Some(&pos) = pos_map.get(&next) {
+                let lobe = loop_pts.split_off(pos);
+                for p in &lobe {
+                    pos_map.remove(p);
+                }
+                emit_if_valid(&lobe, &mut out);
+                pos_map.insert(next, loop_pts.len());
+                loop_pts.push(next);
+                cur = next;
+                continue;
+            }
+            pos_map.insert(next, loop_pts.len());
             loop_pts.push(next);
             cur = next;
         }
-        let mut clean = sanitize_int_ring(&loop_pts);
-        if clean.len() >= 3 {
-            let area = shoelace_2x_i64(&clean);
-            if area != 0 {
-                if area < 0 {
-                    clean.reverse();
-                }
-                out.push(clean);
-            }
+        if !closed {
+            continue;
         }
+        emit_if_valid(&loop_pts, &mut out);
     }
     out
 }
@@ -927,9 +977,6 @@ fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        if ring[i] == pt {
-            return true;
-        }
         // Exact integer point-on-segment check so vertices snapped onto a ring's edge are
         // recognized as on the boundary (half-open ray-casting excludes right/top edges).
         let cross = (i64::from(pt[0]) - i64::from(ring[j][0]))
