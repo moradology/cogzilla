@@ -1546,8 +1546,10 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         let mut sparse_transparent: Vec<bool> = vec![false; owned.len()];
         let mut stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> =
             vec![None; owned.len()];
-        let mut unique_mask_meta: HashMap<usize, (u64, u32, u32)> = HashMap::new();
-        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
+        let mut unique_mask_meta: std::collections::HashMap<usize, (u64, u32, u32)> =
+            std::collections::HashMap::new();
+        let mut unique_mask_bytes: std::collections::HashMap<usize, bytes::Bytes> =
+            std::collections::HashMap::new();
 
         for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
             let tile_idx = tile_indices[slot];
@@ -1666,7 +1668,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             }
         }
 
-        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut decoded_mask_cache: std::collections::HashMap<usize, Vec<u8>> =
+            std::collections::HashMap::new();
         for (oi, (slot, guard, _, _)) in owned.into_iter().enumerate() {
             let tile_idx = tile_indices[slot];
             let actual_rows = ifd.block_height(tile_idx);
