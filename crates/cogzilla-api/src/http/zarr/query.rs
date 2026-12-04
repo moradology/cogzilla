@@ -172,6 +172,36 @@ pub(super) fn resolve_zarr_band_selections(
             .collect());
     }
 
+    if let Some(b0) = q.zp.bidx {
+        let band_1based = b0.saturating_add(1);
+        if reader.selection.is_temporal() {
+            if b0 != 0 {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "bidx > 1 or multiple bidx values are not supported with temporal_op"
+                        .into(),
+                });
+            }
+            return Ok(vec![("b1".to_string(), reader.selection.clone())]);
+        }
+        if sel_var.dims.non_spatial.len() == 1 {
+            if !q.common.zarr_sel.is_empty() {
+                if b0 != 0 {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: "cannot combine sel= with multiple or >1 bidx on a single non-spatial dimension"
+                            .into(),
+                    });
+                }
+                return Ok(vec![("b1".to_string(), reader.selection.clone())]);
+            }
+            let axis = sel_var.dims.non_spatial[0].axis;
+            return Ok(vec![(
+                format!("b{band_1based}"),
+                ZarrBandSelection::Single(vec![(axis, b0)]),
+            )]);
+        }
+        return Ok(vec![(format!("b{band_1based}"), reader.selection.clone())]);
+    }
+
     if let Some(expr_raw) = q.common.expr_raw.as_deref()
         && !reader.selection.is_temporal()
         && sel_var.dims.non_spatial.len() == 1
@@ -529,12 +559,118 @@ mod tests {
         assert!(last_wins.resample_explicit());
 
         let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
+        assert!(wide_bidx.common.errors.is_empty(), "unexpected errors: {:?}", wide_bidx.common.errors);
+        assert!(wide_bidx.common.bidx.is_empty());
+        assert_eq!(wide_bidx.zp.bidx, Some(70_000));
         let open_opts = wide_bidx.to_open_opts(true, false).unwrap();
         assert_eq!(open_opts.bidx_0based, Some(70_000));
+
+        let wide_bidx_float = to_zq("url=/tmp/a.zarr&bidx=70001.0");
+        assert!(
+            wide_bidx_float.common.errors.is_empty(),
+            "unexpected errors: {:?}",
+            wide_bidx_float.common.errors
+        );
+        assert!(wide_bidx_float.common.bidx.is_empty());
+        assert_eq!(wide_bidx_float.zp.bidx, Some(70_000));
 
         let normal_bidx = to_zq("url=/tmp/a.zarr&bidx=2&sel=time=2024-01-01,level=500");
         let open_opts2 = normal_bidx.to_open_opts(true, false).unwrap();
         assert_eq!(open_opts2.bidx_0based, Some(1));
         assert_eq!(open_opts2.sel, vec!["time=2024-01-01", "level=500"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_zarr_band_selections_labels_wide_bidx_accurately() {
+        use crate::http::query::{FamilyParams, parse_zarr_request};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_wide_bidx_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::write(
+            dir.join("zarr.json"),
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("data/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [70005, 2, 2],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["band", "y", "x"],
+                "attributes": {}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("y/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["y"],
+                "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("y/c/0"),
+            [1.5f64, 0.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["x"],
+                "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x/c/0"),
+            [0.5f64, 1.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+
+        let qs = format!("url={}&variable=data&bidx=70001", dir.display());
+        let req = parse_zarr_request(&qs);
+        let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+        let q = ZarrQuery::from_parts(req.common, *zp);
+        assert!(q.common.errors.is_empty(), "unexpected errors: {:?}", q.common.errors);
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let reader = open_zarr_reader(&engine, &q, true, false).await.unwrap();
+        let bands = resolve_zarr_band_selections(&reader, &q).unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].0, "b70001");
+        assert!(matches!(bands[0].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 70_000)]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

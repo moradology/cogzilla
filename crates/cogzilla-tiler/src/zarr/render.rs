@@ -60,6 +60,9 @@ pub fn try_build_zarr_render_plan(
     {
         return None;
     }
+    if spec.expr.is_some() && opts.complex_mode.is_some() {
+        return None;
+    }
 
     let style = match (&spec.alg, &spec.expr) {
         (
@@ -1593,5 +1596,20 @@ mod tests {
             complex.style,
             crate::plan::RenderStyle::Complex { mode: ComplexMode::Amplitude, .. }
         ));
+
+        // When both an expression and complex_mode are set, RenderStyle::ExprVm cannot apply
+        // complex_mode, so try_build_zarr_render_plan must return None to fall back to render_rect.
+        let opts_cm = ZarrRenderOpts {
+            complex_mode: Some(ComplexMode::Imag),
+            ..ZarrRenderOpts::default()
+        };
+        let spec_expr = ZarrRenderSpec {
+            expr: Some(ExprProgram::compile("b1 * 2").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        assert!(
+            try_build_zarr_render_plan(&opts_cm, &spec_expr, true, OutputFormat::Png, 3857)
+                .is_none()
+        );
     }
 }

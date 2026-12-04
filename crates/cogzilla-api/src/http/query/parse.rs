@@ -402,6 +402,13 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
                     match parse_u16_like(part) {
                         Some(0) => bad("band indices are 1-based (>= 1)"),
                         Some(b) => pq.bidx.push(b),
+                        None if zarr.is_some()
+                            && part
+                                .trim()
+                                .parse::<u64>()
+                                .ok()
+                                .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
+                                .is_some_and(|b| b >= 1) => {}
                         None => bad("expected band numbers"),
                     }
                 }

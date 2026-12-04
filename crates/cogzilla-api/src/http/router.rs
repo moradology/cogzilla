@@ -170,7 +170,7 @@ async fn compress_body(
     }
 }
 
-fn is_compressible_content_type(ct: &str) -> bool {
+pub(in crate::http) fn is_compressible_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or("").trim();
     media.starts_with("text/") || COMPRESSIBLE_TYPES.iter().any(|t| media.eq_ignore_ascii_case(t))
 }
@@ -211,7 +211,7 @@ fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
     HeaderValue::from_bytes(&buf).unwrap_or_else(|_| HeaderValue::from_static("00000000-000000000000"))
 }
 
-fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
+pub(in crate::http) fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
     if let Some(existing) = headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
         if !existing.to_ascii_lowercase().contains("accept-encoding")
             && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
@@ -397,10 +397,13 @@ where
     log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
     resp.headers_mut().insert(X_REQUEST_ID, req_id);
     if !resp.headers().contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS) {
-        let exposed = if resp.headers().contains_key(hyper::header::RETRY_AFTER) {
-            HeaderValue::from_static("X-Request-Id, Retry-After")
-        } else {
-            HeaderValue::from_static("X-Request-Id")
+        let has_etag = !is_post && resp.headers().contains_key(ETAG);
+        let has_retry_after = resp.headers().contains_key(hyper::header::RETRY_AFTER);
+        let exposed = match (has_etag, has_retry_after) {
+            (true, true) => HeaderValue::from_static("X-Request-Id, ETag, Retry-After"),
+            (true, false) => HeaderValue::from_static("X-Request-Id, ETag"),
+            (false, true) => HeaderValue::from_static("X-Request-Id, Retry-After"),
+            (false, false) => HeaderValue::from_static("X-Request-Id"),
         };
         resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
@@ -1155,6 +1158,13 @@ mod tests {
         assert_eq!(png_resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
         assert!(png_resp.headers().get(CONTENT_ENCODING).is_none());
         assert!(png_resp.body().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("X-Request-Id, ETag")
+        );
         let etag = png_resp.headers().get(ETAG).expect("binary colormap PNG should have ETag").to_str().unwrap().to_string();
 
         // 3. Re-requesting with matching If-None-Match yields 304 without body; HEAD 304 omits Content-Length.
@@ -1171,6 +1181,13 @@ mod tests {
         .await;
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
         assert!(not_mod.body().is_empty());
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("X-Request-Id, ETag")
+        );
 
         let head_not_mod = handle_bytes_request(
             Arc::clone(&engine),

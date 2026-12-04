@@ -36,7 +36,7 @@ use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body, resolve_custom_lut_opt};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
@@ -128,7 +128,8 @@ pub(in crate::http) fn encode_temporal_selected_output(
     }
     let is_rgb = selected.bands == 3;
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
-    let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, None)?;
+    let custom_lut = resolve_custom_lut_opt(pq, None, &dummy_bands)?;
+    let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, custom_lut.as_ref())?;
     if auto_fmt { return Ok(crate::stats::encode_auto_image(out_w as usize, out_h as usize, &rgba, pq.jpeg_quality, pq.return_mask)); }
     let rgba_bytes = Bytes::from(rgba);
     let encoded = if is_rgb {
@@ -687,5 +688,27 @@ mod tests {
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
         let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
         assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
+    }
+
+    #[test]
+    fn encode_temporal_selected_output_applies_inline_custom_colormap() {
+        let pq = parse_query(Some(r#"colormap={"1":[255,0,0,255],"2":[0,255,0,255]}"#));
+        let sel = Selected { bands: 1, values: vec![1.0, 2.0, 1.0, 2.0] };
+        let (rgba, ct) = encode_temporal_selected_output(
+            sel,
+            &test_spec(OutputFormat::RawRgba, "application/octet-stream", false),
+            &pq,
+        )
+        .unwrap();
+        assert_eq!(ct, "application/octet-stream");
+        assert_eq!(
+            rgba.as_ref(),
+            &[
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+            ]
+        );
     }
 }
