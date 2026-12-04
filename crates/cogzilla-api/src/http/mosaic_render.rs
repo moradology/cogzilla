@@ -134,6 +134,17 @@ pub(super) async fn render_mosaic_scenes_styled(
     engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
     first_has_colormap: bool, first_on_one_grid: bool, failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
+    render_mosaic_scenes_styled_with_coverage(
+        engine, scenes, treq, pq, first_has_colormap, first_on_one_grid, failed_out,
+    )
+    .await
+    .map(|out| out.bytes)
+}
+
+pub(super) async fn render_mosaic_scenes_styled_with_coverage(
+    engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
+    first_has_colormap: bool, first_on_one_grid: bool, failed_out: &mut Vec<String>,
+) -> Result<render_ops::MosaicStyledTile, EngineError> {
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
     let spec = MosaicTileSpec {
@@ -150,7 +161,7 @@ pub(super) async fn render_mosaic_scenes_styled(
         has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),
         colormap_explicit: pq.colormap_explicit, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
     };
-    render_ops::render_mosaic_scenes_styled(
+    render_ops::render_mosaic_scenes_styled_with_coverage(
         &engine.tiler, scenes, spec, &opts, first_has_colormap, first_on_one_grid, failed_out,
         |b, cogs| apply_unscale_cogs(b, cogs, None),
         |cog, b| resolve_custom_lut(pq, cog, b),
