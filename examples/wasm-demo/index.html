@@ -314,7 +314,7 @@
 </div>
 
 <script type="module">
-import { createCogzillaEngine } from './worker-pool.js';
+import { createCogzillaEngine, DEFAULT_ADAPTIVE_IO } from './worker-pool.js';
 import {
   COMPOSITING_MODES,
   STAC_PRESETS,
@@ -587,21 +587,7 @@ const fmtBytes = (n) => {
 const activeConfigs = new Map();
 let cfgCounter = 0;
 
-const W3_ADAPTIVE_CFG = {
-  initialMs: 3,
-  extendMs: 2,
-  maxDeadlineMs: 12,
-  maxGapBytes: 32 * 1024,
-  maxSpanBytes: 4 * 1024 * 1024,
-  flushItems: 64,
-  flushBytes: 64 * 1024 * 1024,
-  targetParallelSpans: 4,
-  minParallelSpanBytes: 256 * 1024,
-  streaming: true,
-  bodyStallMs: 1200,
-  bodyMinBytesPerSec: 150 * 1024,
-  bodyRelativeRatio: 0.35,
-};
+const W3_ADAPTIVE_CFG = { ...DEFAULT_ADAPTIVE_IO };
 const engine = await createCogzillaEngine();
 let w4StripsOn = false;
 function applyIoMode() {
@@ -614,7 +600,7 @@ function applyIoMode() {
   const btn = $('w4-btn');
   if (btn) {
     btn.setAttribute('aria-pressed', String(w4StripsOn));
-    btn.textContent = w4StripsOn ? 'W4 4×1 + S9: ON' : 'S9 Stream+Hedge: ON';
+    btn.textContent = w4StripsOn ? 'W4 4×1 + S10: ON' : 'S10 Stream+Motion: ON';
   }
 }
 applyIoMode();
@@ -631,7 +617,7 @@ maplibregl.addProtocol('cogzilla', async (params, abortController) => {
   if (!cfg) throw new Error('unknown config');
   const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
   const signal = abortController && abortController.signal;
-  const data = (w4StripsOn && typeof engine.renderTileBitmap === 'function')
+  const data = (typeof createImageBitmap === 'function' && typeof engine.renderTileBitmap === 'function')
     ? await engine.renderTileBitmap(cfg.url, z, x, y, cfg.handle, signal)
     : await engine.renderTile(cfg.url, z, x, y, cfg.handle, signal);
   return { data };
@@ -647,6 +633,8 @@ const map = new maplibregl.Map({
   container: 'map', style: baseStyle(), center: US_GFS.center, zoom: US_GFS.zoom, maxPitch: 80,
 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+map.on('movestart', () => engine.setMotionActive?.(true));
+map.on('moveend', () => engine.setMotionActive?.(false));
 
 // Secondary map for A/B Split Compare (created lazily on first compare toggle)
 let compareMap = null;
