@@ -34,6 +34,21 @@
 //! - **VRAM residency & encoding** ([`context`], [`cache`], [`policy`], [`jpeg`]): shared device
 //!   lifecycle, LRU GPU slab caches, dispatch heuristics, and fused VRAM-to-DCT JPEG encoding.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Initialize a `wgpu` device, adapter info, & software opt-in | [`GpuContext`], [`GpuContext::new`], [`GpuOptions`], [`GpuAdapterInfo`], [`gpu_required_by_env`] |
+//! | Decide CPU vs. GPU dispatch via startup calibration | [`DispatchPolicy`], [`PolicyOverride`], [`DispatchRequest`], [`DispatchDecision`], [`GpuOp`], [`GpuProfile`], [`GPU_POLICY_ENV`] |
+//! | Micro-batch heterogeneous render, expression, DEM, & speckle jobs | [`GpuCoalescer`], [`CoalescedJob`], [`CoalescedOutput`], [`OwnedCoordPlan`], [`CoalescerStats`], [`CoalescerTelemetrySnapshot`] |
+//! | Dispatch homogeneous 3D tile batches | [`GpuTileBatcher`], [`BatchRenderOptions`], [`TileCoordSlice`] |
+//! | Manage VRAM-resident single-band & multi-band slab caches | [`GpuSlab`], [`GpuMultiBandSlab`], [`GpuSlabCache`], [`GpuMultiBandCache`], [`SlabKey`], [`MultiBandSlabKey`], [`GpuCacheStats`] |
+//! | Configure colormaps, band-math bytecode, color formulas, & speckle | [`GpuColormapMode`], [`GpuPixelOutput`], [`pack_rgb_lut`], [`GpuInstr`], [`GpuColorFormula`], [`GpuSpecklePost`] |
+//! | Composite multi-scene mosaics on GPU | [`GpuMosaicCompositor`], [`GpuPixelSelection`], [`GpuSceneStack`], [`MosaicUpload`], [`MosaicCompositeResult`] |
+//! | Run GPU band statistics, weighted zonal stats, & temporal reductions | [`GpuStatsReducer`], [`GpuBandStats`], [`GpuWeightedStatsReducer`], [`GpuWeightedBandStats`], [`WeightedStatsRequest`], [`GpuTemporalReducer`], [`GpuTemporalGrid`] |
+//! | Encode VRAM tiles directly to JPEG DCT & Huffman streams | [`GpuJpegEncoder`], [`JpegDctPipeline`], [`JpegReadbackTicket`], [`huffman_encode_coeffs`] |
+//! | Classify GPU initialization and execution errors | [`GpuError`], [`ErrorKind`] |
+//!
 //! ## Feature Gates & Platform Support
 //!
 //! This crate has no optional Cargo features of its own — compiling `cogzilla-gpu` always enables

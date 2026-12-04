@@ -139,6 +139,7 @@ Running this against the pinned wheel must produce zero `git diff`. [`.github/wo
 
 ## Related documentation
 
+- [Glossary & naming conventions](glossary.md)
 - [Cache architecture & freshness](cache-tiers.md)
 - [Zarr v2/v3, Icechunk & Kerchunk integration](zarr-integration.md)
 - [Running and configuring](configuration.md)

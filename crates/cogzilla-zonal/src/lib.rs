@@ -24,6 +24,18 @@
 //!   `(CrsModel, Affine2D, width, height)` raster grid as constant masks, class IDs, instance IDs,
 //!   or exact sub-pixel fractional coverage tensors.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Compute unweighted or coverage-weighted band statistics & quantiles | [`BandStats`], [`BandStatsAcc`], [`StatsOptions`], [`compute_f32_band_stats`], [`compute_f64_band_stats`], [`compute_weighted_step_band_stats`], [`quantile_linear_type7`] |
+//! | Compute exact sub-pixel polygon zonal statistics | [`PolygonMask`], [`WeightedStatsParams`], [`compute_weighted_band_stats_with_params`], [`compute_exact_grid_polygon_stats`], [`compute_exact_grid_polygon_stats_in_crs`], [`StreamingZonalAcc`] |
+//! | Build linear or custom-edge histograms | [`BandHistogram`], [`Binner`], [`AscendingBins`], [`bin_edges`], [`unsorted_counts`], [`unsorted_weighted_counts`] |
+//! | Rasterize exact polygon coverage, line lengths, & cell areas | [`PixelAreaModel`], [`project_mask_to_ifd`], [`rasterize_exact_coverage`], [`rasterize_line_geodesic_lengths_m`], [`wgs84_geographic_cell_area_m2`] |
+//! | Stream vector zone geometries from FlatGeobuf or GeoParquet | [`ZoneSource`], [`ZoneFeature`], [`ZoneGeometry`], [`FgbZoneSource`], [`zones`], `GeoparquetZoneSource` *(requires `parquet`)* |
+//! | Burn vector zone geometries onto a target raster grid | [`burn_zones_to_grid`], [`burn_zone_iter_to_grid`], [`BurnMode`], [`BurnMerge`], [`BurnedLabels`] |
+//! | Parse coordinate CRS specs and classify zonal errors | [`parse_coord_crs_with_epsg`], [`ZonalError`], [`ErrorKind`] |
+//!
 //! # Example
 //!
 //! Compute typed [`BandStats`] over a tiny 2x2 synthetic raster and burn a [`ZoneFeature`]
