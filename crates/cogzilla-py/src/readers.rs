@@ -1056,30 +1056,51 @@ impl PyCatalog {
         assets: Option<Vec<String>>,
         limit: Option<usize>,
     ) -> PyResult<PyTable> {
-        let bbox_wgs84 = bbox.unwrap_or([
-            -180.0,
-            -WEB_MERCATOR_MAX_LAT,
-            180.0,
-            WEB_MERCATOR_MAX_LAT,
-        ]);
-        let bbox_3857 = wgs84_bbox_to_3857(bbox_wgs84);
-        let q = CatalogQuery {
-            bbox_3857,
-            wgs84_bbox: Some(bbox_wgs84),
-            grid: None,
-            assets: assets.unwrap_or_default(),
-            datetime,
-            collections: collections.unwrap_or_default(),
-            filter,
-            filter_lang: None,
-            scan_limit: limit,
-            sort_by_datetime: None,
-            allow_coverage_pruning: false,
+        let bbox_wgs84 = bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+        let [w, s, e, n] = bbox_wgs84;
+        let (s_min, n_max) = (s.min(n), s.max(n));
+        let query_boxes: Vec<[f64; 4]> = if e > 180.0 || w > e || w < -180.0 {
+            let (w1, e2) = if e > 180.0 || w > e {
+                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
+                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
+            } else {
+                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
+            };
+            vec![[w1, s_min, 180.0, n_max], [-180.0, s_min, e2, n_max]]
+        } else {
+            vec![[w.min(e), s_min, w.max(e), n_max]]
         };
         let cat = self.current_catalog(py)?;
-        let mut scenes = self
-            .ctx
-            .run_gil_free(py, async move { cat.query_scenes_3857_async(&q).await }, catalog_err)?;
+        let assets_vec = assets.unwrap_or_default();
+        let collections_vec = collections.unwrap_or_default();
+        let mut scenes = self.ctx.run_gil_free(
+            py,
+            async move {
+                let mut out = Vec::new();
+                for sub_wgs in query_boxes {
+                    let q = CatalogQuery {
+                        bbox_3857: wgs84_bbox_to_3857(sub_wgs),
+                        wgs84_bbox: Some(sub_wgs),
+                        grid: None,
+                        assets: assets_vec.clone(),
+                        datetime: datetime.clone(),
+                        collections: collections_vec.clone(),
+                        filter: filter.clone(),
+                        filter_lang: None,
+                        scan_limit: limit,
+                        sort_by_datetime: None,
+                        allow_coverage_pruning: false,
+                    };
+                    for sc in cat.query_scenes_3857_async(&q).await? {
+                        if !out.contains(&sc) {
+                            out.push(sc);
+                        }
+                    }
+                }
+                Ok(out)
+            },
+            catalog_err,
+        )?;
         if let Some(lim) = limit {
             scenes.truncate(lim);
         }

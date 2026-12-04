@@ -1432,11 +1432,15 @@ mod tests {
         let north_tif = make_tif(&dir.join("north.tif"), [-20.0, 86.0, 20.0, 88.0], 117.0);
         let south_tif = make_tif(&dir.join("south.tif"), [-20.0, -88.0, 20.0, -86.0], 42.0);
         let mid_tif = make_tif(&dir.join("mid.tif"), [-10.0, 40.0, 10.0, 45.0], 77.0);
+        let dl_east_tif = make_tif(&dir.join("dl_east.tif"), [172.0, 86.0, 179.0, 88.0], 91.0);
+        let dl_west_tif = make_tif(&dir.join("dl_west.tif"), [-179.0, 86.0, -172.0, 88.0], 92.0);
 
         let (gp_bytes, _) = build_custom_stac_geoparquet(&[
             ([-20.0, 86.0, 20.0, 88.0], north_tif.as_str()),
             ([-20.0, -88.0, 20.0, -86.0], south_tif.as_str()),
             ([-10.0, 40.0, 10.0, 45.0], mid_tif.as_str()),
+            ([172.0, 86.0, 179.0, 88.0], dl_east_tif.as_str()),
+            ([-179.0, 86.0, -172.0, 88.0], dl_west_tif.as_str()),
         ]);
         let gp_path = dir.join("polar.parquet");
         std::fs::write(&gp_path, gp_bytes).unwrap();
@@ -1513,12 +1517,17 @@ mod tests {
         // Parse header length for NPY v1.0 (magic 6B + ver 2B + hdr_len u16 LE)
         let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
         let payload = &body[10 + hdr_len..];
-        // Data array (1x8x8 UInt8 = 64 bytes) followed by mask array (second NPY or concatenated)
-        assert!(payload.len() >= 64, "expected at least 64 samples, got {}", payload.len());
+        // Data plane (1x8x8 UInt8 = 64 bytes) + validity mask plane (1x8x8 UInt8 = 64 bytes)
+        assert_eq!(payload.len(), 128, "expected 64 data + 64 mask bytes, got {}", payload.len());
         assert!(
             payload[..64].iter().all(|&v| v == 117),
             "all 64 north polar samples should equal 117, got {:?}",
             &payload[..64]
+        );
+        assert!(
+            payload[64..128].iter().all(|&m| m == 255),
+            "all 64 north polar mask pixels should be valid (255), got {:?}",
+            &payload[64..128]
         );
 
         // 5. South polar point & bbox/assets -> 200, value 42 & south TIFF href
@@ -1596,7 +1605,25 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
-        // 8. Polar TMS tile asset lookup & render (`UPSArcticWGS84Quad`)
+        // 8. Dateline-crossing polar bboxes (`e > 180` and `w > e`) return both dateline scenes
+        for dl_bbox in ["170,86.5,190,87.5", "170,86.5,-170,87.5"] {
+            let (st, _, body) = send_req(
+                &engine,
+                Method::GET,
+                &format!("/mosaic/polar/bbox/{dl_bbox}/assets?assets=visual"),
+                &[],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "dateline bbox {dl_bbox} failed");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!([dl_east_tif, dl_west_tif]),
+                "dateline bbox {dl_bbox}"
+            );
+        }
+
+        // 9. Polar TMS tile asset lookup (`UPSArcticWGS84Quad`)
         let (st, _, body) = send_req(
             &engine,
             Method::GET,

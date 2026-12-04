@@ -61,12 +61,7 @@ impl ResolvedMosaic {
     }
 
     pub fn effective_bounds_wgs84(&self) -> [f64; 4] {
-        self.bounds_wgs84().unwrap_or([
-            -180.0,
-            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-            180.0,
-            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-        ])
+        self.bounds_wgs84().unwrap_or([-180.0, -90.0, 180.0, 90.0])
     }
 
     pub fn minzoom(&self) -> u8 {
@@ -172,9 +167,13 @@ pub async fn query_scenes_wgs84(
     let [w, s, e, n] = wgs_bbox;
     let (s_min, n_max) = (s.min(n), s.max(n));
 
-    let mut scenes = if e > 180.0 || w > e {
-        let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-        let w1 = w.clamp(-180.0, 180.0);
+    let mut scenes = if e > 180.0 || w > e || w < -180.0 {
+        let (w1, e2) = if e > 180.0 || w > e {
+            let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
+            (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
+        } else {
+            ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
+        };
         let (mx0, my0) = lonlat_deg_to_mercator(w1, s_min);
         let (mx1, my1) = lonlat_deg_to_mercator(180.0, n_max);
         let q1 = params.to_catalog_query_with_wgs84(
@@ -187,7 +186,6 @@ pub async fn query_scenes_wgs84(
             .await
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
 
-        let e2 = e_wrapped.clamp(-180.0, 180.0);
         let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s_min);
         let (wx1, wy1) = lonlat_deg_to_mercator(e2, n_max);
         let q2 = params.to_catalog_query_with_wgs84(
@@ -1165,28 +1163,70 @@ mod tests {
 
     #[tokio::test]
     async fn geoparquet_polar_and_dateline_geographic_queries_1884() {
-        use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
+        use std::collections::BTreeMap;
 
-        let (pfile, _) = build_custom_stac_geoparquet(&[
+        struct Wgs84Catalog(Vec<([f64; 4], &'static str)>);
+
+        impl SceneCatalog for Wgs84Catalog {
+            fn query_bbox_3857(&self, _: f64, _: f64, _: f64, _: f64) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn query_scenes_3857_async<'a>(
+                &'a self,
+                q: &'a CatalogQuery,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<CatalogScene>, cogzilla_catalog::CatalogError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    let q_wgs = q
+                        .wgs84_bbox
+                        .expect("geographic query must populate CatalogQuery::wgs84_bbox");
+                    let out = self
+                        .0
+                        .iter()
+                        .filter(|(bb, _)| {
+                            bb[0] <= q_wgs[2]
+                                && bb[2] >= q_wgs[0]
+                                && bb[1] <= q_wgs[3]
+                                && bb[3] >= q_wgs[1]
+                        })
+                        .map(|(bb, href)| {
+                            let mut assets = BTreeMap::new();
+                            assets.insert("visual".to_string(), (*href).to_string());
+                            CatalogScene {
+                                id: None,
+                                collection: None,
+                                bbox_wgs84: Some(*bb),
+                                assets,
+                            }
+                        })
+                        .collect();
+                    Ok(out)
+                })
+            }
+
+            fn supports_named_assets(&self) -> bool {
+                true
+            }
+
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        let cat = Arc::new(Wgs84Catalog(vec![
             ([-20.0, 86.0, 20.0, 88.0], "https://example.com/north_polar.tif"),
             ([-20.0, -88.0, 20.0, -86.0], "https://example.com/south_polar.tif"),
             ([-10.0, 40.0, 10.0, 45.0], "https://example.com/mid_lat.tif"),
             ([172.0, 86.0, 179.0, 88.0], "https://example.com/dateline_east_polar.tif"),
             ([-179.0, 86.0, -172.0, 88.0], "https://example.com/dateline_west_polar.tif"),
-        ]);
-        let store = Arc::new(cogzilla_io::MemoryByteStore::new());
-        store.insert("mem://polar/catalog.parquet", pfile);
-
-        let cat = GeoparquetCatalog::open(
-            Arc::clone(&store),
-            "mem://polar/catalog.parquet",
-            GeoparquetOptions {
-                assets: vec!["visual".into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        ]));
         let mosaic = ResolvedMosaic::Catalog {
             catalog: cat as Arc<dyn SceneCatalog>,
         };
@@ -1234,8 +1274,12 @@ mod tests {
             vec!["https://example.com/mid_lat.tif"]
         );
 
-        // Dateline-crossing polar bbox (both e > 180 and w > e forms)
-        for dl_bbox in [[170.0, 86.5, 190.0, 87.5], [170.0, 86.5, -170.0, 87.5]] {
+        // Dateline-crossing polar bbox (e > 180, w > e, and w < -180 forms)
+        for dl_bbox in [
+            [170.0, 86.5, 190.0, 87.5],
+            [170.0, 86.5, -170.0, 87.5],
+            [-190.0, 86.5, -170.0, 87.5],
+        ] {
             let (_, dl_grouped) = query_scenes_wgs84(&mosaic, dl_bbox, &params, None)
                 .await
                 .unwrap();

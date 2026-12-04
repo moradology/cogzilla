@@ -13,8 +13,8 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, query_catalog_window_with_assets,
-    query_catalog_windows_with_assets, validate_temporal_assets,
+    TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
+    query_catalog_windows_with_assets_wgs84, validate_temporal_assets,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -47,10 +47,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     let eps = 1e-6;
-    let window_urls = query_catalog_windows_with_assets(
+    let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
         windows,
         [mx - eps, my - eps, mx + eps, my + eps],
+        Some([lon, lat, lon, lat]),
         None,
         assets,
     )
@@ -235,10 +236,11 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 
         for (pt_i, &(lon, lat)) in lonlat_pts.iter().enumerate() {
             let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-            let urls = query_catalog_window_with_assets(
+            let urls = query_catalog_window_with_assets_wgs84(
                 catalog,
                 win,
                 [mx - eps, my - eps, mx + eps, my + eps],
+                Some([lon, lat, lon, lat]),
                 None,
                 assets,
             )
@@ -425,8 +427,18 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
             let mut my_min = f64::INFINITY;
             let mut mx_max = f64::NEG_INFINITY;
             let mut my_max = f64::NEG_INFINITY;
+            let mut lon_min = f64::INFINITY;
+            let mut lat_min = f64::INFINITY;
+            let mut lon_max = f64::NEG_INFINITY;
+            let mut lat_max = f64::NEG_INFINITY;
             for part in norm_parts {
                 for &(lon, lat) in part {
+                    if lon.is_finite() && lat.is_finite() {
+                        lon_min = lon_min.min(lon);
+                        lat_min = lat_min.min(lat);
+                        lon_max = lon_max.max(lon);
+                        lat_max = lat_max.max(lat);
+                    }
                     let (mx, my) = lonlat_deg_to_mercator(lon, lat);
                     if mx.is_finite() && my.is_finite() {
                         mx_min = mx_min.min(mx);
@@ -437,10 +449,13 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
                 }
             }
             let candidates = if mx_min.is_finite() {
-                query_catalog_window_with_assets(
+                let wgs = (lon_min.is_finite() && lat_min.is_finite())
+                    .then_some([lon_min, lat_min, lon_max, lat_max]);
+                query_catalog_window_with_assets_wgs84(
                     catalog,
                     first_window,
                     [mx_min, my_min, mx_max, my_max],
+                    wgs,
                     None,
                     assets,
                 )

@@ -81,16 +81,17 @@ pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerErr
     Ok(())
 }
 
-pub(crate) async fn query_catalog_window_with_assets(
+pub(crate) async fn query_catalog_window_with_assets_wgs84(
     catalog: &dyn SceneCatalog,
     window: &TemporalWindow,
     bbox_3857: [f64; 4],
+    wgs84_bbox: Option<[f64; 4]>,
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<String>, TilerError> {
     validate_temporal_assets(assets)?;
     let win_grid = (window.selection == Selection::First).then_some(grid).flatten();
-    if assets.is_empty() {
+    if assets.is_empty() && wgs84_bbox.is_none() {
         catalog
             .query_bbox_3857_in_datetime_async(
                 bbox_3857[0],
@@ -105,6 +106,7 @@ pub(crate) async fn query_catalog_window_with_assets(
     } else {
         let q = cogzilla_catalog::CatalogQuery {
             bbox_3857,
+            wgs84_bbox,
             grid: win_grid,
             datetime: Some(window.datetime.clone()),
             assets: assets.to_vec(),
@@ -131,6 +133,26 @@ pub async fn query_catalog_windows(
     query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, &[]).await
 }
 
+pub(crate) async fn query_catalog_windows_with_assets_wgs84(
+    catalog: &dyn SceneCatalog,
+    windows: &[TemporalWindow],
+    bbox_3857: [f64; 4],
+    wgs84_bbox: Option<[f64; 4]>,
+    grid: Option<SampleGrid>,
+    assets: &[String],
+) -> Result<Vec<Vec<String>>, TilerError> {
+    validate_temporal_assets(assets)?;
+    let mut out = Vec::with_capacity(windows.len());
+    for w in windows {
+        let urls = query_catalog_window_with_assets_wgs84(
+            catalog, w, bbox_3857, wgs84_bbox, grid, assets,
+        )
+        .await?;
+        out.push(urls);
+    }
+    Ok(out)
+}
+
 pub async fn query_catalog_windows_with_assets(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
@@ -138,13 +160,7 @@ pub async fn query_catalog_windows_with_assets(
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<Vec<String>>, TilerError> {
-    validate_temporal_assets(assets)?;
-    let mut out = Vec::with_capacity(windows.len());
-    for w in windows {
-        let urls = query_catalog_window_with_assets(catalog, w, bbox_3857, grid, assets).await?;
-        out.push(urls);
-    }
-    Ok(out)
+    query_catalog_windows_with_assets_wgs84(catalog, windows, bbox_3857, None, grid, assets).await
 }
 
 pub fn check_windows_availability(
@@ -452,8 +468,15 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     }
     crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog,
+        windows,
+        bbox_3857,
+        Some(bbox),
+        None,
+        opts.assets,
+    )
+    .await?;
     let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -499,8 +522,15 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog,
+        windows,
+        bbox_3857,
+        Some(wgs_bbox),
+        None,
+        opts.assets,
+    )
+    .await?;
     let (def_w, def_h) = aspect_preserving_dims(wgs_bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -633,14 +663,21 @@ pub async fn prepare_temporal_tile_plan(
         })?;
     let dst_crs = tms_def.crs_model()?;
     let out_dim = (query_ts as f32 + 2.0 * buffer).round() as u32;
-    let bbox_3857 = if tms_def.epsg == 3857 {
-        buf_bbox
+    let (bbox_3857, wgs84_bbox) = if tms_def.epsg == 3857 {
+        (buf_bbox, None)
     } else {
-        wgs84_bbox_to_3857(crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?)
+        let wgs = crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?;
+        (wgs84_bbox_to_3857(wgs), Some(wgs))
     };
-    let grid = SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, assets).await?;
+    let grid = if matches!(dst_crs, CrsModel::Epsg3857 | CrsModel::Geographic) {
+        SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857)
+    } else {
+        None
+    };
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog, windows, bbox_3857, wgs84_bbox, grid, assets,
+    )
+    .await?;
     let all_urls = window_urls.iter().flatten().cloned().collect();
     Ok(TemporalTilePlan {
         buf_bbox,
