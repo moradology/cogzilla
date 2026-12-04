@@ -846,20 +846,9 @@ pub(crate) fn raster_buffer_to_statistics(
     stats
 }
 
-/// Convert a public [`VectorExtractMode`] into the internal vector extraction engine enum.
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-#[inline]
-pub(crate) fn to_vector_extract_mode(mode: VectorExtractMode) -> VecMode {
-    match mode {
-        VectorExtractMode::Contours => VecMode::Contours,
-        VectorExtractMode::Isobands => VecMode::Isobands,
-        VectorExtractMode::Polygonize => VecMode::Polygonize,
-    }
-}
-
 /// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(N + 1) x (N + 1)`
 /// exact tile-corner vertices when `corner_lattice` is enabled.
-#[cfg(feature = "stac")]
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
     corner_lattice: bool,
@@ -930,21 +919,15 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
-    let (render_bbox, grid_w, grid_h) = if *corner_lattice {
-        let n = geobox.width.max(geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
-        (exp_bbox, n_verts, n_verts)
-    } else {
-        (tile_bbox, geobox.width, geobox.height)
-    };
+    let sample_geobox = vector_sample_geobox(geobox, *corner_lattice)?;
     let grid_vals = sample_cog_scalar_grid_with_ortho(
         ctx,
         cogs,
         &crate::vector::CogScalarGridRequest {
-            render_bbox,
-            grid_crs: &geobox.crs,
-            width: grid_w,
-            height: grid_h,
+            render_bbox: sample_geobox.bounds(),
+            grid_crs: &sample_geobox.crs,
+            width: sample_geobox.width,
+            height: sample_geobox.height,
             bands: &band_req,
             resample: plan.resample,
             nodata_override,
@@ -958,8 +941,8 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
         &EncodeVectorGridParams {
             target_geobox: geobox,
             clip_bbox: tile_bbox,
-            grid_w,
-            grid_h,
+            grid_w: sample_geobox.width,
+            grid_h: sample_geobox.height,
             mode: *mode,
             spec,
             mvt_buffer: *mvt_buffer,
@@ -993,7 +976,7 @@ pub(crate) fn encode_vector_grid(
         ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
     }
     .map_err(TilerError::BadRequest)?;
-    let vec_mode = to_vector_extract_mode(mode);
+    let vec_mode = VecMode::from(mode);
     let vec_spec = VectorContourSpec::from_opts(
         Some(f64::from(spec.increment)),
         spec.minz.map(f64::from),
@@ -1189,141 +1172,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 );
             }
 
-            let (style, out_bands, band_meta) = match &opts.bands {
-                BandSelection::All => {
-                    let indices: Vec<u16> = (1..=full.samples_per_pixel.max(1)).collect();
-                    let meta = band_meta_builder.build_band_meta(&indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                BandSelection::Indices(indices) => {
-                    if indices.is_empty() {
-                        return Err(TilerError::BadRequest(
-                            "band selection indices must be non-empty".into(),
-                        ));
-                    }
-                    let meta = band_meta_builder.build_band_meta(indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                BandSelection::Expr(prog) => (
-                    RenderStyle::ExprVm {
-                        prog: prog.clone(),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![BandMeta {
-                        name: "expr".into(),
-                        source_sample_type: SampleType::Float32,
-                        ..BandMeta::default()
-                    }],
-                ),
-                BandSelection::ExprMulti(progs) => {
-                    let n = progs.len();
-                    let meta = (0..n)
-                        .map(|i| BandMeta {
-                            name: format!("expr_{}", i + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..BandMeta::default()
-                        })
-                        .collect();
-                    (
-                        RenderStyle::ExprMulti {
-                            progs: progs.clone(),
-                        },
-                        n,
-                        meta,
-                    )
-                }
-                BandSelection::Complex { band_1based, mode } => (
-                    RenderStyle::Complex {
-                        band_1based: *band_1based,
-                        mode: mode.unwrap_or(ComplexMode::Amplitude),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    band_meta_builder.build_band_meta(&[*band_1based]),
-                ),
-                BandSelection::ComplexCoherence {
-                    bands_1based,
-                    window,
-                } => (
-                    RenderStyle::ComplexCoherence {
-                        bands_1based: *bands_1based,
-                        window: *window,
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![BandMeta {
-                        name: "coherence".into(),
-                        source_sample_type: SampleType::Float32,
-                        ..BandMeta::default()
-                    }],
-                ),
-                BandSelection::Speckle {
-                    bands_1based,
-                    algorithm,
-                    post,
-                } => {
-                    let req = RenderStyle::Speckle {
-                        bands_1based: bands_1based.clone(),
-                        algorithm: *algorithm,
-                        post: *post,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                        colormap: ColormapName::Grayscale,
-                    };
-                    let n = req.output_bands();
-                    let meta = (0..n)
-                        .map(|i| BandMeta {
-                            name: format!("speckle_{}", i + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..BandMeta::default()
-                        })
-                        .collect();
-                    (req, n, meta)
-                }
-                BandSelection::Pansharpen {
-                    bands_1based,
-                    band_count,
-                    params,
-                    ms_resample,
-                } => (
-                    RenderStyle::Pansharpen {
-                        bands_1based: *bands_1based,
-                        band_count: *band_count,
-                        params: *params,
-                        ms_resample: *ms_resample,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                    },
-                    3,
-                    band_meta_builder.build_band_meta(&bands_1based[..3]),
-                ),
-            };
+            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+                &opts.bands,
+                full.samples_per_pixel.max(1),
+                |indices| band_meta_builder.build_band_meta(indices),
+            )?;
 
             let raw = if matches!(style, RenderStyle::SingleBand { .. })
                 && nodata_f32.is_none()

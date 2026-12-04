@@ -24,11 +24,6 @@ use crate::plan::{
     PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
 };
 use crate::reader::{DatasetReader, json_to_band_stats};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::vector::{
-    ContourExtractSpec as VecContourSpec, VectorExtractMode as VecExtractMode,
-    extract_vector_geojson, extract_vector_mvt,
-};
 
 use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
 use super::cache::{ZarrCaches, ZarrGeoResolveParams};
@@ -613,9 +608,12 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             mode,
             spec,
             mvt_buffer,
+            corner_lattice,
             ..
         } = &plan.style
         {
+            let sample_geobox =
+                crate::cog_reader::vector_sample_geobox(&target_geobox, *corner_lattice)?;
             let render_opts = ZarrRenderOpts {
                 unscale: plan.unscale,
                 nodata: plan.nodata_override,
@@ -627,79 +625,33 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 expr: math.clone(),
                 ..ZarrRenderSpec::default()
             };
-            let sel_var = self.asset.selected_variable();
-            let (plane, render_spec, _) =
-                crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
-                    ZarrRectScalarParams {
-                        store: &self.asset.store,
-                        caches: &self.asset.caches,
-                        sel_var: &sel_var,
-                        geo: &self.asset.geo,
-                        selection: &self.selection,
-                        dst_crs: &target_geobox.crs,
-                        dst_bounds,
-                        out_w,
-                        out_h,
-                        opts: &render_opts,
-                        spec: render_spec,
-                        mode_override: None,
-                        gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-                    },
-                    &self.asset.caps,
+            let (plane, render_spec, _) = self
+                .render_scalar_plane(
+                    &sample_geobox.crs,
+                    sample_geobox.bounds(),
+                    sample_geobox.width,
+                    sample_geobox.height,
+                    &render_opts,
+                    render_spec,
+                    None,
                 )
                 .await
                 .map_err(TilerError::Zarr)?;
             let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-            let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
-                dst_bounds,
-                out_w as usize,
-                out_h as usize,
+            return crate::cog_reader::encode_vector_grid(
                 vals,
-            )
-            .map_err(TilerError::BadRequest)?;
-            let vec_mode = match mode {
-                crate::plan::VectorExtractMode::Contours => VecExtractMode::Contours,
-                crate::plan::VectorExtractMode::Isobands => VecExtractMode::Isobands,
-                crate::plan::VectorExtractMode::Polygonize => VecExtractMode::Polygonize,
-            };
-            let vec_spec = VecContourSpec::from_opts(
-                Some(f64::from(spec.increment)),
-                spec.minz.map(f64::from),
-                spec.maxz.map(f64::from),
-            )?;
-            return match plan.format {
-                TilerOutputFormat::Mvt => {
-                    let bytes = extract_vector_mvt(
-                        &grid,
-                        dst_bounds,
-                        vec_mode,
-                        &vec_spec,
-                        *mvt_buffer,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/vnd.mapbox-vector-tile",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                TilerOutputFormat::GeoJson => {
-                    let bytes = extract_vector_geojson(
-                        &grid,
-                        &target_geobox.crs,
-                        &target_geobox.crs,
-                        vec_mode,
-                        &vec_spec,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/geo+json",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                _ => Err(TilerError::BadRequest(
-                    "vector style requires MVT or GeoJSON output format".into(),
-                )),
-            };
+                &crate::cog_reader::EncodeVectorGridParams {
+                    target_geobox: &target_geobox,
+                    clip_bbox: dst_bounds,
+                    grid_w: sample_geobox.width,
+                    grid_h: sample_geobox.height,
+                    mode: *mode,
+                    spec,
+                    mvt_buffer: *mvt_buffer,
+                    corner_lattice: *corner_lattice,
+                    format: &plan.format,
+                },
+            );
         }
 
         let mut opts = ZarrRenderOpts {
@@ -1905,6 +1857,134 @@ mod tests {
             chunks_before,
             "unsupported BandSelection rejection must perform zero chunk reads"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
+        use crate::plan::{ContourExtractSpec, VectorExtractMode};
+
+        let mem = MemoryByteStore::new();
+        insert_speckle_10x5_store(&mem, "mem://vec_3857.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+        let reader = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://vec_3857.zarr",
+            Some("amp"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .expect("open zarr");
+
+        let (x_min, y_min) = CrsModel::Geographic
+            .transform_point(&CrsModel::Epsg3857, 1.0, 1.0)
+            .expect("project min");
+        let (x_mid, _) = CrsModel::Geographic
+            .transform_point(&CrsModel::Epsg3857, 5.0, 1.0)
+            .expect("project mid");
+        let (x_max, y_max) = CrsModel::Geographic
+            .transform_point(&CrsModel::Epsg3857, 9.0, 4.0)
+            .expect("project max");
+        let left_gb = GeoBox::from_bbox([x_min, y_min, x_mid, y_max], CrsModel::Epsg3857, 16, 16)
+            .expect("left geobox");
+        let right_gb = GeoBox::from_bbox([x_mid, y_min, x_max, y_max], CrsModel::Epsg3857, 16, 16)
+            .expect("right geobox");
+
+        let mut plan = RenderPlan::new(
+            RenderStyle::Vector {
+                band_1based: 1,
+                math: None,
+                mode: VectorExtractMode::Contours,
+                spec: ContourExtractSpec {
+                    increment: 2.0,
+                    minz: Some(14.0),
+                    maxz: Some(22.0),
+                    max_levels: 128,
+                },
+                mvt_extent: 4096,
+                mvt_buffer: 64,
+                corner_lattice: true,
+            },
+            TilerOutputFormat::GeoJson,
+        );
+        plan.resample = ResampleMode::Bilinear;
+
+        let left_out = reader.render(&left_gb, &plan).await.expect("left render");
+        let right_out = reader.render(&right_gb, &plan).await.expect("right render");
+        let left_json: Value = serde_json::from_slice(&left_out.bytes).expect("left geojson");
+        let right_json: Value = serde_json::from_slice(&right_out.bytes).expect("right geojson");
+
+        let collect_edge_crossings = |fc: &Value, lon_min: f64, lon_max: f64| -> BTreeMap<i64, Vec<f64>> {
+            let feats = fc["features"].as_array().expect("features array");
+            assert!(!feats.is_empty(), "expected non-empty GeoJSON contours");
+            let mut crossings: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+            for feat in feats {
+                let elev = feat["properties"]["elevation"]
+                    .as_f64()
+                    .or_else(|| feat["properties"]["level"].as_f64())
+                    .expect("contour elevation property");
+                let level_key = (elev * 1000.0).round() as i64;
+                let geom_type = feat["geometry"]["type"].as_str().expect("geometry type");
+                let coords = feat["geometry"]["coordinates"]
+                    .as_array()
+                    .expect("geometry coordinates");
+                let mut points: Vec<&Value> = Vec::new();
+                match geom_type {
+                    "LineString" => points.extend(coords.iter()),
+                    "MultiLineString" => {
+                        for line in coords {
+                            points.extend(line.as_array().expect("line coords").iter());
+                        }
+                    }
+                    other => panic!("unexpected geometry type {other}"),
+                }
+                for pt in points {
+                    let lon = pt[0].as_f64().expect("lon");
+                    let lat = pt[1].as_f64().expect("lat");
+                    assert!(
+                        (lon_min - 1e-5..=lon_max + 1e-5).contains(&lon),
+                        "expected RFC 7946 geographic lon in [{lon_min}, {lon_max}], got {lon}"
+                    );
+                    assert!(
+                        (1.0 - 1e-5..=4.0 + 1e-5).contains(&lat),
+                        "expected RFC 7946 geographic lat in [1.0, 4.0], got {lat}"
+                    );
+                    if (lon - 5.0).abs() < 1e-5 {
+                        crossings.entry(level_key).or_default().push(lat);
+                    }
+                }
+            }
+            for v in crossings.values_mut() {
+                v.sort_by(|a, b| a.total_cmp(b));
+            }
+            crossings
+        };
+
+        let left_edge = collect_edge_crossings(&left_json, 1.0, 5.0);
+        let right_edge = collect_edge_crossings(&right_json, 5.0, 9.0);
+        assert!(
+            !left_edge.is_empty(),
+            "corner_lattice=true must produce contour crossings on the shared tile edge lon=5.0"
+        );
+        assert_eq!(
+            left_edge.keys().collect::<Vec<_>>(),
+            right_edge.keys().collect::<Vec<_>>(),
+            "adjacent tiles must cross the same contour levels at the shared edge"
+        );
+        for (level, l_lats) in &left_edge {
+            let r_lats = &right_edge[level];
+            assert_eq!(l_lats.len(), r_lats.len(), "crossing count mismatch at level {level}");
+            for (ll, rl) in l_lats.iter().zip(r_lats.iter()) {
+                assert!(
+                    (ll - rl).abs() < 1e-5,
+                    "corner_lattice contour crossing mismatch at level {level}: left={ll} right={rl}"
+                );
+            }
+        }
     }
 }
 

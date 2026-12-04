@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
-use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
+use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     try_write_geotiff_affine_with_options,
@@ -13,7 +14,7 @@ use cogzilla_tiff::geotiff::{
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::buffer::{BandBuffer, RasterBuffer, RasterPlanes, RasterStorage};
+use crate::buffer::{BandBuffer, BandMeta, RasterBuffer, RasterPlanes, RasterStorage};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::plan::{
@@ -124,6 +125,150 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
         (**self).working_mem()
+    }
+}
+
+/// Translate a [`BandSelection`] into `(RenderStyle, output_band_count, Vec<BandMeta>)`
+/// for COG and Multi-COG `DatasetReader::read` implementations.
+pub(crate) fn resolve_band_selection(
+    selection: &BandSelection,
+    available_bands: u16,
+    build_band_meta: impl Fn(&[u16]) -> Vec<BandMeta>,
+) -> Result<(RenderStyle, usize, Vec<BandMeta>), TilerError> {
+    match selection {
+        BandSelection::All => {
+            let indices: Vec<u16> = (1..=available_bands).collect();
+            let meta = build_band_meta(&indices);
+            let style = if indices.len() == 1 {
+                RenderStyle::SingleBand {
+                    band_1based: indices[0],
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                }
+            } else {
+                RenderStyle::MultiBand {
+                    bands_1based: indices.clone(),
+                }
+            };
+            Ok((style, indices.len(), meta))
+        }
+        BandSelection::Indices(indices) => {
+            if indices.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "band selection indices must be non-empty".into(),
+                ));
+            }
+            let meta = build_band_meta(indices);
+            let style = if indices.len() == 1 {
+                RenderStyle::SingleBand {
+                    band_1based: indices[0],
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                }
+            } else {
+                RenderStyle::MultiBand {
+                    bands_1based: indices.clone(),
+                }
+            };
+            Ok((style, indices.len(), meta))
+        }
+        BandSelection::Expr(prog) => Ok((
+            RenderStyle::ExprVm {
+                prog: prog.clone(),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            vec![BandMeta {
+                name: "expr".into(),
+                source_sample_type: SampleType::Float32,
+                ..BandMeta::default()
+            }],
+        )),
+        BandSelection::ExprMulti(progs) => {
+            let n = progs.len();
+            let meta = (0..n)
+                .map(|i| BandMeta {
+                    name: format!("expr_{}", i + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..BandMeta::default()
+                })
+                .collect();
+            Ok((
+                RenderStyle::ExprMulti {
+                    progs: progs.clone(),
+                },
+                n,
+                meta,
+            ))
+        }
+        BandSelection::Complex { band_1based, mode } => Ok((
+            RenderStyle::Complex {
+                band_1based: *band_1based,
+                mode: mode.unwrap_or(ComplexMode::Amplitude),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            build_band_meta(&[*band_1based]),
+        )),
+        BandSelection::ComplexCoherence {
+            bands_1based,
+            window,
+        } => Ok((
+            RenderStyle::ComplexCoherence {
+                bands_1based: *bands_1based,
+                window: *window,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            vec![BandMeta {
+                name: "coherence".into(),
+                source_sample_type: SampleType::Float32,
+                ..BandMeta::default()
+            }],
+        )),
+        BandSelection::Speckle {
+            bands_1based,
+            algorithm,
+            post,
+        } => {
+            let style = RenderStyle::Speckle {
+                bands_1based: bands_1based.clone(),
+                algorithm: *algorithm,
+                post: *post,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                colormap: ColormapName::Grayscale,
+            };
+            let n = style.output_bands();
+            let meta = (0..n)
+                .map(|i| BandMeta {
+                    name: format!("speckle_{}", i + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..BandMeta::default()
+                })
+                .collect();
+            Ok((style, n, meta))
+        }
+        BandSelection::Pansharpen {
+            bands_1based,
+            band_count,
+            params,
+            ms_resample,
+        } => Ok((
+            RenderStyle::Pansharpen {
+                bands_1based: *bands_1based,
+                band_count: *band_count,
+                params: *params,
+                ms_resample: *ms_resample,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+            },
+            3,
+            build_band_meta(&bands_1based[..3]),
+        )),
     }
 }
 
