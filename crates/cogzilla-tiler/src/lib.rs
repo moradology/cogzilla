@@ -326,6 +326,8 @@ pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};
 pub use cogzilla_raster::WorkError;
 pub use crate::gpu_impl::GpuBackend;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use crate::gpu_impl::{GpuFallbackReason, GpuFallbackSnapshot, GpuPolicyDeclineReason};
 #[cfg(feature = "mosaic")]
 pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]

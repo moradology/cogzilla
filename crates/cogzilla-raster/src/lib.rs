@@ -69,6 +69,8 @@ pub mod pansharpen;
 #[allow(unsafe_code)]
 pub mod slab;
 pub mod speckle;
+#[doc(hidden)]
+pub mod telemetry;
 pub mod temporal;
 pub mod text;
 pub mod vocab;

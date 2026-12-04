@@ -62,6 +62,16 @@ struct GpuSnapshot {
     slab_max_bytes: u64,
     multi_slab_entries: [MetricEntry; 3],
     multi_slab_max_bytes: u64,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    healthy: bool,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    slab_evictions: u64,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    multi_slab_evictions: u64,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    coalescer: cogzilla_tiler::deps::gpu::CoalescerTelemetrySnapshot,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fallback: cogzilla_tiler::GpuFallbackSnapshot,
 }
 
 struct MetricsSnapshot {
@@ -339,6 +349,16 @@ impl MetricsSnapshot {
                     MetricEntry::gauge("bytes_used", "cogzilla_gpu_multi_slab_cache_bytes", "Resident VRAM bytes in GPU multi-band slab cache.", ms.used_bytes as u64),
                 ],
                 multi_slab_max_bytes: ms.max_bytes as u64,
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                healthy: gpu.is_healthy(),
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                slab_evictions: s.evictions,
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                multi_slab_evictions: ms.evictions,
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                coalescer: gpu.coalescer.telemetry_snapshot(),
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                fallback: gpu.fallback_snapshot(),
             }
         });
 
@@ -371,6 +391,293 @@ fn write_prom_entries(out: &mut String, entries: &[MetricEntry]) {
         let _ = writeln!(out, "# TYPE {} {}", e.prom_name, e.kind.as_str());
         let _ = writeln!(out, "{} {}", e.prom_name, e.value);
     }
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn format_us_as_seconds(us: u64) -> String {
+    let whole = us / 1_000_000;
+    let frac = us % 1_000_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:06}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_scalar_u64(
+    out: &mut String,
+    name: &str,
+    kind: MetricKind,
+    help: &str,
+    value: u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {}", kind.as_str());
+    let _ = writeln!(out, "{name} {value}");
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_gauge_f64(out: &mut String, name: &str, help: &str, value: f64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_labeled_counter(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label_key: &str,
+    samples: &[(&str, u64)],
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for &(label_val, val) in samples {
+        let _ = writeln!(out, "{name}{{{label_key}=\"{label_val}\"}} {val}");
+    }
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_histogram_u64<const N: usize>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    bounds: &[u64; N],
+    snap: &cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<N>,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let cumulative = snap.cumulative_bins();
+    let total = snap.total_count();
+    for (bound, count) in bounds.iter().zip(cumulative.iter()) {
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
+    let _ = writeln!(out, "{name}_sum {}", snap.sum);
+    let _ = writeln!(out, "{name}_count {total}");
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn write_prom_histogram_us<const N: usize>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    bounds_us: &[u64; N],
+    snap: &cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<N>,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let cumulative = snap.cumulative_bins();
+    let total = snap.total_count();
+    for (&bound_us, &count) in bounds_us.iter().zip(cumulative.iter()) {
+        let le = format_us_as_seconds(bound_us);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {count}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
+    let sum_s = format_us_as_seconds(snap.sum);
+    let _ = writeln!(out, "{name}_sum {sum_s}");
+    let _ = writeln!(out, "{name}_count {total}");
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
+    use cogzilla_tiler::deps::gpu::{
+        COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
+        CoalescerRejectionReason, ReadbackFailureReason, StagingEvent,
+    };
+    use cogzilla_tiler::{GpuFallbackReason, GpuPolicyDeclineReason};
+
+    let c = &gpu.coalescer;
+    write_prom_histogram_u64(
+        out,
+        "cogzilla_gpu_coalescer_batch_size",
+        "Number of prepared jobs submitted in a single GPU coalescer queue.submit call.",
+        &COALESCER_BATCH_SIZE_BOUNDS,
+        &c.batch_size,
+    );
+    write_prom_histogram_us(
+        out,
+        "cogzilla_gpu_coalescer_queue_wait_seconds",
+        "Time spent by a coalesced GPU job waiting from enqueue to pre-encode dispatch.",
+        &COALESCER_QUEUE_WAIT_US_BOUNDS,
+        &c.queue_wait_us,
+    );
+    write_prom_histogram_us(
+        out,
+        "cogzilla_gpu_coalescer_readback_seconds",
+        "Worker-observed GPU staging map_async readback duration per submitted frame.",
+        &COALESCER_READBACK_US_BOUNDS,
+        &c.readback_us,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_cancelled_before_submit_total",
+        MetricKind::Counter,
+        "Coalesced GPU jobs discarded by pre-encode cancellation checks.",
+        c.cancelled_before_submit,
+    );
+    let rejections: [(&str, u64); 4] = std::array::from_fn(|i| {
+        let r = CoalescerRejectionReason::ALL[i];
+        (r.as_str(), c.rejections[r.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_gpu_coalescer_rejections_total",
+        "Coalesced GPU jobs rejected at admission by reason.",
+        "reason",
+        &rejections,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_staging_splits_total",
+        MetricKind::Counter,
+        "Coalesced GPU jobs deferred to a subsequent batch due to batch staging byte cap.",
+        c.staging_splits,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_ring_full_waits_total",
+        MetricKind::Counter,
+        "Blocking ring drains triggered because no free or immediately ready ring frame was available.",
+        c.ring_full_waits,
+    );
+    let staging_events: [(&str, u64); 5] = std::array::from_fn(|i| {
+        let ev = StagingEvent::ALL[i];
+        (ev.as_str(), c.staging_events[ev.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_gpu_coalescer_staging_events_total",
+        "GPU coalescer staging buffer lifecycle transitions.",
+        "event",
+        &staging_events,
+    );
+    let readback_failures: [(&str, u64); 4] = std::array::from_fn(|i| {
+        let r = ReadbackFailureReason::ALL[i];
+        (r.as_str(), c.readback_failures[r.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_gpu_coalescer_readback_failures_total",
+        "GPU coalescer staging readback failures by classified reason.",
+        "reason",
+        &readback_failures,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_pending_jobs",
+        MetricKind::Gauge,
+        "Current reserved jobs in the GPU coalescer including in-flight work through reply.",
+        c.pending_jobs as u64,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_pending_limit_jobs",
+        MetricKind::Gauge,
+        "Configured pending-job admission cap for the GPU coalescer.",
+        c.pending_limit_jobs as u64,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_ring_depth",
+        MetricKind::Gauge,
+        "Effective GPU coalescer ring depth after clamping.",
+        c.ring_depth as u64,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_ring_in_flight",
+        MetricKind::Gauge,
+        "Currently submitted GPU coalescer ring frames awaiting worker retirement.",
+        c.ring_in_flight as u64,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_staging_bytes",
+        MetricKind::Gauge,
+        "Total allocated staging buffer capacity across GPU coalescer ring frames.",
+        c.staging_bytes,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_staging_peak_bytes",
+        MetricKind::Gauge,
+        "High-water mark of total allocated GPU coalescer staging buffer capacity.",
+        c.staging_peak_bytes,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_coalescer_batch_staging_limit_bytes",
+        MetricKind::Gauge,
+        "Per-batch staging byte limit used for GPU coalescer admission and splitting.",
+        c.batch_staging_limit_bytes,
+    );
+    write_prom_gauge_f64(
+        out,
+        "cogzilla_gpu_coalescer_window_seconds",
+        "Effective GPU coalescer micro-batching window in seconds.",
+        c.window_seconds,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_healthy",
+        MetricKind::Gauge,
+        "Whether the initialized GPU context is healthy (1) or marked unhealthy (0).",
+        u64::from(gpu.healthy),
+    );
+    let policy_declines: [(&str, u64); 3] = std::array::from_fn(|i| {
+        let r = GpuPolicyDeclineReason::ALL[i];
+        (r.as_str(), gpu.fallback.policy_declines[r.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_gpu_policy_declines_total",
+        "GPU offload requests declined by the dispatch cost policy.",
+        "reason",
+        &policy_declines,
+    );
+    let fallbacks: [(&str, u64); 10] = std::array::from_fn(|i| {
+        let r = GpuFallbackReason::ALL[i];
+        (r.as_str(), gpu.fallback.fallbacks[r.index()])
+    });
+    write_prom_labeled_counter(
+        out,
+        "cogzilla_gpu_fallbacks_total",
+        "GPU backend exits that fell back to CPU by classified reason.",
+        "reason",
+        &fallbacks,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_slab_cache_evictions_total",
+        MetricKind::Counter,
+        "Total LRU evictions from the GPU single-band slab cache.",
+        gpu.slab_evictions,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_multi_slab_cache_evictions_total",
+        MetricKind::Counter,
+        "Total LRU evictions from the GPU multi-band slab cache.",
+        gpu.multi_slab_evictions,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_slab_cache_max_bytes",
+        MetricKind::Gauge,
+        "Configured VRAM byte budget for the GPU single-band slab cache.",
+        gpu.slab_max_bytes,
+    );
+    write_prom_scalar_u64(
+        out,
+        "cogzilla_gpu_multi_slab_cache_max_bytes",
+        MetricKind::Gauge,
+        "Configured VRAM byte budget for the GPU multi-band slab cache.",
+        gpu.multi_slab_max_bytes,
+    );
 }
 
 fn append_zarr_metrics(caches: &cogzilla_tiler::zarr::ZarrCaches, out: &mut String) {
@@ -567,14 +874,179 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
     }
     append_zarr_metrics(&engine.tiler.zarr_caches, &mut out);
     append_pmtiles_metrics(&engine.tiler.pmtiles, &mut out);
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    if let Some(gpu) = &snap.gpu {
+        append_gpu_extended_metrics(gpu, &mut out);
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
+
+    struct ParsedExposition {
+        helps: HashSet<String>,
+        types: HashMap<String, String>,
+        sample_families: HashSet<String>,
+        series_count: usize,
+        raw_series: HashMap<String, f64>,
+    }
+
+    fn parse_and_validate_prometheus(text: &str) -> ParsedExposition {
+        let mut helps = HashSet::new();
+        let mut types: HashMap<String, String> = HashMap::new();
+        let mut sample_families = HashSet::new();
+        let mut raw_series = HashMap::new();
+        // Track histogram buckets/counts per (family, non-le-labels).
+        let mut hist_buckets: HashMap<(String, String), Vec<(String, f64)>> = HashMap::new();
+        let mut hist_counts: HashMap<(String, String), f64> = HashMap::new();
+        let mut hist_sums: HashMap<(String, String), f64> = HashMap::new();
+        let mut series_count = 0usize;
+
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let mut parts = rest.splitn(2, ' ');
+                let name = parts.next().unwrap();
+                let desc = parts.next().unwrap_or("").trim();
+                assert!(!desc.is_empty(), "empty # HELP description for {name}");
+                assert!(helps.insert(name.to_string()), "duplicate # HELP for {name}");
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let mut parts = rest.split_whitespace();
+                let name = parts.next().unwrap();
+                let kind = parts.next().unwrap();
+                assert!(parts.next().is_none(), "trailing tokens in # TYPE `{line}`");
+                match kind {
+                    "counter" => assert!(
+                        name.ends_with("_total"),
+                        "counter `{name}` should end in _total"
+                    ),
+                    "gauge" => assert!(
+                        !name.ends_with("_total"),
+                        "gauge `{name}` should not end in _total"
+                    ),
+                    "histogram" => assert!(
+                        !name.ends_with("_total"),
+                        "histogram `{name}` should not end in _total"
+                    ),
+                    other => panic!("unexpected TYPE `{other}` for {name}"),
+                }
+                assert!(
+                    types.insert(name.to_string(), kind.to_string()).is_none(),
+                    "duplicate # TYPE for {name}"
+                );
+            } else {
+                let mut parts = line.split_whitespace();
+                let series = parts.next().unwrap();
+                let val_str = parts.next().unwrap();
+                assert!(parts.next().is_none(), "trailing tokens in sample `{line}`");
+                let val = val_str
+                    .parse::<f64>()
+                    .expect("sample value must parse as finite f64");
+                assert!(val.is_finite(), "non-finite sample `{line}`");
+                assert!(
+                    raw_series.insert(series.to_string(), val).is_none(),
+                    "duplicate series `{series}`"
+                );
+                series_count += 1;
+
+                let (metric_name, labels_str) = match series.split_once('{') {
+                    Some((m, rest)) => (m, rest.strip_suffix('}').expect("closing brace")),
+                    None => (series, ""),
+                };
+
+                if let Some(base) = metric_name.strip_suffix("_bucket")
+                    && types.get(base).map(String::as_str) == Some("histogram")
+                {
+                    sample_families.insert(base.to_string());
+                    let mut le = String::new();
+                    let mut other_labels = Vec::new();
+                    for kv in labels_str.split(',').filter(|s| !s.is_empty()) {
+                        if let Some(v) = kv.strip_prefix("le=\"") {
+                            le = v.strip_suffix('"').expect("closing quote").to_string();
+                        } else {
+                            other_labels.push(kv);
+                        }
+                    }
+                    assert!(!le.is_empty(), "missing le label on `{line}`");
+                    hist_buckets
+                        .entry((base.to_string(), other_labels.join(",")))
+                        .or_default()
+                        .push((le, val));
+                } else if let Some(base) = metric_name.strip_suffix("_sum")
+                    && types.get(base).map(String::as_str) == Some("histogram")
+                {
+                    sample_families.insert(base.to_string());
+                    hist_sums.insert((base.to_string(), labels_str.to_string()), val);
+                } else if let Some(base) = metric_name.strip_suffix("_count")
+                    && types.get(base).map(String::as_str) == Some("histogram")
+                {
+                    sample_families.insert(base.to_string());
+                    hist_counts.insert((base.to_string(), labels_str.to_string()), val);
+                } else {
+                    sample_families.insert(metric_name.to_string());
+                }
+            }
+        }
+
+        let type_names: HashSet<String> = types.keys().cloned().collect();
+        assert_eq!(
+            helps, type_names,
+            "every Prometheus metric must have both # HELP and # TYPE"
+        );
+        assert_eq!(
+            type_names, sample_families,
+            "every Prometheus metric must have matching sample lines"
+        );
+
+        // Validate every histogram's bucket monotonicity, +Inf == _count, and _sum presence.
+        for (key, buckets) in &hist_buckets {
+            assert!(
+                buckets.len() >= 2,
+                "histogram {:?} must have finite buckets plus +Inf",
+                key
+            );
+            assert_eq!(
+                buckets.last().unwrap().0,
+                "+Inf",
+                "histogram {:?} must end with +Inf bucket",
+                key
+            );
+            let mut prev = 0.0f64;
+            for (le, count) in buckets {
+                assert!(
+                    *count >= prev,
+                    "non-monotone bucket le={le} ({count} < {prev}) in {:?}",
+                    key
+                );
+                prev = *count;
+            }
+            let inf_count = buckets.last().unwrap().1;
+            let total_count = hist_counts
+                .get(key)
+                .unwrap_or_else(|| panic!("missing _count for histogram {:?}", key));
+            assert_eq!(
+                inf_count, *total_count,
+                "+Inf bucket must equal _count for {:?}",
+                key
+            );
+            assert!(
+                hist_sums.contains_key(key),
+                "missing _sum for histogram {:?}",
+                key
+            );
+        }
+
+        ParsedExposition {
+            helps,
+            types,
+            sample_families,
+            series_count,
+            raw_series,
+        }
+    }
 
     #[test]
     fn stats_json_and_prometheus_metrics_have_valid_structure_and_parity() {
@@ -604,43 +1076,73 @@ mod tests {
         assert!(stats["pmtiles"]["decoded_tile_cache_bytes"].is_u64());
 
         let text = render_prometheus_metrics(&engine);
-        let mut helps = HashSet::new();
-        let mut types = HashSet::new();
-        let mut samples = HashSet::new();
-        for line in text.lines().filter(|l| !l.is_empty()) {
-            if let Some(rest) = line.strip_prefix("# HELP ") {
-                let mut parts = rest.splitn(2, ' ');
-                let name = parts.next().unwrap();
-                let desc = parts.next().unwrap_or("").trim();
-                assert!(!desc.is_empty(), "empty # HELP description for {name}");
-                assert!(helps.insert(name.to_string()), "duplicate # HELP for {name}");
-            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
-                let mut parts = rest.split_whitespace();
-                let name = parts.next().unwrap();
-                let kind = parts.next().unwrap();
-                assert!(parts.next().is_none(), "trailing tokens in # TYPE `{line}`");
-                match kind {
-                    "counter" => assert!(name.ends_with("_total"), "counter `{name}` should end in _total"),
-                    "gauge" => assert!(!name.ends_with("_total"), "gauge `{name}` should not end in _total"),
-                    other => panic!("unexpected TYPE `{other}` for {name}"),
-                }
-                assert!(types.insert(name.to_string()), "duplicate # TYPE for {name}");
-            } else {
-                let mut parts = line.split_whitespace();
-                let name = parts.next().unwrap();
-                let val = parts.next().unwrap();
-                assert!(parts.next().is_none(), "trailing tokens in sample `{line}`");
-                assert!(val.parse::<f64>().is_ok_and(f64::is_finite), "non-finite sample `{line}`");
-                assert!(samples.insert(name.to_string()), "duplicate sample for {name}");
-            }
+        let parsed = parse_and_validate_prometheus(&text);
+        assert!(parsed.sample_families.contains("cogzilla_aimd_limit"));
+        assert!(parsed.sample_families.contains("cogzilla_zarr_hierarchy_cache_entries"));
+        assert!(parsed.sample_families.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
+        assert!(parsed.sample_families.contains("cogzilla_pmtiles_archives_opened_total"));
+        assert!(parsed.sample_families.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
+
+        // An engine without an initialized GPU must omit all GPU metric families.
+        let mut cpu_engine = TileEngine::new(8 * 1024 * 1024);
+        cpu_engine.gpu = None;
+        let cpu_parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&cpu_engine));
+        assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_healthy"));
+        assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_coalescer_batch_size"));
+        assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_fallbacks_total"));
+        let _ = (&parsed.helps, &parsed.types, parsed.series_count, &parsed.raw_series);
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    fn gpu_extended_prometheus_metrics_emit_all_families_when_gpu_initialized() {
+        let Some(gpu) = cogzilla_tiler::GpuBackend::try_init(16 * 1024 * 1024) else {
+            return;
+        };
+        let mut engine = TileEngine::new(8 * 1024 * 1024);
+        engine.gpu = Some(gpu);
+        let text = render_prometheus_metrics(&engine);
+        let parsed = parse_and_validate_prometheus(&text);
+        for fam in [
+            "cogzilla_gpu_coalescer_batch_size",
+            "cogzilla_gpu_coalescer_queue_wait_seconds",
+            "cogzilla_gpu_coalescer_readback_seconds",
+            "cogzilla_gpu_coalescer_cancelled_before_submit_total",
+            "cogzilla_gpu_coalescer_rejections_total",
+            "cogzilla_gpu_coalescer_staging_splits_total",
+            "cogzilla_gpu_coalescer_ring_full_waits_total",
+            "cogzilla_gpu_coalescer_staging_events_total",
+            "cogzilla_gpu_coalescer_readback_failures_total",
+            "cogzilla_gpu_coalescer_pending_jobs",
+            "cogzilla_gpu_coalescer_pending_limit_jobs",
+            "cogzilla_gpu_coalescer_ring_depth",
+            "cogzilla_gpu_coalescer_ring_in_flight",
+            "cogzilla_gpu_coalescer_staging_bytes",
+            "cogzilla_gpu_coalescer_staging_peak_bytes",
+            "cogzilla_gpu_coalescer_batch_staging_limit_bytes",
+            "cogzilla_gpu_coalescer_window_seconds",
+            "cogzilla_gpu_healthy",
+            "cogzilla_gpu_policy_declines_total",
+            "cogzilla_gpu_fallbacks_total",
+            "cogzilla_gpu_slab_cache_evictions_total",
+            "cogzilla_gpu_multi_slab_cache_evictions_total",
+            "cogzilla_gpu_slab_cache_max_bytes",
+            "cogzilla_gpu_multi_slab_cache_max_bytes",
+        ] {
+            assert!(
+                parsed.sample_families.contains(fam),
+                "missing GPU metric family `{fam}`"
+            );
         }
-        assert_eq!(helps, types, "every Prometheus metric must have both # HELP and # TYPE");
-        assert_eq!(types, samples, "every Prometheus metric must have a matching sample line");
-        assert!(samples.contains("cogzilla_aimd_limit"));
-        assert!(samples.contains("cogzilla_zarr_hierarchy_cache_entries"));
-        assert!(samples.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
-        assert!(samples.contains("cogzilla_pmtiles_archives_opened_total"));
-        assert!(samples.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
+        assert_eq!(parsed.raw_series.get("cogzilla_gpu_healthy"), Some(&1.0));
+        // Startup ring frames should have allocated initial staging buffers.
+        assert!(
+            *parsed
+                .raw_series
+                .get("cogzilla_gpu_coalescer_staging_bytes")
+                .unwrap_or(&0.0)
+                > 0.0
+        );
     }
 
     #[test]

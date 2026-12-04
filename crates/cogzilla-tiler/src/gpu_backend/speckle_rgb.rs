@@ -234,7 +234,7 @@ impl GpuBackend {
         let (active, _guard) = self.enter_in_flight();
         let (job, _dst_w, _dst_h) =
             self.prepare_bbox_speckle_f32(cache_key, coords, srcs, speckle, resample, active)?;
-        let raw = self.coalescer.submit(job).ok()?;
+        let raw = self.submit_coalesced_sync(job)?;
         Some(Bytes::from(raw))
     }
 
@@ -443,15 +443,14 @@ impl GpuBackend {
         } else {
             dst_w * dst_h * 4
         };
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: GpuOp::Pansharpen,
             dst_pixels: dst_w * dst_h,
             upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
             readback_bytes,
             batch_size: active.min(32),
             in_flight: (active - 1) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
 
@@ -479,7 +478,7 @@ impl GpuBackend {
             },
         };
         if is_float {
-            let raw = self.coalescer.submit(job).ok()?;
+            let raw = self.submit_coalesced_sync(job)?;
             Some(Bytes::from(raw))
         } else {
             self.submit_rgba(job, dst_w, dst_h, req.format, req.return_mask)
@@ -507,27 +506,25 @@ impl GpuBackend {
         };
         let (active, _guard) = self.enter_in_flight();
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: GpuOp::FusedColormapBilinear,
             dst_pixels: npix,
             upload_bytes: npix * 12 + (req.w + req.h) * 4,
             readback_bytes,
             batch_size: active.min(32),
             in_flight: (active - 1) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
-        let slab = Arc::new(
+        let slab = Arc::new(self.map_gpu_result(
             cogzilla_gpu::GpuMultiBandSlab::upload_bands(
                 &self.ctx.device,
                 &req.planes,
                 req.w as u32,
                 req.h as u32,
                 req.w as u32,
-            )
-            .ok()?,
-        );
+            ),
+        )?);
         let plan = OwnedCoordPlan::Separable1D {
             u: (0..req.w).map(|x| x as f32).collect(),
             v: (0..req.h).map(|y| y as f32).collect(),
@@ -548,7 +545,7 @@ impl GpuBackend {
             },
         };
         if is_float {
-            let raw = self.coalescer.submit(job).ok()?;
+            let raw = self.submit_coalesced_sync(job)?;
             Some(Bytes::from(raw))
         } else {
             self.submit_rgba(job, req.w, req.h, req.format, req.return_mask)

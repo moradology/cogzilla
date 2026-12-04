@@ -1453,6 +1453,65 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
         "destroyed GPU must fall back cleanly to CPU"
     );
     assert_eq!(fallback_bytes, gpu_bytes);
+    let fb = gpu.fallback_snapshot();
+    assert!(
+        fb.fallbacks[GpuFallbackReason::Unhealthy.index()] >= 1,
+        "unhealthy fallback counter must increment on dead GPU: {:?}",
+        fb.fallbacks
+    );
+}
+
+#[test]
+fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
+    use cogzilla_gpu::{DispatchReason, GpuError};
+
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::PolicyForcedCpu),
+        Some(GpuPolicyDeclineReason::PolicyForcedCpu)
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::QueueBackpressure),
+        Some(GpuPolicyDeclineReason::QueueBackpressure)
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::CpuFasterOrBelowMargin),
+        Some(GpuPolicyDeclineReason::CpuFasterOrBelowMargin)
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::PolicyForcedGpu),
+        None
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::GpuFasterByMargin),
+        None
+    );
+
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::InvalidDimensions("x".into())),
+        GpuFallbackReason::InvalidDimensions
+    );
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::Unsupported("x".into())),
+        GpuFallbackReason::Unsupported
+    );
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap("x".into())),
+        GpuFallbackReason::BufferMap
+    );
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::DeviceLost("x".into())),
+        GpuFallbackReason::DeviceLost
+    );
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::DeviceError("x".into())),
+        GpuFallbackReason::DeviceError
+    );
+    assert_eq!(
+        GpuFallbackReason::from_gpu_error(&GpuError::NoAdapter {
+            requested_index: None
+        }),
+        GpuFallbackReason::Other
+    );
 }
 
 #[tokio::test]

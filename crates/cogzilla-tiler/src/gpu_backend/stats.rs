@@ -27,15 +27,12 @@ impl GpuBackend {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
-        let raw = self
-            .coalescer
-            .submit(CoalescedJob::WithStats {
-                inner: Box::new(inner),
-                nodata: None,
-                num_bins,
-                hist_range,
-            })
-            .ok()?;
+        let raw = self.submit_coalesced_sync(CoalescedJob::WithStats {
+            inner: Box::new(inner),
+            nodata: None,
+            num_bins,
+            hist_range,
+        })?;
         Some(cogzilla_gpu::decode_stats_readback(
             &raw,
             total_pixels,
@@ -55,24 +52,30 @@ impl GpuBackend {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
         let min_px = if self.ctx.info.unified_memory {
             512 * 1024
         } else {
             512 * 512
         };
         if pixels.len() < min_px {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let nodata_f32 = match nodata {
             None => None,
             Some(nd) if nd.is_nan() => Some(f32::NAN),
             Some(nd) if f64::from(nd as f32) == nd => Some(nd as f32),
-            Some(_) => return None,
+            Some(_) => {
+                self.record_fallback(GpuFallbackReason::Unsupported);
+                return None;
+            }
         };
-        let mut guard = self.stats.lock().ok()?;
-        guard
-            .reduce_f32(pixels, nodata_f32, num_bins, hist_range, percentiles)
-            .ok()
+        let mut guard = self.lock_or_fallback(&self.stats)?;
+        self.map_gpu_result(guard.reduce_f32(pixels, nodata_f32, num_bins, hist_range, percentiles))
     }
 
     /// Single-submit GPU weighted zonal statistics across one or more aligned bands sharing
@@ -82,31 +85,38 @@ impl GpuBackend {
         bands: &[&[f32]],
         cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<GpuWeightedBandStats>> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
         let min_px = if self.ctx.info.unified_memory {
             512 * 512
         } else {
             256 * 256
         };
-        if cfg.covs.len() < min_px || bands.is_empty() {
+        if bands.is_empty() {
+            self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
-        let mut guard = self.weighted_stats.lock().ok()?;
-        guard
-            .reduce_weighted_bands(
-                bands,
-                WeightedStatsRequest {
-                    covs: cfg.covs,
-                    win_w: cfg.win_w,
-                    row_areas: cfg.row_areas,
-                    area_weighted: cfg.area_weighted,
-                    cov_eps: cfg.cov_eps,
-                    pixel_set_eps: cfg.pixel_set_eps,
-                    num_bins: cfg.num_bins,
-                    hist_range: cfg.hist_range,
-                    percentiles: cfg.percentiles,
-                },
-            )
-            .ok()
+        if cfg.covs.len() < min_px {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+            return None;
+        }
+        let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
+        self.map_gpu_result(guard.reduce_weighted_bands(
+            bands,
+            WeightedStatsRequest {
+                covs: cfg.covs,
+                win_w: cfg.win_w,
+                row_areas: cfg.row_areas,
+                area_weighted: cfg.area_weighted,
+                cov_eps: cfg.cov_eps,
+                pixel_set_eps: cfg.pixel_set_eps,
+                num_bins: cfg.num_bins,
+                hist_range: cfg.hist_range,
+                percentiles: cfg.percentiles,
+            },
+        ))
     }
 
     /// 1-pass fused GPU expression VM + single-submit weighted zonal statistics across `E`
@@ -118,32 +128,39 @@ impl GpuBackend {
         exprs: &[(&[GpuInstr], u32)],
         cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<GpuWeightedBandStats>> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
         let min_px = if self.ctx.info.unified_memory && exprs.len() < 2 {
             512 * 512
         } else {
             256 * 256
         };
-        if cfg.covs.len() < min_px || raw_bands.is_empty() || raw_bands.len() > 8 || exprs.is_empty() {
+        if raw_bands.is_empty() || raw_bands.len() > 8 || exprs.is_empty() {
+            self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
-        let mut guard = self.weighted_stats.lock().ok()?;
-        guard
-            .reduce_weighted_exprs(
-                raw_bands,
-                exprs,
-                WeightedStatsRequest {
-                    covs: cfg.covs,
-                    win_w: cfg.win_w,
-                    row_areas: cfg.row_areas,
-                    area_weighted: cfg.area_weighted,
-                    cov_eps: cfg.cov_eps,
-                    pixel_set_eps: cfg.pixel_set_eps,
-                    num_bins: cfg.num_bins,
-                    hist_range: cfg.hist_range,
-                    percentiles: cfg.percentiles,
-                },
-            )
-            .ok()
+        if cfg.covs.len() < min_px {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+            return None;
+        }
+        let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
+        self.map_gpu_result(guard.reduce_weighted_exprs(
+            raw_bands,
+            exprs,
+            WeightedStatsRequest {
+                covs: cfg.covs,
+                win_w: cfg.win_w,
+                row_areas: cfg.row_areas,
+                area_weighted: cfg.area_weighted,
+                cov_eps: cfg.cov_eps,
+                pixel_set_eps: cfg.pixel_set_eps,
+                num_bins: cfg.num_bins,
+                hist_range: cfg.hist_range,
+                percentiles: cfg.percentiles,
+            },
+        ))
     }
 
     /// 1-pass fused GPU single-band resampling + band statistics/histogram/percentiles
@@ -158,6 +175,7 @@ impl GpuBackend {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
@@ -223,6 +241,11 @@ impl GpuBackend {
             || srcs.len() > 8
             || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels()
         {
+            self.record_fallback(if srcs.is_empty() || srcs.len() > 8 {
+                GpuFallbackReason::Unsupported
+            } else {
+                GpuFallbackReason::BelowSizeThreshold
+            });
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
