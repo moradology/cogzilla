@@ -13,7 +13,7 @@
     --text: #e6e9ee; --muted: #98a1b0; --accent: #5fd08a;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; height: 100dvh; margin: 0; }
   body { display: flex; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
   aside {
     width: 356px; flex: none; display: flex; flex-direction: column;
@@ -128,7 +128,7 @@
     border: 2px solid #5fd08a; background: rgba(95,208,138,0.16);
     box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
   }
-  #mapwrap.drawing-box, #mapwrap.drawing-box canvas { cursor: crosshair !important; }
+  #mapwrap.drawing-box, #mapwrap.drawing-box canvas { cursor: crosshair !important; touch-action: none !important; user-select: none; -webkit-user-select: none; }
   #stac-summary { color: var(--text); font-size: 11px; min-height: 15px; }
   #stac-scenes {
     list-style: none; margin: 0; padding: 0; max-height: 156px; overflow-y: auto;
@@ -148,13 +148,16 @@
   #status { margin-top: 6px; font-size: 11.5px; color: #f0a35e; min-height: 16px; flex: none; }
   @media (max-width: 780px) {
     body { flex-direction: column-reverse; overflow: hidden; }
-    #mapwrap { flex: none; width: 100%; height: 50vh; min-height: 280px; }
+    #mapwrap { flex: none; width: 100%; height: 48dvh; min-height: 240px; }
     aside {
       width: 100%; flex: 1; min-height: 0; border-right: none;
-      border-top: 1px solid var(--line); padding: 10px 12px 14px;
-      overflow-y: auto;
+      border-top: 1px solid var(--line); padding: 10px 12px 18px;
+      overflow-y: auto; -webkit-overflow-scrolling: touch;
     }
-    #demos { min-height: 120px; }
+    #demos { max-height: 150px; min-height: 88px; }
+    #stac-panel input, #stac-panel select { font-size: 16px; padding: 6px 8px; }
+    #stac-panel button { min-height: 36px; font-size: 13px; }
+    #stac-scenes { max-height: 140px; }
     .tag { display: none; }
     #hud { top: 8px; left: 8px; right: 50px; gap: 8px; padding: 6px 9px; flex-wrap: wrap; }
     #hud b { font-size: 13px; }
@@ -971,20 +974,24 @@ async function runStacSearch({ fitView = true } = {}) {
 
 let drawingBox = false;
 let drawStart = null;
+let drawPointerId = null;
 const drawBoxEl = $('stac-draw-box');
 const mapWrapEl = $('mapwrap');
 
 function setDrawBoxMode(on) {
   drawingBox = Boolean(on);
   drawStart = null;
+  drawPointerId = null;
   drawBoxEl.style.display = 'none';
   $('stac-draw').setAttribute('aria-pressed', String(drawingBox));
   mapWrapEl.classList.toggle('drawing-box', drawingBox);
   if (drawingBox) {
     map.dragPan.disable();
+    if (map.touchZoomRotate) map.touchZoomRotate.disable();
     status('Drag on the map to draw a STAC search box (Esc to cancel)…');
   } else {
     map.dragPan.enable();
+    if (map.touchZoomRotate) map.touchZoomRotate.enable();
     if ($('status').textContent.startsWith('Drag on the map')) status('');
   }
 }
@@ -994,9 +1001,11 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && drawingBox) setDrawBoxMode(false);
 });
 mapWrapEl.addEventListener('pointerdown', (e) => {
-  if (!drawingBox || e.button !== 0) return;
+  if (!drawingBox || drawPointerId !== null) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.target.closest('#hud, .maplibregl-ctrl-top-right, .maplibregl-ctrl-bottom-right')) return;
   e.preventDefault();
+  drawPointerId = e.pointerId;
   const rect = mapWrapEl.getBoundingClientRect();
   drawStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
   drawBoxEl.style.left = `${drawStart.x}px`;
@@ -1004,10 +1013,11 @@ mapWrapEl.addEventListener('pointerdown', (e) => {
   drawBoxEl.style.width = '0px';
   drawBoxEl.style.height = '0px';
   drawBoxEl.style.display = 'block';
-  mapWrapEl.setPointerCapture(e.pointerId);
+  try { mapWrapEl.setPointerCapture(e.pointerId); } catch {}
 });
 mapWrapEl.addEventListener('pointermove', (e) => {
-  if (!drawingBox || !drawStart) return;
+  if (!drawingBox || !drawStart || e.pointerId !== drawPointerId) return;
+  e.preventDefault();
   const rect = mapWrapEl.getBoundingClientRect();
   const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
   const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
@@ -1016,14 +1026,15 @@ mapWrapEl.addEventListener('pointermove', (e) => {
   drawBoxEl.style.width = `${Math.abs(curX - drawStart.x)}px`;
   drawBoxEl.style.height = `${Math.abs(curY - drawStart.y)}px`;
 });
-mapWrapEl.addEventListener('pointerup', (e) => {
-  if (!drawingBox || !drawStart) return;
+function finishDrawBox(e, commit) {
+  if (!drawingBox || !drawStart || e.pointerId !== drawPointerId) return;
+  try { mapWrapEl.releasePointerCapture(e.pointerId); } catch {}
   const rect = mapWrapEl.getBoundingClientRect();
   const endX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
   const endY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
   const start = drawStart;
   setDrawBoxMode(false);
-  if (Math.abs(endX - start.x) < 6 || Math.abs(endY - start.y) < 6) return;
+  if (!commit || Math.abs(endX - start.x) < 6 || Math.abs(endY - start.y) < 6) return;
   const p1 = map.unproject([Math.min(start.x, endX), Math.max(start.y, endY)]);
   const p2 = map.unproject([Math.max(start.x, endX), Math.min(start.y, endY)]);
   const drawn = [
@@ -1034,7 +1045,9 @@ mapWrapEl.addEventListener('pointerup', (e) => {
   ];
   $('stac-bbox').value = drawn.join(',');
   void runStacSearch({ fitView: false });
-});
+}
+mapWrapEl.addEventListener('pointerup', (e) => finishDrawBox(e, true));
+mapWrapEl.addEventListener('pointercancel', (e) => finishDrawBox(e, false));
 
 $('stac-preset').addEventListener('change', () => {
   setDrawBoxMode(false);
