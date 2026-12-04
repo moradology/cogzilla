@@ -4365,8 +4365,52 @@ impl WorkerState {
         self.drain_completed_inner(wait_oldest, false)
     }
 
-    fn drain_for_free_frame(&mut self) -> usize {
-        self.drain_completed_inner(true, true)
+    /// Staging size threshold separating low-latency interactive tile jobs (<= 4 MiB) from
+    /// large bulk exports (e.g. 2048² PNG = 16 MiB, 4096² .npy = 192 MiB).
+    const BULK_STAGING_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+    /// Dedicated ring frame index for bulk jobs when `ring_depth >= 2` (leaves frames `0..depth-1`
+    /// permanently small and reserved for interactive tiles).
+    #[inline]
+    fn bulk_frame_idx(&self) -> usize {
+        self.frames.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn has_free_interactive_frame(&self, allow_bulk_frame: bool) -> bool {
+        if self.frames.len() <= 1 {
+            return !self.free_frames.is_empty();
+        }
+        let bulk_idx = self.bulk_frame_idx();
+        self.free_frames
+            .iter()
+            .any(|&idx| allow_bulk_frame || idx != bulk_idx)
+    }
+
+    fn take_free_interactive_frame(&mut self, allow_bulk_frame: bool) -> Option<usize> {
+        if self.frames.len() <= 1 {
+            return self.free_frames.pop_front();
+        }
+        let bulk_idx = self.bulk_frame_idx();
+        if let Some(pos) = self.free_frames.iter().position(|&idx| idx != bulk_idx) {
+            return self.free_frames.remove(pos);
+        }
+        if allow_bulk_frame {
+            return self.free_frames.pop_front();
+        }
+        None
+    }
+
+    #[inline]
+    fn has_free_bulk_frame(&self) -> bool {
+        let bulk_idx = self.bulk_frame_idx();
+        self.free_frames.contains(&bulk_idx)
+    }
+
+    fn take_free_bulk_frame(&mut self) -> Option<usize> {
+        let bulk_idx = self.bulk_frame_idx();
+        let pos = self.free_frames.iter().position(|&idx| idx == bulk_idx)?;
+        self.free_frames.remove(pos)
     }
 
     fn drain_completed_inner(&mut self, wait_oldest: bool, count_ring_full: bool) -> usize {
@@ -4543,116 +4587,38 @@ impl GpuCoalescer {
             .name("cogzilla-gpu-coalescer".into())
             .spawn(move || {
                 let mut batch: Vec<PendingRequest> = Vec::with_capacity(max_batch);
-                let mut deferred: Option<PendingRequest> = None;
+                let mut interactive_q: VecDeque<PendingRequest> = VecDeque::new();
+                let mut bulk_q: VecDeque<PendingRequest> = VecDeque::new();
+                let mut interactive_streak: usize = 0;
                 let mut in_burst = false;
                 let mut disconnected = false;
-                loop {
-                    // 1. Always harvest any GPU frames that have already finished (non-blocking).
-                    state.drain_completed(false);
 
-                    // 2. If all ring frames are currently in flight, wait ONLY for the oldest
-                    //    submission so the other (N-1) frames keep executing on the GPU.
-                    if state.free_frames.is_empty() {
-                        state.drain_for_free_frame();
-                        continue;
+                let enqueue_live = |interactive_q: &mut VecDeque<PendingRequest>,
+                                    bulk_q: &mut VecDeque<PendingRequest>,
+                                    req: PendingRequest| {
+                    if req.is_cancelled() {
+                        w_telemetry
+                            .cancelled_before_submit
+                            .fetch_add(1, Ordering::Relaxed);
+                        (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                        return;
                     }
-
-                    let mut batch_staging_bytes: u64 = 0;
-                    // Returns `true` if `req` was added (or discarded as cancelled), `false` if
-                    // adding it would exceed `max_frame_staging_bytes` (so caller defers it).
-                    let try_push_if_live = |batch: &mut Vec<PendingRequest>,
-                                            batch_bytes: &mut u64,
-                                            deferred: &mut Option<PendingRequest>,
-                                            req: PendingRequest|
-                     -> bool {
-                        if req.is_cancelled() {
-                            w_telemetry
-                                .cancelled_before_submit
-                                .fetch_add(1, Ordering::Relaxed);
-                            (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
-                            return true;
-                        }
-                        let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                        if !batch.is_empty()
-                            && batch_bytes.saturating_add(req_bytes) > max_frame_staging_bytes
-                        {
-                            w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
-                            *deferred = Some(req);
-                            return false;
-                        }
-                        *batch_bytes = batch_bytes.saturating_add(req_bytes);
-                        batch.push(req);
-                        true
-                    };
-
-                    // 3. Acquire the next live job (first from `deferred`, then from `rx`).
-                    batch.clear();
-                    if let Some(prev) = deferred.take() {
-                        let _ = try_push_if_live(
-                            &mut batch,
-                            &mut batch_staging_bytes,
-                            &mut deferred,
-                            prev,
-                        );
-                    } else if disconnected {
-                        // Shutdown or sender disconnect observed and no deferred job remains:
-                        // exit the main loop so the post-loop drain finishes every in-flight
-                        // frame within its absolute deadline.
-                        break;
-                    } else if state.in_flight_order.is_empty() {
-                        match rx.recv() {
-                            Ok(CoalescerMsg::Job(first)) => {
-                                let _ = try_push_if_live(
-                                    &mut batch,
-                                    &mut batch_staging_bytes,
-                                    &mut deferred,
-                                    *first,
-                                );
-                            }
-                            Ok(CoalescerMsg::FrameDone) => continue,
-                            Ok(CoalescerMsg::Shutdown) | Err(_) => break,
-                        }
+                    let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
+                    if req_bytes > WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                        bulk_q.push_back(req);
                     } else {
-                        // A frame is in flight AND another ring frame is free: wake immediately
-                        // on EITHER a new job arrival, a frame completion, or the earliest
-                        // in-flight frame deadline (never sleeping past a short deadline).
-                        match rx.recv_timeout(state.next_deadline_wait()) {
-                            Ok(CoalescerMsg::Job(first)) => {
-                                let _ = try_push_if_live(
-                                    &mut batch,
-                                    &mut batch_staging_bytes,
-                                    &mut deferred,
-                                    *first,
-                                );
-                            }
-                            Ok(CoalescerMsg::FrameDone) => {
-                                state.drain_completed(false);
-                                continue;
-                            }
-                            Ok(CoalescerMsg::Shutdown)
-                            | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                break;
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                state.drain_completed(false);
-                                continue;
-                            }
-                        }
+                        interactive_q.push_back(req);
                     }
+                };
 
-                    // 4. Immediately scoop any other live jobs already sitting in the channel,
-                    //    stopping if adding the next job would overflow `max_frame_staging_bytes`.
-                    while batch.len() < max_batch && deferred.is_none() {
+                loop {
+                    // 1. Always harvest any GPU frames that have already finished (non-blocking)
+                    //    and drain all currently queued channel messages into interactive vs bulk.
+                    state.drain_completed(false);
+                    loop {
                         match rx.try_recv() {
-                            Ok(CoalescerMsg::Job(next)) => {
-                                if !try_push_if_live(
-                                    &mut batch,
-                                    &mut batch_staging_bytes,
-                                    &mut deferred,
-                                    *next,
-                                ) {
-                                    break;
-                                }
+                            Ok(CoalescerMsg::Job(req)) => {
+                                enqueue_live(&mut interactive_q, &mut bulk_q, *req);
                             }
                             Ok(CoalescerMsg::FrameDone) => {
                                 state.drain_completed(false);
@@ -4665,43 +4631,42 @@ impl GpuCoalescer {
                         }
                     }
 
-                    // If every drained request had already been cancelled by disconnected clients,
-                    // loop without burning a GPU submit.
-                    if batch.is_empty() {
-                        continue;
-                    }
+                    // 2. Decide whether to dispatch an interactive batch or a bulk job.
+                    //    Interactive tiles NEVER mix into a bulk batch, get strict priority over
+                    //    bulk (with anti-starvation every 4 interactive batches), and always have
+                    //    reserved interactive ring frames when `ring_depth >= 2`.
+                    let can_interactive = !interactive_q.is_empty()
+                        && state.has_free_interactive_frame(bulk_q.is_empty());
+                    let can_bulk = !bulk_q.is_empty() && state.has_free_bulk_frame();
 
-                    // 5. Adaptive coalescing window: only wait briefly if the batch isn't full and
-                    //    concurrent traffic is active (and never wait past a completed frame).
-                    let active_waiters = p_stat.load(Ordering::Acquire);
-                    if !disconnected
-                        && deferred.is_none()
-                        && !window.is_zero()
-                        && batch.len() < max_batch
-                        && batch_staging_bytes < max_frame_staging_bytes
-                        && (batch.len() > 1 || active_waiters > 1 || in_burst)
-                    {
-                        let deadline = Instant::now() + window;
-                        while batch.len() < max_batch && deferred.is_none() {
-                            if !state.in_flight_order.is_empty() && state.drain_completed(false) > 0
+                    if !can_interactive && !can_bulk {
+                        if disconnected && interactive_q.is_empty() && bulk_q.is_empty() {
+                            break;
+                        }
+                        if state.in_flight_order.is_empty() {
+                            // Idle: wait for the next incoming job or shutdown.
+                            match rx.recv() {
+                                Ok(CoalescerMsg::Job(req)) => {
+                                    enqueue_live(&mut interactive_q, &mut bulk_q, *req);
+                                }
+                                Ok(CoalescerMsg::FrameDone) => {}
+                                Ok(CoalescerMsg::Shutdown) | Err(_) => {
+                                    disconnected = true;
+                                }
+                            }
+                        } else {
+                            // Frames are in flight. Wait on `rx` for EITHER `FrameDone` (from the
+                            // first GPU frame to finish!) OR a new interactive job arrival so an
+                            // interactive tile arriving while an interactive frame is free never
+                            // blocks behind an in-flight bulk frame.
+                            if state.free_frames.is_empty()
+                                && (!interactive_q.is_empty() || !bulk_q.is_empty())
                             {
-                                // Harvest completed replies right away so Tokio PNG encoders start!
+                                w_telemetry.ring_full_waits.fetch_add(1, Ordering::Relaxed);
                             }
-                            let now = Instant::now();
-                            if now >= deadline {
-                                break;
-                            }
-                            let slice_wait = (deadline - now).min(Duration::from_micros(100));
-                            match rx.recv_timeout(slice_wait) {
-                                Ok(CoalescerMsg::Job(next)) => {
-                                    if !try_push_if_live(
-                                        &mut batch,
-                                        &mut batch_staging_bytes,
-                                        &mut deferred,
-                                        *next,
-                                    ) {
-                                        break;
-                                    }
+                            match rx.recv_timeout(state.next_deadline_wait()) {
+                                Ok(CoalescerMsg::Job(req)) => {
+                                    enqueue_live(&mut interactive_q, &mut bulk_q, *req);
                                 }
                                 Ok(CoalescerMsg::FrameDone) => {
                                     state.drain_completed(false);
@@ -4709,29 +4674,160 @@ impl GpuCoalescer {
                                 Ok(CoalescerMsg::Shutdown)
                                 | Err(mpsc::RecvTimeoutError::Disconnected) => {
                                     disconnected = true;
-                                    break;
+                                    state.drain_completed(true);
                                 }
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    if Instant::now() >= deadline {
+                                    state.drain_completed(false);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    batch.clear();
+                    let run_interactive =
+                        can_interactive && (!can_bulk || interactive_streak < 4);
+
+                    let frame_idx = if run_interactive {
+                        let mut batch_staging_bytes: u64 = 0;
+                        let mut split_hit = false;
+                        while batch.len() < max_batch {
+                            let Some(req) = interactive_q.pop_front() else {
+                                break;
+                            };
+                            if req.is_cancelled() {
+                                w_telemetry
+                                    .cancelled_before_submit
+                                    .fetch_add(1, Ordering::Relaxed);
+                                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                                continue;
+                            }
+                            let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
+                            if !batch.is_empty()
+                                && batch_staging_bytes.saturating_add(req_bytes)
+                                    > max_frame_staging_bytes
+                            {
+                                w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
+                                interactive_q.push_front(req);
+                                split_hit = true;
+                                break;
+                            }
+                            batch_staging_bytes = batch_staging_bytes.saturating_add(req_bytes);
+                            batch.push(req);
+                        }
+
+                        // Adaptive coalescing window for interactive batches only.
+                        let active_waiters = p_stat.load(Ordering::Acquire);
+                        if !batch.is_empty()
+                            && !disconnected
+                            && !split_hit
+                            && !window.is_zero()
+                            && batch.len() < max_batch
+                            && batch_staging_bytes < max_frame_staging_bytes
+                            && (batch.len() > 1 || active_waiters > 1 || in_burst)
+                        {
+                            let deadline = Instant::now() + window;
+                            while batch.len() < max_batch && !split_hit {
+                                if !state.in_flight_order.is_empty() {
+                                    state.drain_completed(false);
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let slice_wait = (deadline - now).min(Duration::from_micros(100));
+                                match rx.recv_timeout(slice_wait) {
+                                    Ok(CoalescerMsg::Job(next)) => {
+                                        let req = *next;
+                                        if req.is_cancelled() {
+                                            w_telemetry
+                                                .cancelled_before_submit
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            (req.reply)(Err(GpuError::BufferMap(
+                                                "cancelled".into(),
+                                            )));
+                                            continue;
+                                        }
+                                        let (req_bytes, _) =
+                                            req.job.estimated_staging_and_slot_bytes();
+                                        if req_bytes > WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                                            bulk_q.push_back(req);
+                                        } else if batch_staging_bytes.saturating_add(req_bytes)
+                                            > max_frame_staging_bytes
+                                        {
+                                            w_telemetry
+                                                .staging_splits
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            interactive_q.push_front(req);
+                                            split_hit = true;
+                                        } else {
+                                            batch_staging_bytes =
+                                                batch_staging_bytes.saturating_add(req_bytes);
+                                            batch.push(req);
+                                        }
+                                    }
+                                    Ok(CoalescerMsg::FrameDone) => {
+                                        state.drain_completed(false);
+                                    }
+                                    Ok(CoalescerMsg::Shutdown)
+                                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        disconnected = true;
                                         break;
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        if Instant::now() >= deadline {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
+
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        interactive_streak = interactive_streak.saturating_add(1);
+                        let Some(idx) = state.take_free_interactive_frame(bulk_q.is_empty()) else {
+                            // Unreachable because `can_interactive` was true, but stay safe.
+                            while let Some(r) = batch.pop() {
+                                interactive_q.push_front(r);
+                            }
+                            continue;
+                        };
+                        idx
+                    } else {
+                        // Bulk dispatch: at most 1 bulk job per dedicated bulk ring frame so
+                        // staging VRAM stays bounded and bulk dispatches cannot pile up.
+                        while let Some(req) = bulk_q.pop_front() {
+                            if req.is_cancelled() {
+                                w_telemetry
+                                    .cancelled_before_submit
+                                    .fetch_add(1, Ordering::Relaxed);
+                                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                                continue;
+                            }
+                            batch.push(req);
+                            break;
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        interactive_streak = 0;
+                        let Some(idx) = state.take_free_bulk_frame() else {
+                            while let Some(r) = batch.pop() {
+                                bulk_q.push_front(r);
+                            }
+                            continue;
+                        };
+                        idx
+                    };
 
                     let k = batch.len();
-                    in_burst = k > 1;
+                    in_burst = run_interactive && k > 1;
                     b_stat.fetch_add(1, Ordering::Relaxed);
                     j_stat.fetch_add(k as u64, Ordering::Relaxed);
                     m_stat.fetch_max(k, Ordering::Relaxed);
 
-                    let frame_idx = loop {
-                        if let Some(idx) = state.free_frames.pop_front() {
-                            break idx;
-                        }
-                        state.drain_for_free_frame();
-                    };
                     let to_run = std::mem::take(&mut batch);
                     if state.submit_batch(frame_idx, to_run) {
                         state.in_flight_order.push_back(frame_idx);
