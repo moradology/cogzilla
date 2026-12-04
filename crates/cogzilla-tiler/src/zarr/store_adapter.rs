@@ -1752,6 +1752,16 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self {
+            Self::Virtual(vs) => vs.get_resolved_store_key(key),
+            _ => self.get(key),
+        }
+    }
+
     fn get_range<'a>(
         &'a self,
         key: &'a str,
@@ -3940,5 +3950,47 @@ mod tests {
         assert_eq!(tail.total_size, 20);
         assert_eq!(tail.raw, b"OK20");
         assert_eq!(tail.validator.as_deref(), Some("e:\"v2\""));
+    }
+
+    #[tokio::test]
+    async fn virtual_adapter_forwards_get_resolved_store_key_without_double_resolution() {
+        use cogzilla_zarr::virtual_store::{
+            ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
+        };
+        use cogzilla_zarr::MemoryStore;
+
+        struct AliasResolver;
+        impl VirtualChunkResolver for AliasResolver {
+            fn resolve_chunk<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
+                let loc = match key {
+                    "A" => Some(ChunkLocation::StoreKey("B".into())),
+                    "B" => Some(ChunkLocation::Inline(b"inline-decoy-at-B".to_vec())),
+                    _ => None,
+                };
+                Box::pin(async move { Ok(loc) })
+            }
+        }
+
+        let mut mem = MemoryStore::new();
+        mem.insert("B", b"backing-bytes-at-B".to_vec());
+        let vstore: Arc<dyn ZarrStore> = Arc::new(VirtualZarrStore::new(mem, AliasResolver, false));
+        let adapter: ByteStoreZarrAdapter<cogzilla_io::MemoryByteStore> =
+            ByteStoreZarrAdapter::Virtual(vstore);
+
+        assert_eq!(
+            adapter.get_resolved_store_key("B").await.unwrap().as_deref(),
+            Some(b"backing-bytes-at-B".as_slice())
+        );
+        assert_eq!(
+            adapter.get("B").await.unwrap().as_deref(),
+            Some(b"inline-decoy-at-B".as_slice())
+        );
+        let fetched = fetch_chunk_payloads(&adapter, &["A".to_string()], false, 1)
+            .await
+            .unwrap();
+        assert_eq!(fetched[0].as_deref(), Some(b"backing-bytes-at-B".as_slice()));
     }
 }

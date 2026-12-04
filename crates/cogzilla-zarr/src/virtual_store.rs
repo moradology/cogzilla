@@ -378,6 +378,22 @@ fn slice_inline(logical_key: &str, bytes: &[u8], start: u64, end: u64) -> Result
     Ok(bytes[start as usize..end as usize].to_vec())
 }
 
+fn slice_inline_ranges(
+    logical_key: &str,
+    bytes: &[u8],
+    ranges: &[(u64, u64)],
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(off, len) in ranges {
+        let end = off.checked_add(len).ok_or_else(|| ZarrError::Io {
+            key: logical_key.to_string(),
+            message: format!("range {off}+{len} overflows u64"),
+        })?;
+        out.push(Some(slice_inline(logical_key, bytes, off, end)?));
+    }
+    Ok(out)
+}
+
 fn validate_range_batch_payloads(
     logical_key: &str,
     target: &str,
@@ -595,9 +611,25 @@ pub async fn fetch_target_range(
                     message: format!("invalid byte range {start}..{end}"),
                 });
             }
-            Ok(Some(
-                fetch_single_external_range(outer, logical_key, &uri, start, end - start).await?,
-            ))
+            let req_len = end - start;
+            if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: logical_key.to_string(),
+                    bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
+                    cap: MAX_DECODED_CHUNK_BYTES,
+                });
+            }
+            let Some(all) = fetch_target_get(
+                outer,
+                inner,
+                logical_key,
+                ChunkTarget::ExternalWholeObject { uri },
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(slice_inline(logical_key, &all, start, end)?))
         }
     }
 }
@@ -613,19 +645,6 @@ pub async fn fetch_target_range_with_validator(
 ) -> Result<Option<RangeWithValidator>, ZarrError> {
     match target {
         ChunkTarget::StoreKey(k) => inner.get_range_with_validator(&k, start, end).await,
-        ChunkTarget::StoreByteRange {
-            key,
-            offset,
-            length,
-        } => {
-            let (abs_start, abs_end) =
-                translate_slice_range(logical_key, offset, length, start, end)?;
-            match inner.get_range_with_validator(&key, abs_start, abs_end).await {
-                Ok(Some(res)) => Ok(Some(res)),
-                Ok(None) => Err(virtual_target_error(logical_key, &key, None)),
-                Err(err) => Err(virtual_target_error(logical_key, &key, Some(err))),
-            }
-        }
         other => Ok(fetch_target_range(outer, inner, logical_key, other, start, end)
             .await?
             .map(|b| (b, None))),
@@ -719,27 +738,6 @@ pub async fn fetch_target_suffix_with_size_and_validator(
                 .get_suffix_with_size_and_validator(&k, suffix_bytes)
                 .await
         }
-        ChunkTarget::StoreByteRange {
-            key,
-            offset,
-            length,
-        } => {
-            let rel_start = length.saturating_sub(suffix_bytes);
-            let res = fetch_target_range_with_validator(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::StoreByteRange {
-                    key,
-                    offset,
-                    length,
-                },
-                rel_start,
-                length,
-            )
-            .await?;
-            Ok(res.map(|(raw, val)| (raw, length, val)))
-        }
         other => Ok(
             fetch_target_suffix_with_size(outer, inner, logical_key, other, suffix_bytes)
                 .await?
@@ -805,17 +803,7 @@ pub async fn fetch_target_ranges_for_key(
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
     match target {
         ChunkTarget::StoreKey(k) => inner.get_ranges_for_key(&k, ranges).await,
-        ChunkTarget::Inline(bytes) => {
-            let mut out = Vec::with_capacity(ranges.len());
-            for &(off, len) in ranges {
-                let end = off.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: logical_key.to_string(),
-                    message: format!("range {off}+{len} overflows u64"),
-                })?;
-                out.push(Some(slice_inline(logical_key, &bytes, off, end)?));
-            }
-            Ok(out)
-        }
+        ChunkTarget::Inline(bytes) => slice_inline_ranges(logical_key, &bytes, ranges),
         ChunkTarget::StoreByteRange {
             key,
             offset,
@@ -867,11 +855,17 @@ pub async fn fetch_target_ranges_for_key(
                     });
                 }
             }
-            let payloads = outer
-                .get_external_ranges(&uri, ranges)
-                .await
-                .map_err(|err| virtual_target_error(logical_key, &uri, Some(err)))?;
-            validate_range_batch_payloads(logical_key, &uri, ranges.len(), payloads)
+            let Some(all) = fetch_target_get(
+                outer,
+                inner,
+                logical_key,
+                ChunkTarget::ExternalWholeObject { uri },
+            )
+            .await?
+            else {
+                return Ok(vec![None; ranges.len()]);
+            };
+            slice_inline_ranges(logical_key, &all, ranges)
         }
     }
 }
@@ -1790,6 +1784,7 @@ mod tests {
         struct ValidatedInner {
             inner: MemoryStore,
             validator: String,
+            range_with_validator_calls: AtomicUsize,
         }
 
         impl ZarrStore for ValidatedInner {
@@ -1810,6 +1805,8 @@ mod tests {
                 start: u64,
                 end: u64,
             ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+                self.range_with_validator_calls
+                    .fetch_add(1, Ordering::Relaxed);
                 let val = self.validator.clone();
                 Box::pin(async move {
                     Ok(self
@@ -1856,6 +1853,7 @@ mod tests {
         let backing = ValidatedInner {
             inner: mem,
             validator: "rev-2".into(),
+            range_with_validator_calls: AtomicUsize::new(0),
         };
 
         let target = ChunkTarget::StoreByteRange {
@@ -1864,7 +1862,8 @@ mod tests {
             length: 8,
         };
 
-        // Validated read with matching validator translates offset 10 + [2..6) -> "CDEF".
+        // StoreByteRange falls through to cached get_range (no validator) so content-addressed
+        // Icechunk chunks do not bypass ByteStoreZarrAdapter's chunk cache and coalescing.
         let (bytes, val) = run_async(fetch_target_range_with_validator(
             &backing,
             &backing,
@@ -1876,7 +1875,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(bytes, b"CDEF");
-        assert_eq!(val.as_deref(), Some("rev-2"));
+        assert_eq!(val, None);
+        assert_eq!(backing.range_with_validator_calls.load(Ordering::Relaxed), 0);
 
         let ok = run_async(fetch_target_range_validated(
             &backing,
@@ -1967,5 +1967,167 @@ mod tests {
             )),
             Err(ZarrError::Codec { ref codec, .. }) if codec == "byte_range"
         ));
+    }
+
+    #[test]
+    fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
+        use std::sync::Mutex;
+
+        use crate::sharding::read_sharded_inner_chunk;
+        use crate::{ArrayMeta, ShardIndexCache, ShardingConfig, read_chunk_window};
+
+        struct CachingWholeObjectStore {
+            inner: MemoryStore,
+            object_cache: Mutex<HashMap<String, Vec<u8>>>,
+            object_fetches: Arc<AtomicUsize>,
+            range_fetches: Arc<AtomicUsize>,
+        }
+
+        impl ZarrStore for CachingWholeObjectStore {
+            fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get(key)
+            }
+            fn get_range<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get_range(key, start, end)
+            }
+            fn is_remote_store(&self) -> bool {
+                true
+            }
+            fn get_external_ranges<'a>(
+                &'a self,
+                uri: &'a str,
+                ranges: &'a [(u64, u64)],
+            ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+                self.range_fetches.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_external_ranges(uri, ranges)
+            }
+            fn get_external_object<'a>(
+                &'a self,
+                uri: &'a str,
+                max_bytes: usize,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                if let Some(cached) = self.object_cache.lock().unwrap().get(uri).cloned() {
+                    return Box::pin(async move { Ok(Some(cached)) });
+                }
+                self.object_fetches.fetch_add(1, Ordering::Relaxed);
+                let uri_owned = uri.to_string();
+                Box::pin(async move {
+                    let fetched = self.inner.get_external_object(&uri_owned, max_bytes).await?;
+                    if let Some(ref bytes) = fetched {
+                        self.object_cache
+                            .lock()
+                            .unwrap()
+                            .insert(uri_owned, bytes.clone());
+                    }
+                    Ok(fetched)
+                })
+            }
+        }
+
+        let build_shard = |a: [f32; 2], b: [f32; 2]| -> Vec<u8> {
+            let mut s = Vec::new();
+            for v in a {
+                s.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in b {
+                s.extend_from_slice(&v.to_le_bytes());
+            }
+            s.extend_from_slice(&0u64.to_le_bytes());
+            s.extend_from_slice(&8u64.to_le_bytes());
+            s.extend_from_slice(&8u64.to_le_bytes());
+            s.extend_from_slice(&8u64.to_le_bytes());
+            s
+        };
+
+        let shard_bytes = build_shard([11.0, 12.0], [21.0, 22.0]);
+        let shard_uri = "https://data.example/shards/c_0_0.bin";
+        let mut mem = MemoryStore::new();
+        mem.insert(shard_uri, shard_bytes);
+
+        let object_fetches = Arc::new(AtomicUsize::new(0));
+        let range_fetches = Arc::new(AtomicUsize::new(0));
+        let backing = CachingWholeObjectStore {
+            inner: mem,
+            object_cache: Mutex::new(HashMap::new()),
+            object_fetches: Arc::clone(&object_fetches),
+            range_fetches: Arc::clone(&range_fetches),
+        };
+
+        let kc_manifest = serde_json::json!({
+            "version": 1,
+            "refs": {
+                "arr/c/0/0": [shard_uri]
+            }
+        });
+        let kc = crate::KerchunkStore::from_json_bytes(
+            backing,
+            "https://data.example/refs.json",
+            &serde_json::to_vec(&kc_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let meta_bytes = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 4],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [1, 2],
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_location": "end"
+                }
+            }],
+            "dimension_names": ["y", "x"]
+        }))
+        .unwrap();
+        let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+        let scfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
+
+        let idx_cache = ShardIndexCache::new();
+        let c0 = run_async(read_sharded_inner_chunk(&kc, "arr", &meta, &scfg, &idx_cache, &[0, 0]))
+            .unwrap()
+            .expect("first inner chunk");
+        assert_eq!(
+            c0,
+            [11.0f32, 12.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        // First inner chunk downloads the whole object once and slices index + payload from cache.
+        assert_eq!(object_fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
+
+        // Subsequent inner chunk (single-range path) makes 0 additional requests.
+        let c1 = run_async(read_sharded_inner_chunk(&kc, "arr", &meta, &scfg, &idx_cache, &[0, 1]))
+            .unwrap()
+            .expect("second inner chunk");
+        assert_eq!(
+            c1,
+            [21.0f32, 22.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        assert_eq!(object_fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
+
+        // Batched read_chunk_window (get_ranges_for_key path) also makes 0 additional requests.
+        let blocks = run_async(read_chunk_window(&kc, "arr", &meta, 0, 0, 4, 1)).unwrap();
+        assert_eq!(blocks.blocks[0].as_ref().unwrap().data.get_f32(0), 11.0);
+        assert_eq!(blocks.blocks[1].as_ref().unwrap().data.get_f32(1), 22.0);
+        assert_eq!(object_fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
     }
 }

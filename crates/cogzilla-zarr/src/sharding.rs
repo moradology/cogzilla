@@ -345,6 +345,44 @@ impl ShardIndexCache {
         }
     }
 
+    fn parse_validate_and_cache(
+        &self,
+        shard_key: &str,
+        cfg: &ShardingConfig,
+        raw_index: &[u8],
+        total_size_opt: Option<u64>,
+        validator: Option<String>,
+    ) -> Result<Arc<ShardIndex>, ZarrError> {
+        let mut parsed_idx = ShardIndex::parse(cfg, raw_index, shard_key)?;
+        parsed_idx.validator = validator;
+        let parsed = Arc::new(parsed_idx);
+        // Bounds-check every inner chunk range against the shard object size before caching (#386).
+        if let Some(total_size) = total_size_opt {
+            for (i, entry) in parsed.entries.iter().enumerate() {
+                if let Some((off, len)) = entry {
+                    let end = off.checked_add(*len).ok_or_else(|| ZarrError::Codec {
+                        codec: "sharding_indexed".into(),
+                        chunk_key: shard_key.into(),
+                        detail: format!("shard index entry {i} byte range overflows u64"),
+                    })?;
+                    if end > total_size {
+                        return Err(ZarrError::Codec {
+                            codec: "sharding_indexed".into(),
+                            chunk_key: shard_key.into(),
+                            detail: format!(
+                                "shard index entry {i} range {off}..{end} exceeds shard size {total_size}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.indices.write() {
+            guard.insert(shard_key.to_string(), Some(Arc::clone(&parsed)));
+        }
+        Ok(parsed)
+    }
+
     /// Fetch (or return cached) parsed shard index for `shard_key` together with its optional
     /// revision validator. Returns `Ok(None)` if the entire shard object does not exist in `store`.
     pub async fn get_or_fetch(
@@ -397,37 +435,11 @@ impl ShardIndexCache {
             return Ok(None);
         };
 
-        let mut parsed_idx = ShardIndex::parse(cfg, &raw, shard_key)?;
-        parsed_idx.validator = validator;
-        let parsed = Arc::new(parsed_idx);
-        // Bounds-check every inner chunk range against the shard object size before caching (#386).
         let total_size_opt = match known_total_size {
             Some(sz) => Some(sz),
             None => store.size(shard_key).await?,
         };
-        if let Some(total_size) = total_size_opt {
-            for (i, entry) in parsed.entries.iter().enumerate() {
-                if let Some((off, len)) = entry {
-                    let end = off.checked_add(*len).ok_or_else(|| ZarrError::Codec {
-                        codec: "sharding_indexed".into(),
-                        chunk_key: shard_key.into(),
-                        detail: format!("shard index entry {i} byte range overflows u64"),
-                    })?;
-                    if end > total_size {
-                        return Err(ZarrError::Codec {
-                            codec: "sharding_indexed".into(),
-                            chunk_key: shard_key.into(),
-                            detail: format!(
-                                "shard index entry {i} range {off}..{end} exceeds shard size {total_size}"
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-        if let Ok(mut guard) = self.indices.write() {
-            guard.insert(shard_key.to_string(), Some(Arc::clone(&parsed)));
-        }
+        let parsed = self.parse_validate_and_cache(shard_key, cfg, &raw, total_size_opt, validator)?;
         Ok(Some(parsed))
     }
 }
@@ -659,42 +671,13 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                         });
                                     }
                                     let idx_start = tail.raw.len() - index_bytes as usize;
-                                    let mut parsed_idx = ShardIndex::parse(
+                                    let parsed = index_cache.parse_validate_and_cache(
+                                        &group.shard_key,
                                         cfg,
                                         &tail.raw[idx_start..],
-                                        &group.shard_key,
+                                        Some(tail.total_size),
+                                        tail.validator.clone(),
                                     )?;
-                                    parsed_idx.validator = tail.validator.clone();
-                                    let parsed = Arc::new(parsed_idx);
-                                    for (i, entry) in parsed.entries.iter().enumerate() {
-                                        if let Some((off, len)) = entry {
-                                            let end = off.checked_add(*len).ok_or_else(|| {
-                                                ZarrError::Codec {
-                                                    codec: "sharding_indexed".into(),
-                                                    chunk_key: group.shard_key.clone(),
-                                                    detail: format!(
-                                                        "shard index entry {i} byte range overflows u64"
-                                                    ),
-                                                }
-                                            })?;
-                                            if end > tail.total_size {
-                                                return Err(ZarrError::Codec {
-                                                    codec: "sharding_indexed".into(),
-                                                    chunk_key: group.shard_key.clone(),
-                                                    detail: format!(
-                                                        "shard index entry {i} range {off}..{end} exceeds shard size {}",
-                                                        tail.total_size
-                                                    ),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    if let Ok(mut guard) = index_cache.indices.write() {
-                                        guard.insert(
-                                            group.shard_key.clone(),
-                                            Some(Arc::clone(&parsed)),
-                                        );
-                                    }
                                     if (tail.raw.len() as u64) > index_bytes {
                                         tail_buf = Some(tail);
                                     }
