@@ -44,6 +44,94 @@ fn sample_band_expr(band: u32, u: f32, v: f32) -> f32 {
     return sample_band(band, u, v);
 }
 
+/// Fused 3-band RGB widened sampler: precomputes 1D horizontal weights once per pixel into
+/// `wx_buf` and accumulates R, G, B simultaneously in registers.
+fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> {
+    if (!in_sample_extent(u, v)) {
+        return vec3<f32>(nan_f32(), nan_f32(), nan_f32());
+    }
+    if (mode == 3u) {
+        let ix = i32(floor(u + 0.5));
+        let iy = i32(floor(v + 0.5));
+        return vec3<f32>(
+            sample_checked(0u, ix, iy),
+            sample_checked(1u, ix, iy),
+            sample_checked(2u, ix, iy),
+        );
+    }
+    let sx_c = min(sx, 4.0);
+    let sy_c = min(sy, 4.0);
+    let r = conv_kernel_radius(mode);
+    let rx = r * sx_c;
+    let ry = r * sy_c;
+    let inv_sx = 1.0 / sx_c;
+    let inv_sy = 1.0 / sy_c;
+    let x0 = i32(floor(u - rx)) + 1;
+    let x1 = i32(ceil(u + rx)) - 1;
+    let y0 = i32(floor(v - ry)) + 1;
+    let y1 = i32(ceil(v + ry)) - 1;
+    let w_lim = i32(params.src_w);
+    let h_lim = i32(params.src_h);
+    let b1 = params.band_stride;
+    let b2 = 2u * params.band_stride;
+
+    var wx_buf: array<f32, 32>;
+    let x_lo = max(x0, 0);
+    let x_hi = min(x1, min(w_lim - 1, x_lo + 31));
+    var wxs = 0.0;
+    var in_wx = 0.0;
+    for (var x: i32 = x0; x <= x1; x = x + 1) {
+        let wx = conv_kernel_weight(mode, (f32(x) - u) * inv_sx);
+        wxs += wx;
+        if (x >= x_lo && x <= x_hi) {
+            in_wx += wx;
+            wx_buf[u32(x - x_lo)] = wx;
+        }
+    }
+
+    var wys = 0.0;
+    var in_wy = 0.0;
+    var sum = vec3<f32>(0.0, 0.0, 0.0);
+    var wsum = vec3<f32>(0.0, 0.0, 0.0);
+    for (var y: i32 = y0; y <= y1; y = y + 1) {
+        let wy = conv_kernel_weight(mode, (f32(y) - v) * inv_sy);
+        wys += wy;
+        if (y < 0 || y >= h_lim) {
+            continue;
+        }
+        in_wy += wy;
+        let row_off = u32(y) * params.src_stride;
+        var rs = vec3<f32>(0.0, 0.0, 0.0);
+        var rw = vec3<f32>(0.0, 0.0, 0.0);
+        for (var x: i32 = x_lo; x <= x_hi; x = x + 1) {
+            let wx = wx_buf[u32(x - x_lo)];
+            let idx = row_off + u32(x);
+            let s0 = bands_slab[idx];
+            let s1 = bands_slab[b1 + idx];
+            let s2 = bands_slab[b2 + idx];
+            if (!is_nan_f32(s0)) { rs.x += s0 * wx; rw.x += wx; }
+            if (!is_nan_f32(s1)) { rs.y += s1 * wx; rw.y += wx; }
+            if (!is_nan_f32(s2)) { rs.z += s2 * wx; rw.z += wx; }
+        }
+        sum += rs * wy;
+        wsum += rw * wy;
+    }
+
+    let wtot = wxs * wys;
+    let in_wtot = in_wx * in_wy;
+    var out = vec3<f32>(nan_f32(), nan_f32(), nan_f32());
+    if (mode == 0u) {
+        if (wsum.x >= 0.5 * in_wtot && wsum.x > 1e-6) { out.x = sum.x / wsum.x; }
+        if (wsum.y >= 0.5 * in_wtot && wsum.y > 1e-6) { out.y = sum.y / wsum.y; }
+        if (wsum.z >= 0.5 * in_wtot && wsum.z > 1e-6) { out.z = sum.z / wsum.z; }
+        return out;
+    }
+    if (wsum.x >= 0.5 * wtot && wsum.x > 1e-6) { out.x = sum.x / wsum.x; } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
+    if (wsum.y >= 0.5 * wtot && wsum.y > 1e-6) { out.y = sum.y / wsum.y; } else { out.y = sample_widened_band_pass(1u, 0u, u, v, sx, sy).x; }
+    if (wsum.z >= 0.5 * wtot && wsum.z > 1e-6) { out.z = sum.z / wsum.z; } else { out.z = sample_widened_band_pass(2u, 0u, u, v, sx, sy).x; }
+    return out;
+}
+
 fn eval_expr_vm(u: f32, v: f32) -> f32 {
     var bvals: array<f32, 8>;
     let nb = min(params.num_bands, 8u);

@@ -14,7 +14,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
-use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_bind_group_buffers, create_compute_pipeline, with_error_scopes,
+};
 
 pub(crate) const MAX_WG: u32 = 1024;
 pub(crate) const CDF_BINS: usize = 1024;
@@ -106,14 +108,7 @@ impl StatsPipeline {
             push_constant_ranges: &[],
         });
         let mk_pipe = |label: &str, entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            create_compute_pipeline(device, label, &pl, &shader, entry)
         };
         let pipe_pass1 = mk_pipe("cogzilla-stats-pass1", "stats_reduce_pass1");
         let pipe_finalize1 = mk_pipe("cogzilla-stats-finalize1", "stats_finalize_pass1");
@@ -276,15 +271,8 @@ impl GpuStatsReducer {
         if pixels.len() > self.src_cap_elems {
             let max_elems = (max_binding / 4) as usize;
             let next_cap = pixels.len().next_power_of_two().min(max_elems);
-            self.src_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-stats-src"),
-                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.src_buf =
+                with_error_scopes(&self.device, || Self::alloc_src(&self.device, next_cap))?;
             self.src_cap_elems = next_cap;
         }
         self.used_oversized_src_this_job = pixels.len() > MAX_RETAINED_SRC_ELEMS;
@@ -301,15 +289,9 @@ impl GpuStatsReducer {
         {
             return;
         }
-        if let Ok(buf) = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-stats-src"),
-                size: (MAX_RETAINED_SRC_ELEMS * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        ) {
+        if let Ok(buf) = with_error_scopes(&self.device, || {
+            Self::alloc_src(&self.device, MAX_RETAINED_SRC_ELEMS)
+        }) {
             self.src_buf = buf;
             self.src_cap_elems = MAX_RETAINED_SRC_ELEMS;
         }
@@ -370,36 +352,19 @@ impl GpuStatsReducer {
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cogzilla-stats-bg"),
-            layout: &self.pipeline.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.partials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.resolved_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.hist_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.var_buf.as_entire_binding(),
-                },
+        let bg = create_bind_group_buffers(
+            &self.device,
+            "cogzilla-stats-bg",
+            &self.pipeline.bgl,
+            [
+                &self.params_buf,
+                src_buf,
+                &self.partials_buf,
+                &self.resolved_buf,
+                &self.hist_buf,
+                &self.var_buf,
             ],
-        });
+        );
 
         let resolved_bytes = std::mem::size_of::<ResolvedStats>() as u64;
         let hist_bytes = (2 * CDF_BINS * std::mem::size_of::<u32>()) as u64;
@@ -456,8 +421,7 @@ impl GpuStatsReducer {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let res = crate::wgpu_util::readback_staging_sync(
-            &self.poller,
+        let res = self.poller.readback_staging(
             &mut self.staging_buf,
             total_readback,
             |mapped| decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles),

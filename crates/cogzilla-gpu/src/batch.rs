@@ -5,7 +5,10 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
-use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_output_pair_checked, output_pair_descriptors, unpack_indexed_u8,
+    with_error_scopes,
+};
 
 const MAX_RETAINED_COORD_CAP: usize = 256 * 64;
 const MAX_RETAINED_OUT_WORDS: usize = 64 * 256 * 64;
@@ -182,21 +185,14 @@ impl GpuTileBatcher {
         })
     }
 
+    const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-batch-out", "cogzilla-batch-staging");
+
     fn alloc_out_pair(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let byte_size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-batch-out"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-batch-staging"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        (out_buf, staging_buf)
+        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
+        (
+            device.create_buffer(&out_desc),
+            device.create_buffer(&staging_desc),
+        )
     }
 
     fn ensure_capacities(
@@ -207,50 +203,21 @@ impl GpuTileBatcher {
     ) -> Result<(), GpuError> {
         if u_elems > self.u_cap {
             let next_cap = u_elems.next_power_of_two();
-            self.u_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-u"),
-                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.u_buf = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", next_cap)
+            })?;
             self.u_cap = next_cap;
         }
         if v_elems > self.v_cap {
             let next_cap = v_elems.next_power_of_two();
-            self.v_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-v"),
-                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.v_buf = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", next_cap)
+            })?;
             self.v_cap = next_cap;
         }
         if out_words > self.out_words_cap {
-            let byte_size = (out_words.max(1) * std::mem::size_of::<u32>()) as u64;
-            let out_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-out"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )?;
-            let staging_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-staging"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            let (out_buf, staging_buf) =
+                create_output_pair_checked(&self.device, out_words, Self::OUT_LABELS)?;
             self.out_buf = out_buf;
             self.staging_buf = staging_buf;
             self.out_words_cap = out_words;
@@ -411,27 +378,13 @@ impl GpuTileBatcher {
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        let res = crate::wgpu_util::readback_staging_sync(
-            &self.poller,
+        let res = self.poller.readback_staging(
             &mut self.staging_buf,
             out_bytes,
             |mapped| match output {
                 GpuPixelOutput::Rgba8 => mapped.to_vec(),
                 GpuPixelOutput::IndexedU8 => {
-                    if tile_w.is_multiple_of(4) {
-                        mapped.to_vec()
-                    } else {
-                        let row_bytes = words_per_row * 4;
-                        let tile_stride = row_bytes * tile_h;
-                        let mut out = Vec::with_capacity(batch_size * tile_w * tile_h);
-                        for t in 0..batch_size {
-                            for py in 0..tile_h {
-                                let start = t * tile_stride + py * row_bytes;
-                                out.extend_from_slice(&mapped[start..start + tile_w]);
-                            }
-                        }
-                        out
-                    }
+                    unpack_indexed_u8(mapped, tile_w, batch_size * tile_h, words_per_row)
                 }
             },
         );
@@ -455,56 +408,31 @@ impl GpuTileBatcher {
             return;
         }
         if self.u_cap > MAX_RETAINED_COORD_CAP
-            && let Ok(buf) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-u"),
-                    size: (MAX_RETAINED_COORD_CAP * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", MAX_RETAINED_COORD_CAP)
+            })
         {
             self.u_buf = buf;
             self.u_cap = MAX_RETAINED_COORD_CAP;
         }
         if self.v_cap > MAX_RETAINED_COORD_CAP
-            && let Ok(buf) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-v"),
-                    size: (MAX_RETAINED_COORD_CAP * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", MAX_RETAINED_COORD_CAP)
+            })
         {
             self.v_buf = buf;
             self.v_cap = MAX_RETAINED_COORD_CAP;
         }
-        if self.out_words_cap > MAX_RETAINED_OUT_WORDS {
-            let bytes = (MAX_RETAINED_OUT_WORDS * std::mem::size_of::<u32>()) as u64;
-            if let Ok(o) = create_buffer_checked(
+        if self.out_words_cap > MAX_RETAINED_OUT_WORDS
+            && let Ok((o, s)) = create_output_pair_checked(
                 &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-out"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            ) && let Ok(s) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-staging"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ) {
-                self.out_buf = o;
-                self.staging_buf = s;
-                self.out_words_cap = MAX_RETAINED_OUT_WORDS;
-            }
+                MAX_RETAINED_OUT_WORDS,
+                Self::OUT_LABELS,
+            )
+        {
+            self.out_buf = o;
+            self.staging_buf = s;
+            self.out_words_cap = MAX_RETAINED_OUT_WORDS;
         }
     }
 }

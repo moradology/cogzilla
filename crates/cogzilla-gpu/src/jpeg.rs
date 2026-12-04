@@ -9,7 +9,10 @@ use std::sync::{Arc, OnceLock};
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
-use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_bind_group_buffers, create_output_pair_checked,
+    output_pair_descriptors, with_error_scopes,
+};
 
 const MAX_RETAINED_SRC_BYTES: usize = 1024 * 1024 * 4;
 const MAX_RETAINED_OUT_WORDS: usize = 64 * 64 * 192;
@@ -675,21 +678,14 @@ impl GpuJpegEncoder {
         })
     }
 
+    const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-jpeg-out", "cogzilla-jpeg-staging");
+
     fn alloc_out(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let bytes = (words.max(1) * 4) as u64;
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-jpeg-out"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-jpeg-staging"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        (out, staging)
+        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
+        (
+            device.create_buffer(&out_desc),
+            device.create_buffer(&staging_desc),
+        )
     }
 
     /// Upload an RGBA8 image to the GPU, run WGSL 4:2:0 YCbCr + 8×8 FDCT + Quantize + Zigzag,
@@ -723,15 +719,7 @@ impl GpuJpegEncoder {
         }
         if expected > self.src_cap_bytes {
             let next_cap = expected.next_power_of_two().min(max_binding);
-            self.src_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-src"),
-                    size: next_cap.max(4) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.src_buf = with_error_scopes(&self.device, || Self::alloc_src(&self.device, next_cap))?;
             self.src_cap_bytes = next_cap;
         }
         self.queue.write_buffer(&self.src_buf, 0, &rgba[..expected]);
@@ -794,25 +782,7 @@ impl GpuJpegEncoder {
         }
         if total_words > self.out_cap_words {
             let next_cap = total_words.next_power_of_two().min(max_words);
-            let bytes = (next_cap.max(1) * 4) as u64;
-            let o = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-out"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )?;
-            let s = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-staging"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            let (o, s) = create_output_pair_checked(&self.device, next_cap, Self::OUT_LABELS)?;
             self.out_buf = o;
             self.staging_buf = s;
             self.out_cap_words = next_cap;
@@ -830,28 +800,12 @@ impl GpuJpegEncoder {
         self.queue
             .write_buffer(&self.inv_q_buf, 0, bytemuck::cast_slice(&inv_q));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cogzilla-jpeg-bg"),
-            layout: &self.pipeline.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.inv_q_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.out_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let bg = create_bind_group_buffers(
+            &self.device,
+            "cogzilla-jpeg-bg",
+            &self.pipeline.bgl,
+            [&self.params_buf, src_buf, &self.inv_q_buf, &self.out_buf],
+        );
 
         let out_bytes = (total_words * 4) as u64;
         {
@@ -914,42 +868,23 @@ impl GpuJpegEncoder {
             return;
         }
         if self.src_cap_bytes > MAX_RETAINED_SRC_BYTES
-            && let Ok(buf) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-src"),
-                    size: MAX_RETAINED_SRC_BYTES as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_src(&self.device, MAX_RETAINED_SRC_BYTES)
+            })
         {
             self.src_buf = buf;
             self.src_cap_bytes = MAX_RETAINED_SRC_BYTES;
         }
-        if self.out_cap_words > MAX_RETAINED_OUT_WORDS {
-            let bytes = (MAX_RETAINED_OUT_WORDS * 4) as u64;
-            if let Ok(o) = create_buffer_checked(
+        if self.out_cap_words > MAX_RETAINED_OUT_WORDS
+            && let Ok((o, s)) = create_output_pair_checked(
                 &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-out"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            ) && let Ok(s) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-jpeg-staging"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ) {
-                self.out_buf = o;
-                self.staging_buf = s;
-                self.out_cap_words = MAX_RETAINED_OUT_WORDS;
-            }
+                MAX_RETAINED_OUT_WORDS,
+                Self::OUT_LABELS,
+            )
+        {
+            self.out_buf = o;
+            self.staging_buf = s;
+            self.out_cap_words = MAX_RETAINED_OUT_WORDS;
         }
     }
 
