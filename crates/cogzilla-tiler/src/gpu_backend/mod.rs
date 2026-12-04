@@ -1249,11 +1249,121 @@ impl GpuBackend {
                 })
             }
             PreparedGpuBboxPost::RawF32 => {
-                let raw = self.submit_coalesced_async(prepared.job).await?;
-                Some(CompletedGpuBboxJob {
-                    raw,
-                    post: CompletedGpuBboxPost::RawF32,
-                })
+                const BULK_STRIP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+                const BULK_STRIP_ROWS: usize = 256;
+                match prepared.job {
+                    CoalescedJob::MultiBandF32 { slab, plan, mode } => {
+                        let (dst_w, dst_h) = plan.dst_dims();
+                        let nb = slab.num_bands as usize;
+                        let plane_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                        let total_bytes = plane_bytes.saturating_mul(nb);
+                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
+                            && dst_h > BULK_STRIP_ROWS
+                            && plan.slice_rows(0, 1).is_some()
+                        {
+                            let mut full_raw = vec![0u8; total_bytes];
+                            let row_bytes = dst_w * 4;
+                            let mut y0 = 0usize;
+                            while y0 < dst_h {
+                                let y1 = (y0 + BULK_STRIP_ROWS).min(dst_h);
+                                let strip_h = y1 - y0;
+                                let strip_plan = plan.slice_rows(y0, y1)?;
+                                let strip_raw = self
+                                    .submit_coalesced_async(CoalescedJob::MultiBandF32 {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                    })
+                                    .await?;
+                                let strip_plane_bytes = strip_h * row_bytes;
+                                if strip_raw.len() != strip_plane_bytes * nb {
+                                    return None;
+                                }
+                                for b in 0..nb {
+                                    let src_off = b * strip_plane_bytes;
+                                    let dst_off = b * plane_bytes + y0 * row_bytes;
+                                    full_raw[dst_off..dst_off + strip_plane_bytes].copy_from_slice(
+                                        &strip_raw[src_off..src_off + strip_plane_bytes],
+                                    );
+                                }
+                                y0 = y1;
+                            }
+                            return Some(CompletedGpuBboxJob {
+                                raw: full_raw,
+                                post: CompletedGpuBboxPost::RawF32,
+                            });
+                        }
+                        let raw = self
+                            .submit_coalesced_async(CoalescedJob::MultiBandF32 { slab, plan, mode })
+                            .await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                    CoalescedJob::Colormap {
+                        slab,
+                        plan,
+                        mode,
+                        rescale_min,
+                        rescale_max,
+                        lut_u32,
+                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                    } => {
+                        let (dst_w, dst_h) = plan.dst_dims();
+                        let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
+                            && dst_h > BULK_STRIP_ROWS
+                            && plan.slice_rows(0, 1).is_some()
+                        {
+                            let mut full_raw = Vec::with_capacity(total_bytes);
+                            let mut y0 = 0usize;
+                            while y0 < dst_h {
+                                let y1 = (y0 + BULK_STRIP_ROWS).min(dst_h);
+                                let strip_plan = plan.slice_rows(y0, y1)?;
+                                let strip_raw = self
+                                    .submit_coalesced_async(CoalescedJob::Colormap {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                        rescale_min,
+                                        rescale_max,
+                                        lut_u32,
+                                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                                    })
+                                    .await?;
+                                full_raw.extend_from_slice(&strip_raw);
+                                y0 = y1;
+                            }
+                            return Some(CompletedGpuBboxJob {
+                                raw: full_raw,
+                                post: CompletedGpuBboxPost::RawF32,
+                            });
+                        }
+                        let raw = self
+                            .submit_coalesced_async(CoalescedJob::Colormap {
+                                slab,
+                                plan,
+                                mode,
+                                rescale_min,
+                                rescale_max,
+                                lut_u32,
+                                output: cogzilla_gpu::CoalescedOutput::RawF32,
+                            })
+                            .await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                    other => {
+                        let raw = self.submit_coalesced_async(other).await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                }
             }
         }
     }

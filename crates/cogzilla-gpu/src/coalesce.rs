@@ -174,6 +174,47 @@ pub enum OwnedCoordPlan {
     },
 }
 
+impl OwnedCoordPlan {
+    /// Output raster dimensions `(dst_w, dst_h)` for this coordinate plan.
+    #[inline]
+    pub fn dst_dims(&self) -> (usize, usize) {
+        match self {
+            Self::Separable1D { u, v } => (u.len(), v.len()),
+            Self::Grid2D { dst_w, dst_h, .. }
+            | Self::Exact2D { dst_w, dst_h, .. }
+            | Self::SeparableMasked { dst_w, dst_h, .. }
+            | Self::Grid2DMasked { dst_w, dst_h, .. } => (*dst_w, *dst_h),
+        }
+    }
+
+    /// Slice a row band `[y0..y1]` out of `Separable1D` or `Exact2D` plans so large bulk GPU
+    /// readbacks can be dispatched in bounded strips that interleave cleanly with interactive
+    /// tiles. Returns `None` for grid/masked plans (which dispatch in a single shot).
+    pub fn slice_rows(&self, y0: usize, y1: usize) -> Option<Self> {
+        let (dst_w, dst_h) = self.dst_dims();
+        if y0 >= y1 || y1 > dst_h {
+            return None;
+        }
+        match self {
+            Self::Separable1D { u, v } => Some(Self::Separable1D {
+                u: u.clone(),
+                v: v[y0..y1].to_vec(),
+            }),
+            Self::Exact2D { u, v, .. } => {
+                let start = y0.checked_mul(dst_w)?;
+                let end = y1.checked_mul(dst_w)?;
+                Some(Self::Exact2D {
+                    dst_w,
+                    dst_h: y1 - y0,
+                    u: u[start..end].to_vec(),
+                    v: v[start..end].to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 
 /// Maximum post-overview GDAL widened convolution scale supported by the GPU shaders.
