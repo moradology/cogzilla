@@ -24,7 +24,7 @@
 //!   floor indefinitely.
 //! - A tile or metadata request that is only waiting on an origin gives its slot up until its data
 //!   arrives, so a cold burst is not shed while the CPU is idle. How many may wait is bounded, and
-//!   the room for them closes as running requests fill the window ([`ClassWindow::admits`]).
+//!   the room for them closes as running requests fill the window.
 //! - Excess requests beyond `limit` are immediately shed with HTTP `429 Too Many Requests`
 //!   (`Retry-After: 1`) instead of queueing into multi-second latency collapse or Tokio worker
 //!   starvation.
