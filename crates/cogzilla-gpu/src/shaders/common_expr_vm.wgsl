@@ -383,13 +383,13 @@ fn eval_expr_vm_range(
             case 41u: { // Arctan
                 stack[sp - 1u] = atan(stack[sp - 1u]);
             }
-            case 42u: { // Arctan2 (IEEE-754 signed-zero quadrants: atan2(±0, -0) = ±π, atan2(±0, +0) = ±0)
+            case 42u: { // Arctan2 (IEEE-754 signed-zero handling; Metal's atan2 ignores single-zero signs)
                 sp -= 1u;
                 let a = stack[sp - 1u];
                 let b = stack[sp];
                 if (is_nan_f32(a) || is_nan_f32(b)) {
                     stack[sp - 1u] = nan_f32();
-                } else if (a == 0.0 && b == 0.0) {
+                } else if (a == 0.0) {
                     let neg_a = (bitcast<u32>(a) & 0x80000000u) != 0u;
                     let neg_b = (bitcast<u32>(b) & 0x80000000u) != 0u;
                     if (neg_b) {
@@ -397,6 +397,8 @@ fn eval_expr_vm_range(
                     } else {
                         stack[sp - 1u] = a;
                     }
+                } else if (b == 0.0) {
+                    stack[sp - 1u] = select(1.5707963267948966, -1.5707963267948966, a < 0.0);
                 } else {
                     stack[sp - 1u] = atan2(a, b);
                 }

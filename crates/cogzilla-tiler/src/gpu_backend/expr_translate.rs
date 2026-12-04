@@ -101,21 +101,28 @@ impl GpuBackend {
     }
 
     /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode,
-    /// returning a structured [`GpuExprFallback`] reason when CPU evaluation is required.
+    /// returning a structured [`GpuExprFallback`] reason (and logging it at `debug` level)
+    /// when CPU evaluation is required.
     pub(crate) fn compile_expr_to_gpu(
         prog: &ExprProgram,
     ) -> Result<Vec<GpuInstr>, GpuExprFallback> {
-        if prog.used_bands.len() > 8 {
-            return Err(GpuExprFallback::TooManyBands {
+        let res = if prog.used_bands.len() > 8 {
+            Err(GpuExprFallback::TooManyBands {
                 count: prog.used_bands.len(),
                 max: 8,
-            });
+            })
+        } else {
+            let halo = prog.halo_pixels();
+            if halo > 0 {
+                Err(GpuExprFallback::SpatialHalo { halo_pixels: halo })
+            } else {
+                Self::compile_ops_to_gpu(&prog.ops)
+            }
+        };
+        if let Err(reason) = res {
+            tracing::debug!(?reason, "GPU expression VM fallback to CPU");
         }
-        let halo = prog.halo_pixels();
-        if halo > 0 {
-            return Err(GpuExprFallback::SpatialHalo { halo_pixels: halo });
-        }
-        Self::compile_ops_to_gpu(&prog.ops)
+        res
     }
 
     pub(super) fn translate_color_formula(cf: Option<&ColorFormula>) -> Option<GpuColorFormula> {
@@ -138,7 +145,13 @@ impl GpuBackend {
     /// Compile a built-in `SpectralExpr` (`Db`, `NormalizedDiff`, `Savi`, `Ratio`, `Diff`, `Evi`)
     /// directly into GPU VM bytecode via `SpectralExpr::to_ops()` (single source of truth).
     pub(crate) fn compile_spectral_to_gpu(expr: SpectralExpr) -> Option<Vec<GpuInstr>> {
-        Self::compile_ops_to_gpu(expr.to_ops()?).ok()
+        match Self::compile_ops_to_gpu(expr.to_ops()?) {
+            Ok(instrs) => Some(instrs),
+            Err(reason) => {
+                tracing::debug!(?reason, ?expr, "GPU spectral expression fallback to CPU");
+                None
+            }
+        }
     }
 
     pub(super) fn prepare_bbox_instrs(

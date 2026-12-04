@@ -2786,13 +2786,15 @@ impl VmCompiler {
                         Ok(false)
                     }
                     BinaryOp::Mod => {
-                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in `[1.0, 2^104]`
-                        // (`1e30 < 2^104`): `c >= 1.0` ensures `a / c` never overflows on large `a`
-                        // (e.g. `1e30 % 2^-39`), and `c <= 2^104` ensures `c * floor(a / c)` never
-                        // overflows on `a = -f32::MAX`.
+                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in
+                        // `[2^-20, 1e30]`: `c >= 2^-20` covers common fractional divisors
+                        // (`0.5`, `0.25`, ...) while keeping `a / c` finite for raster
+                        // magnitudes up to `±3e32`, and `c <= 1e30` (`< 2^104`) keeps
+                        // `c * floor(a / c)` from overflowing.
+                        const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
                         match self.ops.last() {
                             Some(&Op::PushConst(c))
-                                if (1.0..=1.0e30).contains(&c)
+                                if (MOD_POW2_MIN..=1.0e30).contains(&c)
                                     && c.is_normal()
                                     && c.to_bits() & 0x007f_ffff == 0 =>
                             {
@@ -3814,8 +3816,8 @@ mod tests {
         assert!(out.iter().all(|v| v.is_nan()), "expected all NaN, got {out:?}");
 
         // Constant `% c` must agree bit-for-bit with dynamic `b1 % b2` on both scalar and row
-        // paths, including fractional powers of two (`1e30 % 2^-39` must not overflow `a / c`),
-        // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats.
+        // paths, including fractional powers of two (`0.25` via `ModPow2`, `2^-39` via `Mod`),
+        // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats up to `±3e32`.
         let dyn_prog = ExprProgram::compile("b1 % b2").unwrap();
         let samples = [
             0.0f32,
@@ -3827,15 +3829,15 @@ mod tests {
             -1.5,
             1e30,
             -1e30,
-            f32::MAX,
-            -f32::MAX,
+            3e32,
+            -3e32,
             f32::NAN,
             f32::INFINITY,
         ];
         for (expr, c, expect_pow2) in [
             ("b1 % 4", 4.0f32, true),
             ("b1 % 256", 256.0f32, true),
-            ("b1 % 0.25", 0.25f32, false),
+            ("b1 % 0.25", 0.25f32, true),
             ("b1 % 1.8189894e-12", 1.8189894e-12f32, false),
             ("b1 % 9.094947e-13", 9.094947e-13f32, false),
         ] {

@@ -165,12 +165,13 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         b1_vals[i] = -0.8 + (i as f32 / n as f32) * 1.6;
         b2_vals[i] = 0.25 + (i as f32 / n as f32) * 3.5;
     }
-    // Inject edge-case pixels: NaN, signed zeros (±0.0, ±0.0), -1.0, out-of-domain ±1.5, small ±1e-5.
+    // Inject edge-case pixels: NaN, signed zeros (±0.0, ±0.0), -1.0, out-of-domain ±1.5,
+    // small ±1e-5, and single-zero `arctan2` cases (`(±0, ±1)`, `(±1, -0)`).
     let edge_b1 = [
-        f32::NAN, 0.0, 0.0, -0.0, -0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0,
+        f32::NAN, 0.0, 0.0, -0.0, -0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0, -0.0, -0.0, 1.0, -1.0,
     ];
     let edge_b2 = [
-        1.0, 0.0, -0.0, 0.0, -0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0,
+        1.0, 0.0, -0.0, 0.0, -0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0, -1.0, 1.0, -0.0, -0.0,
     ];
     for (idx, (&x, &y)) in edge_b1.iter().zip(edge_b2.iter()).enumerate() {
         b1_vals[idx] = x;
@@ -257,14 +258,19 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
             }
         }
-        // Pin exact IEEE-754 bit patterns for all four signed-zero `arctan2` quadrants
-        // (`(+0,+0)`, `(+0,-0)`, `(-0,+0)`, `(-0,-0)` at edge indices 1..=4).
+        // Pin exact IEEE-754 bit patterns for all double-zero (`(±0, ±0)` at 1..=4) and
+        // single-zero (`(±0, ±1)`, `(±1, -0)` at 10..=14) `arctan2` cases.
         if expr == "arctan2(b1, b2)" {
             let expected_bits = [
                 (1usize, 0.0f32),
                 (2, std::f32::consts::PI),
                 (3, -0.0f32),
                 (4, -std::f32::consts::PI),
+                (10, std::f32::consts::PI),
+                (11, -std::f32::consts::PI),
+                (12, -0.0f32),
+                (13, std::f32::consts::FRAC_PI_2),
+                (14, -std::f32::consts::FRAC_PI_2),
             ];
             for (idx, expected) in expected_bits {
                 let gpu_v = gpu_f32[idx];
