@@ -30,8 +30,8 @@ use super::warp_io::{
 };
 use super::warp_math::{
     AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, band_math, band_math_f64,
-    engine_gathers_too_little, fold_within_limits, in_raster_type, in_raster_type_f64, part_dims,
-    resize_nearest, warped_resolution,
+    engine_gathers_too_little, fold_within_limits, fold_within_limits_with_score_bands,
+    in_raster_type, in_raster_type_f64, part_dims, resize_nearest, warped_resolution,
 };
 
 /// The most values, bands times pixels, one item's assets may be read into for an image.
@@ -83,6 +83,7 @@ pub struct PlanesTile {
 #[derive(Debug)]
 pub struct ItemBands {
     pub bands: Vec<Vec<f32>>,
+    pub(crate) score_bands: Option<Vec<Vec<f32>>>,
     pub stacked: usize,
     pub integer: bool,
     pub sample_type: SampleType,
@@ -96,6 +97,7 @@ pub type AssetRead = (Vec<Vec<f32>>, SampleType, bool);
 /// `f64` twin of [`ItemBands`] for wide sample types (`int32`, `uint32`, `int64`, `uint64`, `float64`).
 struct ItemBandsF64 {
     bands: Vec<Vec<f64>>,
+    score_bands: Option<Vec<Vec<f64>>>,
     stacked: usize,
     integer: bool,
     sample_type: SampleType,
@@ -645,7 +647,9 @@ impl PlanesTile {
         let widest = dtype_rule.resolve().unwrap_or(sample_type);
         let integer = self.expression.is_none()
             && !self.window.unscale()
-            && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
+            && parts
+                .iter()
+                .all(|(_, st, own)| *own && st.storable_range().is_some());
         let stacked: usize = parts.iter().map(|(planes, _, _)| planes.len()).sum();
         if stacked > MAX_BANDS_PER_ITEM {
             return Err(TilerError::BadRequest(format!(
@@ -653,10 +657,19 @@ impl PlanesTile {
             )));
         }
         let mut bands: Vec<Vec<f32>> = parts.into_iter().flat_map(|(planes, _, _)| planes).collect();
-        if let Some(expression) = &self.expression {
-            bands = band_math(expression, &bands)?;
-        }
-        Ok(ItemBands { bands, stacked, integer, sample_type, widest, dtype_rule })
+        let score_bands = if let Some(expression) = &self.expression {
+            if self.selection.accepts_quality_expr() {
+                let raw = bands;
+                bands = band_math(expression, &raw)?;
+                Some(raw)
+            } else {
+                bands = band_math(expression, &bands)?;
+                None
+            }
+        } else {
+            None
+        };
+        Ok(ItemBands { bands, score_bands, stacked, integer, sample_type, widest, dtype_rule })
     }
 
     pub async fn mosaic<S: CogBlockStore>(
@@ -688,7 +701,7 @@ impl PlanesTile {
                 (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                     .clamp(1, MOSAIC_SCENES_AHEAD)
             };
-            let open = match open_fold.take() {
+            let mut open = match open_fold.take() {
                 Some(open) => open,
                 None => {
                     let bands = item.bands.len();
@@ -697,15 +710,28 @@ impl PlanesTile {
                             "pixel_selection by the last band needs at least two bands".into(),
                         ));
                     }
-                    let new = fold_within_limits::<f32>(
-                        self.selection,
-                        self.quality_expr.as_deref(),
-                        scenes.len(),
-                        bands,
-                        pixels,
-                        item.integer,
-                        true,
-                    )?;
+                    let new = if let Some(ref sb) = item.score_bands {
+                        fold_within_limits_with_score_bands::<f32>(
+                            self.selection,
+                            self.quality_expr.as_deref(),
+                            scenes.len(),
+                            bands,
+                            sb.len(),
+                            pixels,
+                            item.integer,
+                            true,
+                        )?
+                    } else {
+                        fold_within_limits::<f32>(
+                            self.selection,
+                            self.quality_expr.as_deref(),
+                            scenes.len(),
+                            bands,
+                            pixels,
+                            item.integer,
+                            true,
+                        )?
+                    };
                     OpenFold::new(
                         new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)),
                         item.sample_type,
@@ -713,17 +739,34 @@ impl PlanesTile {
                     )
                 }
             };
-            if item.bands.len() != open.bands() {
+            if item.bands.len() != open.bands()
+                || item
+                    .score_bands
+                    .as_ref()
+                    .is_some_and(|sb| sb.len() != open.score_bands())
+            {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
+            }
+            if !item.integer {
+                open.set_non_integer();
             }
             let left = match self.selection {
                 Selection::Count => 1,
                 method if method.by_last_band() => open.bands() - 1,
                 _ => open.bands(),
             };
-            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
+            let step = if let Some(ref sb) = item.score_bands {
+                open.push_scene_with_score_slices(
+                    item.bands.iter().flatten().copied(),
+                    sb,
+                    item.dtype_rule,
+                )
+            } else {
+                open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule)
+            };
+            match step {
                 FoldStep::Done(closed) => {
                     closed_fold = Some(closed);
                     break;
@@ -793,7 +836,9 @@ impl PlanesTile {
         let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
         let integer = self.expression.is_none()
             && !self.window.unscale()
-            && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
+            && parts
+                .iter()
+                .all(|(_, st, own)| *own && st.storable_range().is_some());
         let stacked: usize = parts.iter().map(|(planes, _, _)| planes.len()).sum();
         if stacked > MAX_BANDS_PER_ITEM {
             return Err(TilerError::BadRequest(format!(
@@ -801,10 +846,19 @@ impl PlanesTile {
             )));
         }
         let mut bands: Vec<Vec<f64>> = parts.into_iter().flat_map(|(planes, _, _)| planes).collect();
-        if let Some(expression) = &self.expression {
-            bands = band_math_f64(expression, &bands)?;
-        }
-        Ok(ItemBandsF64 { bands, stacked, integer, sample_type, dtype_rule })
+        let score_bands = if let Some(expression) = &self.expression {
+            if self.selection.accepts_quality_expr() {
+                let raw = bands;
+                bands = band_math_f64(expression, &raw)?;
+                Some(raw)
+            } else {
+                bands = band_math_f64(expression, &bands)?;
+                None
+            }
+        } else {
+            None
+        };
+        Ok(ItemBandsF64 { bands, score_bands, stacked, integer, sample_type, dtype_rule })
     }
 
     async fn mosaic_f64<S: CogBlockStore>(
@@ -836,7 +890,7 @@ impl PlanesTile {
                 (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                     .clamp(1, MOSAIC_SCENES_AHEAD)
             };
-            let open = match open_fold.take() {
+            let mut open = match open_fold.take() {
                 Some(open) => open,
                 None => {
                     let bands = item.bands.len();
@@ -845,15 +899,28 @@ impl PlanesTile {
                             "pixel_selection by the last band needs at least two bands".into(),
                         ));
                     }
-                    let new = fold_within_limits::<f64>(
-                        self.selection,
-                        self.quality_expr.as_deref(),
-                        scenes.len(),
-                        bands,
-                        pixels,
-                        item.integer,
-                        true,
-                    )?;
+                    let new = if let Some(ref sb) = item.score_bands {
+                        fold_within_limits_with_score_bands::<f64>(
+                            self.selection,
+                            self.quality_expr.as_deref(),
+                            scenes.len(),
+                            bands,
+                            sb.len(),
+                            pixels,
+                            item.integer,
+                            true,
+                        )?
+                    } else {
+                        fold_within_limits::<f64>(
+                            self.selection,
+                            self.quality_expr.as_deref(),
+                            scenes.len(),
+                            bands,
+                            pixels,
+                            item.integer,
+                            true,
+                        )?
+                    };
                     OpenFold::new(
                         new.absent_as(self.nodata.map_or(0.0, f64::from)),
                         item.sample_type,
@@ -861,17 +928,34 @@ impl PlanesTile {
                     )
                 }
             };
-            if item.bands.len() != open.bands() {
+            if item.bands.len() != open.bands()
+                || item
+                    .score_bands
+                    .as_ref()
+                    .is_some_and(|sb| sb.len() != open.score_bands())
+            {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
+            }
+            if !item.integer {
+                open.set_non_integer();
             }
             let left = match self.selection {
                 Selection::Count => 1,
                 method if method.by_last_band() => open.bands() - 1,
                 _ => open.bands(),
             };
-            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
+            let step = if let Some(ref sb) = item.score_bands {
+                open.push_scene_with_score_slices(
+                    item.bands.iter().flatten().copied(),
+                    sb,
+                    item.dtype_rule,
+                )
+            } else {
+                open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule)
+            };
+            match step {
                 FoldStep::Done(closed) => {
                     closed_fold = Some(closed);
                     break;
@@ -1802,6 +1886,179 @@ mod tests {
             assert!(
                 got_calls <= expected_max_calls,
                 "needed={needed}: expected <= {expected_max_calls} store calls with ahead=2 ramp, got {got_calls}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_expr_scores_raw_pre_expression_bands_and_validates_band_count() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_a = "mem://planes_qe_a.tif";
+        let uri_b = "mem://planes_qe_b.tif";
+        let uri_1b = "mem://planes_qe_1b.tif";
+        // Scene A: 3-band Uint8 RGB (no extra_samples) with b1=20, b2=90, b3=0 (high raw quality score, low b1).
+        store.insert(
+            uri_a,
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Uint8, None, |b, _, _| {
+                [20.0, 90.0, 0.0][b]
+            }),
+        );
+        // Scene B: 3-band Uint8 RGB with b1=80, b2=10, b3=0 (low raw quality score, high b1).
+        store.insert(
+            uri_b,
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Uint8, None, |b, _, _| {
+                [80.0, 10.0, 0.0][b]
+            }),
+        );
+        // Scene C: 1-band Uint8 -> raw score band mismatch (still evaluates "b1" to 1 output band!).
+        store.insert(
+            uri_1b,
+            make_typed_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 50.0),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![uri_a.to_string()], vec![uri_b.to_string()]];
+
+        for (selection, expected) in [
+            (Selection::QualityHigh, 20.0f32),
+            (Selection::QualityLow, 80.0f32),
+        ] {
+            let mut pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: None, expression: None }],
+                make_part_window(bbox, 4, 4, None, false),
+            );
+            pt.expression = Some("b1".into());
+            pt.selection = selection;
+            pt.quality_expr = Some("b2".into());
+            let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+            assert_eq!(sel.bands, 1);
+            assert!(
+                sel.values.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "selection={selection:?}: expected {expected}, got {:?}",
+                &sel.values[..4]
+            );
+        }
+
+        // Mismatched raw band count across scenes returns BadRequest.
+        let mut pt_bad = make_planes_tile(
+            vec![AssetSpec { name: "data".into(), indexes: None, expression: None }],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        pt_bad.expression = Some("b1".into());
+        pt_bad.selection = Selection::QualityHigh;
+        pt_bad.quality_expr = Some("b2".into());
+        let err = pt_bad
+            .mosaic(&tiler, &[vec![uri_a.to_string()], vec![uri_1b.to_string()]])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn mixed_dtype_mean_is_order_independent_175() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_u16 = "mem://planes_mean_u16.tif";
+        let uri_f32 = "mem://planes_mean_f32.tif";
+        store.insert(
+            uri_u16,
+            make_typed_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 2.0),
+        );
+        store.insert(
+            uri_f32,
+            make_typed_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 1.5),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        for order in [
+            vec![vec![uri_u16.to_string()], vec![uri_f32.to_string()]],
+            vec![vec![uri_f32.to_string()], vec![uri_u16.to_string()]],
+        ] {
+            let mut pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: Some(vec![1]), expression: None }],
+                make_part_window(bbox, 4, 4, None, false),
+            );
+            pt.selection = Selection::Mean;
+            let (sel, _, widest) = pt.mosaic(&tiler, &order).await.unwrap().unwrap();
+            assert_eq!(widest, SampleType::Float32);
+            assert!(
+                sel.values.iter().all(|&v| (v - 1.75).abs() < 1e-4),
+                "order={order:?}: expected 1.75, got {:?}",
+                &sel.values[..4]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_expr_skips_nan_expression_output_in_planes() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        // Case 1: expression=(b1-b2)/(b1+b2)&quality_expr=b1&pixel_selection=quality_low
+        // Scene 1: (0, nodata, 0) -> expression output is NaN while raw b1=0 (lowest score);
+        // Scene 2: (3, 1, 0) -> expression output is 0.5, raw b1=3 -> Scene 2 (0.5) must win!
+        store.insert(
+            "mem://planes_nan_div_s1.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [0.0, -9999.0, 0.0][b]
+            }),
+        );
+        store.insert(
+            "mem://planes_nan_div_s2.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [3.0, 1.0, 0.0][b]
+            }),
+        );
+        // Case 2: expression=b1&quality_expr=b2&pixel_selection=quality_high with nodata in b1
+        // Scene 1: (-9999, 90, 0) with nodata=-9999 -> b1=NaN, raw b2=90; Scene 2: (80, 10, 0) -> Scene 2 (80) wins!
+        store.insert(
+            "mem://planes_nan_nd_s1.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [-9999.0, 90.0, 0.0][b]
+            }),
+        );
+        store.insert(
+            "mem://planes_nan_nd_s2.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [80.0, 10.0, 0.0][b]
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        for (scenes, expr, qexpr, sel, expected) in [
+            (
+                vec![
+                    vec!["mem://planes_nan_div_s1.tif".to_string()],
+                    vec!["mem://planes_nan_div_s2.tif".to_string()],
+                ],
+                "(b1-b2)/(b1+b2)",
+                "b1",
+                Selection::QualityLow,
+                0.5f32,
+            ),
+            (
+                vec![
+                    vec!["mem://planes_nan_nd_s1.tif".to_string()],
+                    vec!["mem://planes_nan_nd_s2.tif".to_string()],
+                ],
+                "b1",
+                "b2",
+                Selection::QualityHigh,
+                80.0f32,
+            ),
+        ] {
+            let mut pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: Some(vec![1, 2]), expression: None }],
+                make_part_window(bbox, 4, 4, None, false),
+            );
+            pt.expression = Some(expr.into());
+            pt.selection = sel;
+            pt.quality_expr = Some(qexpr.into());
+            let (out, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+            assert_eq!(out.bands, 1);
+            assert!(
+                out.values.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "expr={expr} qexpr={qexpr} sel={sel:?}: expected {expected}, got {:?}",
+                &out.values[..4]
             );
         }
     }

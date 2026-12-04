@@ -513,6 +513,7 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             has_rescale: false,
             want_array: true,
             tiff: false,
+            has_expr: false,
             has_algorithm: false,
             format: Some((OutputFormat::Npy, "application/x-binary")),
             explicit_jpg: false,

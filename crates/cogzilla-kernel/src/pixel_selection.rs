@@ -384,6 +384,14 @@ impl<T: Sample> Fold<T> {
         self.bands
     }
 
+    /// How many raw input bands `quality_expr` expects per scene (`bands` for non-scored folds).
+    pub fn score_bands(&self) -> usize {
+        match &self.state {
+            State::Scored { score_bands, .. } => *score_bands,
+            _ => self.bands,
+        }
+    }
+
     /// Selection method configured for this fold.
     pub fn method(&self) -> Selection {
         self.method
@@ -507,7 +515,17 @@ impl<T: Sample> Fold<T> {
                 if scene.len() != kept.len() || *score_bands != bands {
                     return;
                 }
-                Self::score_and_keep(high, pixels, bands, *score_bands, &scene, &scene, kept, scores, program);
+                Self::score_and_keep(
+                    high,
+                    pixels,
+                    bands,
+                    *score_bands,
+                    &scene,
+                    &scene,
+                    kept,
+                    scores,
+                    program,
+                );
             }
             State::Moments { sum, squares, count } => {
                 let track_sq = !squares.is_empty();
@@ -574,6 +592,44 @@ impl<T: Sample> Fold<T> {
         }
     }
 
+    /// Take one scene whose `quality_expr` is evaluated on separate per-band `score_planes`
+    /// (`score_bands` slices of length `pixels` each) without flattening them into a contiguous
+    /// buffer, while `scene` (`bands * pixels`) provides the output values kept for winning
+    /// pixels. For non-quality methods this delegates to [`Fold::add`].
+    pub fn add_with_score_slices<P: AsRef<[T]>>(
+        &mut self,
+        scene: impl Iterator<Item = T>,
+        score_planes: &[P],
+    ) {
+        match &mut self.state {
+            State::Scored { kept, scores, program, score_bands } => {
+                self.scenes += 1;
+                let high = self.method != Selection::QualityLow;
+                let pixels = self.pixels;
+                let bands = self.bands;
+                let scene: Vec<T> = scene.take(kept.len()).collect();
+                if scene.len() != kept.len()
+                    || score_planes.len() != *score_bands
+                    || score_planes.iter().any(|p| p.as_ref().len() != pixels)
+                {
+                    return;
+                }
+                Self::score_and_keep_with(
+                    high,
+                    pixels,
+                    bands,
+                    *score_bands,
+                    &scene,
+                    |b, i| score_planes[b].as_ref()[i],
+                    kept,
+                    scores,
+                    program,
+                );
+            }
+            _ => self.add(scene),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep(
         high: bool,
@@ -586,10 +642,38 @@ impl<T: Sample> Fold<T> {
         scores: &mut [f64],
         program: &crate::point_expr::Program,
     ) {
+        Self::score_and_keep_with(
+            high,
+            pixels,
+            bands,
+            score_bands,
+            scene,
+            |b, i| score_scene[b * pixels + i],
+            kept,
+            scores,
+            program,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_and_keep_with(
+        high: bool,
+        pixels: usize,
+        bands: usize,
+        score_bands: usize,
+        scene: &[T],
+        score_at: impl Fn(usize, usize) -> T,
+        kept: &mut [T],
+        scores: &mut [f64],
+        program: &crate::point_expr::Program,
+    ) {
         let mut px_bands = vec![f64::NAN; score_bands];
         for i in 0..pixels {
+            if (0..bands).all(|b| scene[b * pixels + i].is_nan()) {
+                continue;
+            }
             for (b, slot) in px_bands.iter_mut().enumerate() {
-                let v = score_scene[b * pixels + i];
+                let v = score_at(b, i);
                 *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
             }
             let score = program.eval(0, &px_bands);
@@ -1332,5 +1416,72 @@ mod tests {
 
         assert_eq!(got_int_first.values, vec![1.75]);
         assert_eq!(got_int_first.values, got_float_first.values);
+    }
+
+    #[test]
+    fn quality_raw_score_skips_all_nan_output_pixels() {
+        // Case 1: expression=(b1-b2)/(b1+b2), quality_expr=b1, quality_low.
+        // Scene 1: raw (0, 0) -> output NaN, raw score 0 (would beat 3 if not skipped).
+        // Scene 2: raw (3, 1) -> output 0.5, raw score 3 -> must win!
+        let mut fold_planes = Fold::<f32>::try_new_with_score_bands(
+            Selection::QualityLow,
+            1,
+            2,
+            1,
+            false,
+            Some("b1"),
+        )
+        .unwrap();
+        fold_planes.add_with_score_planes([f32::NAN].into_iter(), &[0.0, 0.0]);
+        fold_planes.add_with_score_planes([0.5].into_iter(), &[3.0, 1.0]);
+        let got_planes = fold_planes.finish().unwrap();
+        assert!((got_planes.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_planes.values);
+
+        let mut fold_slices = Fold::<f32>::try_new_with_score_bands(
+            Selection::QualityLow,
+            1,
+            2,
+            1,
+            false,
+            Some("b1"),
+        )
+        .unwrap();
+        fold_slices.add_with_score_slices([f32::NAN].into_iter(), &[&[0.0f32][..], &[0.0][..]]);
+        fold_slices.add_with_score_slices([0.5].into_iter(), &[&[3.0f32][..], &[1.0][..]]);
+        let got_slices = fold_slices.finish().unwrap();
+        assert!((got_slices.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_slices.values);
+
+        // Case 2: expression=b1, quality_expr=b2, quality_high where b1 is nodata (NaN).
+        // Scene 1: raw (NaN, 90) -> output NaN, raw score 90 (would beat 10 if not skipped).
+        // Scene 2: raw (80, 10)  -> output 80, raw score 10 -> must win!
+        let mut fold_nodata_planes = Fold::<f32>::try_new_with_score_bands(
+            Selection::QualityHigh,
+            1,
+            2,
+            1,
+            false,
+            Some("b2"),
+        )
+        .unwrap();
+        fold_nodata_planes.add_with_score_planes([f32::NAN].into_iter(), &[f32::NAN, 90.0]);
+        fold_nodata_planes.add_with_score_planes([80.0].into_iter(), &[80.0, 10.0]);
+        let got_nd_planes = fold_nodata_planes.finish().unwrap();
+        assert!((got_nd_planes.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_planes.values);
+
+        let mut fold_nodata_slices = Fold::<f32>::try_new_with_score_bands(
+            Selection::QualityHigh,
+            1,
+            2,
+            1,
+            false,
+            Some("b2"),
+        )
+        .unwrap();
+        fold_nodata_slices
+            .add_with_score_slices([f32::NAN].into_iter(), &[&[f32::NAN][..], &[90.0f32][..]]);
+        fold_nodata_slices
+            .add_with_score_slices([80.0].into_iter(), &[&[80.0f32][..], &[10.0][..]]);
+        let got_nd_slices = fold_nodata_slices.finish().unwrap();
+        assert!((got_nd_slices.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_slices.values);
     }
 }

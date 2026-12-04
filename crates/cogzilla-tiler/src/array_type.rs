@@ -106,6 +106,14 @@ impl DtypeRule {
         self.mask == 0
     }
 
+    /// Returns `true` if at least one sample type has been accumulated and every accumulated
+    /// type is an integer type (i.e. `SampleType::storable_range().is_some()`, excluding
+    /// `Float16`, `Float32`, `Float64`, and complex types).
+    #[inline]
+    pub const fn is_all_integer(self) -> bool {
+        self.mask != 0 && (self.mask & Self::ANY_FLOAT_MASK) == 0
+    }
+
     /// Record another sample type into this accumulator.
     #[inline]
     pub fn insert(&mut self, st: SampleType) {
