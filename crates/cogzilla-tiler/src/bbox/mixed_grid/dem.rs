@@ -60,52 +60,58 @@ pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
             },
         ),
         Some(prog) => {
-            let first = &cogs[(wanted[0] - 1) as usize];
-            let mut remapped = prog.clone();
-            let read_cogs = if wanted
-                .iter()
-                .all(|&b| Arc::ptr_eq(&cogs[(b - 1) as usize], first))
-            {
-                remapped.used_bands = wanted.iter().map(|&b| slot_band(b)).collect();
-                vec![first.clone()]
-            } else if wanted.iter().all(|&b| slot_band(b) == 1) {
-                let mut read: Vec<Arc<OpenedCog>> = Vec::new();
-                remapped.used_bands = wanted
-                    .iter()
-                    .map(|&b| {
-                        let cog = &cogs[(b - 1) as usize];
-                        let at = read
-                            .iter()
-                            .position(|c| Arc::ptr_eq(c, cog))
-                            .unwrap_or_else(|| {
-                                read.push(cog.clone());
-                                read.len() - 1
-                            });
-                        (at + 1) as u16
-                    })
-                    .collect();
-                if !cogs_share_base_grid(&read) {
-                    return Err(TilerError::BadRequest(
-                        "a terrain algorithm over band math reads assets on one grid".into(),
-                    ));
-                }
-                read
-            } else {
+            if wanted.is_empty() {
                 return Err(TilerError::BadRequest(
-                    "a terrain algorithm over band math reads the bands of one asset, or the first band of several"
-                        .into(),
+                    "a terrain algorithm's expression must read a band".into(),
                 ));
-            };
-            (
-                read_cogs,
-                RenderStyle::Dem {
-                    band_1based: 1,
-                    algorithm: *algorithm,
-                    rescale: *rescale,
-                    colormap: *colormap,
-                    math: Some(remapped),
-                },
-            )
+            } else {
+                let first = &cogs[(wanted[0] - 1) as usize];
+                let mut remapped = prog.clone();
+                let read_cogs = if wanted
+                    .iter()
+                    .all(|&b| Arc::ptr_eq(&cogs[(b - 1) as usize], first))
+                {
+                    remapped.used_bands = wanted.iter().map(|&b| slot_band(b)).collect();
+                    vec![first.clone()]
+                } else if wanted.iter().all(|&b| slot_band(b) == 1) {
+                    let mut read: Vec<Arc<OpenedCog>> = Vec::new();
+                    remapped.used_bands = wanted
+                        .iter()
+                        .map(|&b| {
+                            let cog = &cogs[(b - 1) as usize];
+                            let at = read
+                                .iter()
+                                .position(|c| Arc::ptr_eq(c, cog))
+                                .unwrap_or_else(|| {
+                                    read.push(cog.clone());
+                                    read.len() - 1
+                                });
+                            (at + 1) as u16
+                        })
+                        .collect();
+                    if !cogs_share_base_grid(&read) {
+                        return Err(TilerError::BadRequest(
+                            "a terrain algorithm over band math reads assets on one grid".into(),
+                        ));
+                    }
+                    read
+                } else {
+                    return Err(TilerError::BadRequest(
+                        "a terrain algorithm over band math reads the bands of one asset, or the first band of several"
+                            .into(),
+                    ));
+                };
+                (
+                    read_cogs,
+                    RenderStyle::Dem {
+                        band_1based: 1,
+                        algorithm: *algorithm,
+                        rescale: *rescale,
+                        colormap: *colormap,
+                        math: Some(remapped),
+                    },
+                )
+            }
         }
     };
     let dem_req = BboxRenderRequest {

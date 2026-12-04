@@ -429,6 +429,8 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 geobox.clone()
             };
 
+            let _ = crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
+
             if let RenderStyle::Vector {
                 band_1based,
                 ref math,
@@ -476,12 +478,13 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 );
             }
 
-            // Envelope-only polymorphic multi-asset paths require a north-up GeoBox.
+            // Envelope-only polymorphic multi-asset raster paths require a north-up GeoBox.
             crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?
                 .require_north_up("StacReader multi-asset render")?;
 
             // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+                crate::reader::check_geotiff_render_dims(&target_geobox)?;
                 let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
                 let all_cogs = poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
                 let raw_style = matches!(
@@ -1919,6 +1922,139 @@ mod tests {
             assert_eq!(pt_raw.values.len(), 2);
             assert!((pt_raw.values[0].unwrap() - 10.0).abs() < 1e-3);
             assert!((pt_raw.values[1].unwrap() - 35.0).abs() < 1e-3);
+        }
+
+        #[tokio::test]
+        async fn stac_reader_vector_allows_axis_aligned_rejects_rotated_and_geotiff_caps_4096() {
+            let bounds = [2.0, 3.0, 3.0, 4.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-vec/multi.tif",
+                make_cog_f32(16, 16, bounds, &[15.0, 75.0]),
+            );
+            store.insert(
+                "mem://stac-vec/ramp.tif",
+                make_ramp_cog_f32(16, 16, bounds),
+            );
+            let item = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-vec-item",
+                "bbox": bounds,
+                "assets": {
+                    "multi": { "href": "./multi.tif", "type": "image/tiff; application=geotiff" },
+                    "ramp": { "href": "./ramp.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            store.insert("mem://stac-vec/item.json", item.to_string().into_bytes());
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let parsed = load_stac_item(&ctx, "mem://stac-vec/item.json").await.unwrap();
+            // Explicit slot_bands forces the polymorphic StacReader render path.
+            let reader = StacReader::from_item_with_opts(
+                Arc::clone(&ctx),
+                parsed,
+                &["multi".into(), "ramp".into()],
+                Some(vec![2, 1]),
+                &crate::stac::assets::OpenStacAssetsOpts {
+                    slot_zarr_opts: &[],
+                    top_variable: None,
+                    top_group: None,
+                    expr_raw: None,
+                    nodata: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            let north_up = GeoBox::new(
+                CrsModel::Geographic,
+                cogzilla_raster::Affine2D { a: 0.125, b: 0.0, c: 2.0, d: 0.0, e: -0.125, f: 4.0 },
+                8,
+                8,
+            )
+            .unwrap();
+            let south_up = GeoBox::new(
+                CrsModel::Geographic,
+                cogzilla_raster::Affine2D { a: 0.125, b: 0.0, c: 2.0, d: 0.0, e: 0.125, f: 3.0 },
+                8,
+                8,
+            )
+            .unwrap();
+            let x_flipped = GeoBox::new(
+                CrsModel::Geographic,
+                cogzilla_raster::Affine2D { a: -0.125, b: 0.0, c: 3.0, d: 0.0, e: -0.125, f: 4.0 },
+                8,
+                8,
+            )
+            .unwrap();
+            let rotated = GeoBox::new(
+                CrsModel::Geographic,
+                cogzilla_raster::Affine2D { a: 0.0, b: 0.125, c: 2.0, d: -0.125, e: 0.0, f: 4.0 },
+                8,
+                8,
+            )
+            .unwrap();
+
+            for corner_lattice in [false, true] {
+                let plan = RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 2,
+                        math: None,
+                        mode: crate::plan::VectorExtractMode::Contours,
+                        spec: crate::plan::ContourExtractSpec {
+                            increment: 10.0,
+                            minz: None,
+                            maxz: None,
+                            max_levels: 100,
+                        },
+                        mvt_extent: 4096,
+                        mvt_buffer: 0,
+                        corner_lattice,
+                    },
+                    TilerOutputFormat::GeoJson,
+                );
+                let nu_out = reader.render(&north_up, &plan).await.unwrap();
+                for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
+                    let out = reader.render(gb, &plan).await.unwrap();
+                    assert_eq!(
+                        out.bytes, nu_out.bytes,
+                        "{label} (corner_lattice={corner_lattice}): expected byte-identical GeoJSON"
+                    );
+                }
+                let err = reader.render(&rotated, &plan).await.unwrap_err();
+                assert!(
+                    matches!(err, TilerError::NotImplemented(_)),
+                    "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {err:?}"
+                );
+            }
+
+            // Raster render on south-up still returns NotImplemented.
+            let raster_plan = RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                TilerOutputFormat::Raster(OutputFormat::Png),
+            );
+            let err = reader.render(&south_up, &raster_plan).await.unwrap_err();
+            assert!(matches!(err, TilerError::NotImplemented(_)), "got {err:?}");
+
+            // >4096px GeoTIFF request returns BadRequest instead of clamping to a corrupt TIFF.
+            let wide = GeoBox::from_bbox_epsg(bounds, 4326, 4100, 2).unwrap();
+            let gt_plan = RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                TilerOutputFormat::GeoTiff(Default::default()),
+            );
+            let err = reader.render(&wide, &gt_plan).await.unwrap_err();
+            assert!(
+                matches!(&err, TilerError::BadRequest(msg) if msg.contains("exceed maximum 4096x4096")),
+                "expected >4096 GeoTIFF BadRequest, got {err:?}"
+            );
         }
     }
 }

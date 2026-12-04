@@ -10,7 +10,7 @@ use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
 #[cfg(not(target_arch = "wasm32"))]
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
@@ -18,8 +18,6 @@ use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::bbox::render_crs_bbox_style_with_ortho_and_path;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{BandRequest, TileDispatch, TilerContext};
@@ -115,7 +113,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     else {
                         unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
                     };
-                    let tile_bbox = grid.require_north_up("CogReader::render(Vector)")?.bbox();
+                    let tile_bbox = grid.require_axis_aligned("CogReader::render(Vector)")?;
                     let band_req = match math {
                         Some(prog) => BandRequest::CustomExpr {
                             prog: prog.clone(),
@@ -180,13 +178,14 @@ impl<S: CogBlockStore> CogReader<S> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let nu_bbox = grid.require_north_up("CogReader::render(GeoTiff)")?.bbox();
+                    crate::reader::check_geotiff_render_dims(&geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
-                    let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
+                    let envelope = grid.envelope();
+                    let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &self.ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
-                            bbox: nu_bbox,
+                            bbox: envelope,
                             dst_crs: &geobox.crs,
                             native_preview: false,
                             width: geobox.width,
@@ -202,9 +201,22 @@ impl<S: CogBlockStore> CogReader<S> {
                             unscale: plan.unscale,
                             ortho: &plan.ortho,
                         },
+                        grid.general_affine(),
                     )
                     .await?;
-                    let tif_bytes = write_geotiff_typed_f32_chw_with_options(
+                    let plane_bytes = (geobox.width as usize)
+                        .saturating_mul(geobox.height as usize)
+                        .saturating_mul(4);
+                    if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
+                        return Err(TilerError::BadRequest(format!(
+                            "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
+                            raw.len(),
+                            geobox.width,
+                            geobox.height
+                        )));
+                    }
+                    let aff = geobox.affine;
+                    let tif_bytes = try_write_geotiff_typed_f32_chw_affine_with_options(
                         &raw,
                         SampleType::Float32,
                         None,
@@ -219,12 +231,14 @@ impl<S: CogBlockStore> CogReader<S> {
                         cogzilla_tiff::geotiff::GeoTiffGridSpec {
                             width: geobox.width,
                             height: geobox.height,
-                            bbox: nu_bbox,
+                            bbox: envelope,
                             epsg,
                             return_mask: plan.return_mask,
                             options: gt_opts,
                         },
-                    );
+                        [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
+                    )
+                    .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
                     let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
                     return Ok((
                         EncodedOutput {
@@ -902,13 +916,21 @@ pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
     corner_lattice: bool,
 ) -> Result<GeoBox, TilerError> {
+    let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
+        .require_axis_aligned("vector extraction")?;
     if corner_lattice {
         let n = target_geobox.width.max(target_geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(target_geobox.bounds(), n);
+        let (exp_bbox, n_verts) = expanded_corner_bbox(bbox, n);
         GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), n_verts, n_verts)
             .map_err(TilerError::from)
     } else {
-        Ok(target_geobox.clone())
+        GeoBox::from_bbox(
+            bbox,
+            target_geobox.crs.clone(),
+            target_geobox.width,
+            target_geobox.height,
+        )
+        .map_err(TilerError::from)
     }
 }
 
@@ -2584,5 +2606,209 @@ mod tests {
             reader.read(&bad, &opts).await,
             Err(TilerError::BadRequest(_))
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_mask_and_overviews() {
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        // 4x4 geographic ramp COG over [0, 0, 4, 4] (1 deg/px, north-up), with pixel (0, 0) = NaN
+        // to exercise internal 1-bit transparency mask preservation alongside affine placement.
+        let mut vals = Vec::with_capacity(16);
+        for r in 0..4u32 {
+            for c in 0..4u32 {
+                if r == 0 && c == 0 {
+                    vals.push(f64::NAN);
+                } else {
+                    vals.push((r * 10 + c) as f64);
+                }
+            }
+        }
+        let src_tiff = write_geotiff_typed_f64_with_nodata_and_options(
+            &vals,
+            1,
+            SampleType::Float32,
+            None,
+            GeoTiffGridSpec {
+                width: 4,
+                height: 4,
+                bbox: [0.0, 0.0, 4.0, 4.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        );
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert("mem://ramp_src.tif", src_tiff.to_vec());
+        let ctx = Arc::new(TilerContext::new(store.clone(), 4 * 1024 * 1024));
+        let reader = CogReader::open(Arc::clone(&ctx), "mem://ramp_src.tif")
+            .await
+            .unwrap();
+
+        let north_up = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4).unwrap();
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let rotated = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
+
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 40.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let gt_opts = GeoTiffWriteOptions::default();
+        let mut plan = RenderPlan::new(style.clone(), TilerOutputFormat::GeoTiff(gt_opts));
+        plan.resample = ResampleMode::Nearest;
+        plan.return_mask = true;
+
+        for (label, uri, target_gb) in [
+            ("south_up", "mem://out_south_up.tif", &south_up),
+            ("rotated", "mem://out_rotated.tif", &rotated),
+        ] {
+            let out = reader.render(target_gb, &plan).await.unwrap();
+            store.insert(uri, out.bytes.to_vec());
+            let reopened = CogReader::open(Arc::clone(&ctx), uri).await.unwrap();
+
+            // 1. Written GeoTIFF preserves exact affine via ModelTransformationTag and internal mask IFD.
+            let got_aff = reopened.cog.index.full_res().pixel_to_crs;
+            let exp_aff = target_gb.affine;
+            assert!(
+                (got_aff.a - exp_aff.a).abs() < 1e-9
+                    && (got_aff.b - exp_aff.b).abs() < 1e-9
+                    && (got_aff.c - exp_aff.c).abs() < 1e-9
+                    && (got_aff.d - exp_aff.d).abs() < 1e-9
+                    && (got_aff.e - exp_aff.e).abs() < 1e-9
+                    && (got_aff.f - exp_aff.f).abs() < 1e-9,
+                "{label}: expected affine {exp_aff:?}, got {got_aff:?}"
+            );
+            assert!(
+                reopened.cog.index.full_res().mask_ifd.is_some(),
+                "{label}: expected internal 1-bit transparency mask IFD to be preserved"
+            );
+
+            // 2. Reading the re-opened affine GeoTIFF back onto the original north-up grid
+            //    recovers the exact source ramp and masked NaN pixel.
+            let roundtrip = reopened
+                .read(
+                    &north_up,
+                    &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() },
+                )
+                .await
+                .unwrap();
+            let rt_data = roundtrip.band_f32_slice(0).unwrap();
+            assert!(rt_data[0].is_nan(), "{label}: pixel (0,0) should remain masked/NaN");
+            match &roundtrip.mask {
+                RasterMask::AlphaU8(alpha) => {
+                    assert_eq!(alpha[0], 0, "{label}: decoded mask bit at masked pixel (0,0) must be 0");
+                    assert_ne!(alpha[1], 0, "{label}: decoded mask bit at valid pixel (1,0) must be non-zero");
+                }
+                other => panic!("{label}: expected RasterMask::AlphaU8, got {other:?}"),
+            }
+            for r in 0..4usize {
+                for c in 0..4usize {
+                    if r == 0 && c == 0 {
+                        continue;
+                    }
+                    let expected = (r * 10 + c) as f32;
+                    let got = rt_data[r * 4 + c];
+                    assert!(
+                        (got - expected).abs() < 1e-4,
+                        "{label} round-trip ({c}, {r}): expected {expected}, got {got}"
+                    );
+                }
+            }
+        }
+
+        // 3. Tiled + overviews + internal mask on a 32x32 rotated grid preserves overviews & mask
+        //    and produces accurate downsampled overview pixels.
+        let rotated_32 = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 0.0, b: 0.125, c: 0.0, d: -0.125, e: 0.0, f: 4.0 },
+            32,
+            32,
+        )
+        .unwrap();
+        let mut plan_ov = RenderPlan::new(
+            style.clone(),
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews: true,
+                ..GeoTiffWriteOptions::default()
+            }),
+        );
+        plan_ov.resample = ResampleMode::Nearest;
+        plan_ov.return_mask = true;
+        let out_ov = reader.render(&rotated_32, &plan_ov).await.unwrap();
+        store.insert("mem://out_rot_ov.tif", out_ov.bytes.to_vec());
+        let reopened_ov = CogReader::open(Arc::clone(&ctx), "mem://out_rot_ov.tif")
+            .await
+            .unwrap();
+        assert!(
+            reopened_ov.cog.index.full_res().mask_ifd.is_some(),
+            "tiled+overviews rotated GeoTIFF must preserve internal mask IFD"
+        );
+        assert!(
+            reopened_ov.cog.index.ifds.len() >= 2,
+            "tiled+overviews rotated GeoTIFF must preserve overview IFDs, got {} IFDs",
+            reopened_ov.cog.index.ifds.len()
+        );
+        // Sample at 16x16 (selecting the 2x overview IFD) back onto the north-up extent and verify
+        // a known interior pixel value (at north-up col=10, row=10 -> source pixel (2, 2) = 22.0).
+        let north_up_16 =
+            GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 16, 16).unwrap();
+        let ov_read = reopened_ov
+            .read(
+                &north_up_16,
+                &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() },
+            )
+            .await
+            .unwrap();
+        let ov_vals = ov_read.band_f32_slice(0).unwrap();
+        let ov_px = ov_vals[10 * 16 + 10];
+        assert!(
+            (ov_px - 22.0).abs() < 1e-4,
+            "rotated GeoTIFF 2x overview pixel (10, 10): expected 22.0, got {ov_px}"
+        );
+
+        // 4. Oversized (>4096) GeoTIFF dimensions fail fast with BadRequest instead of misaligning rows.
+        let oversized =
+            GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4097, 2).unwrap();
+        let err = reader.render(&oversized, &plan).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for 4097x2 GeoTIFF, got {err:?}"
+        );
+
+        // 5. Invalid GeoTIFF write options (non-multiple-of-16 tile_size) return BadRequest without panicking.
+        let bad_tile_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
+                tile_size: Some(15),
+                ..GeoTiffWriteOptions::default()
+            }),
+        );
+        let err = reader.render(&rotated_32, &bad_tile_plan).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
+        );
     }
 }
