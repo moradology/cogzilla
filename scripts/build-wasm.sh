@@ -77,7 +77,10 @@ JS
 
 let selectedBindings;
 const lazy = (name) => async (...args) => {
-  const bindings = await (selectedBindings ??= loadBindings());
+  const bindings = await (selectedBindings ??= loadBindings().catch((e) => {
+    selectedBindings = undefined;
+    throw e;
+  }));
   await bindings.default();
   return bindings[name](...args);
 };
