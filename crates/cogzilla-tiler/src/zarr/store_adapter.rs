@@ -931,6 +931,204 @@ async fn renew_shard_index<S: ZarrByteStore>(
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type ShardTailPayload = (Bytes, u64, u64, Option<String>);
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+enum ShardTailFlightResolution<'a> {
+    Ready(super::cache::TailFlightOutcome),
+    Owner {
+        flight: super::cache::OwnedTailFlight<'a>,
+        remote_epoch: u64,
+        size_epoch: u64,
+    },
+}
+
+/// Wait for an in-flight shard-tail owner to publish a terminal outcome.
+///
+/// Returns `Some(outcome)` when the owner publishes `Ok(Some(_))`, `Ok(None)` (missing), or
+/// `Err(shared)`, and `None` only when the owner drops/cancels before publishing so the caller
+/// can re-enter election.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn wait_for_publication(
+    mut rx: tokio::sync::watch::Receiver<Option<super::cache::TailFlightOutcome>>,
+) -> Option<super::cache::TailFlightOutcome> {
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return Some(res);
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Shared shard-tail singleflight election, TTL renewal, and clear-epoch capture loop used by
+/// both exact suffix reads (`get_suffix_with_size_and_validator`) and speculative shard-tail reads
+/// (`get_shard_index_tail`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn resolve_or_claim_shard_tail_flight<'a, S: ZarrByteStore>(
+    store: &S,
+    caches: &'a ZarrCaches,
+    uri: &str,
+    canonical_key: &Arc<str>,
+    index_key: &Arc<str>,
+    generation: u64,
+    cached_payload: impl Fn(u64, Option<&str>) -> Option<(Bytes, u64)>,
+) -> ShardTailFlightResolution<'a> {
+    use super::cache::TailClaim;
+    let select_confirmed = |footer: Bytes, total_size: u64, validator: Option<String>| {
+        if let Some((tail, start)) = cached_payload(total_size, validator.as_deref()) {
+            (tail, start, total_size, validator)
+        } else {
+            let start = total_size.saturating_sub(footer.len() as u64);
+            (footer, start, total_size, validator)
+        }
+    };
+    loop {
+        if let Some((footer, total_size, validator)) =
+            caches.shard_indexes.get_confirmed(index_key, generation)
+        {
+            return ShardTailFlightResolution::Ready(Ok(Some(select_confirmed(
+                footer, total_size, validator,
+            ))));
+        }
+        match caches.shard_indexes.claim_tail_flight(canonical_key) {
+            TailClaim::Owner(flight) => {
+                let flight = flight.confirming(generation);
+                renew_shard_index(store, caches, uri, index_key, generation, &flight).await;
+                // Re-check cache after claiming/renewal in case a predecessor just finished
+                // or `renew_shard_index` confirmed the previous generation's index.
+                if let Some((footer, total_size, validator)) =
+                    caches.shard_indexes.get_confirmed(index_key, generation)
+                {
+                    let resolved = select_confirmed(footer, total_size, validator);
+                    flight.finish(Ok(Some(resolved.clone())));
+                    return ShardTailFlightResolution::Ready(Ok(Some(resolved)));
+                }
+                let remote_epoch = caches.remote_chunks.clear_epoch();
+                let size_epoch = caches.remote_chunks.size_clear_epoch();
+                return ShardTailFlightResolution::Owner {
+                    flight,
+                    remote_epoch,
+                    size_epoch,
+                };
+            }
+            TailClaim::Follower(rx) => {
+                if let Some(outcome) = wait_for_publication(rx).await {
+                    return ShardTailFlightResolution::Ready(outcome);
+                }
+                // Owner cancelled/dropped before publication: retry election.
+            }
+        }
+    }
+}
+
+/// Fallback for origins without suffix-range support: fetch object size and the trailing
+/// `suffix_bytes` range, retrying once if reported `total_size` or returned byte length disagree
+/// due to a concurrent overwrite (`#1703`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
+    store: &S,
+    uri: &str,
+    suffix_bytes: u64,
+) -> Result<Option<ShardTailPayload>, IoError> {
+    for attempt in 0..2 {
+        let Some(total_size) = store.zarr_fetch_size(uri).await? else {
+            return Ok(None);
+        };
+        let start = total_size.saturating_sub(suffix_bytes);
+        let expected_len = total_size.saturating_sub(start);
+        let rr = store
+            .zarr_fetch_range_with_meta(uri, start, total_size, None)
+            .await?;
+        let total_ok = rr.total_size.is_none_or(|actual| actual == total_size);
+        let len_ok = rr.bytes.len() as u64 == expected_len;
+        if !total_ok || !len_ok {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(IoError::SourceChanged {
+                url: uri.to_string(),
+            });
+        }
+        let validator = encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref());
+        return Ok(Some((rr.bytes, start, total_size, validator)));
+    }
+    Err(IoError::SourceChanged {
+        url: uri.to_string(),
+    })
+}
+
+/// Pack `(total_size, start, validator, tail_bytes)` as one revision-owned record so speculative
+/// tails can never be paired with a different revision's validator (`#1703`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn pack_speculative_tail(
+    tail: &[u8],
+    start: u64,
+    total_size: u64,
+    validator: Option<&str>,
+) -> Bytes {
+    let val_bytes = validator.map(str::as_bytes);
+    let val_len_u32 = val_bytes
+        .and_then(|b| u32::try_from(b.len()).ok())
+        .filter(|&n| n < u32::MAX);
+    let extra = val_len_u32.map_or(0, |n| n as usize);
+    let mut packed = Vec::with_capacity(20 + extra + tail.len());
+    packed.extend_from_slice(&total_size.to_le_bytes());
+    packed.extend_from_slice(&start.to_le_bytes());
+    match (val_bytes, val_len_u32) {
+        (Some(vb), Some(n)) => {
+            packed.extend_from_slice(&n.to_le_bytes());
+            packed.extend_from_slice(vb);
+        }
+        _ => {
+            packed.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+    }
+    packed.extend_from_slice(tail);
+    Bytes::from(packed)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn cached_speculative_tail(
+    caches: &ZarrCaches,
+    whole_shard_key: &str,
+    index_bytes: u64,
+    expected_total_size: u64,
+    expected_validator: Option<&str>,
+) -> Option<(Bytes, u64)> {
+    let packed = caches.remote_chunks.get(whole_shard_key)?;
+    if packed.len() < 20 {
+        return None;
+    }
+    let rec_total = u64::from_le_bytes(packed[0..8].try_into().ok()?);
+    let start = u64::from_le_bytes(packed[8..16].try_into().ok()?);
+    let val_tag = u32::from_le_bytes(packed[16..20].try_into().ok()?);
+    let (rec_validator, payload_offset) = if val_tag == u32::MAX {
+        (None, 20usize)
+    } else {
+        let vlen = usize::try_from(val_tag).ok()?;
+        let vend = 20usize.checked_add(vlen)?;
+        if vend > packed.len() {
+            return None;
+        }
+        let vstr = std::str::from_utf8(&packed[20..vend]).ok()?;
+        (Some(vstr), vend)
+    };
+    if rec_total != expected_total_size || rec_validator != expected_validator {
+        return None;
+    }
+    let payload = packed.slice(payload_offset..);
+    if start.checked_add(payload.len() as u64) == Some(rec_total)
+        && (payload.len() as u64) >= index_bytes
+    {
+        Some((payload, start))
+    } else {
+        None
+    }
+}
+
 async fn store_get_ranges<S: ZarrByteStore>(
     store: &S,
     caches: &ZarrCaches,
@@ -2073,165 +2271,95 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         // Elect on the same canonical `(uri, cache_scope, suffix_bytes)` tail
                         // flight as `get_shard_index_tail` so a single-shard footer read and a
                         // speculative batch read never issue two cold suffix GETs (#1628).
-                        use super::cache::TailClaim;
                         let canonical_key: Arc<str> = Arc::from(cache_key.as_str());
                         let (root_scope, generation) =
                             split_data_generation(cache_scope.as_deref());
                         let index_key: Arc<str> =
                             Arc::from(scoped_suffix_cache_key(&uri, root_scope, suffix_bytes));
-                        loop {
-                            if let Some((footer, total_size, validator)) =
-                                caches.shard_indexes.get_confirmed(&index_key, generation)
-                            {
+                        let (flight, size_epoch) = match resolve_or_claim_shard_tail_flight(
+                            &store,
+                            &caches,
+                            &uri,
+                            &canonical_key,
+                            &index_key,
+                            generation,
+                            |_, _| None,
+                        )
+                        .await
+                        {
+                            ShardTailFlightResolution::Ready(Ok(Some((
+                                tail,
+                                _start,
+                                total_size,
+                                validator,
+                            )))) => {
+                                // A speculative winner may return a wider tail; slice the exact
+                                // trailing `suffix_bytes` footer.
+                                let keep = (tail.len() as u64).min(suffix_bytes) as usize;
+                                let footer = tail.slice(tail.len() - keep..);
                                 return Ok(Some((footer.to_vec(), total_size, validator)));
                             }
-                            match caches.shard_indexes.claim_tail_flight(&canonical_key) {
-                                TailClaim::Owner(flight) => {
-                                    let flight = flight.confirming(generation);
-                                    renew_shard_index(
-                                        &store, &caches, &uri, &index_key, generation, &flight,
-                                    )
-                                    .await;
-                                    if let Some((footer, total_size, validator)) =
-                                        caches.shard_indexes.get_confirmed(&index_key, generation)
-                                    {
-                                        let start = total_size.saturating_sub(footer.len() as u64);
-                                        let out = footer.to_vec();
-                                        flight.finish(Ok(Some((
-                                            footer,
-                                            start,
-                                            total_size,
-                                            validator.clone(),
-                                        ))));
-                                        return Ok(Some((out, total_size, validator)));
-                                    }
-                                    let size_epoch = caches.remote_chunks.size_clear_epoch();
-                                    let fetched: Result<
-                                        Option<(Bytes, u64, Option<String>)>,
-                                        cogzilla_io::IoError,
-                                    > = async {
-                                        match store
-                                            .zarr_fetch_suffix_with_meta(&uri, suffix_bytes)
-                                            .await
-                                        {
-                                            Ok(Some(rr)) => {
-                                                if let Some(total_size) = rr.total_size {
-                                                    caches.remote_chunks.record_size_if_epoch(
-                                                        &size_key,
-                                                        Some(total_size),
-                                                        size_epoch,
-                                                    );
-                                                    let val = encode_remote_validator(
-                                                        rr.etag.as_deref(),
-                                                        rr.last_modified.as_deref(),
-                                                    );
-                                                    return Ok(Some((rr.bytes, total_size, val)));
-                                                }
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => return Err(err),
-                                        }
-                                        for attempt in 0..2 {
-                                            let Some(total_size) =
-                                                store.zarr_fetch_size(&uri).await?
-                                            else {
-                                                return Ok(None);
-                                            };
-                                            let start = total_size.saturating_sub(suffix_bytes);
-                                            let expected_len = total_size.saturating_sub(start);
-                                            let rr = store
-                                                .zarr_fetch_range_with_meta(
-                                                    &uri, start, total_size, None,
-                                                )
-                                                .await?;
-                                            let total_ok = rr
-                                                .total_size
-                                                .is_none_or(|actual| actual == total_size);
-                                            let len_ok = rr.bytes.len() as u64 == expected_len;
-                                            if !total_ok || !len_ok {
-                                                if attempt == 0 {
-                                                    continue;
-                                                }
-                                                return Err(cogzilla_io::IoError::SourceChanged {
-                                                    url: uri.clone(),
-                                                });
-                                            }
-                                            caches.remote_chunks.record_size_if_epoch(
-                                                &size_key,
-                                                Some(total_size),
-                                                size_epoch,
-                                            );
-                                            let val = encode_remote_validator(
-                                                rr.etag.as_deref(),
-                                                rr.last_modified.as_deref(),
-                                            );
-                                            return Ok(Some((rr.bytes, total_size, val)));
-                                        }
-                                        Err(cogzilla_io::IoError::SourceChanged {
-                                            url: uri.clone(),
-                                        })
-                                    }
-                                    .await;
-                                    match fetched {
-                                        Ok(Some((bytes, total_size, validator))) => {
-                                            let start = total_size.saturating_sub(bytes.len() as u64);
-                                            flight.put_index_if_fresh(
-                                                Arc::clone(&index_key),
-                                                bytes.clone(),
-                                                total_size,
-                                                validator.clone(),
-                                            );
-                                            let out = bytes.to_vec();
-                                            flight.finish(Ok(Some((
-                                                bytes,
-                                                start,
-                                                total_size,
-                                                validator.clone(),
-                                            ))));
-                                            return Ok(Some((out, total_size, validator)));
-                                        }
-                                        Ok(None) => {
-                                            flight.finish(Ok(None));
-                                            return Ok(None);
-                                        }
-                                        Err(err) => {
-                                            let shared = Arc::new(err);
-                                            flight.finish(Err(Arc::clone(&shared)));
-                                            return map_io_err(
-                                                key_owned,
-                                                cogzilla_io::IoError::Shared(shared),
-                                            );
-                                        }
+                            ShardTailFlightResolution::Ready(Ok(None)) => return Ok(None),
+                            ShardTailFlightResolution::Ready(Err(err)) => {
+                                return map_io_err(key_owned, IoError::Shared(err));
+                            }
+                            ShardTailFlightResolution::Owner {
+                                flight, size_epoch, ..
+                            } => (flight, size_epoch),
+                        };
+
+                        let fetched: Result<Option<ShardTailPayload>, IoError> = async {
+                            match store
+                                .zarr_fetch_suffix_with_meta(&uri, suffix_bytes)
+                                .await
+                            {
+                                Ok(Some(rr)) => {
+                                    if let Some(total_size) = rr.total_size {
+                                        let start =
+                                            total_size.saturating_sub(rr.bytes.len() as u64);
+                                        let val = encode_remote_validator(
+                                            rr.etag.as_deref(),
+                                            rr.last_modified.as_deref(),
+                                        );
+                                        return Ok(Some((rr.bytes, start, total_size, val)));
                                     }
                                 }
-                                TailClaim::Follower(mut rx) => {
-                                    let outcome = loop {
-                                        if let Some(res) = rx.borrow().clone() {
-                                            break Some(res);
-                                        }
-                                        if rx.changed().await.is_err() {
-                                            break None;
-                                        }
-                                    };
-                                    match outcome {
-                                        Some(Ok(Some((tail, _start, total_size, validator)))) => {
-                                            // A speculative winner may return a wider tail; slice
-                                            // the exact trailing `suffix_bytes` footer.
-                                            let keep = (tail.len() as u64).min(suffix_bytes) as usize;
-                                            let footer = tail.slice(tail.len() - keep..);
-                                            return Ok(Some((footer.to_vec(), total_size, validator)));
-                                        }
-                                        Some(Ok(None)) => return Ok(None),
-                                        Some(Err(err)) => {
-                                            return map_io_err(
-                                                key_owned,
-                                                cogzilla_io::IoError::Shared(err),
-                                            );
-                                        }
-                                        // Owner cancelled before completing: retry election.
-                                        None => continue,
-                                    }
-                                }
+                                Ok(None) => {}
+                                Err(err) => return Err(err),
+                            }
+                            fetch_suffix_with_size_retry(&store, &uri, suffix_bytes).await
+                        }
+                        .await;
+                        match fetched {
+                            Ok(Some((bytes, start, total_size, validator))) => {
+                                caches.remote_chunks.record_size_if_epoch(
+                                    &size_key,
+                                    Some(total_size),
+                                    size_epoch,
+                                );
+                                flight.put_index_if_fresh(
+                                    Arc::clone(&index_key),
+                                    bytes.clone(),
+                                    total_size,
+                                    validator.clone(),
+                                );
+                                let out = bytes.to_vec();
+                                flight.finish(Ok(Some((
+                                    bytes,
+                                    start,
+                                    total_size,
+                                    validator.clone(),
+                                ))));
+                                Ok(Some((out, total_size, validator)))
+                            }
+                            Ok(None) => {
+                                flight.finish(Ok(None));
+                                Ok(None)
+                            }
+                            Err(err) => {
+                                let shared = Arc::new(err);
+                                flight.finish(Err(Arc::clone(&shared)));
+                                map_io_err(key_owned, IoError::Shared(shared))
                             }
                         }
                     }
@@ -2342,425 +2470,238 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             scoped_whole_shard_cache_key(&uri, cache_scope.as_deref(), validator)
                         };
 
-                        use super::cache::TailClaim;
                         const SPECULATIVE_MAX_BYTES: u64 = 256 * 1024;
                         const SPECULATIVE_INFLIGHT_BUDGET: u64 = 1024 * 1024;
                         const SMALL_UNCOMPRESSED_SHARD_CAP: u64 = 2 * 1024 * 1024;
 
-                        // Pack (total_size, start, validator, tail_bytes) as ONE revision-owned
-                        // record so speculative tails can never be paired with a different
-                        // revision's validator (#1703).
-                        let pack_speculative_tail =
-                            |tail: &[u8], start: u64, total_size: u64, validator: Option<&str>| {
-                                let val_bytes = validator.map(str::as_bytes);
-                                let val_len_u32 = val_bytes
-                                    .and_then(|b| u32::try_from(b.len()).ok())
-                                    .filter(|&n| n < u32::MAX);
-                                let extra = val_len_u32.map_or(0, |n| n as usize);
-                                let mut packed = Vec::with_capacity(20 + extra + tail.len());
-                                packed.extend_from_slice(&total_size.to_le_bytes());
-                                packed.extend_from_slice(&start.to_le_bytes());
-                                match (val_bytes, val_len_u32) {
-                                    (Some(vb), Some(n)) => {
-                                        packed.extend_from_slice(&n.to_le_bytes());
-                                        packed.extend_from_slice(vb);
-                                    }
-                                    _ => {
-                                        packed.extend_from_slice(&u32::MAX.to_le_bytes());
-                                    }
-                                }
-                                packed.extend_from_slice(tail);
-                                Bytes::from(packed)
-                            };
-
-                        let cached_speculative_tail =
-                            |expected_total_size: u64,
-                             expected_validator: Option<&str>|
-                             -> Option<(Bytes, u64, Option<String>)> {
-                                let packed = caches
-                                    .remote_chunks
-                                    .get(&whole_shard_key(expected_validator))?;
-                                if packed.len() < 20 {
-                                    return None;
-                                }
-                                let rec_total = u64::from_le_bytes(packed[0..8].try_into().ok()?);
-                                let start = u64::from_le_bytes(packed[8..16].try_into().ok()?);
-                                let val_tag = u32::from_le_bytes(packed[16..20].try_into().ok()?);
-                                let (rec_validator, payload_offset) = if val_tag == u32::MAX {
-                                    (None, 20usize)
-                                } else {
-                                    let vlen = usize::try_from(val_tag).ok()?;
-                                    let vend = 20usize.checked_add(vlen)?;
-                                    if vend > packed.len() {
-                                        return None;
-                                    }
-                                    let vstr = std::str::from_utf8(&packed[20..vend]).ok()?;
-                                    (Some(vstr.to_string()), vend)
-                                };
-                                if rec_total != expected_total_size
-                                    || rec_validator.as_deref() != expected_validator
-                                {
-                                    return None;
-                                }
-                                let payload = packed.slice(payload_offset..);
-                                if start.checked_add(payload.len() as u64) == Some(rec_total)
-                                    && (payload.len() as u64) >= index_bytes
-                                {
-                                    Some((payload, start, rec_validator))
-                                } else {
-                                    None
-                                }
-                            };
-
-                        loop {
-                            if let Some((footer, total_size, validator)) =
-                                caches.shard_indexes.get_confirmed(&index_key, generation)
-                            {
-                                if let Some((tail, start, tail_val)) =
-                                    cached_speculative_tail(total_size, validator.as_deref())
-                                {
-                                    return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                        raw: tail.to_vec(),
-                                        start,
+                        let (flight, remote_epoch, size_epoch) =
+                            match resolve_or_claim_shard_tail_flight(
+                                &store,
+                                &caches,
+                                &uri,
+                                &canonical_key,
+                                &index_key,
+                                generation,
+                                |total_size, validator| {
+                                    cached_speculative_tail(
+                                        &caches,
+                                        &whole_shard_key(validator),
+                                        index_bytes,
                                         total_size,
-                                        validator: tail_val,
-                                    }));
-                                }
-                                let start = total_size.saturating_sub(footer.len() as u64);
-                                return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                    raw: footer.to_vec(),
+                                        validator,
+                                    )
+                                },
+                            )
+                            .await
+                            {
+                                ShardTailFlightResolution::Ready(Ok(Some((
+                                    bytes,
                                     start,
                                     total_size,
                                     validator,
-                                }));
-                            }
+                                )))) => {
+                                    return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                        raw: bytes.to_vec(),
+                                        start,
+                                        total_size,
+                                        validator,
+                                    }));
+                                }
+                                ShardTailFlightResolution::Ready(Ok(None)) => return Ok(None),
+                                ShardTailFlightResolution::Ready(Err(shared)) => {
+                                    return map_io_err(key_owned, IoError::Shared(shared));
+                                }
+                                ShardTailFlightResolution::Owner {
+                                    flight,
+                                    remote_epoch,
+                                    size_epoch,
+                                } => (flight, remote_epoch, size_epoch),
+                            };
 
-                            match caches.shard_indexes.claim_tail_flight(&canonical_key) {
-                                TailClaim::Owner(flight) => {
-                                    let flight = flight.confirming(generation);
-                                    renew_shard_index(
-                                        &store, &caches, &uri, &index_key, generation, &flight,
-                                    )
-                                    .await;
-                                    // Re-check cache after claiming in case a predecessor just finished.
-                                    if let Some((footer, total_size, validator)) =
-                                        caches.shard_indexes.get_confirmed(&index_key, generation)
+                        // Per-array prefix (strip trailing chunk coordinates after `/c/`,
+                        // or fall back to stripping the final path segment for `.`-separated
+                        // chunk keys) so once one shard reveals its size, sibling shards
+                        // know whether speculative suffix fetch fits or should be suppressed.
+                        let array_size_hint_key = uri
+                            .rsplit_once("/c/")
+                            .or_else(|| uri.rsplit_once('/'))
+                            .map(|(prefix, _)| {
+                                let base = format!("{prefix}/#shard_size_hint");
+                                scoped_cache_key(&base, root_scope)
+                            });
+
+                        // Decide speculative probe width under nonblocking credit budget.
+                        let known_or_hint_sz = caches
+                            .remote_chunks
+                            .cached_size(&size_key)
+                            .or_else(|| {
+                                array_size_hint_key
+                                    .as_deref()
+                                    .and_then(|k| caches.remote_chunks.cached_size(k))
+                            });
+                        let desired_probe = if let Some(known_sz) = known_or_hint_sz {
+                            if known_sz <= SPECULATIVE_MAX_BYTES {
+                                known_sz.max(index_bytes)
+                            } else {
+                                // Learned large shard: suppress speculative over-fetch.
+                                index_bytes
+                            }
+                        } else if (uncompressed_shard_bytes <= SMALL_UNCOMPRESSED_SHARD_CAP
+                            && demanded_chunks >= 1)
+                            || (demanded_chunks >= 4
+                                && total_inner_chunks > 0
+                                && demanded_chunks.saturating_mul(4) >= total_inner_chunks)
+                        {
+                            SPECULATIVE_MAX_BYTES.saturating_add(index_bytes)
+                        } else {
+                            index_bytes
+                        };
+
+                        let extra = desired_probe.saturating_sub(index_bytes);
+                        let _credit = if extra > 0 {
+                            caches
+                                .shard_indexes
+                                .try_reserve_speculative(extra, SPECULATIVE_INFLIGHT_BUDGET)
+                        } else {
+                            None
+                        };
+                        let probe_bytes = if _credit.is_some() {
+                            desired_probe
+                        } else {
+                            index_bytes
+                        };
+
+                        let fetched = store.zarr_fetch_suffix_with_meta(&uri, probe_bytes).await;
+                        drop(_credit);
+
+                        match fetched {
+                            Ok(Some(rr)) if rr.total_size.is_some() => {
+                                let total_size = rr.total_size.unwrap_or(0);
+                                let validator = encode_remote_validator(
+                                    rr.etag.as_deref(),
+                                    rr.last_modified.as_deref(),
+                                );
+                                let bytes = rr.bytes;
+                                let tail_start = total_size.saturating_sub(bytes.len() as u64);
+                                if flight.is_fresh() {
+                                    caches.remote_chunks.record_size_if_epoch(
+                                        &size_key,
+                                        Some(total_size),
+                                        size_epoch,
+                                    );
+                                    if let Some(ref hint_key) = array_size_hint_key {
+                                        caches.remote_chunks.record_size_if_epoch(
+                                            hint_key,
+                                            Some(total_size),
+                                            size_epoch,
+                                        );
+                                    }
+                                    // Publish speculative tail (whole small shard or partial tail
+                                    // up to SPECULATIVE_MAX_BYTES + index_bytes) as ONE
+                                    // revision-owned record gated on flight epoch BEFORE publishing
+                                    // the footer.
+                                    if (bytes.len() as u64) > index_bytes
+                                        && (bytes.len() as u64)
+                                            <= SPECULATIVE_MAX_BYTES.saturating_add(index_bytes)
                                     {
-                                        if let Some((tail, start, tail_val)) =
-                                            cached_speculative_tail(
+                                        let packed = pack_speculative_tail(
+                                            &bytes,
+                                            tail_start,
+                                            total_size,
+                                            validator.as_deref(),
+                                        );
+                                        caches.remote_chunks.put_if_epoch(
+                                            Arc::from(whole_shard_key(validator.as_deref())),
+                                            packed,
+                                            remote_epoch,
+                                        );
+                                    }
+                                    // Retain ONLY the compact footer in durable shard_indexes so
+                                    // speculative payload bytes are never pinned there.
+                                    if (bytes.len() as u64) >= index_bytes {
+                                        let footer_start = bytes.len() - index_bytes as usize;
+                                        let compact_footer =
+                                            Bytes::copy_from_slice(&bytes[footer_start..]);
+                                        flight.put_index_if_fresh(
+                                            Arc::clone(&index_key),
+                                            compact_footer,
+                                            total_size,
+                                            validator.clone(),
+                                        );
+                                    }
+                                }
+                                let raw = bytes.to_vec();
+                                flight.finish(Ok(Some((
+                                    bytes,
+                                    tail_start,
+                                    total_size,
+                                    validator.clone(),
+                                ))));
+                                Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                    raw,
+                                    start: tail_start,
+                                    total_size,
+                                    validator,
+                                }))
+                            }
+                            Ok(_) => {
+                                match fetch_suffix_with_size_retry(&store, &uri, index_bytes).await
+                                {
+                                    Ok(Some((bytes, start, total_size, validator))) => {
+                                        let compact = Bytes::copy_from_slice(&bytes);
+                                        if flight.is_fresh() {
+                                            caches.remote_chunks.record_size_if_epoch(
+                                                &size_key,
+                                                Some(total_size),
+                                                size_epoch,
+                                            );
+                                            flight.put_index_if_fresh(
+                                                Arc::clone(&index_key),
+                                                compact.clone(),
                                                 total_size,
-                                                validator.as_deref(),
-                                            )
-                                        {
-                                            let raw = tail.to_vec();
-                                            flight.finish(Ok(Some((
-                                                tail,
-                                                start,
-                                                total_size,
-                                                tail_val.clone(),
-                                            ))));
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw,
-                                                start,
-                                                total_size,
-                                                validator: tail_val,
-                                            }));
+                                                validator.clone(),
+                                            );
                                         }
-                                        let start =
-                                            total_size.saturating_sub(footer.len() as u64);
+                                        let raw = compact.to_vec();
                                         flight.finish(Ok(Some((
-                                            footer.clone(),
+                                            compact,
                                             start,
                                             total_size,
                                             validator.clone(),
                                         ))));
-                                        return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                            raw: footer.to_vec(),
+                                        Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                            raw,
                                             start,
                                             total_size,
                                             validator,
-                                        }));
+                                        }))
                                     }
-
-                                    let remote_epoch = caches.remote_chunks.clear_epoch();
-                                    let size_epoch = caches.remote_chunks.size_clear_epoch();
-
-                                    // Per-array prefix (strip trailing chunk coordinates after `/c/`,
-                                    // or fall back to stripping the final path segment for `.`-separated
-                                    // chunk keys) so once one shard reveals its size, sibling shards
-                                    // know whether speculative suffix fetch fits or should be suppressed.
-                                    let array_size_hint_key = uri
-                                        .rsplit_once("/c/")
-                                        .or_else(|| uri.rsplit_once('/'))
-                                        .map(|(prefix, _)| {
-                                            let base = format!("{prefix}/#shard_size_hint");
-                                            scoped_cache_key(&base, root_scope)
-                                        });
-
-                                    // Decide speculative probe width under nonblocking credit budget.
-                                    let known_or_hint_sz = caches
-                                        .remote_chunks
-                                        .cached_size(&size_key)
-                                        .or_else(|| {
-                                            array_size_hint_key
-                                                .as_deref()
-                                                .and_then(|k| caches.remote_chunks.cached_size(k))
-                                        });
-                                    let desired_probe = if let Some(known_sz) = known_or_hint_sz {
-                                        if known_sz <= SPECULATIVE_MAX_BYTES {
-                                            known_sz.max(index_bytes)
-                                        } else {
-                                            // Learned large shard: suppress speculative over-fetch.
-                                            index_bytes
-                                        }
-                                    } else if (uncompressed_shard_bytes
-                                        <= SMALL_UNCOMPRESSED_SHARD_CAP
-                                        && demanded_chunks >= 1)
-                                        || (demanded_chunks >= 4
-                                            && total_inner_chunks > 0
-                                            && demanded_chunks.saturating_mul(4)
-                                                >= total_inner_chunks)
-                                    {
-                                        SPECULATIVE_MAX_BYTES.saturating_add(index_bytes)
-                                    } else {
-                                        index_bytes
-                                    };
-
-                                    let extra = desired_probe.saturating_sub(index_bytes);
-                                    let _credit = if extra > 0 {
-                                        caches.shard_indexes.try_reserve_speculative(
-                                            extra,
-                                            SPECULATIVE_INFLIGHT_BUDGET,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    let probe_bytes = if _credit.is_some() {
-                                        desired_probe
-                                    } else {
-                                        index_bytes
-                                    };
-
-                                    let fetched =
-                                        store.zarr_fetch_suffix_with_meta(&uri, probe_bytes).await;
-                                    drop(_credit);
-
-                                    match fetched {
-                                        Ok(Some(rr)) if rr.total_size.is_some() => {
-                                            let total_size = rr.total_size.unwrap_or(0);
-                                            let validator = encode_remote_validator(
-                                                rr.etag.as_deref(),
-                                                rr.last_modified.as_deref(),
-                                            );
-                                            let bytes = rr.bytes;
-                                            let tail_start =
-                                                total_size.saturating_sub(bytes.len() as u64);
-                                            if flight.is_fresh() {
-                                                caches.remote_chunks.record_size_if_epoch(
-                                                    &size_key,
-                                                    Some(total_size),
-                                                    size_epoch,
-                                                );
-                                                if let Some(ref hint_key) = array_size_hint_key {
-                                                    caches.remote_chunks.record_size_if_epoch(
-                                                        hint_key,
-                                                        Some(total_size),
-                                                        size_epoch,
-                                                    );
-                                                }
-                                                // Publish speculative tail (whole small shard or
-                                                // partial tail up to SPECULATIVE_MAX_BYTES + index_bytes)
-                                                // as ONE revision-owned record gated on flight epoch
-                                                // BEFORE publishing the footer.
-                                                if (bytes.len() as u64) > index_bytes
-                                                    && (bytes.len() as u64)
-                                                        <= SPECULATIVE_MAX_BYTES
-                                                            .saturating_add(index_bytes)
-                                                {
-                                                    let packed = pack_speculative_tail(
-                                                        &bytes,
-                                                        tail_start,
-                                                        total_size,
-                                                        validator.as_deref(),
-                                                    );
-                                                    caches.remote_chunks.put_if_epoch(
-                                                        Arc::from(whole_shard_key(validator.as_deref())),
-                                                        packed,
-                                                        remote_epoch,
-                                                    );
-                                                }
-                                                // Retain ONLY the compact footer in durable shard_indexes
-                                                // so speculative payload bytes are never pinned there.
-                                                if (bytes.len() as u64) >= index_bytes {
-                                                    let footer_start =
-                                                        bytes.len() - index_bytes as usize;
-                                                    let compact_footer = Bytes::copy_from_slice(
-                                                        &bytes[footer_start..],
-                                                    );
-                                                    flight.put_index_if_fresh(
-                                                        Arc::clone(&index_key),
-                                                        compact_footer,
-                                                        total_size,
-                                                        validator.clone(),
-                                                    );
-                                                }
-                                            }
-                                            let raw = bytes.to_vec();
-                                            flight.finish(Ok(Some((
-                                                bytes,
-                                                tail_start,
-                                                total_size,
-                                                validator.clone(),
-                                            ))));
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw,
-                                                start: tail_start,
-                                                total_size,
-                                                validator,
-                                            }));
-                                        }
-                                        Ok(_) => {
-                                            // Origin lacks suffix-range support: fall back to size + range
-                                            // with total_size + range-length consistency check.
-                                            type FallbackTailResult =
-                                                Result<Option<(Bytes, u64, u64, Option<String>)>, IoError>;
-                                            let fallback_res: FallbackTailResult = async {
-                                                for attempt in 0..2 {
-                                                    let Some(total_size) =
-                                                        store.zarr_fetch_size(&uri).await?
-                                                    else {
-                                                        return Ok(None);
-                                                    };
-                                                    let start =
-                                                        total_size.saturating_sub(index_bytes);
-                                                    let expected_len =
-                                                        total_size.saturating_sub(start);
-                                                    let rr = store
-                                                        .zarr_fetch_range_with_meta(
-                                                            &uri, start, total_size, None,
-                                                        )
-                                                        .await?;
-                                                    let total_ok = rr.total_size.is_none_or(
-                                                        |actual| actual == total_size,
-                                                    );
-                                                    let len_ok =
-                                                        rr.bytes.len() as u64 == expected_len;
-                                                    if !total_ok || !len_ok {
-                                                        if attempt == 0 {
-                                                            continue;
-                                                        }
-                                                        return Err(IoError::SourceChanged {
-                                                            url: uri.clone(),
-                                                        });
-                                                    }
-                                                    let validator = encode_remote_validator(
-                                                        rr.etag.as_deref(),
-                                                        rr.last_modified.as_deref(),
-                                                    );
-                                                    let compact =
-                                                        Bytes::copy_from_slice(&rr.bytes);
-                                                    return Ok(Some((
-                                                        compact, start, total_size, validator,
-                                                    )));
-                                                }
-                                                Err(IoError::SourceChanged { url: uri.clone() })
-                                            }
-                                            .await;
-                                            match fallback_res {
-                                                Ok(Some((
-                                                    compact,
-                                                    start,
-                                                    total_size,
-                                                    validator,
-                                                ))) => {
-                                                    if flight.is_fresh() {
-                                                        caches
-                                                            .remote_chunks
-                                                            .record_size_if_epoch(
-                                                                &size_key,
-                                                                Some(total_size),
-                                                                size_epoch,
-                                                            );
-                                                        flight.put_index_if_fresh(
-                                                            Arc::clone(&index_key),
-                                                            compact.clone(),
-                                                            total_size,
-                                                            validator.clone(),
-                                                        );
-                                                    }
-                                                    let raw = compact.to_vec();
-                                                    flight.finish(Ok(Some((
-                                                        compact,
-                                                        start,
-                                                        total_size,
-                                                        validator.clone(),
-                                                    ))));
-                                                    return Ok(Some(
-                                                        cogzilla_zarr::ShardIndexTail {
-                                                            raw,
-                                                            start,
-                                                            total_size,
-                                                            validator,
-                                                        },
-                                                    ));
-                                                }
-                                                Ok(None) => {
-                                                    flight.finish(Ok(None));
-                                                    return Ok(None);
-                                                }
-                                                Err(err) => {
-                                                    let shared = Arc::new(err);
-                                                    flight.finish(Err(Arc::clone(&shared)));
-                                                    return map_io_err(
-                                                        key_owned,
-                                                        IoError::Shared(shared),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(err) => {
-                                            let is_missing = matches!(
-                                                &err,
-                                                IoError::HttpStatus { status: 404, .. }
-                                            ) || matches!(
-                                                &err,
-                                                IoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound
-                                            );
-                                            if is_missing {
-                                                flight.finish(Ok(None));
-                                                return Ok(None);
-                                            }
-                                            let shared = Arc::new(err);
-                                            flight.finish(Err(Arc::clone(&shared)));
-                                            return map_io_err(key_owned, IoError::Shared(shared));
-                                        }
+                                    Ok(None) => {
+                                        flight.finish(Ok(None));
+                                        Ok(None)
+                                    }
+                                    Err(err) => {
+                                        let shared = Arc::new(err);
+                                        flight.finish(Err(Arc::clone(&shared)));
+                                        map_io_err(key_owned, IoError::Shared(shared))
                                     }
                                 }
-                                TailClaim::Follower(mut rx) => {
-                                    let outcome = loop {
-                                        if let Some(res) = rx.borrow().clone() {
-                                            break Some(res);
-                                        }
-                                        if rx.changed().await.is_err() {
-                                            break None;
-                                        }
-                                    };
-                                    match outcome {
-                                        Some(Ok(Some((bytes, start, total_size, validator)))) => {
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw: bytes.to_vec(),
-                                                start,
-                                                total_size,
-                                                validator,
-                                            }));
-                                        }
-                                        Some(Ok(None)) => return Ok(None),
-                                        Some(Err(shared)) => {
-                                            return map_io_err(key_owned, IoError::Shared(shared));
-                                        }
-                                        None => continue, // owner aborted: re-claim cleanly
-                                    }
+                            }
+                            Err(err) => {
+                                let is_missing = matches!(
+                                    &err,
+                                    IoError::HttpStatus { status: 404, .. }
+                                ) || matches!(
+                                    &err,
+                                    IoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound
+                                );
+                                if is_missing {
+                                    flight.finish(Ok(None));
+                                    return Ok(None);
                                 }
+                                let shared = Arc::new(err);
+                                flight.finish(Err(Arc::clone(&shared)));
+                                map_io_err(key_owned, IoError::Shared(shared))
                             }
                         }
                     }
@@ -4176,5 +4117,836 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fetched[0].as_deref(), Some(b"backing-bytes-at-B".as_slice()));
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    async fn poll_once_pending<F: std::future::Future + Unpin>(fut: &mut F) {
+        let mut polled = false;
+        std::future::poll_fn(|cx| {
+            if polled {
+                return std::task::Poll::Ready(());
+            }
+            polled = true;
+            assert!(
+                std::pin::Pin::new(&mut *fut).poll(cx).is_pending(),
+                "expected follower future to park on in-flight owner"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[derive(Clone)]
+    struct ScriptedTailStore {
+        suffix_calls: Arc<std::sync::atomic::AtomicUsize>,
+        size_calls: Arc<std::sync::atomic::AtomicUsize>,
+        range_calls: Arc<std::sync::atomic::AtomicUsize>,
+        unchanged_calls: Arc<std::sync::atomic::AtomicUsize>,
+        requested_suffix_lens: Arc<std::sync::Mutex<Vec<u64>>>,
+        requested_ranges: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        suffix_script: Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<
+                    Result<Option<cogzilla_io::RangeResponse>, IoError>,
+                >,
+            >,
+        >,
+        size_script: Arc<std::sync::Mutex<std::collections::VecDeque<Result<Option<u64>, IoError>>>>,
+        range_script: Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<Result<cogzilla_io::RangeResponse, IoError>>,
+            >,
+        >,
+        unchanged_script: Arc<std::sync::Mutex<std::collections::VecDeque<bool>>>,
+        gate_suffix_call: Option<usize>,
+        gate_unchanged_call: Option<usize>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    impl ScriptedTailStore {
+        fn new() -> Self {
+            Self {
+                suffix_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                size_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                range_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                unchanged_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                requested_suffix_lens: Arc::new(std::sync::Mutex::new(Vec::new())),
+                requested_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+                suffix_script: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                size_script: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                range_script: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                unchanged_script: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                gate_suffix_call: None,
+                gate_unchanged_call: None,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            use std::sync::atomic::Ordering;
+            (
+                self.suffix_calls.load(Ordering::SeqCst),
+                self.size_calls.load(Ordering::SeqCst),
+                self.range_calls.load(Ordering::SeqCst),
+            )
+        }
+
+        fn push_suffix(&self, resp: Result<Option<cogzilla_io::RangeResponse>, IoError>) {
+            self.suffix_script.lock().unwrap().push_back(resp);
+        }
+
+        fn push_size(&self, resp: Result<Option<u64>, IoError>) {
+            self.size_script.lock().unwrap().push_back(resp);
+        }
+
+        fn push_range(&self, resp: Result<cogzilla_io::RangeResponse, IoError>) {
+            self.range_script.lock().unwrap().push_back(resp);
+        }
+
+        fn push_unchanged(&self, unchanged: bool) {
+            self.unchanged_script.lock().unwrap().push_back(unchanged);
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    impl ByteStore for ScriptedTailStore {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            use std::sync::atomic::Ordering;
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            self.requested_ranges
+                .lock()
+                .unwrap()
+                .push((offset, offset + len));
+            self.range_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected get_range call")
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            suffix_len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+            use std::sync::atomic::Ordering;
+            let n = self.suffix_calls.fetch_add(1, Ordering::SeqCst);
+            self.requested_suffix_lens.lock().unwrap().push(suffix_len);
+            let scripted = self
+                .suffix_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected get_suffix call");
+            if self.gate_suffix_call == Some(n) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            // Honor requested suffix_len when a full object buffer was scripted.
+            Ok(match scripted? {
+                Some(mut rr) => {
+                    let keep = (rr.bytes.len() as u64).min(suffix_len) as usize;
+                    rr.bytes = rr.bytes.slice(rr.bytes.len() - keep..);
+                    Some(rr)
+                }
+                None => None,
+            })
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            use std::sync::atomic::Ordering;
+            self.size_calls.fetch_add(1, Ordering::SeqCst);
+            self.size_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected get_size call")
+        }
+
+        async fn get_ranges(
+            &self,
+            _uri: &str,
+            _reqs: &[TileByteReq],
+            _max_concurrency: usize,
+        ) -> Result<Vec<Bytes>, IoError> {
+            unreachable!()
+        }
+
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            unreachable!()
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    impl ZarrByteStore for ScriptedTailStore {
+        fn zarr_is_unchanged(
+            &self,
+            _uri: &str,
+            _validator: &cogzilla_io::RemoteValidator,
+        ) -> impl Future<Output = bool> + MaybeSend {
+            use std::sync::atomic::Ordering;
+            let store = self.clone();
+            async move {
+                let n = store.unchanged_calls.fetch_add(1, Ordering::SeqCst);
+                if store.gate_unchanged_call == Some(n) {
+                    store.entered.notify_one();
+                    store.release.notified().await;
+                }
+                store
+                    .unchanged_script
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn shard_tail_cross_caller_joining_both_ownership_orders_1966() {
+        // 1. Speculative owner -> exact-suffix follower:
+        //    Speculative fetches full 16-byte shard; exact follower slices off just the 4-byte footer.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"abcdefghijklWXYZ"),
+                total_size: Some(16),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/cross-spec-owner",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                owner_adapter
+                    .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                    .await
+                    .unwrap()
+                    .expect("speculative owner tail")
+            });
+            store.entered.notified().await;
+
+            let mut follower = std::pin::pin!(adapter.get_suffix_with_size_and_validator("c/0", 4));
+            poll_once_pending(&mut follower).await;
+
+            store.release.notify_one();
+            let (spec_tail, exact_res) = tokio::join!(owner, follower);
+            let spec_tail = spec_tail.unwrap();
+            let (exact_footer, exact_total, exact_val) = exact_res.unwrap().expect("exact hit");
+
+            assert_eq!(store.counts(), (1, 0, 0), "single cold suffix GET for pair");
+            assert_eq!(exact_footer, b"WXYZ");
+            assert_eq!(exact_total, 16);
+            assert_eq!(exact_val.as_deref(), Some("e:\"v1\""));
+
+            assert_eq!(spec_tail.raw, b"abcdefghijklWXYZ");
+            assert_eq!(spec_tail.start, 0);
+            assert_eq!(spec_tail.total_size, 16);
+            assert_eq!(spec_tail.validator.as_deref(), Some("e:\"v1\""));
+        }
+
+        // 2. Exact-suffix owner -> speculative follower:
+        //    Exact fetches 4-byte footer; speculative follower receives compact footer + start=12.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"abcdefghijklWXYZ"),
+                total_size: Some(16),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/cross-exact-owner",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                owner_adapter
+                    .get_suffix_with_size_and_validator("c/0", 4)
+                    .await
+                    .unwrap()
+                    .expect("exact owner footer")
+            });
+            store.entered.notified().await;
+
+            let mut follower =
+                std::pin::pin!(adapter.get_shard_index_tail("c/0", 4, 2, 4, 16));
+            poll_once_pending(&mut follower).await;
+
+            store.release.notify_one();
+            let (exact_res, spec_res) = tokio::join!(owner, follower);
+            let (exact_footer, exact_total, exact_val) = exact_res.unwrap();
+            let spec_tail = spec_res.unwrap().expect("speculative follower tail");
+
+            assert_eq!(store.counts(), (1, 0, 0), "single cold suffix GET for pair");
+            assert_eq!(*store.requested_suffix_lens.lock().unwrap(), vec![4]);
+            assert_eq!(exact_footer, b"WXYZ");
+            assert_eq!(exact_total, 16);
+            assert_eq!(exact_val.as_deref(), Some("e:\"v1\""));
+
+            assert_eq!(spec_tail.raw, b"WXYZ");
+            assert_eq!(spec_tail.start, 12);
+            assert_eq!(spec_tail.total_size, 16);
+            assert_eq!(spec_tail.validator.as_deref(), Some("e:\"v1\""));
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn shard_tail_post_claim_renewal_publishes_owner_selected_width_1966() {
+        use std::sync::atomic::Ordering;
+
+        // Seed generation 0 with strong ETag + wide packed record, then renew under generation 1.
+        // Speculative owner publishes wide tail to speculative follower; exact owner publishes compact.
+        for speculative_owner in [true, false] {
+            let mut store = ScriptedTailStore::new();
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"abcdefghijklWXYZ"),
+                total_size: Some(16),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            })));
+            store.gate_unchanged_call = Some(0);
+            store.push_unchanged(true);
+
+            let caches = Arc::new(ZarrCaches::new());
+            let base = ByteStoreZarrAdapter::from_url(
+                "https://example.com/renew-width",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+            let gen0 = base.with_cache_scope("root#mgen:0");
+            let seeded = gen0
+                .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                .await
+                .unwrap()
+                .expect("seeded tail");
+            assert_eq!(seeded.raw, b"abcdefghijklWXYZ");
+            assert_eq!(store.counts(), (1, 0, 0));
+
+            // Next generation re-uses the same root scope so `renew_shard_index` finds gen0's
+            // footer, and the strong ETag keeps the packed speculative record usable across
+            // generations.
+            let gen1 = base.with_cache_scope("root#mgen:1");
+
+            let owner_adapter = gen1.clone();
+            let owner = tokio::spawn(async move {
+                if speculative_owner {
+                    let t = owner_adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    (t.raw, t.start)
+                } else {
+                    let (raw, total, _) = owner_adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let start = total.saturating_sub(raw.len() as u64);
+                    (raw, start)
+                }
+            });
+            store.entered.notified().await;
+
+            let mut follower = std::pin::pin!(gen1.get_shard_index_tail("c/0", 4, 2, 4, 16));
+            poll_once_pending(&mut follower).await;
+
+            store.release.notify_one();
+            let (owner_res, follower_res) = tokio::join!(owner, follower);
+            let (owner_raw, owner_start) = owner_res.unwrap();
+            let follower_tail = follower_res.unwrap().expect("follower tail");
+
+            assert_eq!(store.unchanged_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.counts(), (1, 0, 0), "no cold fetch after renewal");
+            if speculative_owner {
+                assert_eq!(owner_raw, b"abcdefghijklWXYZ");
+                assert_eq!(owner_start, 0);
+                assert_eq!(follower_tail.raw, b"abcdefghijklWXYZ");
+                assert_eq!(follower_tail.start, 0);
+            } else {
+                assert_eq!(owner_raw, b"WXYZ");
+                assert_eq!(owner_start, 12);
+                assert_eq!(follower_tail.raw, b"WXYZ");
+                assert_eq!(follower_tail.start, 12);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn shard_tail_three_distinct_wakeups_missing_error_and_owner_drop_1966() {
+        // 1. Published Ok(None) (missing): suffix unsupported -> size Ok(None).
+        for speculative_owner in [true, false] {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(None));
+            store.push_size(Ok(None));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/wakeup-missing",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                if speculative_owner {
+                    owner_adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                        .await
+                        .unwrap()
+                        .is_none()
+                } else {
+                    owner_adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap()
+                        .is_none()
+                }
+            });
+            store.entered.notified().await;
+
+            if speculative_owner {
+                let mut follower =
+                    std::pin::pin!(adapter.get_suffix_with_size_and_validator("c/0", 4));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o, f) = tokio::join!(owner, follower);
+                assert!(o.unwrap());
+                assert!(f.unwrap().is_none());
+            } else {
+                let mut follower =
+                    std::pin::pin!(adapter.get_shard_index_tail("c/0", 4, 2, 4, 16));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o, f) = tokio::join!(owner, follower);
+                assert!(o.unwrap());
+                assert!(f.unwrap().is_none());
+            }
+            assert_eq!(store.counts(), (1, 1, 0), "no retry on published Ok(None)");
+        }
+
+        // 1b. Direct 404 on suffix -> both callers get Ok(None) with counts (1, 0, 0).
+        for speculative_owner in [true, false] {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Err(IoError::HttpStatus {
+                url: "https://example.com/wakeup-404/c/0".to_string(),
+                status: 404,
+            }));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/wakeup-404",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                if speculative_owner {
+                    owner_adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                        .await
+                        .unwrap()
+                        .is_none()
+                } else {
+                    owner_adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap()
+                        .is_none()
+                }
+            });
+            store.entered.notified().await;
+
+            if speculative_owner {
+                let mut follower =
+                    std::pin::pin!(adapter.get_suffix_with_size_and_validator("c/0", 4));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o, f) = tokio::join!(owner, follower);
+                assert!(o.unwrap());
+                assert!(f.unwrap().is_none());
+            } else {
+                let mut follower =
+                    std::pin::pin!(adapter.get_shard_index_tail("c/0", 4, 2, 4, 16));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o, f) = tokio::join!(owner, follower);
+                assert!(o.unwrap());
+                assert!(f.unwrap().is_none());
+            }
+            assert_eq!(store.counts(), (1, 0, 0), "single suffix 404 for pair");
+        }
+
+        // 2. Published upstream error (HTTP 504) reaches both callers with counts (1, 0, 0).
+        for speculative_owner in [true, false] {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Err(IoError::HttpStatus {
+                url: "https://example.com/wakeup-err/c/0".to_string(),
+                status: 504,
+            }));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/wakeup-err",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                if speculative_owner {
+                    owner_adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                        .await
+                        .unwrap_err()
+                } else {
+                    owner_adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap_err()
+                }
+            });
+            store.entered.notified().await;
+
+            if speculative_owner {
+                let mut follower =
+                    std::pin::pin!(adapter.get_suffix_with_size_and_validator("c/0", 4));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o_err, f_err) = tokio::join!(owner, follower);
+                assert!(matches!(o_err.unwrap(), ZarrError::UpstreamTimeout { .. }));
+                assert!(matches!(f_err.unwrap_err(), ZarrError::UpstreamTimeout { .. }));
+            } else {
+                let mut follower =
+                    std::pin::pin!(adapter.get_shard_index_tail("c/0", 4, 2, 4, 16));
+                poll_once_pending(&mut follower).await;
+                store.release.notify_one();
+                let (o_err, f_err) = tokio::join!(owner, follower);
+                assert!(matches!(o_err.unwrap(), ZarrError::UpstreamTimeout { .. }));
+                assert!(matches!(f_err.unwrap_err(), ZarrError::UpstreamTimeout { .. }));
+            }
+            assert_eq!(store.counts(), (1, 0, 0), "single suffix GET on shared error");
+        }
+
+        // 3. Dropping/cancelling owner before publication lets follower win new election.
+        for speculative_owner in [true, false] {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"CANCELLED_OWNER!"),
+                total_size: Some(16),
+                etag: Some("\"v0\"".to_string()),
+                last_modified: None,
+            })));
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"abcdefghijklWXYZ"),
+                total_size: Some(16),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/wakeup-drop",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let owner = tokio::spawn(async move {
+                if speculative_owner {
+                    let _ = owner_adapter.get_shard_index_tail("c/0", 4, 2, 4, 16).await;
+                } else {
+                    let _ = owner_adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await;
+                }
+            });
+            store.entered.notified().await;
+
+            if speculative_owner {
+                let mut follower =
+                    std::pin::pin!(adapter.get_suffix_with_size_and_validator("c/0", 4));
+                poll_once_pending(&mut follower).await;
+                owner.abort();
+                let _ = owner.await;
+                let (footer, total, val) = follower.await.unwrap().expect("follower wins election");
+                assert_eq!(footer, b"WXYZ");
+                assert_eq!(total, 16);
+                assert_eq!(val.as_deref(), Some("e:\"v1\""));
+            } else {
+                let mut follower =
+                    std::pin::pin!(adapter.get_shard_index_tail("c/0", 4, 2, 4, 16));
+                poll_once_pending(&mut follower).await;
+                owner.abort();
+                let _ = owner.await;
+                let tail = follower.await.unwrap().expect("follower wins election");
+                assert_eq!(tail.raw, b"abcdefghijklWXYZ");
+                assert_eq!(tail.start, 0);
+                assert_eq!(tail.total_size, 16);
+                assert_eq!(tail.validator.as_deref(), Some("e:\"v1\""));
+            }
+            assert_eq!(
+                store.counts(),
+                (2, 0, 0),
+                "1 aborted owner GET + 1 re-elected follower GET"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn shard_tail_separate_clear_epoch_fences_size_footer_and_payload_1966() {
+        // 1. Only `remote_chunks.clear()` during cold I/O:
+        //    Index flight stays fresh (compact footer lands), while stale size, hint, and packed
+        //    payload writes are rejected by `size_epoch` / `remote_epoch`.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"AAAA_PAYLOAD_IDX"),
+                total_size: Some(16),
+                etag: Some("\"rev-A\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/fence-remote-only",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let task = tokio::spawn(async move {
+                owner_adapter
+                    .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                    .await
+                    .unwrap()
+                    .expect("tail")
+            });
+            store.entered.notified().await;
+
+            caches.remote_chunks.clear();
+            store.release.notify_one();
+            let tail = task.await.unwrap();
+            assert_eq!(tail.raw, b"AAAA_PAYLOAD_IDX");
+
+            let uri = "https://example.com/fence-remote-only/c/0";
+            let size_key = scoped_cache_key(uri, None);
+            let hint_key =
+                scoped_cache_key("https://example.com/fence-remote-only/#shard_size_hint", None);
+            let whole_key = scoped_whole_shard_cache_key(uri, None, Some("e:\"rev-A\""));
+            let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, None, 4));
+
+            assert!(
+                caches.remote_chunks.cached_size(&size_key).is_none(),
+                "stale size write must be fenced by size_epoch"
+            );
+            assert!(
+                caches.remote_chunks.cached_size(&hint_key).is_none(),
+                "stale sibling size hint must be fenced by size_epoch"
+            );
+            assert!(
+                caches.remote_chunks.get(&whole_key).is_none(),
+                "stale speculative payload must be fenced by remote_epoch"
+            );
+            assert!(
+                caches.shard_indexes.get_confirmed(&index_key, 0).is_some(),
+                "compact footer write remains fresh when only remote_chunks was cleared"
+            );
+        }
+
+        // 2. Only `shard_indexes.clear()` during cold I/O:
+        //    Compact footer write is rejected; speculative also suppresses size/hint/payload.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.gate_suffix_call = Some(0);
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"AAAA_PAYLOAD_IDX"),
+                total_size: Some(16),
+                etag: Some("\"rev-A\"".to_string()),
+                last_modified: None,
+            })));
+            let caches = Arc::new(ZarrCaches::new());
+            let adapter = ByteStoreZarrAdapter::from_url(
+                "https://example.com/fence-index-only",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+
+            let owner_adapter = adapter.clone();
+            let task = tokio::spawn(async move {
+                owner_adapter
+                    .get_shard_index_tail("c/0", 4, 2, 4, 16)
+                    .await
+                    .unwrap()
+                    .expect("tail")
+            });
+            store.entered.notified().await;
+
+            caches.shard_indexes.clear();
+            store.release.notify_one();
+            let tail = task.await.unwrap();
+            assert_eq!(tail.raw, b"AAAA_PAYLOAD_IDX");
+
+            let uri = "https://example.com/fence-index-only/c/0";
+            let size_key = scoped_cache_key(uri, None);
+            let whole_key = scoped_whole_shard_cache_key(uri, None, Some("e:\"rev-A\""));
+            let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, None, 4));
+
+            assert!(
+                caches.shard_indexes.get_confirmed(&index_key, 0).is_none(),
+                "compact footer write must be fenced by shard_indexes clear"
+            );
+            assert!(
+                caches.remote_chunks.cached_size(&size_key).is_none(),
+                "speculative path suppresses size write when flight is stale"
+            );
+            assert!(
+                caches.remote_chunks.get(&whole_key).is_none(),
+                "speculative path suppresses payload write when flight is stale"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn shard_tail_bounded_size_plus_range_retry_both_callers_1966() {
+        // Test both exact and speculative callers on:
+        // (a) length-only mismatch -> retry succeeds with absent range total_size
+        // (b) persistent mismatch -> ZarrError::SourceChanged and caches remain empty
+        for speculative in [false, true] {
+            // (a) Length mismatch then success with `total_size: None`.
+            {
+                let store = ScriptedTailStore::new();
+                store.push_suffix(Ok(None));
+                store.push_size(Ok(Some(16)));
+                store.push_range(Ok(cogzilla_io::RangeResponse {
+                    bytes: Bytes::from_static(b"SHORT"), // 5 != 4 expected
+                    total_size: Some(16),
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                }));
+                store.push_size(Ok(Some(20)));
+                store.push_range(Ok(cogzilla_io::RangeResponse {
+                    bytes: Bytes::from_static(b"OK20"),
+                    total_size: None,
+                    etag: Some("\"v2\"".to_string()),
+                    last_modified: None,
+                }));
+                let caches = Arc::new(ZarrCaches::new());
+                let adapter = ByteStoreZarrAdapter::from_url(
+                    "https://example.com/retry-len-ok",
+                    store.clone(),
+                    Arc::clone(&caches),
+                )
+                .unwrap();
+
+                if speculative {
+                    let tail = adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 20)
+                        .await
+                        .unwrap()
+                        .expect("tail");
+                    assert_eq!(tail.raw, b"OK20");
+                    assert_eq!(tail.start, 16);
+                    assert_eq!(tail.total_size, 20);
+                    assert_eq!(tail.validator.as_deref(), Some("e:\"v2\""));
+                } else {
+                    let (footer, total, val) = adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap()
+                        .expect("footer");
+                    assert_eq!(footer, b"OK20");
+                    assert_eq!(total, 20);
+                    assert_eq!(val.as_deref(), Some("e:\"v2\""));
+                }
+                assert_eq!(store.counts(), (1, 2, 2));
+                assert_eq!(
+                    *store.requested_ranges.lock().unwrap(),
+                    vec![(12, 16), (16, 20)]
+                );
+            }
+
+            // (b) Persistent mismatch -> SourceChanged, caches stay empty.
+            {
+                let store = ScriptedTailStore::new();
+                store.push_suffix(Ok(None));
+                store.push_size(Ok(Some(16)));
+                store.push_range(Ok(cogzilla_io::RangeResponse {
+                    bytes: Bytes::from_static(b"BAD1"),
+                    total_size: Some(20),
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                }));
+                store.push_size(Ok(Some(20)));
+                store.push_range(Ok(cogzilla_io::RangeResponse {
+                    bytes: Bytes::from_static(b"BAD2"),
+                    total_size: Some(24),
+                    etag: Some("\"v2\"".to_string()),
+                    last_modified: None,
+                }));
+                let caches = Arc::new(ZarrCaches::new());
+                let adapter = ByteStoreZarrAdapter::from_url(
+                    "https://example.com/retry-persistent",
+                    store.clone(),
+                    Arc::clone(&caches),
+                )
+                .unwrap();
+
+                let err = if speculative {
+                    adapter
+                        .get_shard_index_tail("c/0", 4, 2, 4, 20)
+                        .await
+                        .unwrap_err()
+                } else {
+                    adapter
+                        .get_suffix_with_size_and_validator("c/0", 4)
+                        .await
+                        .unwrap_err()
+                };
+                assert!(matches!(err, ZarrError::SourceChanged { .. }));
+                assert_eq!(store.counts(), (1, 2, 2));
+
+                let uri = "https://example.com/retry-persistent/c/0";
+                let size_key = scoped_cache_key(uri, None);
+                let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, None, 4));
+                assert!(caches.remote_chunks.cached_size(&size_key).is_none());
+                assert!(caches.shard_indexes.get_confirmed(&index_key, 0).is_none());
+            }
+        }
     }
 }
