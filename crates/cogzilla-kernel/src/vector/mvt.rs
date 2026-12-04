@@ -704,12 +704,23 @@ pub fn encode_polygons_mvt(
             ext.reverse();
         }
 
-        let ext_components = split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32);
+        let mut ext_components: Vec<Vec<[i32; 2]>> = Vec::new();
+        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
+        for comp in split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32) {
+            let area = shoelace_2x_i64(&comp);
+            if area > 0 {
+                ext_components.push(comp);
+            } else if area < 0 {
+                // A negative-area cycle split off from a CW exterior is a pinched-off void
+                // (e.g. a narrow-mouthed bay whose mouth snapped to a single vertex), which
+                // must be emitted as an interior hole rather than flipped into a solid exterior.
+                sanitized_holes.push(comp);
+            }
+        }
         if ext_components.is_empty() {
             continue;
         }
 
-        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
         for raw_hole in &poly[1..] {
             let clipped_hole = sutherland_hodgman_clip_ring(raw_hole, min_b, min_b, max_b, max_b);
             if clipped_hole.len() < 3 {
@@ -727,12 +738,12 @@ pub fn encode_polygons_mvt(
             if shoelace_2x_i64(&hole) > 0 {
                 hole.reverse();
             }
-            for mut h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
-                if shoelace_2x_i64(&h_comp) > 0 {
-                    h_comp.reverse();
-                }
-                if shoelace_2x_i64(&h_comp) < 0 {
+            for h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
+                let area = shoelace_2x_i64(&h_comp);
+                if area < 0 {
                     sanitized_holes.push(h_comp);
+                } else if area > 0 {
+                    ext_components.push(h_comp);
                 }
             }
         }
@@ -903,16 +914,10 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         }
     }
 
-    let emit_if_valid = |pts: &[ [i32; 2] ], out: &mut Vec<Vec<[i32; 2]>>| {
-        let mut clean = sanitize_int_ring(pts);
-        if clean.len() >= 3 {
-            let area = shoelace_2x_i64(&clean);
-            if area != 0 {
-                if area < 0 {
-                    clean.reverse();
-                }
-                out.push(clean);
-            }
+    let emit_if_valid = |pts: &[[i32; 2]], out: &mut Vec<Vec<[i32; 2]>>| {
+        let clean = sanitize_int_ring(pts);
+        if clean.len() >= 3 && shoelace_2x_i64(&clean) != 0 {
+            out.push(clean);
         }
     };
 
@@ -965,18 +970,6 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
     out
 }
 
-fn point_on_int_segment(pt: [i32; 2], a: [i32; 2], b: [i32; 2]) -> bool {
-    let cross = i64::from(pt[0] - a[0]) * i64::from(b[1] - a[1])
-        - i64::from(pt[1] - a[1]) * i64::from(b[0] - a[0]);
-    if cross != 0 {
-        return false;
-    }
-    pt[0] >= a[0].min(b[0])
-        && pt[0] <= a[0].max(b[0])
-        && pt[1] >= a[1].min(b[1])
-        && pt[1] <= a[1].max(b[1])
-}
-
 fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     let n = ring.len();
     let px = f64::from(pt[0]);
@@ -984,9 +977,6 @@ fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        if point_on_int_segment(pt, ring[j], ring[i]) {
-            return true;
-        }
         // Exact integer point-on-segment check so vertices snapped onto a ring's edge are
         // recognized as on the boundary (half-open ray-casting excludes right/top edges).
         let cross = (i64::from(pt[0]) - i64::from(ring[j][0]))

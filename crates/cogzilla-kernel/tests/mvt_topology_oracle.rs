@@ -353,3 +353,47 @@ fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
         "edge-snapped hole must not be silently dropped, got {rings:?}"
     );
 }
+
+#[test]
+fn mvt_narrow_mouthed_bay_stays_open_as_hole_not_solid_exterior() {
+    // Reviewer reproduction: valid simple polygon whose narrow bay mouth (y 9.8..10.2 at x=2)
+    // snaps to the single integer vertex (2, 10) while the top notch at (16, 0) triggers
+    // bridge/pinch splitting. The bay triangle (10,6)-(10,14)-(2,10) is a VOID and must be
+    // emitted as a CCW interior hole (never reversed into a solid CW exterior that fills the bay).
+    let poly = vec![vec![
+        [2.0, -4.0],
+        [30.0, -4.0],
+        [30.0, 20.0],
+        [20.0, 20.0],
+        [16.0, 0.0],
+        [12.0, 20.0],
+        [2.0, 20.0],
+        [2.0, 10.2],
+        [10.0, 14.0],
+        [10.0, 6.0],
+        [2.0, 9.8],
+        [2.0, -4.0],
+    ]];
+    let cmds = encode_polygons_mvt(&[poly], 32, 0);
+    let rings = decode_mvt_polygon_rings(&cmds);
+    let exteriors: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
+    let holes: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
+    assert!(!exteriors.is_empty(), "expected solid exterior components, got {rings:?}");
+    assert_eq!(
+        holes.len(),
+        1,
+        "pinched bay void must be emitted as 1 CCW hole, not flipped to an exterior; rings={rings:?}"
+    );
+
+    // Net signed coverage at (8.0, 10.0) inside the bay must be 0 (open void, NOT filled!).
+    let cov_at = |px: f64, py: f64| -> i32 {
+        rings
+            .iter()
+            .filter(|r| point_in_ring(px, py, r))
+            .map(|r| if shoelace_2x_i64(r) > 0 { 1 } else { -1 })
+            .sum()
+    };
+    assert_eq!(cov_at(8.0, 10.0), 0, "narrow-mouthed bay must stay open (cov=0), got rings={rings:?}");
+    assert_eq!(cov_at(25.0, 10.0), 1, "right solid body must be covered");
+    assert_eq!(cov_at(5.0, 18.0), 1, "left solid body outside bay must be covered");
+}

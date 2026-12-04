@@ -30,15 +30,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-fn build_gen_cog(base_tile: TileCoord, gen_base: u8) -> Vec<u8> {
+fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
-    let tile_px = 256 * 256;
-    // 4x4 = 16 blocks (1 MiB total, well above the initial header prefetch) so non-leading
-    // blocks always issue fresh HTTP Range GETs. Block i has pixel value `gen_base + i`.
-    let blocks: Vec<Vec<u8>> = (0..16u8).map(|i| vec![gen_base + i; tile_px]).collect();
+    let tiles_per_side = 1024 / tile_dim;
+    let n_blocks = (tiles_per_side * tiles_per_side) as u8;
+    let tile_px = (tile_dim * tile_dim) as usize;
+    // 1024x1024 uncompressed (1 MiB total, well above the initial header prefetch) so non-leading
+    // blocks always issue fresh HTTP Range GETs. Distinct tile sizes (256 vs 512) between Gen A
+    // and Gen B ensure a header-A + data-B tear cannot masquerade as a clean B read.
+    let blocks: Vec<Vec<u8>> = (0..n_blocks).map(|i| vec![gen_base + i; tile_px]).collect();
     GeoTiffBuilder::new(1024, 1024)
         .geo_bbox(3857, [min_x, min_y, max_x, max_y])
-        .tiled(256, 256)
+        .tiled(tile_dim, tile_dim)
         .compression(1)
         .tiles_bytes(blocks)
         .build()
@@ -309,9 +312,13 @@ fn cache_generation_linearizability_412_range_and_inflight_invalidation() {
 
 async fn cache_generation_linearizability_impl() {
     let base = TileCoord { z: 10, x: 163, y: 395 };
-    let cog_a = build_gen_cog(base, 10); // blocks 0..15 = 10..=25
-    let cog_b = build_gen_cog(base, 40); // blocks 0..15 = 40..=55
-    assert_eq!(cog_a.len(), cog_b.len(), "same-length generations");
+    let cog_a = build_gen_cog(base, 256, 10); // 4x4 = 16 blocks of 256x256 (10..=25)
+    let cog_b = build_gen_cog(base, 512, 40); // 2x2 = 4 blocks of 512x512 (40..=43)
+    assert_ne!(
+        cog_a.len(),
+        cog_b.len(),
+        "distinct tile layouts (256 vs 512) prevent header-A + data-B tears from passing as clean B"
+    );
 
     // -------------------------------------------------------------------------
     // Schedule 1: Warm block 0 of Gen A, then request the full z=10 parent tile spanning BOTH
@@ -350,12 +357,12 @@ async fn cache_generation_linearizability_impl() {
     assert_eq!(r_full.status, StatusCode::OK, "server must recover from 412 cleanly");
     let px_full = parse_u8_npy_band0(&r_full.body, 256, 256);
     assert!(
-        px_full.iter().all(|&v| (40..=55).contains(&v)),
-        "Schedule 1: full tile spanning cached block 0 and block 15 must contain 100% Gen B (40..=55), never a torn A+B mix!"
+        px_full.iter().all(|&v| (40..=43).contains(&v)),
+        "Schedule 1: full tile spanning cached block 0 and bottom-right must contain 100% Gen B (40..=43), never a torn A+B mix!"
     );
-    // Confirm both top-left (block 0 = 40) and bottom-right (block 15 = 55) are present from Gen B.
+    // Confirm both top-left (block 0 = 40) and bottom-right (block 3 = 43) are present from Gen B.
     assert_eq!(px_full[10 * 256 + 10], 40, "top-left corner must be refreshed Gen B block 0 (40)");
-    assert_eq!(px_full[245 * 256 + 245], 55, "bottom-right corner must be Gen B block 15 (55)");
+    assert_eq!(px_full[245 * 256 + 245], 43, "bottom-right corner must be Gen B block 3 (43)");
     assert!(
         srv1.status_412_count.load(Ordering::Relaxed) >= 1,
         "Schedule 1 must have actually observed a 412 Precondition Failed"
@@ -405,7 +412,7 @@ async fn cache_generation_linearizability_impl() {
     assert_eq!(r_b.status, StatusCode::OK);
     let etag_b = r_b.header("etag").expect("Gen B ETag").to_string();
     assert_ne!(etag_a, etag_b, "Gen A and Gen B tile ETags must differ");
-    assert!(parse_u8_npy_band0(&r_b.body, 256, 256).iter().all(|&v| v == 55));
+    assert!(parse_u8_npy_band0(&r_b.body, 256, 256).iter().all(|&v| v == 43));
 
     // Release slow A -> assert A actually succeeded with Gen A's pixels (25), proving a genuine
     // successful late-A completion attempted to publish without clobbering B in `TileCache`!
@@ -432,8 +439,8 @@ async fn cache_generation_linearizability_impl() {
         "If-None-Match: A after invalidation must return 200 OK (not 304)"
     );
     assert!(
-        parse_u8_npy_band0(&r_stale_inm.body, 256, 256).iter().all(|&v| v == 55),
-        "If-None-Match: A must return 100% Gen B pixels (55), never clobbered by late A"
+        parse_u8_npy_band0(&r_stale_inm.body, 256, 256).iter().all(|&v| v == 43),
+        "If-None-Match: A must return 100% Gen B pixels (43), never clobbered by late A"
     );
     assert_eq!(
         engine2.tile_cache.hits.load(Ordering::Relaxed),
