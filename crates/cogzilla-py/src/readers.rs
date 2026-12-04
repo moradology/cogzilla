@@ -11,7 +11,7 @@ use cogzilla_tiler::{
     GeoparquetCatalog, GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader,
     OrthoOptions, OutputFormat, PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions,
     RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
-    TilerContext, TilerError, TilerOutputFormat, WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader,
+    TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -1077,7 +1077,7 @@ impl PyCatalog {
             py,
             async move {
                 let mut out = Vec::new();
-                for sub_wgs in query_boxes {
+                for (idx, sub_wgs) in query_boxes.into_iter().enumerate() {
                     let q = CatalogQuery {
                         bbox_3857: wgs84_bbox_to_3857(sub_wgs),
                         wgs84_bbox: Some(sub_wgs),
@@ -1091,9 +1091,15 @@ impl PyCatalog {
                         sort_by_datetime: None,
                         allow_coverage_pruning: false,
                     };
-                    for sc in cat.query_scenes_3857_async(&q).await? {
-                        if !out.contains(&sc) {
-                            out.push(sc);
+                    let batch = cat.query_scenes_3857_async(&q).await?;
+                    if idx == 0 {
+                        out = batch;
+                    } else {
+                        let prev_len = out.len();
+                        for sc in batch {
+                            if !out[..prev_len].contains(&sc) {
+                                out.push(sc);
+                            }
                         }
                     }
                 }
