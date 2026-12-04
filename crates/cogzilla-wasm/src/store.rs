@@ -261,6 +261,26 @@ mod imp {
         sizes: FxHashMap<String, FlightSlot<Option<u64>>>,
     }
 
+    impl InFlight {
+        fn detach_uri(&mut self, uri: &str) {
+            self.ranges.retain(|k, _| k.0 != uri);
+            self.suffixes.retain(|k, _| k.0 != uri);
+            self.capped.retain(|k, _| k.0 != uri);
+            self.sizes.retain(|k, _| k != uri);
+        }
+
+        fn detach_prefix(&mut self, normalized_prefix: &str) {
+            self.ranges
+                .retain(|k, _| !uri_matches_prefix(&k.0, normalized_prefix));
+            self.suffixes
+                .retain(|k, _| !uri_matches_prefix(&k.0, normalized_prefix));
+            self.capped
+                .retain(|k, _| !uri_matches_prefix(&k.0, normalized_prefix));
+            self.sizes
+                .retain(|k, _| !uri_matches_prefix(k, normalized_prefix));
+        }
+    }
+
     #[derive(Default)]
     struct Telemetry {
         cache_hits: u64,
@@ -331,6 +351,9 @@ mod imp {
         /// after a dynamic `latest` rollover) before returning to normal cached fetches.
         pub fn mark_prefix_needs_reload(&self, base_url: &str) {
             self.reload_prefixes.borrow_mut().mark_prefix(base_url);
+            if let Some(prefix) = normalize_reload_prefix(base_url) {
+                self.in_flight.borrow_mut().detach_prefix(&prefix);
+            }
         }
 
         /// Clear all active per-prefix reload-once state.
@@ -369,10 +392,12 @@ mod imp {
         }
 
         /// Evict cached compressed ranges and known total size for a single URI
-        /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation).
+        /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation), and detach
+        /// any pre-invalidation in-flight promises for that URI.
         pub fn invalidate_uri(&self, uri: &str) {
             self.coalescer.range_cache().borrow_mut().invalidate_uri(uri);
             self.inner.invalidate_known_size(uri);
+            self.in_flight.borrow_mut().detach_uri(uri);
         }
 
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
@@ -834,9 +859,9 @@ mod imp {
                         if n > 0 {
                             store.telemetry.borrow_mut().remote_bytes_fetched += n;
                         }
-                    }
-                    if let Some(ref ticket) = reload_ticket {
-                        store.mark_revalidated(&reval_key, ticket);
+                        if let Some(ref ticket) = reload_ticket {
+                            store.mark_revalidated(&reval_key, ticket);
+                        }
                     }
                     return Ok(res);
                 }
@@ -1226,9 +1251,9 @@ mod imp {
                         .telemetry
                         .remote_bytes_fetched
                         .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
-                }
-                if let Some(ref ticket) = reload_ticket {
-                    store.mark_revalidated(&reval_key, ticket);
+                    if let Some(ref ticket) = reload_ticket {
+                        store.mark_revalidated(&reval_key, ticket);
+                    }
                 }
                 Ok(res)
             }

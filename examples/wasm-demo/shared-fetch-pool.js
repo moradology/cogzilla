@@ -720,6 +720,9 @@ export class SharedFetchPool {
       }
     }
 
+    if (bypassCache) {
+      this._invalidateUrl(url, { countAsVersion: false });
+    }
     const dispatchGen = bypassCache
       ? this._bumpUrlGeneration(url, { explicit: true })
       : this._getUrlGeneration(url);

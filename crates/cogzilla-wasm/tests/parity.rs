@@ -1270,16 +1270,30 @@ async fn zarr_v3_latest_rollover_reused_chunk_url_reloads_once_and_updates_pixel
     let center = (128 * 256 + 128) * 4;
     let chunk_url = format!("{base}/temperature_2m/c/1/0/0");
 
-    // Initial render: center RGBA must reflect 21 and data chunk fetch must NOT force reload.
+    // Initial cold-worker render: center RGBA must reflect 21 and reload the chunk once
+    // (protecting against stale `SharedFetchPool` entries from another worker), then cache.
     store.clear_reload_uris();
     let rgba_v1 = engine
         .render_zarr_tile_rgba(base, 0, 0, 0, &render_latest)
         .await
         .unwrap();
     assert_eq!(&rgba_v1[center..center + 4], &[21, 21, 21, 255]);
+    assert_eq!(
+        store
+            .reload_uris()
+            .into_iter()
+            .filter(|u| u == &chunk_url)
+            .count(),
+        1,
+        "cold worker opening a latest store must reload the selected chunk once"
+    );
+    store.clear_reload_uris();
+    let _ = cogzilla_tiler::ByteStore::get_bytes_capped(&store, &chunk_url, 1024 * 1024)
+        .await
+        .unwrap();
     assert!(
-        !store.reload_uris().iter().any(|u| u == &chunk_url),
-        "initial latest render must not force cache: reload on data chunks"
+        store.reload_uris().is_empty(),
+        "subsequent fetch in v1 must return to normal cached mode"
     );
 
     // Roll the fixed-length window forward to [t1, t2], reusing `temperature_2m/c/1/0/0` with 121.
