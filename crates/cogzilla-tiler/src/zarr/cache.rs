@@ -1925,4 +1925,39 @@ mod tests {
             .unwrap();
         assert_eq!(got, "v2");
     }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn range_cache_detached_leader_finish_ok_cannot_overwrite_post_clear_entry() {
+        let cache = ZarrRemoteChunkCache::new(1024 * 1024);
+        let uri = "https://example.com/a.zarr/c/0/0";
+        let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0@0..16");
+
+        // Leader 1 claims the range key before a cache clear.
+        let mut claims_1 = cache.claim_many(uri, std::slice::from_ref(&key));
+        let leader_1 = match claims_1.pop().unwrap() {
+            RangeClaim::Owner(owner) => owner,
+            other => panic!("expected Owner for leader 1, got {}", matches!(other, RangeClaim::Hit(_))),
+        };
+
+        // Cache is cleared while leader 1 is still in flight.
+        cache.clear();
+
+        // Leader 2 claims the same key in the new epoch and publishes fresh bytes.
+        let mut claims_2 = cache.claim_many(uri, std::slice::from_ref(&key));
+        let leader_2 = match claims_2.pop().unwrap() {
+            RangeClaim::Owner(owner) => owner,
+            _ => panic!("expected Owner for leader 2 after clear"),
+        };
+        leader_2.finish_ok(Bytes::from_static(b"fresh_v2"));
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"fresh_v2")));
+
+        // Stale detached leader 1 finishes late — must NOT overwrite fresh_v2!
+        leader_1.finish_ok(Bytes::from_static(b"stale_v1"));
+        assert_eq!(
+            cache.get(&key),
+            Some(Bytes::from_static(b"fresh_v2")),
+            "detached pre-clear leader must not overwrite post-clear cached bytes"
+        );
+    }
 }

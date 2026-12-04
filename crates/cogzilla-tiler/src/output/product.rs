@@ -39,10 +39,19 @@ impl ValidatedProduct {
             )));
         }
         let is_vector_style = matches!(style, RenderStyle::Vector { .. });
-        let is_multiband_numeric_only = matches!(
-            style,
-            RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. }
-        );
+        let reject_multiband_visual = || -> Option<TilerError> {
+            match style {
+                RenderStyle::MultiBand { bands_1based } => Some(TilerError::BadRequest(format!(
+                    "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
+                    bands_1based.len()
+                ))),
+                RenderStyle::ExprMulti { progs } => Some(TilerError::BadRequest(format!(
+                    "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
+                    progs.len()
+                ))),
+                _ => None,
+            }
+        };
 
         match format {
             TilerOutputFormat::Mvt => {
@@ -75,11 +84,8 @@ impl ValidatedProduct {
                         "vector style requires MVT or GeoJSON output format".into(),
                     ));
                 }
-                if is_multiband_numeric_only {
-                    return Err(TilerError::BadRequest(format!(
-                        "{} style requires a numeric or GeoTIFF output format (use .tif, .npy, or .f32)",
-                        style.variant_name()
-                    )));
+                if let Some(err) = reject_multiband_visual() {
+                    return Err(err);
                 }
                 Ok(Self::AutoVisual)
             }
@@ -98,11 +104,8 @@ impl ValidatedProduct {
                 ) {
                     Ok(Self::Numeric(*fmt))
                 } else {
-                    if is_multiband_numeric_only {
-                        return Err(TilerError::BadRequest(format!(
-                            "{} style requires a numeric or GeoTIFF output format (use .tif, .npy, or .f32)",
-                            style.variant_name()
-                        )));
+                    if let Some(err) = reject_multiband_visual() {
+                        return Err(err);
                     }
                     Ok(Self::Visual(*fmt))
                 }

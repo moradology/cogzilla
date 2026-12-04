@@ -1702,4 +1702,92 @@ mod tests {
             .expect_err("2-band jpeg");
         assert!(matches!(jpeg2_err, TilerError::BadRequest(_)));
     }
+
+    #[tokio::test]
+    async fn first_mosaic_small_tile_opens_two_ahead_and_ramps_on_partial_coverage() {
+        use std::sync::Arc;
+        use cogzilla_io::{ByteStore, IoError, RangeResponse};
+
+        #[derive(Clone)]
+        struct CountingStore {
+            inner: MemoryByteStore,
+            calls: Arc<AtomicUsize>,
+        }
+        impl ByteStore for CountingStore {
+            async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(uri, offset, len).await
+            }
+            async fn get_suffix(&self, uri: &str, len: u64) -> Result<Option<RangeResponse>, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_suffix(uri, len).await
+            }
+            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_size(uri).await
+            }
+            async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<bytes::Bytes, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_bytes_capped(uri, max_bytes).await
+            }
+        }
+        impl CogBlockStore for CountingStore {}
+
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(tile);
+        let bbox_3857 = [minx, miny, maxx, maxy];
+        let tile_size = 16u32;
+
+        // Test 1, 2, 4, and 8 scenes needed out of 8 candidates.
+        // Each scene fills a vertical slice so the tile completes on scene `needed`.
+        for (needed, expected_max_calls) in [(1usize, 4usize), (2, 4), (4, 12), (8, 16)] {
+            let mem = MemoryByteStore::new();
+            let mut scenes: Vec<Vec<String>> = Vec::with_capacity(8);
+            for s in 0..8 {
+                let uri = format!("mem://ahead/{needed}/s{s}.tif");
+                let x_lo = (s * (tile_size as usize)) / needed.max(1);
+                let x_hi = ((s + 1) * (tile_size as usize)) / needed.max(1);
+                let cog = make_typed_cog(
+                    1,
+                    tile_size,
+                    tile_size,
+                    bbox_3857,
+                    3857,
+                    SampleType::Float32,
+                    Some(-9999.0),
+                    |_, x, _| {
+                        if s < needed && (x as usize) >= x_lo && (x as usize) < x_hi {
+                            (s + 1) as f64 * 10.0
+                        } else {
+                            -9999.0
+                        }
+                    },
+                );
+                mem.insert(&uri, cog);
+                scenes.push(vec![uri]);
+            }
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let store = CountingStore { inner: mem, calls: Arc::clone(&calls) };
+            let tiler = TilerContext::new(store, 0);
+            let pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: Some(vec![1]), expression: None }],
+                Window::Tile(make_tile_request(tile.z, tile.x, tile.y, tile_size, false)),
+            );
+            let (selected, _, _) = pt
+                .mosaic(&tiler, &scenes)
+                .await
+                .expect("first mosaic")
+                .expect("non-empty mosaic");
+            assert!(
+                selected.values.iter().all(|v| v.is_finite()),
+                "needed={needed}: all pixels should be filled"
+            );
+            let got_calls = calls.load(Ordering::Relaxed);
+            assert!(
+                got_calls <= expected_max_calls,
+                "needed={needed}: expected <= {expected_max_calls} store calls with ahead=2 ramp, got {got_calls}"
+            );
+        }
+    }
 }

@@ -408,11 +408,12 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     let orig_parts: Vec<&str> = expression_parts(opts.expr_raw).collect();
     let rw_parts: Vec<&str> = expression_parts(&rewritten).collect();
     let mut out_vals = Vec::with_capacity(rw_parts.len().max(1) * total_px);
+    let all_slices: Vec<&[f32]> = all_planes.iter().map(Vec::as_slice).collect();
     for part in &rw_parts {
         let prog = ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
             TilerError::BadRequest(format!("invalid temporal window expression '{part}': {e}"))
         })?;
-        let plane = eval_expr_on_planes(&prog, &all_planes, total_px)?;
+        let plane = eval_expr_on_planes(&prog, &all_slices, total_px)?;
         out_vals.extend_from_slice(&plane);
     }
 

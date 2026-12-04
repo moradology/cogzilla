@@ -32,6 +32,18 @@ impl Band0 {
         Ok(Self(b0))
     }
 
+    /// Validate a 1-based asset slot index against `max_assets` and convert to 0-based [`Band0`].
+    #[inline]
+    pub(crate) fn from_1based_slot(slot1: u16, max_assets: u16) -> Result<Self, TilerError> {
+        let s0 = slot1.saturating_sub(1);
+        if slot1 == 0 || s0 >= max_assets {
+            return Err(TilerError::BadRequest(format!(
+                "asset slot {slot1} out of range (request has {max_assets} assets)"
+            )));
+        }
+        Ok(Self(s0))
+    }
+
     #[inline]
     pub(crate) const fn as_u16(self) -> u16 {
         self.0

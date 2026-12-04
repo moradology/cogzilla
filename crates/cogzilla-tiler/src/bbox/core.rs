@@ -207,23 +207,10 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if !native_preview {
         *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
-    if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
-        match bands {
-            RenderStyle::MultiBand { bands_1based } => {
-                return Err(TilerError::BadRequest(format!(
-                    "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
-                    bands_1based.len()
-                )));
-            }
-            RenderStyle::ExprMulti { progs } => {
-                return Err(TilerError::BadRequest(format!(
-                    "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
-                    progs.len()
-                )));
-            }
-            _ => {}
-        }
-    }
+    let _ = crate::output::product::ValidatedProduct::classify(
+        bands,
+        &crate::plan::TilerOutputFormat::Raster(format),
+    )?;
     // Exact f64 data path for wide sample types (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`,
     // including promoted multi-asset integer stacks like `Uint16 + Int16 -> Int32`) on unstyled
     // `.npy` / `.tif` requests (single-COG and multi-COG stacks): bypasses `f32` quantization
@@ -344,8 +331,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             let mut vals = Vec::with_capacity(b1.len() * n_px);
             let mut dtype_rule = crate::array_type::DtypeRule::empty();
             for &band_1 in &b1 {
-                let slot =
-                    crate::plan::stack::Band0::from_1based(band_1, cogs.len() as u16)?.as_usize();
+                let slot = crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                    .as_usize();
                 let cog = &cogs[slot];
                 let st = cog.index.full_res().sample_type;
                 dtype_rule.insert(st);

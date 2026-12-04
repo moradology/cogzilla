@@ -13,17 +13,22 @@ use crate::array_type::DtypeRule;
 
 /// Initial read-ahead concurrency window for a mosaic [`Selection`].
 ///
-/// Lazy [`Selection::First`] MUST start at `1` so a single full-coverage scene causes **zero**
-/// speculative second-scene opens; partial-coverage tiles can then ramp up via
-/// [`ramp_mosaic_ahead`]. Reducers that require every scene can open up to `max_ahead` eagerly.
+/// - Large windows (`allow_eager == false`) always start at `1` to keep memory and I/O bounded.
+/// - Small tiles (`allow_eager == true`) with [`Selection::First`] start at `2` (capped by
+///   `max_ahead`) — keeping both 1-scene tiles and 2-scene swath seams at 1 RTT while cutting
+///   read amplification 4× vs. eager 8 on full-coverage tiles, then ramping `2 -> 4 -> 8` via
+///   [`ramp_mosaic_ahead`] if still incomplete.
+/// - Reducers that require every scene open up to `max_ahead` eagerly on small tiles.
 #[inline]
 pub(crate) const fn initial_mosaic_ahead(
     selection: Selection,
     allow_eager: bool,
     max_ahead: usize,
 ) -> usize {
-    if matches!(selection, Selection::First) || !allow_eager || max_ahead == 0 {
+    if !allow_eager || max_ahead == 0 {
         1
+    } else if matches!(selection, Selection::First) {
+        if max_ahead < 2 { max_ahead } else { 2 }
     } else {
         max_ahead
     }
@@ -232,8 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn lazy_first_starts_at_one_ahead_and_ramps_only_when_incomplete() {
-        assert_eq!(initial_mosaic_ahead(Selection::First, true, 8), 1);
+    fn lazy_first_starts_at_two_on_small_tiles_one_on_large_and_ramps() {
+        assert_eq!(initial_mosaic_ahead(Selection::First, true, 8), 2);
+        assert_eq!(initial_mosaic_ahead(Selection::First, true, 1), 1);
+        assert_eq!(initial_mosaic_ahead(Selection::First, false, 8), 1);
         assert_eq!(initial_mosaic_ahead(Selection::Mean, true, 8), 8);
         assert_eq!(initial_mosaic_ahead(Selection::Mean, false, 8), 1);
         assert_eq!(ramp_mosaic_ahead(1, 8), 2);

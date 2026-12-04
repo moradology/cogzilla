@@ -389,18 +389,33 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
             let mut done = false;
             for item in batch_results.into_iter().flatten() {
-                let (flat_raw, mut nb, mut st) = item;
+                let (flat_raw, raw_nb, mut st) = item;
+                let mut nb = raw_nb;
                 scenes_evaluated += 1;
                 let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
-                    if flat_raw.len() != nb * n_px {
+                    if flat_raw.len() != raw_nb * n_px {
                         continue;
                     }
-                    let src_planes: Vec<Vec<f32>> = (0..nb)
-                        .map(|b| flat_raw.as_slice()[b * n_px..(b + 1) * n_px].to_vec())
+                    let src_slices: Vec<&[f32]> = (0..raw_nb)
+                        .map(|b| &flat_raw.as_slice()[b * n_px..(b + 1) * n_px])
                         .collect();
+                    // Leave expression outputs NaN wherever the scene had no valid input band
+                    // (mirrors `pgstac_ops::warp_math::band_math`), so NaN-aware `where(...)`
+                    // cannot turn a scene's nodata pixel into a valid value that wins the fold.
+                    let mut any_valid = vec![false; n_px];
+                    for plane in &src_slices {
+                        for (v, valid) in plane.iter().zip(&mut any_valid) {
+                            *valid |= v.is_finite();
+                        }
+                    }
                     let mut out_flat = Vec::with_capacity(progs.len() * n_px);
                     for prog in progs {
-                        let p = eval_expr_on_planes(prog, &src_planes, n_px)?;
+                        let mut p = eval_expr_on_planes(prog, &src_slices, n_px)?;
+                        for (dst, &valid) in p.iter_mut().zip(&any_valid) {
+                            if !valid {
+                                *dst = f32::NAN;
+                            }
+                        }
                         out_flat.extend_from_slice(&p);
                     }
                     nb = progs.len();
@@ -438,13 +453,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             "mosaic width/height or band count",
                         )
                         .map_err(catalog_err_to_tiler)?;
-                        let f = Fold::<f32>::try_new(
-                            method,
-                            nb,
-                            n_px,
-                            integer,
-                            self.query.quality_expr.as_deref(),
-                        )
+                        let f = if expr_flat.is_some() && method.accepts_quality_expr() {
+                            Fold::<f32>::try_new_with_score_bands(
+                                method,
+                                nb,
+                                raw_nb,
+                                n_px,
+                                integer,
+                                self.query.quality_expr.as_deref(),
+                            )
+                        } else {
+                            Fold::<f32>::try_new(
+                                method,
+                                nb,
+                                n_px,
+                                integer,
+                                self.query.quality_expr.as_deref(),
+                            )
+                        }
                         .map_err(catalog_err_to_tiler)?;
                         fold.insert(f)
                     }
@@ -465,7 +491,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     "mosaic max_scenes or tile size",
                 )
                 .map_err(catalog_err_to_tiler)?;
-                f.add(flat_slice.iter().copied());
+                if expr_flat.is_some() && method.accepts_quality_expr() {
+                    f.add_with_score_planes(flat_slice.iter().copied(), flat_raw.as_slice());
+                } else {
+                    f.add(flat_slice.iter().copied());
+                }
                 if f.is_done() {
                     done = true;
                     break;
@@ -861,6 +891,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         target_geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
+        crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
+            .require_north_up("MosaicReader First render")?;
         if matches!(
             plan.format,
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt
@@ -1734,6 +1766,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
 
             let mut out_planes = Vec::new();
             let mut metas = Vec::new();
+            let all_slices: Vec<&[f32]> = all_planes.iter().map(Vec::as_slice).collect();
             for (ei, part) in rewritten
                 .split(';')
                 .map(str::trim)
@@ -1741,7 +1774,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 .enumerate()
             {
                 let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
-                let p = eval_expr_on_planes(&prog, &all_planes, n_px)?;
+                let p = eval_expr_on_planes(&prog, &all_slices, n_px)?;
                 out_planes.push(p);
                 metas.push(BandMeta {
                     name: format!("diff{}", ei + 1),
@@ -2005,31 +2038,59 @@ fn encode_mosaic_composited_buffer(
         #[cfg(not(target_arch = "wasm32"))]
         TilerOutputFormat::GeoTiff(gt_opts) => {
             let epsg = geobox_geotiff_epsg(&buf.geobox)?;
-            let nodata = buf.band_meta.first().and_then(|m| m.nodata);
-            let mut raw_f32 = Vec::with_capacity(raw_planes.len() * n * 4);
-            for p in &raw_planes {
-                for &v in *p {
-                    raw_f32.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            let alpha_f32: Vec<f32> = (0..n)
-                .map(|i| if alpha_at(i) != 0 { 255.0 } else { 0.0 })
+            let nodata_str = buf
+                .band_meta
+                .first()
+                .and_then(|m| m.nodata)
+                .map(|nd| if nd.is_nan() { "nan".to_string() } else { nd.to_string() });
+            let data_bands = u16::try_from(raw_planes.len()).map_err(|_| {
+                TilerError::BadRequest(format!("too many bands for GeoTIFF: {}", raw_planes.len()))
+            })?;
+            let total_bands = data_bands
+                .checked_add(u16::from(plan.return_mask))
+                .ok_or_else(|| {
+                    TilerError::BadRequest(format!(
+                        "too many bands for GeoTIFF: {}",
+                        raw_planes.len()
+                    ))
+                })?;
+            let extra: Vec<u16> = (1..total_bands)
+                .map(|b| if plan.return_mask && b + 1 == total_bands { 2 } else { 0 })
                 .collect();
-            let bytes = write_geotiff_typed_f32_chw_with_options(
-                &raw_f32,
-                SampleType::Float32,
-                plan.return_mask.then_some(alpha_f32.as_slice()),
-                nodata,
-                |v| v,
-                cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                    width: w as u32,
-                    height: h as u32,
-                    bbox: buf.geobox.bounds(),
-                    epsg,
-                    return_mask: plan.return_mask,
-                    options: *gt_opts,
+            let a = buf.geobox.affine;
+            let affine = [a.a, a.b, a.c, a.d, a.e, a.f];
+            let spec = cogzilla_tiff::geotiff::GeoTiffSpec {
+                width: w as u32,
+                height: h as u32,
+                bands: total_bands,
+                sample: cogzilla_tiff::geotiff::GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: cogzilla_tiff::geotiff::GeoTiffLayout::Planar,
+                photometric: cogzilla_tiff::geotiff::GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &extra,
+                nodata: nodata_str.as_deref(),
+                bbox: buf.geobox.bounds(),
+                epsg,
+            };
+            let bytes = cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(
+                &spec,
+                affine,
+                *gt_opts,
+                |out| {
+                    for p in &raw_planes {
+                        for &v in p.iter().take(n) {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    if plan.return_mask {
+                        for i in 0..n {
+                            let m: f32 = if alpha_at(i) != 0 { 255.0 } else { 0.0 };
+                            out.extend_from_slice(&m.to_le_bytes());
+                        }
+                    }
                 },
-            );
+            )
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
             return Ok(EncodedOutput {
                 bytes,
                 content_type: "image/tiff; application=geotiff",
@@ -2976,5 +3037,287 @@ mod tests {
             .collect();
         let expected: Vec<f64> = band1.into_iter().chain(band2).collect();
         assert_eq!(decoded, expected);
+    }
+
+    #[tokio::test]
+    async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let make_1b = |fill: &dyn Fn(usize, usize) -> f32| {
+            let spec = GeoTiffSpec {
+                width: 8,
+                height: 8,
+                bands: 1,
+                sample: GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: Some("-9999"),
+                bbox: bounds,
+                epsg: 4326,
+            };
+            write_geotiff(&spec, |buf| {
+                for y in 0..8 {
+                    for x in 0..8 {
+                        buf.extend_from_slice(&fill(x, y).to_le_bytes());
+                    }
+                }
+            })
+            .to_vec()
+        };
+        // Scene 1: top-left 4x4 quadrant is nodata (-9999), rest is 100.
+        let s1 = make_1b(&|x, y| if x < 4 && y < 4 { -9999.0 } else { 100.0 });
+        // Scene 2: fully valid at 500.
+        let s2 = make_1b(&|_, _| 500.0);
+        store.insert("mem://nan_expr/s1.tif", s1);
+        store.insert("mem://nan_expr/s2.tif", s2);
+
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://nan_expr/s1.tif".into(), bbox_3857, priority: 2 },
+            SceneEntry { uri: "mem://nan_expr/s2.tif".into(), bbox_3857, priority: 1 },
+        ]));
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+        let prog = cogzilla_kernel::ExprProgram::compile("where(isnan(b1), 0, b1)").unwrap();
+        let opts = ReadOpts {
+            bands: BandSelection::Expr(prog),
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+
+        // First: top-left pixel must come from scene 2 (500), NOT scene 1's `0` fill.
+        let first_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery { pixel_selection: Selection::First, ..Default::default() },
+        );
+        let first_buf = first_reader.read(&geobox, &opts).await.unwrap();
+        let first_p = first_buf.band_to_f32(0).unwrap();
+        assert_eq!(first_p[0], 500.0, "First must fall through to scene 2 where scene 1 is nodata");
+        assert_eq!(first_p[7 * 8 + 7], 100.0, "First keeps scene 1 where scene 1 is valid");
+
+        // Mean: top-left pixel has only scene 2 valid -> 500 (not 250).
+        let mean_reader = MosaicReader::new(
+            ctx,
+            catalog,
+            MosaicQuery { pixel_selection: Selection::Mean, ..Default::default() },
+        );
+        let mean_buf = mean_reader.read(&geobox, &opts).await.unwrap();
+        let mean_p = mean_buf.band_to_f32(0).unwrap();
+        assert_eq!(mean_p[0], 500.0, "Mean must average only valid scenes (500, not 250)");
+        assert_eq!(mean_p[7 * 8 + 7], 300.0, "Mean averages (100 + 500) / 2 = 300");
+    }
+
+    #[tokio::test]
+    async fn quality_expr_scores_raw_scene_bands_when_expression_narrows_outputs() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let make_2b = |b1: f32, b2: f32| {
+            let spec = GeoTiffSpec {
+                width: 4,
+                height: 4,
+                bands: 2,
+                sample: GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bounds,
+                epsg: 4326,
+            };
+            write_geotiff(&spec, |buf| {
+                for _ in 0..16 {
+                    buf.extend_from_slice(&b1.to_le_bytes());
+                    buf.extend_from_slice(&b2.to_le_bytes());
+                }
+            })
+            .to_vec()
+        };
+        store.insert("mem://qexpr/s1.tif", make_2b(10.0, 1.0));
+        store.insert("mem://qexpr/s2.tif", make_2b(20.0, 9.0));
+
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://qexpr/s1.tif".into(), bbox_3857, priority: 1 },
+            SceneEntry { uri: "mem://qexpr/s2.tif".into(), bbox_3857, priority: 2 },
+        ]));
+        let mosaic = MosaicReader::new(
+            ctx,
+            catalog,
+            MosaicQuery {
+                pixel_selection: Selection::QualityHigh,
+                quality_expr: Some("b2".into()),
+                ..Default::default()
+            },
+        );
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+        let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+        let opts = ReadOpts {
+            bands: BandSelection::Expr(prog),
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = mosaic.read(&geobox, &opts).await.expect("quality_expr=b2 with expr=b1");
+        let p = buf.band_to_f32(0).unwrap();
+        assert_eq!(p[0], 20.0, "scene 2 has higher raw b2 (9 > 1), so output b1 must be 20");
+    }
+
+    #[tokio::test]
+    async fn mean_of_square_expression_evaluates_per_scene_through_mosaic_reader_read() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let make_const = |v: f32| {
+            let spec = GeoTiffSpec {
+                width: 4,
+                height: 4,
+                bands: 1,
+                sample: GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bounds,
+                epsg: 4326,
+            };
+            write_geotiff(&spec, |buf| {
+                for _ in 0..16 {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            })
+            .to_vec()
+        };
+        store.insert("mem://sq/s1.tif", make_const(2.0));
+        store.insert("mem://sq/s2.tif", make_const(4.0));
+
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://sq/s1.tif".into(), bbox_3857, priority: 1 },
+            SceneEntry { uri: "mem://sq/s2.tif".into(), bbox_3857, priority: 2 },
+        ]));
+        let mosaic = MosaicReader::new(
+            ctx,
+            catalog,
+            MosaicQuery { pixel_selection: Selection::Mean, ..Default::default() },
+        );
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+        let prog = cogzilla_kernel::ExprProgram::compile("b1 * b1").unwrap();
+        let opts = ReadOpts {
+            bands: BandSelection::Expr(prog),
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = mosaic.read(&geobox, &opts).await.unwrap();
+        let p = buf.band_to_f32(0).unwrap();
+        assert!((p[0] - 10.0).abs() < 1e-5, "Mean(b1*b1) of [2, 4] must be 10.0, got {}", p[0]);
+    }
+
+    #[tokio::test]
+    async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_up() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let spec = GeoTiffSpec {
+            width: 8,
+            height: 8,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: bounds,
+            epsg: 4326,
+        };
+        let ramp = write_geotiff(&spec, |buf| {
+            for row in 0..8 {
+                for col in 0..8 {
+                    let v = (row * 10 + col) as f32;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        })
+        .to_vec();
+        store.insert("mem://south_up/ramp.tif", ramp);
+
+        let ctx = Arc::new(TilerContext::new(store.clone(), 0));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://south_up/ramp.tif".into(),
+            bbox_3857,
+            priority: 1,
+        }]));
+        // South-up GeoBox (e > 0): row 0 is at y = 40.0 (south), row 7 at y = 41.0 (north).
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            cogzilla_raster::Affine2D::from_gdal([-10.0, 1.0 / 8.0, 0.0, 40.0, 0.0, 1.0 / 8.0]),
+            8,
+            8,
+        )
+        .unwrap();
+        let north_up = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+
+        let plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(cogzilla_tiff::geotiff::GeoTiffWriteOptions::default()),
+        );
+
+        // Mean mosaic to GeoTIFF on south-up GeoBox must preserve its affine so reading back
+        // on a north-up grid yields NW=0, SW=70 (not flipped!).
+        let mean_mosaic = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery { pixel_selection: Selection::Mean, ..Default::default() },
+        );
+        let out = mean_mosaic.render(&south_up, &plan).await.unwrap();
+        store.insert("mem://south_up/out.tif", out.bytes.to_vec());
+        let roundtrip_ctx = Arc::new(TilerContext::new(store, 0));
+        let reader = CogReader::open(roundtrip_ctx, "mem://south_up/out.tif").await.unwrap();
+        let rt = reader
+            .read(
+                &north_up,
+                &ReadOpts {
+                    resample: cogzilla_kernel::ResampleMode::Nearest,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let p = rt.band_to_f32(0).unwrap();
+        assert!((p[0] - 0.0).abs() < 1e-4, "NW pixel must be 0, got {}", p[0]);
+        assert!((p[7 * 8] - 70.0).abs() < 1e-4, "SW pixel must be 70, got {}", p[7 * 8]);
+
+        // First render path is envelope-only and must reject south-up GeoBox explicitly.
+        let first_mosaic = MosaicReader::new(
+            ctx,
+            catalog,
+            MosaicQuery { pixel_selection: Selection::First, ..Default::default() },
+        );
+        let err = first_mosaic.render(&south_up, &plan).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::NotImplemented(_)),
+            "expected NotImplemented for south-up First render, got {err:?}"
+        );
     }
 }
