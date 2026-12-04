@@ -542,7 +542,7 @@ fn default_bulk_export_permits() -> Option<usize> {
     if let Ok(raw) = std::env::var("COGZILLA_MAX_BULK_EXPORTS")
         && let Ok(n) = raw.trim().parse::<usize>()
     {
-        return (n > 0).then_some(n);
+        return (n > 0).then(|| n.min(tokio::sync::Semaphore::MAX_PERMITS));
     }
     Some((default_cpu_render_permits() / 3).clamp(2, 4))
 }

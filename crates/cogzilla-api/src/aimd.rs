@@ -219,11 +219,10 @@ struct ClassWindow {
     last_inc_ms: AtomicI64,
     last_dec_ms: AtomicI64,
     last_activity_ms: AtomicI64,
-    /// Packed `(window_id: u32, slow_count: u32)` for outlier-resistant multiplicative decrease.
-    slow_window: AtomicU64,
-    /// Packed `(window_id: u32, total_count: u32)` paired with `slow_window` so high-RPS lanes
-    /// only decrease when >= 5% of completions in the 100 ms window exceed `target_us` (p95).
-    total_window: AtomicU64,
+    /// Single-atomic packed `(win_id: u32, total: u16, slow: u16)` for outlier-resistant
+    /// multiplicative decrease. Packing both counters and the monotonic 100 ms window ID into one
+    /// `AtomicU64` eliminates cross-window skew and stale-window overwrites.
+    stats_window: AtomicU64,
     idle_recovery_interval_ms: i64,
     admitted: AtomicU64,
     rejected_429: AtomicU64,
@@ -245,8 +244,7 @@ impl ClassWindow {
             last_inc_ms: AtomicI64::new(-1000),
             last_dec_ms: AtomicI64::new(-1000),
             last_activity_ms: AtomicI64::new(0),
-            slow_window: AtomicU64::new(0),
-            total_window: AtomicU64::new(0),
+            stats_window: AtomicU64::new(0),
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
             admitted: AtomicU64::new(0),
             rejected_429: AtomicU64::new(0),
@@ -296,33 +294,49 @@ impl ClassWindow {
             return;
         }
         let work_us = local_work.as_micros() as u64;
+        let is_slow = work_us > self.target_us;
         let win_id = (now_ms.max(0) / 100) as u32;
-        let bump_window = |cell: &AtomicU64| -> u32 {
-            let mut cur = cell.load(Ordering::Relaxed);
-            loop {
-                let cur_win = (cur >> 32) as u32;
-                let next_cnt = if cur_win == win_id {
-                    (cur as u32).saturating_add(1)
-                } else {
-                    1
-                };
-                let next = ((win_id as u64) << 32) | (next_cnt as u64);
-                match cell.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-                    Ok(_) => return next_cnt,
-                    Err(actual) => cur = actual,
-                }
+        // Atomically update `(win_id, total, slow)` in a single u64, ignoring stale windows so
+        // delayed completions from a prior 100 ms bucket can never rewind or split the window.
+        let mut cur = self.stats_window.load(Ordering::Relaxed);
+        let (total_cnt, slow_cnt) = loop {
+            let cur_win = (cur >> 32) as u32;
+            let cur_total = ((cur >> 16) & 0xFFFF) as u16;
+            let cur_slow = (cur & 0xFFFF) as u16;
+            if win_id.wrapping_sub(cur_win) >= 0x8000_0000 {
+                // Stale completion from an older window: do not overwrite the newer bucket.
+                break (cur_total as u32, cur_slow as u32);
+            }
+            let (next_total, next_slow) = if win_id == cur_win {
+                (
+                    cur_total.saturating_add(1),
+                    cur_slow.saturating_add(u16::from(is_slow)),
+                )
+            } else {
+                (1u16, u16::from(is_slow))
+            };
+            let next = ((win_id as u64) << 32) | ((next_total as u64) << 16) | (next_slow as u64);
+            match self.stats_window.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break (next_total as u32, next_slow as u32),
+                Err(actual) => cur = actual,
             }
         };
-        let total_cnt = bump_window(&self.total_window);
-        if work_us > self.target_us {
+        if is_slow {
             // Only treat elevated local latency as concurrency contention when multiple requests
-            // were concurrently in flight AND at least 5% of completions in the current 100 ms
-            // window (p95) exceeded `target_us`, so isolated p99.7 jitter spikes at 20k+ RPS cannot
-            // ratchet `limit` down to `min_limit` while p99 is healthy.
+            // were concurrently in flight:
+            // - At low concurrency (<= 16), react immediately on any slow completion.
+            // - At high concurrency (> 16), trigger either when >= 5% of a >= 20-sample 100 ms
+            //   window is slow (p95 > target_ms) OR on an acute >= 50%-slow burst (>= 4 slow),
+            //   catching sustained low-RPS overload while ignoring < 5% tail-jitter outliers.
             if prev_in_flight > 1 {
-                let slow_cnt = bump_window(&self.slow_window);
-                let min_burst = (prev_in_flight / 32).clamp(1, 4) as u32;
-                if slow_cnt >= min_burst && slow_cnt.saturating_mul(20) >= total_cnt {
+                let high_conc_backoff = (total_cnt >= 20 && slow_cnt.saturating_mul(20) >= total_cnt)
+                    || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
+                if prev_in_flight <= 16 || high_conc_backoff {
                     self.decrease_limit(epoch);
                 }
             }
@@ -1220,27 +1234,36 @@ mod tests {
     #[test]
     fn aimd_high_rps_isolated_p997_outlier_does_not_ratchet_limit() {
         let lim = AimdLimiter::new(true, 128, 32, 256, 150);
-        // Simulate 100 fast completions + 2 isolated slow outliers (< 5% slow ratio) in one window
-        // while concurrency > 1: limit must NOT decrease.
-        let held_a = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
-        let held_b = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+        // Hold > 16 concurrent permits so high-concurrency p95-ratio rules apply.
+        let held: Vec<_> = (0..24)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
+            .collect();
         for _ in 0..100 {
             let p = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
             drop(p);
         }
         let before = lim.current_limit_for(WorkloadClass::Tile);
-        lim.tile
-            .release(lim.epoch, Duration::from_millis(200), true);
-        lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
-        lim.tile
-            .release(lim.epoch, Duration::from_millis(200), true);
-        lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        // 2 slow outliers out of 102 completions (< 5%) must NOT decrease limit.
+        for _ in 0..2 {
+            lim.tile
+                .release(lim.epoch, Duration::from_millis(200), true);
+            lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
         assert_eq!(
             lim.current_limit_for(WorkloadClass::Tile),
             before,
             "isolated <5% tail jitter must not shrink Tile limit"
         );
-        drop(held_a);
-        drop(held_b);
+        // Reaching >= 5% slow completions in the same window MUST decrease limit.
+        for _ in 0..6 {
+            lim.tile
+                .release(lim.epoch, Duration::from_millis(200), true);
+            lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+        assert!(
+            lim.current_limit_for(WorkloadClass::Tile) < before,
+            ">= 5% slow completions in window must trigger multiplicative decrease"
+        );
+        drop(held);
     }
 }

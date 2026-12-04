@@ -187,9 +187,10 @@ impl OwnedCoordPlan {
         }
     }
 
-    /// Slice a row band `[y0..y1]` out of `Separable1D` or `Exact2D` plans so large bulk GPU
-    /// readbacks can be dispatched in bounded strips that interleave cleanly with interactive
-    /// tiles. Returns `None` for grid/masked plans (which dispatch in a single shot).
+    /// Slice a row band `[y0..y1]` out of `Separable1D`, `Exact2D`, or cell-aligned `Grid2D`
+    /// plans so large bulk GPU readbacks can be dispatched in bounded strips that interleave
+    /// cleanly with interactive tiles. Returns `None` for invalid ranges, malformed plans, or
+    /// masked/unaligned plans (which dispatch in a single shot).
     pub fn slice_rows(&self, y0: usize, y1: usize) -> Option<Self> {
         let (dst_w, dst_h) = self.dst_dims();
         if y0 >= y1 || y1 > dst_h {
@@ -198,7 +199,7 @@ impl OwnedCoordPlan {
         match self {
             Self::Separable1D { u, v } => Some(Self::Separable1D {
                 u: u.clone(),
-                v: v[y0..y1].to_vec(),
+                v: v.get(y0..y1)?.to_vec(),
             }),
             Self::Grid2D {
                 dst_w,
@@ -209,16 +210,16 @@ impl OwnedCoordPlan {
                 // Exact sub-grid evaluation when the strip aligns to the 16-cell vertical grid
                 // (e.g. 256-row strips on 4096px = 1 cell/strip, 128-row on 2048px, etc.).
                 let strip_h = y1 - y0;
+                let y0_16 = y0.checked_mul(16)?;
+                let y1_16 = y1.checked_mul(16)?;
                 if *dst_h == 0
-                    || !(y0 * 16).is_multiple_of(*dst_h)
-                    || !(y1 * 16).is_multiple_of(*dst_h)
+                    || !y0_16.is_multiple_of(*dst_h)
+                    || !y1_16.is_multiple_of(*dst_h)
                 {
                     return None;
                 }
-                let cell0 = (y0 * 16) / *dst_h;
-                let cell1 = (y1 * 16) / *dst_h;
-                // Only exact across a single linear cell (or multi-cell if strip spans integer
-                // cells evenly); for 1 cell (`cell1 == cell0 + 1`) every row is exact linear.
+                let cell0 = y0_16 / *dst_h;
+                let cell1 = y1_16 / *dst_h;
                 if cell1 != cell0 + 1 {
                     return None;
                 }
@@ -249,12 +250,19 @@ impl OwnedCoordPlan {
                 Some(Self::Exact2D {
                     dst_w,
                     dst_h: y1 - y0,
-                    u: u[start..end].to_vec(),
-                    v: v[start..end].to_vec(),
+                    u: u.get(start..end)?.to_vec(),
+                    v: v.get(start..end)?.to_vec(),
                 })
             }
             _ => None,
         }
+    }
+
+    /// Returns `true` when `mode` uses the fixed-tap (unwidened, scale 1:1) GPU kernel on this
+    /// plan, so strip-chunked dispatches cannot alter a widened downsampling kernel's scale.
+    #[inline]
+    pub fn is_unwidened(&self, mode: GpuColormapMode) -> bool {
+        self.widened_scale(mode) == Some((1.0, 1.0))
     }
 }
 
@@ -4688,18 +4696,20 @@ impl GpuCoalescer {
                         return;
                     }
                     let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                    if req_bytes > WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                    if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
                         bulk_q.push_back(req);
                     } else {
                         interactive_q.push_back(req);
                     }
                 };
 
+                let max_ingress_per_pass = max_batch.saturating_mul(4).max(64);
                 loop {
                     // 1. Always harvest any GPU frames that have already finished (non-blocking)
-                    //    and drain all currently queued channel messages into interactive vs bulk.
+                    //    and drain a bounded ingress batch into interactive vs bulk queues so a
+                    //    flood of cancelled arrivals can never starve GPU dispatch.
                     state.drain_completed(false);
-                    loop {
+                    for _ in 0..max_ingress_per_pass {
                         match rx.try_recv() {
                             Ok(CoalescerMsg::Job(req)) => {
                                 enqueue_live(&mut interactive_q, &mut bulk_q, *req);

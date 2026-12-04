@@ -413,13 +413,24 @@ fn bulk_npy_pool_max_cached() -> usize {
     })
 }
 
+const MAX_POOLED_NPY_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
 fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
-    if bulk_npy_pool_max_cached() > 0
+    let popped = if bulk_npy_pool_max_cached() > 0
         && out_len >= 64 * 1024 * 1024
         && let Ok(mut pool) = bulk_npy_pool().lock()
-        && let Some(pos) = pool.iter().position(|v| v.capacity() >= out_len)
     {
-        let mut buf = pool.swap_remove(pos);
+        // Match within a bounded size class (+25% max slack) so a 64 MiB request never checks out
+        // and retains a 256 MiB backing allocation.
+        let max_cap = out_len.saturating_add(out_len / 4);
+        pool.iter()
+            .position(|v| v.capacity() >= out_len && v.capacity() <= max_cap)
+            .map(|pos| pool.swap_remove(pos))
+    } else {
+        None
+    };
+    // Resize outside the pool mutex so zero-filling never blocks other checkouts/returns.
+    if let Some(mut buf) = popped {
         if buf.len() != out_len {
             buf.resize(out_len, 0);
         }
@@ -447,11 +458,16 @@ impl Drop for PooledNpyBytes {
             return;
         }
         let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() >= 64 * 1024 * 1024
+        let cap = buf.capacity();
+        if (64 * 1024 * 1024..=MAX_POOLED_NPY_TOTAL_BYTES).contains(&cap)
             && let Ok(mut pool) = self.pool.lock()
-            && pool.len() < self.max_cached
         {
-            pool.push(buf);
+            let cur_bytes: usize = pool.iter().map(Vec::capacity).sum();
+            if pool.len() < self.max_cached
+                && cur_bytes.saturating_add(cap) <= MAX_POOLED_NPY_TOTAL_BYTES
+            {
+                pool.push(buf);
+            }
         }
     }
 }
@@ -1335,8 +1351,12 @@ impl GpuBackend {
                             }
                             _ => DEFAULT_BULK_STRIP_ROWS,
                         };
+                        let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
+                            && matches!(mode, GpuColormapMode::Nearest);
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
+                            && !grid2d_nearest
+                            && plan.is_unwidened(mode)
                             && plan.slice_rows(0, strip_rows).is_some()
                         {
                             let row_bytes = dst_w * 4;
@@ -1487,8 +1507,12 @@ impl GpuBackend {
                             }
                             _ => DEFAULT_BULK_STRIP_ROWS,
                         };
+                        let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
+                            && matches!(mode, GpuColormapMode::Nearest);
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
+                            && !grid2d_nearest
+                            && plan.is_unwidened(mode)
                             && plan.slice_rows(0, strip_rows).is_some()
                         {
                             let mut full_raw = Vec::with_capacity(total_bytes);

@@ -116,7 +116,7 @@ fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
-            .max(1);
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
         Arc::new(tokio::sync::Semaphore::new(permits))
     })
 }
@@ -135,15 +135,16 @@ async fn compress_body(
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     lease: Option<cogzilla_tiler::deps::raster::WorkingMemoryLease>,
+    large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit and
-        // working-memory lease into `spawn_blocking`) so cancelled HTTP requests cannot accumulate
-        // unbounded background compression work (#1666) or release memory credit early (#1755),
-        // while holding the AIMD slot across compression (#1691).
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
+        // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
+        // HTTP requests cannot release permits or memory credit while compression is still running.
         store
             .run_heavy_cpu(move || {
                 let _permit = permit;
+                let _large_comp_permit = large_comp_permit;
                 let res = compress_body_sync(&raw, enc);
                 res.map(|(buf, name)| {
                     let b = match lease {
@@ -158,6 +159,7 @@ async fn compress_body(
             .flatten()
     } else {
         let _permit = permit;
+        let _large_comp_permit = large_comp_permit;
         compress_body_sync(&raw, enc).map(|(buf, name)| {
             let b = match lease {
                 Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
@@ -483,8 +485,15 @@ where
                         p.ignore_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
-                    let _large_comp_permit = large_comp_permit;
-                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit, Some(lease)).await
+                    compress_body(
+                        &engine.store,
+                        raw.clone(),
+                        preferred_enc,
+                        owned_permit,
+                        Some(lease),
+                        large_comp_permit,
+                    )
+                    .await
                 } else {
                     None
                 }
@@ -727,12 +736,12 @@ mod tests {
         let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None, None).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None, None).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }
