@@ -110,7 +110,7 @@ export function buildDatetimeRange(startDate, endDate) {
   const e = String(endDate || '').trim();
   if (!s && !e) return undefined;
   const isoStart = s ? (s.includes('T') ? s : `${s}T00:00:00Z`) : '..';
-  const isoEnd = e ? (e.includes('T') ? e : `${e}T23:59:59Z`) : '..';
+  const isoEnd = e ? (e.includes('T') ? e : `${e}T23:59:59.999Z`) : '..';
   if (s && e && isoStart > isoEnd) {
     throw new Error(`Start date (${s}) must be on or before end date (${e})`);
   }
@@ -320,7 +320,7 @@ export async function discoverStacScenes({
     const payload = await assetsResp.json();
     const scenes = extractScenesFromPayload(payload, {
       assetKey,
-      baseUrl: `${base}/`,
+      baseUrl: resolveAbsoluteBaseUrl(base, assetsResp.url),
       maxScenes: cap,
       sortNewestFirst: false,
     });
@@ -379,7 +379,7 @@ export async function discoverStacScenes({
   const payload = await resp.json();
   const scenes = extractScenesFromPayload(payload, {
     assetKey,
-    baseUrl: `${base}/`,
+    baseUrl: resolveAbsoluteBaseUrl(base, resp.url),
     maxScenes: cap,
     sortNewestFirst: true,
   });
@@ -493,6 +493,20 @@ export function createCatalogRequestGuard() {
       return gen;
     },
   };
+}
+
+function resolveAbsoluteBaseUrl(base, respUrl) {
+  const candidate = respUrl || `${base}/`;
+  if (/^https?:\/\//i.test(candidate)) return candidate;
+  const docHref = globalThis.location?.href;
+  if (docHref) {
+    try {
+      return new URL(candidate, docHref).toString();
+    } catch {
+      return candidate;
+    }
+  }
+  return candidate;
 }
 
 async function safeReadText(resp) {

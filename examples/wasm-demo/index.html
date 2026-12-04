@@ -684,6 +684,7 @@ function clearRasterLayer(targetMap) {
 
 const catalogGuard = createCatalogRequestGuard();
 let lastCatalogState = { status: 'idle', scenes: [], spec: null, error: null, searchId: null };
+let demoSelectionGen = 0;
 
 function viewportBbox() {
   const b = map.getBounds();
@@ -795,6 +796,9 @@ async function runStacSearch({ fitView = true } = {}) {
     bbox = normalizeBbox($('stac-bbox').value);
   } catch (err) {
     lastCatalogState = { status: 'error', scenes: [], spec: null, error: String(err.message || err), searchId: null };
+    clearRasterLayer(map);
+    clearStacFootprints();
+    $('stac-scenes').innerHTML = '';
     $('stac-summary').textContent = lastCatalogState.error;
     status(lastCatalogState.error);
     return lastCatalogState;
@@ -870,7 +874,29 @@ async function runStacSearch({ fitView = true } = {}) {
         }
       }),
     );
-    meta = metas[0];
+    let unionBounds = spec.bounds ? [...spec.bounds] : null;
+    let minzoom = Infinity;
+    let maxzoom = 0;
+    for (const m of metas) {
+      if (Array.isArray(m?.bounds) && m.bounds.length === 4) {
+        if (!unionBounds) {
+          unionBounds = [...m.bounds];
+        } else {
+          unionBounds[0] = Math.min(unionBounds[0], m.bounds[0]);
+          unionBounds[1] = Math.min(unionBounds[1], m.bounds[1]);
+          unionBounds[2] = Math.max(unionBounds[2], m.bounds[2]);
+          unionBounds[3] = Math.max(unionBounds[3], m.bounds[3]);
+        }
+      }
+      if (Number.isFinite(m?.minzoom)) minzoom = Math.min(minzoom, m.minzoom);
+      if (Number.isFinite(m?.maxzoom)) maxzoom = Math.max(maxzoom, m.maxzoom);
+    }
+    meta = {
+      ...metas[0],
+      bounds: unionBounds || metas[0]?.bounds,
+      minzoom: Number.isFinite(minzoom) ? minzoom : (metas[0]?.minzoom || 0),
+      maxzoom: maxzoom || metas[0]?.maxzoom || 14,
+    };
   } catch (err) {
     if (!req.isCurrent()) return lastCatalogState;
     const msg = `Asset unreadable (${err?.message || err}). Ensure the COG host allows CORS + HTTP Range requests.`;
@@ -933,11 +959,14 @@ for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-col
 }
 
 async function showDemo(d) {
+  const myDemoGen = ++demoSelectionGen;
+  const isCurrentDemo = () => myDemoGen === demoSelectionGen;
   activeDemo = d;
   document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
   const cmpBtn = $('compare-btn');
   cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
   if (compareOn && !d.compareBaseline) await setCompare(false);
+  if (!isCurrentDemo()) return;
 
   const isStac = d.kind === 'stac';
   $('stac-panel').classList.toggle('active', isStac);
@@ -951,6 +980,9 @@ async function showDemo(d) {
   status(`Opening ${d.name}…`);
   try {
     const meta = await openLayerSpec(d);
+    if (!isCurrentDemo()) return;
+    const attached = await attachRasterLayer(map, d, meta, isCurrentDemo);
+    if (!attached || !isCurrentDemo()) return;
     status('');
     map.setTerrain(null);
     if (map.getSource('dem')) map.removeSource('dem');
@@ -960,8 +992,6 @@ async function showDemo(d) {
     } else if (meta.bounds) {
       map.fitBounds([[meta.bounds[0], meta.bounds[1]], [meta.bounds[2], meta.bounds[3]]], { padding: 40, pitch: 0, bearing: 0, animate: false });
     }
-
-    await attachRasterLayer(map, d, meta);
 
     if (d.terrain) {
       releaseConfig(activeDemCfgId);

@@ -401,19 +401,16 @@ const { port } = server.address();
 const profileDir = join(tmpdir(), `cogzilla-stac-chrome-${Date.now()}`);
 mkdirSync(profileDir, { recursive: true });
 
-const chrome = spawn(
-  args.chrome,
-  [
-    '--headless=new',
-    '--use-gl=angle',
-    '--use-angle=swiftshader',
-    '--enable-unsafe-swiftshader',
-    '--no-sandbox',
-    `--user-data-dir=${profileDir}`,
-    `http://127.0.0.1:${port}/?demo=stac&preset=local-seeded`,
-  ],
-  { stdio: ['ignore', 'pipe', 'pipe'] },
-);
+const chromeArgs = [
+  '--headless=new',
+  '--use-gl=angle',
+  '--use-angle=swiftshader',
+  '--enable-unsafe-swiftshader',
+  ...(process.env.CI === 'true' ? ['--no-sandbox'] : []),
+  `--user-data-dir=${profileDir}`,
+  `http://127.0.0.1:${port}/?demo=stac&preset=local-seeded`,
+];
+const chrome = spawn(args.chrome, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
 
 let stderr = '';
 chrome.stderr.on('data', (d) => { stderr += d.toString(); });

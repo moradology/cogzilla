@@ -20,7 +20,7 @@ test('normalizeBbox and buildDatetimeRange validate bounds, empty tokens, and da
 
   assert.equal(
     buildDatetimeRange('2025-07-01', '2025-08-31'),
-    '2025-07-01T00:00:00Z/2025-08-31T23:59:59Z',
+    '2025-07-01T00:00:00Z/2025-08-31T23:59:59.999Z',
   );
   assert.equal(buildDatetimeRange('', ''), undefined);
   assert.throws(() => buildDatetimeRange('2025-08-31', '2025-07-01'), /on or before/);
