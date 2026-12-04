@@ -9,7 +9,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
-#[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
@@ -1188,14 +1187,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 );
             }
 
-            // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.format, TilerOutputFormat::GeoTiff(_)) {
-                return Err(TilerError::NotImplemented(
-                    "GeoTIFF output encoding is not enabled on wasm32".into(),
-                ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
+            // 2. GeoTIFF / COG output via cogzilla-tiff (#850, #1872)
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
@@ -1220,17 +1212,24 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     },
                 )
                 .await?;
+                let is_derived = !matches!(
+                    plan.style,
+                    RenderStyle::SingleBand { .. }
+                        | RenderStyle::Rgb { .. }
+                        | RenderStyle::MultiBand { .. }
+                );
+                let out_nodata = if plan.unscale || is_derived {
+                    plan.nodata_override
+                } else {
+                    plan.nodata_override
+                        .or(cog.index.nodata_f64)
+                        .or_else(|| cog.index.nodata.map(f64::from))
+                };
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     SampleType::Float32,
                     None,
-                    if plan.unscale {
-                        None
-                    } else {
-                        plan.nodata_override
-                            .or(cog.index.nodata_f64)
-                            .or_else(|| cog.index.nodata.map(f64::from))
-                    },
+                    out_nodata,
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,

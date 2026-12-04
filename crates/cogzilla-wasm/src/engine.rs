@@ -38,6 +38,7 @@ impl WasmError {
     pub const BAD_REQUEST: &'static str = "BAD_REQUEST";
     pub const NOT_FOUND: &'static str = "NOT_FOUND";
     pub const UNSUPPORTED: &'static str = "UNSUPPORTED";
+    pub const OUTPUT_LIMIT_EXCEEDED: &'static str = "OUTPUT_LIMIT_EXCEEDED";
     pub const IO_ERROR: &'static str = "IO_ERROR";
     pub const INTERNAL: &'static str = "INTERNAL";
 
@@ -820,7 +821,7 @@ impl WasmEngine {
         }
     }
 
-    fn resolve_uri(&self, uri: &str) -> String {
+    pub(crate) fn resolve_uri(&self, uri: &str) -> String {
         self.with_tables(|t| {
             t.local_aliases
                 .get(uri)

@@ -100,12 +100,29 @@ class WorkerClient {
         }
         return;
       }
-      const { id, ok, result, error } = msg;
+      if (msg && msg.type === 'progress') {
+        const entry = this.pending.get(msg.id);
+        if (entry && typeof entry.onProgress === 'function') {
+          try {
+            entry.onProgress({ stage: msg.stage, fraction: msg.fraction });
+          } catch {
+            // Never let user progress callback break worker messaging
+          }
+        }
+        return;
+      }
+      const { id, ok, result, error, code, name } = msg;
       const entry = this.pending.get(id);
       if (!entry) return;
       this.pending.delete(id);
       if (ok) entry.resolve(result);
-      else entry.reject(new Error(error || 'Worker error'));
+      else {
+        const err = name === 'AbortError'
+          ? new DOMException(error || 'Aborted', 'AbortError')
+          : new Error(error || 'Worker error');
+        if (code) err.code = code;
+        entry.reject(err);
+      }
     };
     worker.onerror = (event) => {
       if (this._terminated) return;
@@ -175,13 +192,13 @@ class WorkerClient {
     return this.callWithId(payload, transfer).promise;
   }
 
-  callWithId(payload, transfer = []) {
+  callWithId(payload, transfer = [], onProgress = null) {
     if (this._terminated) {
       return { id: 0, promise: Promise.reject(new Error('Worker terminated')) };
     }
     const id = this.nextId++;
     const promise = new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onProgress });
       try {
         this.worker.postMessage({ ...payload, id }, transfer);
       } catch (err) {
@@ -779,6 +796,83 @@ export class CogzillaWorkerPool {
   }
 
   /**
+   * Export a selected area of a local or remote COG (plain crop preserving native dtype,
+   * derived expression/DEM/SAR product, or multi-scene mosaic) as a Cloud Optimized GeoTIFF
+   * in a Web Worker, with progress and AbortSignal cancellation (`#1872`).
+   *
+   * @param {string} url
+   * @param {object} [request]
+   * @param {{ signal?: AbortSignal, onProgress?: (p: { stage: string, fraction: number }) => void }} [opts]
+   * @returns {Promise<{ bytes: Uint8Array, blob: Blob }>}
+   */
+  async exportCog(url, request = {}, { signal, onProgress } = {}) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const client = this._firstReadyClient();
+    const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
+    const { id: reqId, promise: p } = client.callWithId(
+      { op: 'export_cog', url, requestJson },
+      [],
+      onProgress || null,
+    );
+    const buf = !signal
+      ? await p
+      : await new Promise((resolve, reject) => {
+          const onAbort = () => {
+            client.cancelRender(reqId);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          p.then(
+            (res) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+    const bytes = new Uint8Array(buf);
+    const blob = typeof Blob !== 'undefined'
+      ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+      : null;
+    return { bytes, blob };
+  }
+
+  /**
+   * Encode an already-computed in-browser raster (`TypedArray` / `ArrayBuffer` in CHW band order)
+   * into a lossless, tiled Cloud Optimized GeoTIFF in a Web Worker (`#1872`).
+   *
+   * @param {ArrayBufferView | ArrayBuffer} data
+   * @param {object} spec
+   * @param {{ mask?: Uint8Array | ArrayBuffer | null }} [opts]
+   * @returns {Promise<{ bytes: Uint8Array, blob: Blob }>}
+   */
+  async encodeCog(data, spec, { mask = null } = {}) {
+    const client = this._firstReadyClient();
+    const rawBuf = ArrayBuffer.isView(data)
+      ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+      : data.slice(0);
+    const maskBuf = mask == null
+      ? null
+      : ArrayBuffer.isView(mask)
+        ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength)
+        : mask.slice(0);
+    const transfer = maskBuf ? [rawBuf, maskBuf] : [rawBuf];
+    const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
+    const outBuf = await client.call(
+      { op: 'encode_cog', data: rawBuf, mask: maskBuf, specJson },
+      transfer,
+    );
+    const bytes = new Uint8Array(outBuf);
+    const blob = typeof Blob !== 'undefined'
+      ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+      : null;
+    return { bytes, blob };
+  }
+
+  /**
    * Recycle any idle worker (including worker 0 when `size > 1`) whose WASM linear memory
    * exceeds `maxWorkerBytes` (`#1409`), reclaiming linear memory that WASM32 cannot shrink
    * in-place. Marks each candidate `draining` before probing `cache_stats` so concurrent renders
@@ -956,6 +1050,41 @@ export async function createCogzillaEngine(opts = {}) {
       return u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
         ? u8.buffer
         : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    },
+    exportCog: async (url, request = {}, { signal, onProgress } = {}) => {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
+      const u8 =
+        typeof mod.export_cog_cancelable === 'function'
+          ? await mod.export_cog_cancelable(
+              Math.floor(Math.random() * 0x7fffffff) + 1,
+              url,
+              requestJson,
+              onProgress ? (stage, fraction) => onProgress({ stage, fraction }) : undefined,
+            )
+          : await mod.export_cog(url, requestJson);
+      const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
+      const blob = typeof Blob !== 'undefined'
+        ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+        : null;
+      return { bytes, blob };
+    },
+    encodeCog: async (data, spec, { mask = null } = {}) => {
+      const dataU8 = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+      const maskU8 = mask == null
+        ? undefined
+        : ArrayBuffer.isView(mask)
+          ? new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength)
+          : new Uint8Array(mask);
+      const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
+      const u8 = mod.encode_cog(dataU8, maskU8, specJson);
+      const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
+      const blob = typeof Blob !== 'undefined'
+        ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+        : null;
+      return { bytes, blob };
     },
     cacheStats: async () => {
       const s = mod.cache_stats();

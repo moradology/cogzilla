@@ -1268,13 +1268,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 });
             }
 
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.format, crate::plan::TilerOutputFormat::GeoTiff(_)) {
-                return Err(TilerError::NotImplemented(
-                    "GeoTIFF output encoding is not enabled on wasm32".into(),
-                ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
             if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = crate::bbox::render_crs_bbox_style_with_ortho_and_path(
@@ -1299,17 +1292,24 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     },
                 )
                 .await?;
+                let is_derived = !matches!(
+                    plan.style,
+                    crate::plan::RenderStyle::SingleBand { .. }
+                        | crate::plan::RenderStyle::Rgb { .. }
+                        | crate::plan::RenderStyle::MultiBand { .. }
+                );
+                let out_nodata = if plan.unscale || is_derived {
+                    plan.nodata_override
+                } else {
+                    plan.nodata_override
+                        .or(cogs[0].index.nodata_f64)
+                        .or_else(|| cogs[0].index.nodata.map(f64::from))
+                };
                 let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    if plan.unscale {
-                        None
-                    } else {
-                        plan.nodata_override
-                            .or(cogs[0].index.nodata_f64)
-                            .or_else(|| cogs[0].index.nodata.map(f64::from))
-                    },
+                    out_nodata,
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,

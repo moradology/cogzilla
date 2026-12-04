@@ -10,6 +10,7 @@
 
 pub mod coalescer;
 pub mod engine;
+pub mod export;
 pub mod options;
 pub mod range_cache;
 pub mod store;
@@ -18,6 +19,10 @@ pub use coalescer::CoalescerConfig;
 pub use engine::{
     DEFAULT_WASM_BLOCK_CACHE_BYTES, DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError,
     normalize_block_cache_bytes,
+};
+pub use export::{
+    CogExportRequest, CogWriteOptions, DEFAULT_MAX_EXPORT_PIXELS, EncodeCogSpec,
+    HARD_MAX_EXPORT_PIXELS, encode_cog_buffer,
 };
 pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use options::{
@@ -195,7 +200,10 @@ mod browser_bindings {
     use wasm_bindgen_futures::future_to_promise;
 
     use crate::cancel_registry::ActiveRenderRegistry;
-    use crate::{RenderOptions, WasmEngine, WasmError, ZarrRenderOptions};
+    use crate::{
+        CogExportRequest, EncodeCogSpec, RenderOptions, WasmEngine, WasmError, ZarrRenderOptions,
+        encode_cog_buffer,
+    };
 
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
@@ -730,6 +738,83 @@ mod browser_bindings {
         pub tiles_rendered: f64,
     }
 
+    /// Export a selected area of a local or remote COG (plain crop preserving native dtype,
+    /// derived expression/DEM/SAR product, or multi-scene mosaic) as a Cloud Optimized GeoTIFF
+    /// (`#1872`).
+    #[wasm_bindgen]
+    pub async fn export_cog(
+        url: String,
+        request_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let req: CogExportRequest = if request_json.trim().is_empty() {
+            CogExportRequest::default()
+        } else {
+            serde_json::from_str(&request_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid request_json: {e}")))
+            })?
+        };
+        let bytes = engine()
+            .export_cog(&url, &req)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Cancelable variant of [`export_cog`] keyed by `request_id`, with optional JS progress
+    /// callback `(stage: string, fraction: number) => void` (`#1872`).
+    ///
+    /// Canceling via `cancel_render(request_id)` aborts in-flight HTTP range fetches and rejects
+    /// with `AbortError` (`code = "ABORTED"`), leaving no partial download.
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn export_cog_cancelable(
+        request_id: u32,
+        url: String,
+        request_json: String,
+        on_progress: Option<js_sys::Function>,
+    ) -> js_sys::Promise {
+        let req: CogExportRequest = if request_json.trim().is_empty() {
+            CogExportRequest::default()
+        } else {
+            match serde_json::from_str(&request_json) {
+                Ok(r) => r,
+                Err(e) => {
+                    return js_sys::Promise::reject(&to_js_error(WasmError::bad_request(format!(
+                        "invalid request_json: {e}"
+                    ))));
+                }
+            }
+        };
+        let eng = engine();
+        start_cancelable(request_id, async move {
+            eng.export_cog_with_progress(&url, &req, |stage, frac| {
+                if let Some(ref cb) = on_progress {
+                    let _ = cb.call2(
+                        &JsValue::NULL,
+                        &JsValue::from_str(stage),
+                        &JsValue::from_f64(f64::from(frac)),
+                    );
+                }
+            })
+            .await
+        })
+    }
+
+    /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes from a
+    /// `TypedArray`, optional 1-byte-per-pixel validity mask) into a lossless, tiled Cloud
+    /// Optimized GeoTIFF with internal overviews (`#1872`).
+    #[wasm_bindgen]
+    pub fn encode_cog(
+        data: &[u8],
+        mask: Option<Vec<u8>>,
+        spec_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let spec: EncodeCogSpec = serde_json::from_str(&spec_json).map_err(|e| {
+            to_js_error(WasmError::bad_request(format!("invalid spec_json: {e}")))
+        })?;
+        let bytes = encode_cog_buffer(data, mask.as_deref(), &spec).map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
     /// Return live client-side cache & fetch telemetry without JSON serialization.
     #[wasm_bindgen]
     pub fn cache_stats() -> WasmCacheStatsJs {
@@ -749,13 +834,13 @@ mod browser_bindings {
 pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
     colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options, compile_zarr_options,
-    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog,
-    register_local_file, render_tile, render_tile_f32_with_handle_cancelable, render_tile_rgba,
-    render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable,
-    render_tile_with_handle, render_tile_with_handle_cancelable, render_zarr_tile,
-    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
-    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_with_handle,
-    render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
+    drop_render_options, drop_zarr_options, encode_cog, export_cog, export_cog_cancelable,
+    open_cog, open_zarr, register_local_cog, register_local_file, render_tile,
+    render_tile_f32_with_handle_cancelable, render_tile_rgba, render_tile_rgba_with_handle,
+    render_tile_rgba_with_handle_cancelable, render_tile_with_handle,
+    render_tile_with_handle_cancelable, render_zarr_tile, render_zarr_tile_rgba,
+    render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable,
+    render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
     set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
     set_zarr_latest_ttl_ms,
 };
