@@ -13,7 +13,9 @@
 //! Parsing delegates to [`crate::expr_ast`] so `point_expr` and [`crate::expr_vm`] share one
 //! canonical tokenizer and precedence grammar.
 
-use crate::expr_ast::{BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr};
+use crate::expr_ast::{
+    BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, push_unique,
+};
 
 /// A parsed expression: one tree per `;`-separated part.
 pub struct Program {
@@ -130,24 +132,6 @@ impl Node {
             Node::More(more) => more.eval(bands),
         }
     }
-
-    /// The bands this tree reads.
-    fn reads(&self, into: &mut Vec<usize>) {
-        match self {
-            Node::Num(_) => {}
-            Node::Band(i) => {
-                if !into.contains(i) {
-                    into.push(*i);
-                }
-            }
-            Node::Neg(a) | Node::Call(_, a) => a.reads(into),
-            Node::Bin(_, a, b) => {
-                a.reads(into);
-                b.reads(into);
-            }
-            Node::More(more) => more.reads(into),
-        }
-    }
 }
 
 impl More {
@@ -163,15 +147,7 @@ impl More {
                 if a.is_nan() || b.is_nan() {
                     return f64::NAN;
                 }
-                let holds = match op {
-                    CmpOp::Lt => a < b,
-                    CmpOp::Le => a <= b,
-                    CmpOp::Gt => a > b,
-                    CmpOp::Ge => a >= b,
-                    CmpOp::Eq => a == b,
-                    CmpOp::Ne => a != b,
-                };
-                f64::from(u8::from(holds))
+                f64::from(u8::from(op.eval(a, b)))
             }
             More::Predicate(pred, a) => {
                 let v = a.eval(bands);
@@ -235,32 +211,6 @@ impl More {
             }
         }
     }
-
-    fn reads(&self, into: &mut Vec<usize>) {
-        match self {
-            More::LogicalNot(a) | More::BitNotInt(a) | More::Predicate(_, a) => a.reads(into),
-            More::Call2(_, a, b)
-            | More::Cmp(_, a, b)
-            | More::Bits(_, a, b)
-            | More::Shift(_, a, b)
-            | More::Bit(a, b)
-            | More::FloorDiv(a, b) => {
-                a.reads(into);
-                b.reads(into);
-            }
-            More::In(x, vals) => {
-                x.reads(into);
-                for v in vals.iter() {
-                    v.reads(into);
-                }
-            }
-            More::Where(c, a, b) => {
-                c.reads(into);
-                a.reads(into);
-                b.reads(into);
-            }
-        }
-    }
 }
 
 impl Program {
@@ -281,12 +231,11 @@ impl Program {
             let mut lowerer = Lowerer {
                 bands,
                 extended: false,
+                reads: Vec::new(),
             };
             let (node, kind) = lowerer.lower(&ast)?;
             extended |= lowerer.extended;
-            let mut reads = Vec::new();
-            node.reads(&mut reads);
-            parts.push((node, part.to_string(), reads.into_boxed_slice(), kind));
+            parts.push((node, part.to_string(), lowerer.reads.into_boxed_slice(), kind));
         }
         if parts.is_empty() {
             return Err("Invalid expression ''".into());
@@ -411,6 +360,7 @@ pub const MAX_RESULTS: usize = 16;
 struct Lowerer {
     bands: usize,
     extended: bool,
+    reads: Vec<usize>,
 }
 
 impl Lowerer {
@@ -429,7 +379,10 @@ impl Lowerer {
                 if *is_float { Kind::Double } else { Kind::Whole },
             )),
             Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
-                Some(n) => Ok((Node::Band(n), Kind::Whole)),
+                Some(n) => {
+                    push_unique(&mut self.reads, n);
+                    Ok((Node::Band(n), Kind::Whole))
+                }
                 None => Err(format!("Invalid band/asset name '{ident}'")),
             },
             Expr::Unary { op, expr } => {
@@ -450,64 +403,29 @@ impl Lowerer {
             Expr::Binary { op, lhs, rhs } => {
                 let (l, lk) = self.lower(lhs)?;
                 let (r, rk) = self.lower(rhs)?;
-                match op {
-                    BinaryOp::Add => Ok((
-                        Node::Bin(b'+', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Sub => Ok((
-                        Node::Bin(b'-', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Mul => Ok((
-                        Node::Bin(b'*', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Div => Ok((Node::Bin(b'/', Box::new(l), Box::new(r)), Kind::Double)),
-                    BinaryOp::FloorDiv => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::FloorDiv(l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
-                    BinaryOp::Mod => Ok((
-                        Node::Bin(b'%', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Pow => Ok((
-                        Node::Bin(b'^', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::BitAnd => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Bits(BitOp::And, l, r))),
-                            lk.max(rk),
-                        ))
-                    }
-                    BinaryOp::BitOr => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Bits(BitOp::Or, l, r))),
-                            lk.max(rk),
-                        ))
-                    }
-                    BinaryOp::Shl => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Shift(true, l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
-                    BinaryOp::Shr => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Shift(false, l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
+                let jk = lk.max(rk);
+                let plain = match op {
+                    BinaryOp::Add => Some((b'+', jk.max(Kind::Whole))),
+                    BinaryOp::Sub => Some((b'-', jk.max(Kind::Whole))),
+                    BinaryOp::Mul => Some((b'*', jk.max(Kind::Whole))),
+                    BinaryOp::Div => Some((b'/', Kind::Double)),
+                    BinaryOp::Mod => Some((b'%', jk.max(Kind::Whole))),
+                    BinaryOp::Pow => Some((b'^', jk.max(Kind::Whole))),
+                    _ => None,
+                };
+                if let Some((sym, kind)) = plain {
+                    return Ok((Node::Bin(sym, Box::new(l), Box::new(r)), kind));
                 }
+                self.extended = true;
+                let (more, kind) = match op {
+                    BinaryOp::FloorDiv => (More::FloorDiv(l, r), jk.max(Kind::Whole)),
+                    BinaryOp::BitAnd => (More::Bits(BitOp::And, l, r), jk),
+                    BinaryOp::BitOr => (More::Bits(BitOp::Or, l, r), jk),
+                    BinaryOp::Shl => (More::Shift(true, l, r), jk.max(Kind::Whole)),
+                    BinaryOp::Shr => (More::Shift(false, l, r), jk.max(Kind::Whole)),
+                    _ => unreachable!(),
+                };
+                Ok((Node::More(Box::new(more)), kind))
             }
             Expr::Cmp { op, lhs, rhs } => {
                 let (l, _) = self.lower(lhs)?;
@@ -522,175 +440,114 @@ impl Lowerer {
     fn lower_call(&mut self, ident: &str, raw_args: &[Expr<'_>]) -> Result<(Node, Kind), String> {
         let resolved = ExprDialect::PointF64.resolve_call(ident, raw_args.len())?;
         let mut args = Vec::with_capacity(raw_args.len());
-        let mut kinds = Vec::with_capacity(raw_args.len());
+        let mut kinds = [Kind::Double; 3];
         let mut arg_bools = [false; 3];
         for (i, a) in raw_args.iter().enumerate() {
             let (node, kind) = self.lower(a)?;
             args.push(node);
-            kinds.push(kind);
-            if i < arg_bools.len() {
+            if i < kinds.len() {
+                kinds[i] = kind;
                 arg_bools[i] = kind == Kind::Bool;
             }
         }
 
-        let (node, kind) = match resolved {
+        type UnaryFn = fn(f64) -> f64;
+        let unary: Option<(UnaryFn, bool)> = match resolved {
             // Plain unary functions (every expression reader has always taken these).
-            ResolvedCall::Sqrt
-            | ResolvedCall::Abs
-            | ResolvedCall::Exp
-            | ResolvedCall::Ln
-            | ResolvedCall::Log10
-            | ResolvedCall::Sin
-            | ResolvedCall::Cos
-            | ResolvedCall::Tan
-            | ResolvedCall::Arcsin
-            | ResolvedCall::Arccos
-            | ResolvedCall::Arctan
-            | ResolvedCall::Floor
-            | ResolvedCall::Ceil => {
-                let function: fn(f64) -> f64 = match resolved {
-                    ResolvedCall::Sqrt => f64::sqrt,
-                    ResolvedCall::Abs => f64::abs,
-                    ResolvedCall::Exp => f64::exp,
-                    ResolvedCall::Ln => f64::ln,
-                    ResolvedCall::Log10 => f64::log10,
-                    ResolvedCall::Sin => f64::sin,
-                    ResolvedCall::Cos => f64::cos,
-                    ResolvedCall::Tan => f64::tan,
-                    ResolvedCall::Arcsin => f64::asin,
-                    ResolvedCall::Arccos => f64::acos,
-                    ResolvedCall::Arctan => f64::atan,
-                    ResolvedCall::Floor => f64::floor,
-                    ResolvedCall::Ceil => f64::ceil,
-                    _ => unreachable!(),
-                };
-                let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::Call(function, Box::new(arg)), Kind::Double)
-            }
+            ResolvedCall::Sqrt => Some((f64::sqrt, false)),
+            ResolvedCall::Abs => Some((f64::abs, false)),
+            ResolvedCall::Exp => Some((f64::exp, false)),
+            ResolvedCall::Ln => Some((f64::ln, false)),
+            ResolvedCall::Log10 => Some((f64::log10, false)),
+            ResolvedCall::Sin => Some((f64::sin, false)),
+            ResolvedCall::Cos => Some((f64::cos, false)),
+            ResolvedCall::Tan => Some((f64::tan, false)),
+            ResolvedCall::Arcsin => Some((f64::asin, false)),
+            ResolvedCall::Arccos => Some((f64::acos, false)),
+            ResolvedCall::Arctan => Some((f64::atan, false)),
+            ResolvedCall::Floor => Some((f64::floor, false)),
+            ResolvedCall::Ceil => Some((f64::ceil, false)),
             // Extended unary math functions.
-            ResolvedCall::Log1p
-            | ResolvedCall::Expm1
-            | ResolvedCall::Sinh
-            | ResolvedCall::Cosh
-            | ResolvedCall::Tanh
-            | ResolvedCall::Arcsinh
-            | ResolvedCall::Arccosh
-            | ResolvedCall::Arctanh
-            | ResolvedCall::Round
-            | ResolvedCall::Real
-            | ResolvedCall::OnesLike => {
-                self.extended = true;
-                let function: fn(f64) -> f64 = match resolved {
-                    ResolvedCall::Log1p => f64::ln_1p,
-                    ResolvedCall::Expm1 => f64::exp_m1,
-                    ResolvedCall::Sinh => f64::sinh,
-                    ResolvedCall::Cosh => f64::cosh,
-                    ResolvedCall::Tanh => f64::tanh,
-                    ResolvedCall::Arcsinh => f64::asinh,
-                    ResolvedCall::Arccosh => f64::acosh,
-                    ResolvedCall::Arctanh => f64::atanh,
-                    // numpy rounds a half to the even neighbour.
-                    ResolvedCall::Round => f64::round_ties_even,
-                    ResolvedCall::Real => |x| x,
-                    // One where the argument has a value; nowhere, as everything, where it has none.
-                    ResolvedCall::OnesLike => |x| if x.is_nan() { x } else { 1.0 },
-                    _ => unreachable!(),
-                };
-                let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::Call(function, Box::new(arg)), Kind::Double)
-            }
-            // Float classification predicates.
-            ResolvedCall::IsFinite | ResolvedCall::IsNan | ResolvedCall::IsInf => {
-                self.extended = true;
-                let pred = match resolved {
-                    ResolvedCall::IsFinite => Predicate::Finite,
-                    ResolvedCall::IsNan => Predicate::Nan,
-                    ResolvedCall::IsInf => Predicate::Inf,
-                    _ => unreachable!(),
-                };
-                let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::More(Box::new(More::Predicate(pred, arg))), Kind::Bool)
-            }
-            // Binary math functions.
-            ResolvedCall::Arctan2
-            | ResolvedCall::Fmod
-            | ResolvedCall::Minimum
-            | ResolvedCall::Maximum => {
-                self.extended = true;
-                let function: fn(f64, f64) -> f64 = match resolved {
-                    ResolvedCall::Arctan2 => f64::atan2,
-                    ResolvedCall::Fmod => |a, b| a % b,
-                    ResolvedCall::Minimum => minimum,
-                    ResolvedCall::Maximum => maximum,
-                    _ => unreachable!(),
-                };
-                let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-                let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::More(Box::new(More::Call2(function, a, b))), Kind::Double)
-            }
-            // Conditional `where(c, a, b)`.
-            ResolvedCall::Where => {
-                self.extended = true;
-                let (ka, kb) = (kinds[1], kinds[2]);
-                let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-                let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                let c = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::More(Box::new(More::Where(c, a, b))), ka.max(kb))
-            }
-            // Set membership `in(x, v1, ..., vN)`.
-            ResolvedCall::In(_) => {
-                self.extended = true;
-                let x = args.remove(0);
-                (
-                    Node::More(Box::new(More::In(x, args.into_boxed_slice()))),
-                    Kind::Bool,
-                )
-            }
-            // Functional bitwise / QA helpers.
-            ResolvedCall::BitAnd
-            | ResolvedCall::BitOr
-            | ResolvedCall::BitXor
-            | ResolvedCall::Shl
-            | ResolvedCall::Shr
-            | ResolvedCall::Bit => {
-                self.extended = true;
-                let (ka, kb) = (kinds[0], kinds[1]);
-                let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-                let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                let (more, kind) = match resolved {
-                    ResolvedCall::BitAnd => (More::Bits(BitOp::And, a, b), ka.max(kb)),
-                    ResolvedCall::BitOr => (More::Bits(BitOp::Or, a, b), ka.max(kb)),
-                    ResolvedCall::BitXor => (More::Bits(BitOp::Xor, a, b), ka.max(kb)),
-                    ResolvedCall::Shl => (More::Shift(true, a, b), ka.max(kb).max(Kind::Whole)),
-                    ResolvedCall::Shr => (More::Shift(false, a, b), ka.max(kb).max(Kind::Whole)),
-                    ResolvedCall::Bit => (More::Bit(a, b), Kind::Bool),
-                    _ => unreachable!(),
-                };
-                (Node::More(Box::new(more)), kind)
-            }
-            ResolvedCall::BitNotInt => {
-                self.extended = true;
-                let ka = kinds[0];
-                let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                (Node::More(Box::new(More::BitNotInt(arg))), ka.max(Kind::Whole))
-            }
-            ResolvedCall::Log2
-            | ResolvedCall::Db
-            | ResolvedCall::Sign
-            | ResolvedCall::Trunc
-            | ResolvedCall::Clip
-            | ResolvedCall::Median(_)
-            | ResolvedCall::Std(_)
-            | ResolvedCall::Var(_)
-            | ResolvedCall::FocalMax
-            | ResolvedCall::FocalMin
-            | ResolvedCall::FocalMean
-            | ResolvedCall::FocalStd
-            | ResolvedCall::Dx
-            | ResolvedCall::Dy
-            | ResolvedCall::Grad => {
-                unreachable!("rejected by ExprDialect::PointF64::resolve_call")
-            }
+            ResolvedCall::Log1p => Some((f64::ln_1p, true)),
+            ResolvedCall::Expm1 => Some((f64::exp_m1, true)),
+            ResolvedCall::Sinh => Some((f64::sinh, true)),
+            ResolvedCall::Cosh => Some((f64::cosh, true)),
+            ResolvedCall::Tanh => Some((f64::tanh, true)),
+            ResolvedCall::Arcsinh => Some((f64::asinh, true)),
+            ResolvedCall::Arccosh => Some((f64::acosh, true)),
+            ResolvedCall::Arctanh => Some((f64::atanh, true)),
+            // numpy rounds a half to the even neighbour.
+            ResolvedCall::Round => Some((f64::round_ties_even, true)),
+            ResolvedCall::Real => Some((|x| x, true)),
+            // One where the argument has a value; nowhere, as everything, where it has none.
+            ResolvedCall::OnesLike => Some((|x| if x.is_nan() { x } else { 1.0 }, true)),
+            _ => None,
+        };
+        let (node, kind) = if let Some((function, is_extended)) = unary {
+            self.extended |= is_extended;
+            let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+            (Node::Call(function, Box::new(arg)), Kind::Double)
+        } else {
+            self.extended = true;
+            let (more, kind) = match resolved {
+                ResolvedCall::IsFinite | ResolvedCall::IsNan | ResolvedCall::IsInf => {
+                    let pred = match resolved {
+                        ResolvedCall::IsFinite => Predicate::Finite,
+                        ResolvedCall::IsNan => Predicate::Nan,
+                        _ => Predicate::Inf,
+                    };
+                    let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Predicate(pred, arg), Kind::Bool)
+                }
+                ResolvedCall::Arctan2
+                | ResolvedCall::Fmod
+                | ResolvedCall::Minimum
+                | ResolvedCall::Maximum => {
+                    let function: fn(f64, f64) -> f64 = match resolved {
+                        ResolvedCall::Arctan2 => f64::atan2,
+                        ResolvedCall::Fmod => |a, b| a % b,
+                        ResolvedCall::Minimum => minimum,
+                        _ => maximum,
+                    };
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Call2(function, a, b), Kind::Double)
+                }
+                ResolvedCall::Where => {
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let c = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Where(c, a, b), kinds[1].max(kinds[2]))
+                }
+                ResolvedCall::In(_) => {
+                    let x = args.remove(0);
+                    (More::In(x, args.into_boxed_slice()), Kind::Bool)
+                }
+                ResolvedCall::BitAnd
+                | ResolvedCall::BitOr
+                | ResolvedCall::BitXor
+                | ResolvedCall::Shl
+                | ResolvedCall::Shr
+                | ResolvedCall::Bit => {
+                    let jk = kinds[0].max(kinds[1]);
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    match resolved {
+                        ResolvedCall::BitAnd => (More::Bits(BitOp::And, a, b), jk),
+                        ResolvedCall::BitOr => (More::Bits(BitOp::Or, a, b), jk),
+                        ResolvedCall::BitXor => (More::Bits(BitOp::Xor, a, b), jk),
+                        ResolvedCall::Shl => (More::Shift(true, a, b), jk.max(Kind::Whole)),
+                        ResolvedCall::Shr => (More::Shift(false, a, b), jk.max(Kind::Whole)),
+                        _ => (More::Bit(a, b), Kind::Bool),
+                    }
+                }
+                ResolvedCall::BitNotInt => {
+                    let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::BitNotInt(arg), kinds[0].max(Kind::Whole))
+                }
+                _ => unreachable!("rejected by ExprDialect::PointF64::resolve_call"),
+            };
+            (Node::More(Box::new(more)), kind)
         };
         debug_assert_eq!(
             kind == Kind::Bool,

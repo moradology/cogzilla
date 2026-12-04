@@ -119,23 +119,11 @@ impl SpectralExpr {
     /// Returns `f32::NAN` if `b.len() < self.required_bands()`.
     #[inline(always)]
     pub fn eval_slice(self, b: &[f32]) -> f32 {
-        match self.required_bands() {
-            1 => match b {
-                [b0, ..] => self.eval1(*b0),
-                _ => f32::NAN,
-            },
-            2 => match b {
-                [b0, b1, ..] => self.eval2(*b0, *b1),
-                _ => f32::NAN,
-            },
-            3 => match b {
-                [b0, b1, b2, ..] => self.eval3(*b0, *b1, *b2),
-                _ => f32::NAN,
-            },
-            4 => match b {
-                [b0, b1, b2, b3, ..] => self.eval4(*b0, *b1, *b2, *b3),
-                _ => f32::NAN,
-            },
+        match (self.required_bands(), b) {
+            (1, [b0, ..]) => self.eval1(*b0),
+            (2, [b0, b1, ..]) => self.eval2(*b0, *b1),
+            (3, [b0, b1, b2, ..]) => self.eval3(*b0, *b1, *b2),
+            (4, [b0, b1, b2, b3, ..]) => self.eval4(*b0, *b1, *b2, *b3),
             _ => f32::NAN,
         }
     }
@@ -150,40 +138,13 @@ impl SpectralExpr {
 
     #[inline(always)]
     pub fn eval2(self, a: f32, b: f32) -> f32 {
-        use crate::expr_vm::DIV_EPSILON;
+        use crate::expr_vm::tile_div;
         match self {
-            Self::NormalizedDiff => {
-                let d = a + b;
-                if d.abs() < DIV_EPSILON {
-                    f32::NAN
-                } else {
-                    (a - b) / d
-                }
-            }
-            Self::Savi => {
-                let d = a + b + 0.5;
-                if d.abs() < DIV_EPSILON {
-                    f32::NAN
-                } else {
-                    1.5 * (a - b) / d
-                }
-            }
-            Self::Ratio => {
-                if b.abs() < DIV_EPSILON {
-                    f32::NAN
-                } else {
-                    a / b
-                }
-            }
+            Self::NormalizedDiff => tile_div(a - b, a + b),
+            Self::Savi => tile_div(1.5 * (a - b), a + b + 0.5),
+            Self::Ratio => tile_div(a, b),
             Self::Diff => a - b,
-            Self::Evi2 => {
-                let d = a + 2.4 * b + 1.0;
-                if d.abs() < DIV_EPSILON {
-                    f32::NAN
-                } else {
-                    2.5 * (a - b) / d
-                }
-            }
+            Self::Evi2 => tile_div(2.5 * (a - b), a + 2.4 * b + 1.0),
             Self::Msavi => {
                 let t = 2.0 * a + 1.0;
                 let disc = t * t - 8.0 * (a - b);
@@ -193,171 +154,65 @@ impl SpectralExpr {
                     0.5 * (t - disc.sqrt())
                 }
             }
-            Self::Rvi => {
-                let d = a + b;
-                if d.abs() < DIV_EPSILON {
-                    f32::NAN
-                } else {
-                    4.0 * b / d
-                }
-            }
+            Self::Rvi => tile_div(4.0 * b, a + b),
             _ => f32::NAN,
         }
     }
 
     #[inline(always)]
     pub fn eval3(self, nir: f32, red: f32, blue: f32) -> f32 {
-        let d = nir + 6.0 * red - 7.5 * blue + 1.0;
-        if d.abs() < crate::expr_vm::DIV_EPSILON {
-            f32::NAN
-        } else {
-            2.5 * (nir - red) / d
-        }
+        crate::expr_vm::tile_div(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0)
     }
 
     #[inline(always)]
     pub fn eval4(self, swir: f32, red: f32, nir: f32, blue: f32) -> f32 {
         let sr = swir + red;
         let nb = nir + blue;
-        let d = sr + nb;
-        if d.abs() < crate::expr_vm::DIV_EPSILON {
-            f32::NAN
-        } else {
-            (sr - nb) / d
-        }
+        crate::expr_vm::tile_div(sr - nb, sr + nb)
     }
 
     /// Canonical `expr_vm::Op` bytecode sequence for built-in single-output spectral indices.
     /// Returns `None` for multi-channel `SarRgb`. Used as the single source of truth so GPU
     /// compilation (`compile_spectral_to_gpu`) cannot drift from the CPU definitions above.
     pub fn to_ops(self) -> Option<&'static [crate::expr_vm::Op]> {
-        use crate::expr_vm::Op;
-        static DB_OPS: [Op; 2] = [Op::LoadBand(0), Op::Db];
-        static ND_OPS: [Op; 7] = [
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Sub,
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Add,
-            Op::Div,
-        ];
-        static SAVI_OPS: [Op; 11] = [
-            Op::PushConst(1.5),
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Sub,
-            Op::Mul,
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Add,
-            Op::PushConst(0.5),
-            Op::Add,
-            Op::Div,
-        ];
-        static RATIO_OPS: [Op; 3] = [Op::LoadBand(0), Op::LoadBand(1), Op::Div];
-        static DIFF_OPS: [Op; 3] = [Op::LoadBand(0), Op::LoadBand(1), Op::Sub];
-        static EVI_OPS: [Op; 17] = [
-            Op::PushConst(2.5),
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Sub,
-            Op::Mul,
-            Op::LoadBand(0),
-            Op::PushConst(6.0),
-            Op::LoadBand(1),
-            Op::Mul,
-            Op::Add,
-            Op::PushConst(7.5),
-            Op::LoadBand(2),
-            Op::Mul,
-            Op::Sub,
-            Op::PushConst(1.0),
-            Op::Add,
-            Op::Div,
-        ];
-        static EVI2_OPS: [Op; 13] = [
-            Op::PushConst(2.5),
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Sub,
-            Op::Mul,
-            Op::LoadBand(0),
-            Op::PushConst(2.4),
-            Op::LoadBand(1),
-            Op::Mul,
-            Op::Add,
-            Op::PushConst(1.0),
-            Op::Add,
-            Op::Div,
-        ];
-        static MSAVI_OPS: [Op; 26] = [
-            Op::PushConst(0.5),
-            Op::PushConst(2.0),
-            Op::LoadBand(0),
-            Op::Mul,
-            Op::PushConst(1.0),
-            Op::Add,
-            Op::PushConst(2.0),
-            Op::LoadBand(0),
-            Op::Mul,
-            Op::PushConst(1.0),
-            Op::Add,
-            Op::PushConst(2.0),
-            Op::LoadBand(0),
-            Op::Mul,
-            Op::PushConst(1.0),
-            Op::Add,
-            Op::Mul,
-            Op::PushConst(8.0),
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Sub,
-            Op::Mul,
-            Op::Sub,
-            Op::Sqrt,
-            Op::Sub,
-            Op::Mul,
-        ];
-        static RVI_OPS: [Op; 7] = [
-            Op::PushConst(4.0),
-            Op::LoadBand(1),
-            Op::Mul,
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Add,
-            Op::Div,
-        ];
-        static BSI_OPS: [Op; 15] = [
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Add,
-            Op::LoadBand(2),
-            Op::LoadBand(3),
-            Op::Add,
-            Op::Sub,
-            Op::LoadBand(0),
-            Op::LoadBand(1),
-            Op::Add,
-            Op::LoadBand(2),
-            Op::LoadBand(3),
-            Op::Add,
-            Op::Add,
-            Op::Div,
-        ];
-        match self {
-            Self::Db => Some(&DB_OPS),
-            Self::NormalizedDiff => Some(&ND_OPS),
-            Self::Savi => Some(&SAVI_OPS),
-            Self::Ratio => Some(&RATIO_OPS),
-            Self::Diff => Some(&DIFF_OPS),
-            Self::Evi => Some(&EVI_OPS),
-            Self::Evi2 => Some(&EVI2_OPS),
-            Self::Msavi => Some(&MSAVI_OPS),
-            Self::Rvi => Some(&RVI_OPS),
-            Self::Bsi => Some(&BSI_OPS),
-            Self::SarRgb => None,
-        }
+        use crate::expr_vm::Op::*;
+        Some(match self {
+            Self::Db => &[LoadBand(0), Db],
+            Self::NormalizedDiff => &[
+                LoadBand(0), LoadBand(1), Sub, LoadBand(0), LoadBand(1), Add, Div,
+            ],
+            Self::Savi => &[
+                PushConst(1.5), LoadBand(0), LoadBand(1), Sub, Mul,
+                LoadBand(0), LoadBand(1), Add, PushConst(0.5), Add, Div,
+            ],
+            Self::Ratio => &[LoadBand(0), LoadBand(1), Div],
+            Self::Diff => &[LoadBand(0), LoadBand(1), Sub],
+            Self::Evi => &[
+                PushConst(2.5), LoadBand(0), LoadBand(1), Sub, Mul,
+                LoadBand(0), PushConst(6.0), LoadBand(1), Mul, Add,
+                PushConst(7.5), LoadBand(2), Mul, Sub, PushConst(1.0), Add, Div,
+            ],
+            Self::Evi2 => &[
+                PushConst(2.5), LoadBand(0), LoadBand(1), Sub, Mul,
+                LoadBand(0), PushConst(2.4), LoadBand(1), Mul, Add, PushConst(1.0), Add, Div,
+            ],
+            Self::Msavi => &[
+                PushConst(0.5),
+                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add,
+                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add,
+                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add, Mul,
+                PushConst(8.0), LoadBand(0), LoadBand(1), Sub, Mul,
+                Sub, Sqrt, Sub, Mul,
+            ],
+            Self::Rvi => &[
+                PushConst(4.0), LoadBand(1), Mul, LoadBand(0), LoadBand(1), Add, Div,
+            ],
+            Self::Bsi => &[
+                LoadBand(0), LoadBand(1), Add, LoadBand(2), LoadBand(3), Add, Sub,
+                LoadBand(0), LoadBand(1), Add, LoadBand(2), LoadBand(3), Add, Add, Div,
+            ],
+            Self::SarRgb => return None,
+        })
     }
 }
 
