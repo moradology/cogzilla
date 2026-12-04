@@ -57,31 +57,21 @@ struct InflightGuard<'a> {
     map: &'a SyncMap<String, InflightCell>,
     key: String,
     cell: InflightCell,
-    completed: bool,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl InflightGuard<'_> {
-    fn complete(mut self, res: Result<Arc<Vec<f64>>, Arc<TilerError>>) {
-        self.completed = true;
-        {
-            let mut lock = self.cell.result.lock().unwrap_or_else(|e| e.into_inner());
-            *lock = Some(res);
-        }
-        self.map
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
-        self.cell.notify.notify_waiters();
+    fn complete(self, res: Result<Arc<Vec<f64>>, Arc<TilerError>>) {
+        *self.cell.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.map
-                .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
-            self.cell.notify.notify_waiters();
-        }
+        self.map
+            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
+        self.cell.notify.notify_waiters();
     }
 }
 
@@ -247,7 +237,6 @@ impl AutoRescaleCache {
 
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let mut sample_fn = Some(sample_fn);
             loop {
                 if let Some(hit) = self.get_cached(&key) {
                     return Ok(hit);
@@ -275,14 +264,8 @@ impl AutoRescaleCache {
                         map: &self.inflight,
                         key: key.clone(),
                         cell: Arc::clone(&cell),
-                        completed: false,
                     };
-                    let Some(f) = sample_fn.take() else {
-                        return Err(TilerError::BadRequest(
-                            "internal error: singleflight owner executed more than once".into(),
-                        ));
-                    };
-                    let res = f().await;
+                    let res = sample_fn().await;
                     return match res {
                         Ok(mut vals) => {
                             vals.retain(|v| v.is_finite());

@@ -171,6 +171,26 @@ impl ByteBudget {
         }
     }
 
+    /// Remove entries from `map` where `removed_units(k, v)` returns `Some(units)` and
+    /// subtract the accumulated total from the budget once.
+    pub(crate) fn remove_where<K: Eq + std::hash::Hash, E>(
+        &self,
+        map: &SyncMap<K, E>,
+        mut removed_units: impl FnMut(&K, &E) -> Option<u64>,
+    ) {
+        let mut removed = 0u64;
+        map.retain(|k, entry| match removed_units(k, entry) {
+            Some(units) => {
+                removed = removed.saturating_add(units);
+                false
+            }
+            None => true,
+        });
+        if removed > 0 {
+            self.sub(removed);
+        }
+    }
+
     /// Run the single-evictor loop with two-pass cold-first eviction until
     /// usage `<= max_bytes` or no evictable entries remain. Re-reads `self.max` on every check
     /// so an in-progress evictor honors concurrent [`Self::set_max_bytes`] shrinks.
@@ -671,31 +691,12 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        // Bind `start_epoch` capture and flight-slot enrollment atomically under
-        // `publish_lock.read()`, then drop the read guard BEFORE awaiting the per-key mutex.
-        // If `clear()` detached our flight slot while we were queued behind an earlier leader,
-        // re-enroll in the current epoch so post-clear followers coalesce into one fetch and
-        // publish into the new epoch instead of refetching serially under the stale epoch.
-        let arc_key: Arc<str> = Arc::from(key);
-        let (start_epoch, _guard) = loop {
-            let (epoch, mut guard) = self.enroll_with_epoch(Arc::clone(&arc_key));
-            guard.acquire().await;
-            if let Some(hit) = self.get(key) {
-                return Ok(hit);
-            }
-            if self.clear_epoch() == epoch {
-                break (epoch, guard);
-            }
-        };
-        let res = fetch().await;
-        if let Ok(ref val) = res {
-            let bytes = size_of(&arc_key, val);
-            self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);
-        }
-        res
+        self.get_or_try_fetch_opt(key, size_of, || async move { fetch().await.map(Some) })
+            .await
+            .map(|opt| match opt {
+                Some(v) => v,
+                None => unreachable!("get_or_try_fetch always wraps Ok values in Some"),
+            })
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
@@ -768,18 +769,9 @@ impl<V> SingleflightLruCache<V> {
     }
 
     pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
-        let mut removed = 0u64;
-        self.map.retain(|k, entry| {
-            if keep(k) {
-                true
-            } else {
-                removed = removed.saturating_add(entry.bytes);
-                false
-            }
+        self.budget.remove_where(&self.map, |k, entry| {
+            (!keep(k)).then_some(entry.bytes)
         });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
     }
 
     /// Clear the cache, bumping `clear_epoch` and invoking `detach` while holding
@@ -793,14 +785,7 @@ impl<V> SingleflightLruCache<V> {
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         detach();
         self.inflight.clear();
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.retain_keys(|_| false);
     }
 
     pub fn clear(&self) {

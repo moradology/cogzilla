@@ -335,7 +335,7 @@ impl std::fmt::Debug for SingleflightBlockCache {
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
     /// Caller owns the miss and MUST wrap the returned flight in [`SingleflightBlockCache::guard`]
-    /// (or call `complete`, `fail`, or `abort`).
+    /// so completion, failure, and cancellation are flight-identity and epoch checked.
     Owner(Arc<InFlightBlock>),
     /// Another worker is currently fetching/decoding this block; await this flight and check its outcome.
     Wait(Arc<InFlightBlock>),
@@ -449,17 +449,16 @@ impl SingleflightBlockCache {
         )
     }
 
-    /// Complete an in-flight fetch, storing the decoded tile and waking all singleflight waiters.
-    pub fn complete(&self, key: BlockKey, tile: Arc<DecodedTile>) {
+    /// Insert a ready tile directly (for non-singleflight paths such as synthetic sparse/fill
+    /// blocks). Singleflight owners MUST use [`Self::guard`] so publication is flight-identity and
+    /// `clear_epoch` checked.
+    pub fn insert_ready(&self, key: BlockKey, tile: Arc<DecodedTile>) {
         let new_bytes = tile_bytes(&tile) as u64;
         let (flight, now_bytes) = {
             let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-            // Account for `new_bytes` *before* making the entry visible in `self.map` so a
-            // concurrent eviction can never subtract `new_bytes` before we add it (which would
-            // clamp `saturating_sub` to 0 and permanently leak `new_bytes` into `current_bytes`).
             let mut now_bytes = self.budget.add(new_bytes);
             let entry = CacheEntry::Ready {
-                tile: tile.clone(),
+                tile,
                 last_used: AtomicU64::new(self.tick()),
             };
             let (flight, old_bytes) = match self.map.insert(key, entry) {
@@ -467,9 +466,6 @@ impl SingleflightBlockCache {
                 Some(CacheEntry::Ready { tile: old, .. }) => (None, tile_bytes(&old) as u64),
                 None => (None, 0),
             };
-            if let Some(ref f) = flight {
-                f.set_outcome(Ok(tile));
-            }
             if old_bytes > 0 {
                 now_bytes = self.budget.sub(old_bytes);
             }
@@ -481,32 +477,6 @@ impl SingleflightBlockCache {
         let limit = self.effective_limit();
         if now_bytes > limit {
             self.budget.evict_to_limit(self, limit);
-        }
-    }
-
-    /// Fail an in-flight fetch with an explicit upstream/decode error, broadcasting the shared
-    /// error to all parked waiters so they fail in 1 RTT instead of retrying serially.
-    pub fn fail(&self, key: &BlockKey, err: Arc<IoError>) {
-        // Set outcome *inside* `remove_if` while holding the shard write lock so no waiter can
-        // observe the key removed before `take_outcome()` is populated.
-        if let Some((_, CacheEntry::InFlight(f))) = self.map.remove_if(key, |_, v| {
-            if let CacheEntry::InFlight(f) = v {
-                f.set_outcome(Err(err.clone()));
-                true
-            } else {
-                false
-            }
-        }) {
-            f.notify.notify_waiters();
-        }
-    }
-
-    /// Abort an in-flight fetch on leader cancellation so parked waiters can take over cleanly.
-    pub fn abort(&self, key: &BlockKey) {
-        if let Some((_, CacheEntry::InFlight(f))) =
-            self.map.remove_if(key, |_, v| matches!(v, CacheEntry::InFlight(_)))
-        {
-            f.notify.notify_waiters();
         }
     }
 
@@ -589,64 +559,43 @@ impl SingleflightBlockCache {
         }
     }
 
-    /// Clear all cached Ready blocks and detach active InFlight singleflight entries under
-    /// `publish_lock.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
-    /// tiles after invalidation while parked waiters are woken cleanly without deadlocking.
-    pub fn clear(&self) {
-        let mut removed_bytes = 0u64;
+    fn invalidate(&self, dataset_id: Option<u64>) {
         let mut detached_flights: Vec<Arc<InFlightBlock>> = Vec::new();
         {
             let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-            self.map.retain(|_, entry| match entry {
-                CacheEntry::InFlight(f) => {
-                    detached_flights.push(f.clone());
-                    false
+            if dataset_id.is_none() {
+                self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.budget.remove_where(&self.map, |key, entry| {
+                if dataset_id.is_some_and(|id| key.dataset_id != id) {
+                    return None;
                 }
-                CacheEntry::Ready { tile, .. } => {
-                    removed_bytes = removed_bytes.saturating_add(tile_bytes(tile) as u64);
-                    false
+                match entry {
+                    CacheEntry::InFlight(f) => {
+                        detached_flights.push(f.clone());
+                        Some(0)
+                    }
+                    CacheEntry::Ready { tile, .. } => Some(tile_bytes(tile) as u64),
                 }
             });
-            if removed_bytes > 0 {
-                self.budget.sub(removed_bytes);
-            }
         }
         for flight in detached_flights {
             flight.notify.notify_waiters();
         }
     }
 
+    /// Clear all cached Ready blocks and detach active InFlight singleflight entries under
+    /// `publish_lock.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
+    /// tiles after invalidation while parked waiters are woken cleanly without deadlocking.
+    pub fn clear(&self) {
+        self.invalidate(None);
+    }
+
     /// Evict all cached ready blocks and detach active in-flight singleflight entries belonging
     /// to `dataset_id` under `publish_lock.write()`, waking parked waiters on detached flights
     /// while leaving all other datasets untouched.
     pub fn evict_dataset(&self, dataset_id: u64) {
-        let mut removed_bytes = 0u64;
-        let mut detached_flights: Vec<Arc<InFlightBlock>> = Vec::new();
-        {
-            let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.map.retain(|key, entry| {
-                if key.dataset_id != dataset_id {
-                    return true;
-                }
-                match entry {
-                    CacheEntry::InFlight(f) => {
-                        detached_flights.push(f.clone());
-                        false
-                    }
-                    CacheEntry::Ready { tile, .. } => {
-                        removed_bytes = removed_bytes.saturating_add(tile_bytes(tile) as u64);
-                        false
-                    }
-                }
-            });
-            if removed_bytes > 0 {
-                self.budget.sub(removed_bytes);
-            }
-        }
-        for flight in detached_flights {
-            flight.notify.notify_waiters();
-        }
+        self.invalidate(Some(dataset_id));
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -876,29 +825,25 @@ impl RawBlockCache {
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.budget
+            .remove_where(&self.map, |_, entry| Some(entry.bytes.len() as u64));
     }
 
     /// Evict all cached raw compressed blocks belonging to `dataset_id`.
     pub fn evict_dataset(&self, dataset_id: u64) {
-        let mut removed = 0u64;
-        self.map.retain(|key, entry| {
-            if key.dataset_id != dataset_id {
-                return true;
-            }
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
+        self.budget.remove_where(&self.map, |key, entry| {
+            (key.dataset_id == dataset_id).then_some(entry.bytes.len() as u64)
         });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+    }
+
+    fn eviction_target(
+        &self,
+    ) -> crate::budget::StampedMapEvictTarget<'_, BlockKey, RawEntry> {
+        crate::budget::StampedMapEvictTarget::byte_bounded(
+            &self.map,
+            |e| &e.last_used,
+            |e| e.bytes.len() as u64,
+        )
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -910,11 +855,7 @@ impl EvictTarget for RawBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        let mut out = Vec::new();
-        self.map.for_each(|k, v| {
-            out.push((v.last_used.load(Ordering::Relaxed), *k));
-        });
-        out
+        self.eviction_target().candidates()
     }
 
     fn sample_candidates(
@@ -922,26 +863,16 @@ impl EvictTarget for RawBlockCache {
         start_shard: usize,
         shard_count: usize,
     ) -> Option<SampledCandidates<BlockKey>> {
-        let total = self.map.shard_count();
-        if total <= 1 {
-            return None;
-        }
-        let mut out = Vec::new();
-        self.map
-            .for_each_in_shards(start_shard, shard_count, |k, v| {
-                out.push((v.last_used.load(Ordering::Relaxed), *k));
-            });
-        Some((out, total))
+        self.eviction_target()
+            .sample_candidates(start_shard, shard_count)
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
-            .map(|(_, v)| v.bytes.len() as u64)
+        self.eviction_target().remove_if_cold(key, expected_stamp)
     }
 
     fn remove_now(&self, key: &BlockKey) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+        self.eviction_target().remove_now(key)
     }
 }
 
@@ -1008,8 +939,7 @@ mod tests {
     }
 
     fn insert(cache: &SingleflightBlockCache, i: u32) {
-        assert!(matches!(cache.acquire(key(i)), LookupResult::Owner(_)));
-        cache.complete(key(i), block());
+        cache.insert_ready(key(i), block());
     }
 
     fn contains(cache: &SingleflightBlockCache, i: u32) -> bool {
@@ -1199,10 +1129,14 @@ mod tests {
         let ds2_inflight = key_for_dataset(2, 2);
 
         // Seed ready tiles in both datasets.
-        assert!(matches!(cache.acquire(ds1_ready), LookupResult::Owner(_)));
-        cache.complete(ds1_ready, block_with_value(1.0));
-        assert!(matches!(cache.acquire(ds2_ready), LookupResult::Owner(_)));
-        cache.complete(ds2_ready, block_with_value(2.0));
+        let LookupResult::Owner(f_ds1) = cache.acquire(ds1_ready) else {
+            panic!("expected Owner");
+        };
+        cache.guard(ds1_ready, f_ds1).complete(block_with_value(1.0));
+        let LookupResult::Owner(f_ds2) = cache.acquire(ds2_ready) else {
+            panic!("expected Owner");
+        };
+        cache.guard(ds2_ready, f_ds2).complete(block_with_value(2.0));
         assert_eq!(cache.current_bytes(), 2 * BLOCK_BYTES);
 
         // Start in-flight leaders in both datasets, plus a waiter on dataset 1.
