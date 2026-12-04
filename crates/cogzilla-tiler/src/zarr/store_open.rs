@@ -1305,8 +1305,15 @@ mod tests {
             .unwrap()
             .expect("sharding config");
         let index_cache = ShardIndexCache::new();
+        // Warm the shard index at v1 so the subsequent inner-chunk payload read issues an
+        // `If-Match: "shard-v1"` range request rather than satisfying the tiny shard in 1 RTT
+        // from `get_shard_index_tail`'s speculative tail buffer.
+        let _ = index_cache
+            .get_or_fetch(&adapter, "c/0/0", &cfg)
+            .await
+            .expect("warm v1 shard index");
 
-        // Reading inner chunk [0, 0] fetches v1 index (ETag "shard-v1"), then payload read
+        // Reading inner chunk [0, 0] uses the cached v1 index (ETag "shard-v1"), then payload read
         // triggers shard swap to v2 -> server returns 412 -> adapter evicts stale shard index ->
         // sharding retries once -> returns consistent v2_c0!
         let got = cogzilla_zarr::sharding::read_sharded_inner_chunk(

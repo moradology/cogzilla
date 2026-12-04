@@ -156,6 +156,18 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// `/`). Returns `Ok(None)` when the key does not exist.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>;
 
+    /// Fetch raw bytes for an already-resolved [`ChunkLocation::StoreKey`] without re-running
+    /// [`VirtualChunkResolver`] lookup.
+    ///
+    /// Default delegates to [`Self::get`]; virtual wrappers override this to read directly from
+    /// their backing store so `A -> StoreKey("B")` does not re-resolve `B` through the manifest.
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get(key)
+    }
+
     /// Fetch byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
     fn get_range<'a>(
         &'a self,
@@ -390,6 +402,10 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
     /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
     /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
+    ///
+    /// Entries are treated as opaque byte buffers by the store: readers may append private
+    /// metadata trailers under their own cache-key namespaces (e.g. `#sharded/...` appends a
+    /// shard revision validator trailer).
     fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<Vec<u8>>> {
         None
     }
