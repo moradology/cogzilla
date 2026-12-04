@@ -2159,4 +2159,202 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn polar_curvilinear_grid_certification_and_warm_start_accuracy() {
+        // Arctic North-Pole stereographic curvilinear grid (64x64 vertices -> 4x4 = 16 patches)
+        // spanning latitudes ~75°N..89.76°N across all longitudes [-180, 180].
+        //
+        // Fast-path certification measurement (thresholds in `mark_overlapping_patches`:
+        // 3D chord span > 1.5, 2D lon span > 120°):
+        //   - Total patches:     16 (all 16 use tangent-plane projection, max_lat > 80°)
+        //   - Certified patches: 16 (may_overlap = false)
+        //   - Declined patches:   0 (may_overlap = true)
+        //   - Fast-path decline rate: 0 / 16 (0.0%)
+        let w = 64u32;
+        let h = 64u32;
+        let cx = (w as f64 - 1.0) * 0.5;
+        let cy = (h as f64 - 1.0) * 0.5;
+        // Scale so corner radius (31.5 * sqrt(2)) maps to colatitude 15° (lat = 75°N)
+        // under polar stereographic projection rho = 2 * tan(colat / 2).
+        let corner_rho = 2.0 * (15.0_f64.to_radians() * 0.5).tan();
+        let scale = corner_rho / (cx * std::f64::consts::SQRT_2);
+
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        for r in 0..h {
+            for c in 0..w {
+                let u = (c as f64) - cx;
+                let v = (r as f64) - cy;
+                // Gentle curvilinear warp around polar stereographic plane.
+                let x = (u + 0.15 * (v * 0.12).sin()) * scale;
+                let y = (v + 0.15 * (u * 0.12).cos()) * scale;
+                let rho = x.hypot(y);
+                let colat_deg = (2.0 * (rho * 0.5).atan()).to_degrees();
+                let lat = 90.0 - colat_deg;
+                let lon = y.atan2(x).to_degrees();
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                min_lon = min_lon.min(lon);
+                max_lon = max_lon.max(lon);
+                xs.push(lon);
+                ys.push(lat);
+            }
+        }
+        assert!(
+            (74.5..=75.5).contains(&min_lat) && (89.5..90.0).contains(&max_lat),
+            "unexpected polar lat range: [{min_lat}, {max_lat}]"
+        );
+        assert!(
+            min_lon < -175.0 && max_lon > 175.0,
+            "expected full [-180, 180] longitude span, got [{min_lon}, {max_lon}]"
+        );
+
+        let g = CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap();
+        let total_patches = g.patches.len();
+        let declined_patches = g.patches.iter().filter(|p| p.may_overlap).count();
+        let certified_patches = total_patches - declined_patches;
+        let tangent_patches = g.patches.iter().filter(|p| p.use_tangent).count();
+        assert_eq!(total_patches, 16);
+        assert_eq!(tangent_patches, 16);
+        assert_eq!(certified_patches, 16);
+        assert_eq!(declined_patches, 0);
+
+        let mut cursor = CurvilinearCursor::new();
+        for iy in 1..(h - 2) {
+            for ix in 1..(w - 2) {
+                let col = ix as f64 + 0.37;
+                let row = iy as f64 + 0.63;
+                let (lon, lat) = g.pixel_to_crs(col, row);
+                let ref_px = g
+                    .crs_to_pixel(lon, lat)
+                    .unwrap_or_else(|| panic!("polar cold BVH miss at ({col}, {row}) -> ({lon}, {lat})"));
+                let cur_px = g
+                    .crs_to_pixel_with_cursor(lon, lat, &mut cursor)
+                    .unwrap_or_else(|| panic!("polar cursor miss at ({col}, {row}) -> ({lon}, {lat})"));
+                let ref_err = (ref_px.0 - col).hypot(ref_px.1 - row);
+                let cur_err = (cur_px.0 - col).hypot(cur_px.1 - row);
+                let diff = (ref_px.0 - cur_px.0).hypot(ref_px.1 - cur_px.1);
+                // Above 80.5°N both `pixel_to_crs` and tangent-plane `crs_to_pixel` use spherical
+                // interpolation (round-trip < 1e-4 px; observed ~1.2e-12 px). In the 75°N..80°N
+                // fringe, `eval_quad_forward` uses planar lon/lat while the patch uses tangent
+                // plane, giving < 2.5e-3 px (observed ~1.9e-3 px). Warm-start matches cold BVH
+                // to < 1e-6 px everywhere (observed 0.0 px).
+                let tol = if lat > 80.5 { 1e-4 } else { 2.5e-3 };
+                assert!(
+                    ref_err < tol,
+                    "polar ref error {ref_err:.2e} px at ({col}, {row}) lat={lat:.2} -> {ref_px:?}"
+                );
+                assert!(
+                    cur_err < tol,
+                    "polar cursor error {cur_err:.2e} px at ({col}, {row}) lat={lat:.2} -> {cur_px:?}"
+                );
+                assert!(
+                    diff < 1e-6,
+                    "polar cursor/BVH mismatch {diff:.2e} px at ({col}, {row}): ref={ref_px:?} cur={cur_px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antimeridian_curvilinear_grid_certification_and_warm_start_accuracy() {
+        // Pacific curvilinear swath (64x48 vertices -> 4x3 = 12 patches) crossing ±180°
+        // from ~170°E to ~170°W (unwrapped 170°..190°, stored wrapped in [-180, 180]).
+        //
+        // Fast-path certification measurement (thresholds in `mark_overlapping_patches`:
+        // 3D chord span > 1.5, 2D lon span > 120°):
+        //   - Total patches:     12 (all 12 stay in unwrapped 2D lon/lat, use_tangent = false)
+        //   - Certified patches: 12 (may_overlap = false)
+        //   - Declined patches:   0 (may_overlap = true)
+        //   - Fast-path decline rate: 0 / 12 (0.0%)
+        let w = 64u32;
+        let h = 48u32;
+        let th = 14.0_f64.to_radians();
+        let (st, ct) = th.sin_cos();
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        for r in 0..h {
+            for c in 0..w {
+                let u = c as f64;
+                let v = r as f64;
+                // 20° longitude span across 63 intervals, rotated + gentle sinusoidal curvature.
+                let lx = u * (20.0 / 63.0) + 0.08 * (v * 0.14).sin();
+                let ly = v * (14.0 / 47.0) + 0.06 * (u * 0.11).cos();
+                let raw_lon = 170.0 + lx * ct - ly * st;
+                let lat = -5.0 + lx * st + ly * ct;
+                let lon = normalize_geographic_lon(raw_lon).unwrap();
+                xs.push(lon);
+                ys.push(lat);
+            }
+        }
+        let g = CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap();
+        assert!(g.crosses_antimeridian);
+
+        let total_patches = g.patches.len();
+        let declined_patches = g.patches.iter().filter(|p| p.may_overlap).count();
+        let certified_patches = total_patches - declined_patches;
+        let tangent_patches = g.patches.iter().filter(|p| p.use_tangent).count();
+        assert_eq!(total_patches, 12);
+        assert_eq!(tangent_patches, 0);
+        assert_eq!(certified_patches, 12);
+        assert_eq!(declined_patches, 0);
+
+        // Two separate coherent cursor scans: one in [-180, 180] (stepping directly across the
+        // +180°/-180° discontinuity) and one in [0, 360] (stepping smoothly across 180°).
+        let mut cursor_neg180 = CurvilinearCursor::new();
+        let mut cursor_0_360 = CurvilinearCursor::new();
+        let mut east_count = 0usize;
+        let mut west_count = 0usize;
+        for iy in 1..(h - 2) {
+            for ix in 1..(w - 2) {
+                let col = ix as f64 + 0.41;
+                let row = iy as f64 + 0.59;
+                let (lon_raw, lat) = g.pixel_to_crs(col, row);
+                let lon_neg180 = normalize_geographic_lon(lon_raw).unwrap();
+                let lon_0_360 = lon_neg180.rem_euclid(360.0);
+                if lon_neg180 > 0.0 {
+                    east_count += 1;
+                } else {
+                    west_count += 1;
+                }
+                for (qlon, cursor) in [
+                    (lon_neg180, &mut cursor_neg180),
+                    (lon_0_360, &mut cursor_0_360),
+                ] {
+                    let ref_px = g
+                        .crs_to_pixel(qlon, lat)
+                        .unwrap_or_else(|| panic!("antimeridian ref miss at ({col}, {row}) qlon={qlon}"));
+                    let cur_px = g
+                        .crs_to_pixel_with_cursor(qlon, lat, cursor)
+                        .unwrap_or_else(|| panic!("antimeridian cursor miss at ({col}, {row}) qlon={qlon}"));
+                    let ref_err = (ref_px.0 - col).hypot(ref_px.1 - row);
+                    let cur_err = (cur_px.0 - col).hypot(cur_px.1 - row);
+                    let diff = (ref_px.0 - cur_px.0).hypot(ref_px.1 - cur_px.1);
+                    assert!(
+                        ref_err < 1e-4,
+                        "antimeridian ref error {ref_err:.2e} px at ({col}, {row}) qlon={qlon}"
+                    );
+                    assert!(
+                        cur_err < 1e-4,
+                        "antimeridian cursor error {cur_err:.2e} px at ({col}, {row}) qlon={qlon}"
+                    );
+                    assert!(
+                        diff < 1e-6,
+                        "antimeridian cursor/BVH mismatch {diff:.2e} px at ({col}, {row}) qlon={qlon}"
+                    );
+                }
+            }
+        }
+        assert!(east_count > 100 && west_count > 100);
+
+        // Opposite hemisphere (Prime Meridian) must never snap onto the Pacific swath.
+        assert!(g.crs_to_pixel(0.0, 2.0).is_none());
+        assert!(g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_neg180).is_none());
+        assert!(g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_0_360).is_none());
+    }
 }
