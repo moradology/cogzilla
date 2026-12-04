@@ -519,23 +519,38 @@ where
             let compute_c = compute.clone();
             set.spawn(async move {
                 let mut local = Vec::new();
+                let mut local_busy = Vec::new();
                 loop {
                     let i = next_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= tasks_c.len() {
                         break;
                     }
                     let (ref mask, bbox) = tasks_c[i];
-                    let res = compute_c(mask.clone(), bbox).await?;
-                    local.push((i, res));
+                    match compute_c(mask.clone(), bbox).await {
+                        Ok(res) => local.push((i, res)),
+                        Err(TilerError::Work(cogzilla_raster::WorkError::Busy { .. })) => {
+                            local_busy.push(i);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                Ok::<_, TilerError>(local)
+                Ok::<_, TilerError>((local, local_busy))
             });
         }
+        let mut busy_indices = Vec::new();
         while let Some(joined) = set.join_next().await {
-            let worker_res = joined
+            let (worker_res, worker_busy) = joined
                 .map_err(|e| TilerError::BadRequest(format!("zone worker failed: {e}")))??;
             for (i, res) in worker_res {
                 stats_slots[i] = Some(res);
+            }
+            busy_indices.extend(worker_busy);
+        }
+        if !busy_indices.is_empty() {
+            busy_indices.sort_unstable();
+            for i in busy_indices {
+                let (ref mask, bbox) = tasks[i];
+                stats_slots[i] = Some(compute(mask.clone(), bbox).await?);
             }
         }
         true
@@ -1015,6 +1030,72 @@ mod unit_tests {
         }];
         let err = process_zone_batch(bad, None, false, 1, &compute).await.unwrap_err();
         assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("SRID")));
+    }
+
+    #[tokio::test]
+    async fn process_zone_batch_retries_busy_zones_sequentially_preserving_order_1904() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use cogzilla_raster::WorkingMemoryBudget;
+
+        // 4 zones that each need 12 MiB on a 16 MiB budget: each fits singly, but never 2 concurrently.
+        let batch: Vec<ZoneFeature> = (0..4)
+            .map(|i| ZoneFeature {
+                id: Some(ZoneValue::Int(i + 1)),
+                properties: BTreeMap::new(),
+                geometry: square_poly(i as f64, 0.0, (i + 1) as f64, 1.0),
+                srid: None,
+            })
+            .collect();
+
+        let budget = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
+        let saw_busy = Arc::new(AtomicUsize::new(0));
+        let busy_notify = Arc::new(tokio::sync::Notify::new());
+
+        let compute = Arc::new({
+            let budget = Arc::clone(&budget);
+            let saw_busy = Arc::clone(&saw_busy);
+            let busy_notify = Arc::clone(&busy_notify);
+            move |_mask: Arc<PolygonMask>, bbox: [f64; 4]| {
+                let budget = Arc::clone(&budget);
+                let saw_busy = Arc::clone(&saw_busy);
+                let busy_notify = Arc::clone(&busy_notify);
+                async move {
+                    let _lease = match budget.try_acquire(12 * 1024 * 1024) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            saw_busy.fetch_add(1, Ordering::Relaxed);
+                            busy_notify.notify_waiters();
+                            return Err(TilerError::Work(e));
+                        }
+                    };
+                    // Hold the lease briefly until a sibling worker hits WorkError::Busy so
+                    // intra-request contention is deterministically exercised.
+                    if saw_busy.load(Ordering::Relaxed) == 0 {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            busy_notify.notified(),
+                        )
+                        .await;
+                    }
+                    Ok((serde_json::json!({ "x0": bbox[0] }), vec!["mem://z.tif".to_string()]))
+                }
+            }
+        });
+
+        let (records, assets) = process_zone_batch(batch, None, false, 4, &compute)
+            .await
+            .expect("busy sibling zones should be retried sequentially and succeed");
+        assert!(
+            saw_busy.load(Ordering::Relaxed) >= 1,
+            "expected at least one WorkError::Busy during parallel batch"
+        );
+        assert_eq!(records.len(), 4);
+        for (i, rec) in records.iter().enumerate() {
+            assert_eq!(rec.id, serde_json::json!(i + 1));
+            assert_eq!(rec.statistics["x0"], serde_json::json!(i as f64));
+        }
+        assert_eq!(assets, vec!["mem://z.tif".to_string()]);
+        assert_eq!(budget.snapshot().live_bytes, 0);
     }
 
     #[tokio::test]

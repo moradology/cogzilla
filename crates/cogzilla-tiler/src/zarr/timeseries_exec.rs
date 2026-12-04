@@ -282,6 +282,7 @@ pub async fn run_zones_timeseries(
         &geojson,
         coord_crs_model,
         area_weighted,
+        Some(&caches.working_mem),
     )?;
     let is_fc = prepared.is_fc;
 

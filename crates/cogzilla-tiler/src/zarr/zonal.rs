@@ -253,6 +253,23 @@ impl PreparedZarrZone {
         cov_bytes.saturating_add(geom_bytes)
     }
 
+    /// Estimated CPU weighted-stats scratch bytes (`values + weights + sort` buffers sized to
+    /// covered pixels `cov > COV_EPS`: 24 bytes/covered pixel when area/length weighting allocates
+    /// `(key, cov, weight)` triples, or 16 bytes/covered pixel otherwise).
+    pub(crate) fn cpu_stats_scratch_bytes(&self, area_weighted: bool) -> Option<u64> {
+        let covered = self.cov.iter().filter(|&&c| c > COV_EPS).count();
+        let bytes_per_covered = match &self.geom {
+            PreparedZonalGeom::Polygon { area_model, .. }
+                if area_weighted && !area_model.is_constant() =>
+            {
+                24
+            }
+            PreparedZonalGeom::Line { .. } if area_weighted => 24,
+            _ => 16,
+        };
+        cogzilla_raster::checked_working_bytes(&[covered, bytes_per_covered])
+    }
+
     #[inline]
     pub fn geom_kind(&self) -> ZonalGeomKind {
         self.geom.kind()
@@ -444,12 +461,25 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     let win_len = zone.win_w * zone.win_h;
 
     if let Some(exprs) = compiled_exprs {
+        let runs_cpu_stats =
+            gpu_backend.is_none() || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+        let cpu_scratch = if runs_cpu_stats {
+            zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
+                ZarrError::Work(caches.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::NativeZonal,
+                    u64::MAX,
+                ))
+            })?
+        } else {
+            0
+        };
         let expr_planes_bytes = cogzilla_raster::checked_working_bytes(&[
             win_len,
             bands.len().saturating_add(1),
             4,
         ])
         .and_then(|b| zone.retained_bytes().checked_add(b))
+        .and_then(|b| b.checked_add(cpu_scratch))
         .ok_or_else(|| {
             ZarrError::Work(caches.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::NativeZonal,
@@ -543,11 +573,25 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     let mut out = serde_json::Map::with_capacity(bands.len());
     let is_wide_f64 = var_meta.dtype.needs_f64()
         || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some());
+    let runs_cpu_stats = is_wide_f64
+        || gpu_backend.is_none()
+        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+    let cpu_scratch = if runs_cpu_stats {
+        zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
+            ZarrError::Work(caches.working_mem.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                u64::MAX,
+            ))
+        })?
+    } else {
+        0
+    };
     let total_plane_bytes = cogzilla_raster::checked_working_bytes(&[
         win_len,
         if is_wide_f64 { 8 } else { 4 },
     ])
     .and_then(|b| zone.retained_bytes().checked_add(b))
+    .and_then(|b| b.checked_add(cpu_scratch))
     .ok_or_else(|| {
         ZarrError::Work(caches.working_mem.reject_too_large_at(
             cogzilla_raster::WorkingMemorySite::NativeZonal,
@@ -1583,5 +1627,160 @@ mod tests {
         );
         drop(held);
         assert_eq!(shared.snapshot().live_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn compute_zarr_mask_stats_enforces_working_mem_via_tiler_context_1904() {
+        use std::sync::Arc;
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
+        use cogzilla_zarr::MemoryStore;
+        use crate::context::TilerContext;
+
+        // 1024x1024 f32 Zarr grid (> WORKING_MEM_RESERVE_THRESHOLD = 8 MiB):
+        // - prepare peak: 24 * 1_048_576 + 8 * 1024 = 24 MiB + 8 KiB
+        // - retained zone: 8 MiB (+ 8 KiB PerRow)
+        // - pixel plane: 4 MiB
+        // - CPU weighted-stats scratch (area_weighted=false): 16 * 1_048_576 = 16 MiB
+        // - total CPU stats reservation: 28 MiB + 8 KiB
+        let (w, h) = (1024usize, 1024usize);
+        let mut zstore = MemoryStore::new();
+        let raw_bytes: Vec<u8> = vec![7.0f32; w * h]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        zstore.insert("var/0.0", raw_bytes);
+        let meta = ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2,
+                "shape": [h, w],
+                "chunks": [h, w],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }),
+            Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
+        )
+        .unwrap();
+        let dims = ArrangedDims {
+            rank: 2,
+            x_axis: 1,
+            y_axis: 0,
+            x_name: Some("x".to_string()),
+            y_name: Some("y".to_string()),
+            non_spatial: Vec::new(),
+        };
+        let geo = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Regular(Affine2D {
+                a: 1.0 / (w as f64),
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: -1.0 / (h as f64),
+                f: 1.0,
+            }),
+            w as u32,
+            h as u32,
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        let sel_var = SelectedVariable {
+            name: "var".to_string(),
+            store_prefix: "var".to_string(),
+            meta: &meta,
+            dims,
+            valid_min: None,
+            valid_max: None,
+        };
+        let poly_gj = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_gj, None).unwrap();
+        let selection = ZarrBandSelection::Single(Vec::new());
+        let opts = StatsOptions::default();
+
+        // 1. TilerContext::with_working_mem (16 MiB) propagates to zarr_caches and rejects at prepare (24 MiB > 16 MiB).
+        let budget_16m = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
+        let ctx_16m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_16m));
+        let err_prep = compute_zarr_mask_stats(&ZarrMaskStatsParams {
+            gpu_backend: None,
+            stats: None,
+            caches: &ctx_16m.zarr_caches,
+            store: &zstore,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            mask: &mask,
+            area_weighted: false,
+            unscale: false,
+            nodata: None,
+            opts: &opts,
+            empty_if_outside: false,
+            temporal_gpu: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_prep, ZarrError::Work(WorkError::TooLarge { .. })),
+            "expected TooLarge at prepare via TilerContext::with_working_mem, got {err_prep:?}"
+        );
+        assert_eq!(budget_16m.snapshot().live_bytes, 0);
+
+        // 2. 26 MiB fits 24 MiB prepare and 12 MiB retained+plane, but NOT 28 MiB with CPU stats scratch.
+        let budget_26m = Arc::new(WorkingMemoryBudget::new(26 * 1024 * 1024));
+        let ctx_26m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_26m));
+        let err_cpu = compute_zarr_mask_stats(&ZarrMaskStatsParams {
+            gpu_backend: None,
+            stats: None,
+            caches: &ctx_26m.zarr_caches,
+            store: &zstore,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            mask: &mask,
+            area_weighted: false,
+            unscale: false,
+            nodata: None,
+            opts: &opts,
+            empty_if_outside: false,
+            temporal_gpu: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_cpu, ZarrError::Work(WorkError::TooLarge { .. })),
+            "expected TooLarge for CPU weighted-stats scratch reservation, got {err_cpu:?}"
+        );
+        assert_eq!(budget_26m.snapshot().live_bytes, 0);
+
+        // 3. 48 MiB budget succeeds end-to-end and releases its lease.
+        let budget_48m = Arc::new(WorkingMemoryBudget::new(48 * 1024 * 1024));
+        let ctx_48m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_48m));
+        let ok = compute_zarr_mask_stats(&ZarrMaskStatsParams {
+            gpu_backend: None,
+            stats: None,
+            caches: &ctx_48m.zarr_caches,
+            store: &zstore,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            mask: &mask,
+            area_weighted: false,
+            unscale: false,
+            nodata: None,
+            opts: &opts,
+            empty_if_outside: false,
+            temporal_gpu: None,
+        })
+        .await
+        .unwrap();
+        assert!((ok["b1"]["mean"].as_f64().unwrap() - 7.0).abs() < 1e-4);
+        assert_eq!(budget_48m.snapshot().live_bytes, 0);
     }
 }
