@@ -196,6 +196,18 @@ impl TilerError {
             _ => false,
         }
     }
+
+    /// True when this error is a transient [`cogzilla_raster::WorkError::Busy`] working-memory
+    /// admission denial, including through [`Self::Shared`] and `ZarrError::Work` wrappers.
+    pub fn is_work_busy(&self) -> bool {
+        match self {
+            Self::Work(cogzilla_raster::WorkError::Busy { .. }) => true,
+            Self::Shared(inner) => inner.is_work_busy(),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(ZarrError::Work(cogzilla_raster::WorkError::Busy { .. })) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Map a fetch/I/O error on an asset referenced by a STAC item or MosaicJSON document to

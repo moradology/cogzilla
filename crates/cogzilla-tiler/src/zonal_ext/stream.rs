@@ -501,81 +501,29 @@ where
         prepped.push((Arc::new(mask), bbox, id_val, props_obj, geom_json));
     }
 
-    let mut stats_slots: Vec<Option<(serde_json::Value, Vec<String>)>> = vec![None; n];
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    let ran_parallel = if n > 1 && max_workers > 1 {
-        let tasks: Arc<Vec<(Arc<PolygonMask>, [f64; 4])>> = Arc::new(
-            prepped
-                .iter()
-                .map(|(m, b, _, _, _)| (m.clone(), *b))
-                .collect(),
-        );
-        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = max_workers.min(n);
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
-            let tasks_c = tasks.clone();
-            let next_c = next_idx.clone();
-            let compute_c = compute.clone();
-            set.spawn(async move {
-                let mut local = Vec::new();
-                let mut local_busy = Vec::new();
-                loop {
-                    let i = next_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= tasks_c.len() {
-                        break;
-                    }
-                    let (ref mask, bbox) = tasks_c[i];
-                    match compute_c(mask.clone(), bbox).await {
-                        Ok(res) => local.push((i, res)),
-                        Err(TilerError::Work(cogzilla_raster::WorkError::Busy { .. })) => {
-                            local_busy.push(i);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok::<_, TilerError>((local, local_busy))
-            });
-        }
-        let mut busy_indices = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            let (worker_res, worker_busy) = joined
-                .map_err(|e| TilerError::BadRequest(format!("zone worker failed: {e}")))??;
-            for (i, res) in worker_res {
-                stats_slots[i] = Some(res);
-            }
-            busy_indices.extend(worker_busy);
-        }
-        if !busy_indices.is_empty() {
-            busy_indices.sort_unstable();
-            for i in busy_indices {
-                let (ref mask, bbox) = tasks[i];
-                stats_slots[i] = Some(compute(mask.clone(), bbox).await?);
-            }
-        }
-        true
-    } else {
-        false
-    };
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    let ran_parallel = {
-        let _ = max_workers;
-        false
-    };
-    if !ran_parallel {
-        for (idx, (mask, bbox, _, _, _)) in prepped.iter().enumerate() {
-            stats_slots[idx] = Some(compute(mask.clone(), *bbox).await?);
-        }
-    }
+    let tasks: Arc<Vec<(Arc<PolygonMask>, [f64; 4])>> = Arc::new(
+        prepped
+            .iter()
+            .map(|(m, b, _, _, _)| (m.clone(), *b))
+            .collect(),
+    );
+    let compute = Arc::clone(compute);
+    let results = crate::work::run_batch_with_busy_fallback(
+        n,
+        max_workers,
+        move |i| {
+            let (mask, bbox) = tasks[i].clone();
+            let compute_c = Arc::clone(&compute);
+            async move { compute_c(mask, bbox).await }
+        },
+        TilerError::is_work_busy,
+        |msg| TilerError::BadRequest(format!("zone worker failed: {msg}")),
+    )
+    .await?;
 
     let mut out = Vec::with_capacity(n);
     let mut x_assets = Vec::new();
-    for (idx, (_, _, id, properties, geometry)) in prepped.into_iter().enumerate() {
-        let Some((statistics, used)) = stats_slots[idx].take() else {
-            return Err(TilerError::BadRequest(
-                "internal error: zone batch slot missing after worker completion".into(),
-            ));
-        };
+    for ((_, _, id, properties, geometry), (statistics, used)) in prepped.into_iter().zip(results) {
         if x_assets.is_empty() && !used.is_empty() {
             x_assets = used;
         }
@@ -715,7 +663,8 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
             .unwrap_or(4)
             .max(1),
     };
-    let mut work_lease = if let Some(budget) = reader.working_mem() {
+    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+    if let Some(budget) = reader.working_mem() {
         let exact_peak = estimate_dataset_zonal_working_bytes(
             buf.width(),
             buf.height(),
@@ -728,17 +677,13 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
                 u64::MAX,
             ))
         })?;
-        if exact_peak >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            budget.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                exact_peak,
-            )?
-        } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
-        }
-    } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
-    };
+        crate::work::resize_lease(
+            Some(budget),
+            &mut work_lease,
+            cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
+            exact_peak,
+        )?;
+    }
     let alpha = buf.mask.to_alpha_vec(n);
     let (mut planes, mut keys, mut names) =
         (Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()));

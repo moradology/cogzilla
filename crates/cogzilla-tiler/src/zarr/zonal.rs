@@ -59,26 +59,6 @@ pub struct PreparedZarrZone {
     pub geom: PreparedZonalGeom,
 }
 
-/// Acquire or grow `lease` up to `target_bytes` against `working_mem` when `target_bytes`
-/// meets [`crate::context::WORKING_MEM_RESERVE_THRESHOLD`].
-pub(crate) fn ensure_zarr_lease(
-    working_mem: &std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>,
-    lease: &mut cogzilla_raster::WorkingMemoryLease,
-    target_bytes: u64,
-) -> Result<(), ZarrError> {
-    if target_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        if lease.bytes() == 0 {
-            *lease = working_mem.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                target_bytes,
-            )?;
-        } else {
-            lease.try_grow_to(target_bytes)?;
-        }
-    }
-    Ok(())
-}
-
 /// Estimate peak transient working memory (bytes) for [`PreparedZarrZone`] rasterization:
 /// `24 * win_w * win_h + 8 * win_h` bytes (`rasterize_exact_coverage` output + scanline scratch).
 pub(crate) fn estimate_zarr_zone_prepare_bytes(win_w: usize, win_h: usize) -> Option<u64> {
@@ -236,7 +216,12 @@ impl PreparedZarrZone {
                         u64::MAX,
                     ))
                 })?;
-            ensure_zarr_lease(budget, work_lease, prep_bytes)?;
+            crate::work::resize_lease(
+                Some(budget),
+                work_lease,
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                prep_bytes,
+            )?;
         }
 
         let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
@@ -272,7 +257,12 @@ impl PreparedZarrZone {
             cov,
             geom,
         };
-        work_lease.shrink_to(base_retained_bytes.saturating_add(zone.retained_bytes()));
+        crate::work::resize_lease(
+            working_mem,
+            work_lease,
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            base_retained_bytes.saturating_add(zone.retained_bytes()),
+        )?;
         Ok(Some(zone))
     }
 
@@ -537,7 +527,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         } else {
             expr_base_bytes
         };
-        ensure_zarr_lease(&caches.working_mem, &mut zone_lease, init_target)?;
+        crate::work::resize_lease(
+            Some(&caches.working_mem),
+            &mut zone_lease,
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            init_target,
+        )?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
             let wb = read_zarr_window(&ZarrWindowReadParams {
@@ -595,7 +590,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, expr_with_cpu_bytes)?;
+                    crate::work::resize_lease(
+                        Some(&caches.working_mem),
+                        &mut zone_lease,
+                        cogzilla_raster::WorkingMemorySite::NativeZonal,
+                        expr_with_cpu_bytes,
+                    )?;
                     compute_typed_weighted_band_stats(
                         &eval_pixels,
                         &zone.weighted_params(area_weighted, expr_name, &expr_opts),
@@ -646,7 +646,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     } else {
         plane_base_bytes
     };
-    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, init_target)?;
+    crate::work::resize_lease(
+        Some(&caches.working_mem),
+        &mut zone_lease,
+        cogzilla_raster::WorkingMemorySite::NativeZonal,
+        init_target,
+    )?;
     for (label, selection) in bands {
         let wb = read_zarr_window(&ZarrWindowReadParams {
             store,
@@ -724,7 +729,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, plane_with_cpu_bytes)?;
+                    crate::work::resize_lease(
+                        Some(&caches.working_mem),
+                        &mut zone_lease,
+                        cogzilla_raster::WorkingMemorySite::NativeZonal,
+                        plane_with_cpu_bytes,
+                    )?;
                     compute_typed_weighted_band_stats(
                         &pixels,
                         &zone.weighted_params(area_weighted, var_name, opts),

@@ -250,14 +250,13 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
                     u64::MAX,
                 ))
             })?;
-    let mut work_lease = if total_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        ctx.working_mem.try_acquire_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            total_est_bytes,
-        )?
-    } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
-    };
+    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+    crate::work::resize_lease(
+        Some(&ctx.working_mem),
+        &mut work_lease,
+        cogzilla_raster::WorkingMemorySite::NativeZonal,
+        total_est_bytes,
+    )?;
 
     let fetch_futs = ref_slots.iter().map(|&b1| {
         let slot = (b1 - 1) as usize;
@@ -527,14 +526,13 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 ))
             },
         )?;
-    let mut work_lease = if init_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        ctx.working_mem.try_acquire_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            init_est_bytes,
-        )?
-    } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
-    };
+    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+    crate::work::resize_lease(
+        Some(&ctx.working_mem),
+        &mut work_lease,
+        cogzilla_raster::WorkingMemorySite::NativeZonal,
+        init_est_bytes,
+    )?;
 
     let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
     let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
@@ -574,16 +572,12 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                             u64::MAX,
                         ))
                     })?;
-            if grown_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                if work_lease.bytes() == 0 {
-                    work_lease = ctx.working_mem.try_acquire_at(
-                        cogzilla_raster::WorkingMemorySite::NativeZonal,
-                        grown_est,
-                    )?;
-                } else {
-                    work_lease.try_grow_to(grown_est)?;
-                }
-            }
+            crate::work::resize_lease(
+                Some(&ctx.working_mem),
+                &mut work_lease,
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                grown_est,
+            )?;
         }
         scene_buf.fill(f32::NAN);
         let eff_nodata = nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from)));

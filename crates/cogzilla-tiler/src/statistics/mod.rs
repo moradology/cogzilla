@@ -235,14 +235,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
                 .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
                 .unwrap_or(u64::MAX);
-            let _poly_lease = if poly_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                    poly_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let mut _poly_lease = cogzilla_raster::WorkingMemoryLease::inert();
+            crate::work::resize_lease(
+                Some(&engine.working_mem),
+                &mut _poly_lease,
+                cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
+                poly_est,
+            )?;
             let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
             let grid_opts = if let Some(ref exprs) = opts.expressions {
                 let expr_dtype = exprs.first().map(|(desc, _)| {
@@ -393,14 +392,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     u64::MAX,
                 ))
             })?;
-            let _burn_lease = if burn_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                    burn_bytes,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let mut _burn_lease = cogzilla_raster::WorkingMemoryLease::inert();
+            crate::work::resize_lease(
+                Some(&engine.working_mem),
+                &mut _burn_lease,
+                cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                burn_bytes,
+            )?;
             pm.rasterize_all_touched_bits(
                 out_w as usize,
                 out_h as usize,
