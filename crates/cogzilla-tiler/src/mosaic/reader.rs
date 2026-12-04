@@ -3111,6 +3111,66 @@ mod tests {
         let mean_p = mean_buf.band_to_f32(0).unwrap();
         assert_eq!(mean_p[0], 500.0, "Mean must average only valid scenes (500, not 250)");
         assert_eq!(mean_p[7 * 8 + 7], 300.0, "Mean averages (100 + 500) / 2 = 300");
+
+        // 2-band partial nodata: pixel (0,0) has both b1 and b2 nodata (must fall through to
+        // scene 2), while pixel (1,0) has b1=nodata and b2=77 (scene 1 IS valid there, so
+        // `where(isnan(b1), b2, b1)` must recover 77.0 without over-masking).
+        let make_2b = |fill: &dyn Fn(usize, usize) -> (f32, f32)| {
+            let spec = GeoTiffSpec {
+                width: 8,
+                height: 8,
+                bands: 2,
+                sample: GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: Some("-9999"),
+                bbox: bounds,
+                epsg: 4326,
+            };
+            write_geotiff(&spec, |buf| {
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let (v1, v2) = fill(x, y);
+                        buf.extend_from_slice(&v1.to_le_bytes());
+                        buf.extend_from_slice(&v2.to_le_bytes());
+                    }
+                }
+            })
+            .to_vec()
+        };
+        let store2 = MemoryByteStore::new();
+        store2.insert(
+            "mem://nan_expr2/s1.tif",
+            make_2b(&|x, y| {
+                if x == 0 && y == 0 {
+                    (-9999.0, -9999.0)
+                } else if x == 1 && y == 0 {
+                    (-9999.0, 77.0)
+                } else {
+                    (100.0, 200.0)
+                }
+            }),
+        );
+        store2.insert("mem://nan_expr2/s2.tif", make_2b(&|_, _| (500.0, 600.0)));
+        let ctx2 = Arc::new(TilerContext::new(store2, 0));
+        let cat2 = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://nan_expr2/s1.tif".into(), bbox_3857, priority: 2 },
+            SceneEntry { uri: "mem://nan_expr2/s2.tif".into(), bbox_3857, priority: 1 },
+        ]));
+        let prog2 = cogzilla_kernel::ExprProgram::compile("where(isnan(b1), b2, b1)").unwrap();
+        let opts2 = ReadOpts {
+            bands: BandSelection::Expr(prog2),
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let r2 = MosaicReader::new(ctx2, cat2, MosaicQuery { pixel_selection: Selection::First, ..Default::default() });
+        let buf2 = r2.read(&geobox, &opts2).await.unwrap();
+        let p2 = buf2.band_to_f32(0).unwrap();
+        assert_eq!(p2[0], 500.0, "all-nodata pixel in scene 1 must still fall through to scene 2");
+        assert_eq!(p2[1], 77.0, "partial-nodata pixel with valid b2 must recover b2=77 from scene 1");
+        assert_eq!(p2[2], 100.0, "fully valid pixel keeps b1=100 from scene 1");
     }
 
     #[tokio::test]
@@ -3170,6 +3230,31 @@ mod tests {
         let buf = mosaic.read(&geobox, &opts).await.expect("quality_expr=b2 with expr=b1");
         let p = buf.band_to_f32(0).unwrap();
         assert_eq!(p[0], 20.0, "scene 2 has higher raw b2 (9 > 1), so output b1 must be 20");
+
+        // Matching-band-count case: quality_expr=b1 with expression="100 - b1".
+        // Scoring raw b1 picks scene 2 (raw 20 > 10) -> output 100 - 20 = 80.
+        // Scoring post-expression would wrongly pick scene 1 (90 > 80) -> output 90.
+        let mosaic_inv = MosaicReader::new(
+            Arc::clone(&mosaic.ctx),
+            Arc::clone(&mosaic.catalog),
+            MosaicQuery {
+                pixel_selection: Selection::QualityHigh,
+                quality_expr: Some("b1".into()),
+                ..Default::default()
+            },
+        );
+        let inv_prog = cogzilla_kernel::ExprProgram::compile("100 - b1").unwrap();
+        let inv_opts = ReadOpts {
+            bands: BandSelection::Expr(inv_prog),
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let inv_buf = mosaic_inv.read(&geobox, &inv_opts).await.expect("quality_expr=b1 with expr=100-b1");
+        let inv_p = inv_buf.band_to_f32(0).unwrap();
+        assert_eq!(
+            inv_p[0], 80.0,
+            "quality_expr=b1 must score raw b1 (20 > 10 -> 100-20=80), not post-expression (90 > 80)"
+        );
     }
 
     #[tokio::test]
@@ -3310,7 +3395,7 @@ mod tests {
 
         // First render path is envelope-only and must reject south-up GeoBox explicitly.
         let first_mosaic = MosaicReader::new(
-            ctx,
+            Arc::clone(&ctx),
             catalog,
             MosaicQuery { pixel_selection: Selection::First, ..Default::default() },
         );
@@ -3319,5 +3404,17 @@ mod tests {
             matches!(err, TilerError::NotImplemented(_)),
             "expected NotImplemented for south-up First render, got {err:?}"
         );
+
+        // MultiCogReader envelope-only read and render paths also reject south-up GeoBox.
+        let opened = ctx.open_cog("mem://south_up/ramp.tif").await.unwrap();
+        let multi = crate::multi_cog::MultiCogReader::new(ctx, vec![opened]);
+        assert!(matches!(
+            multi.read(&south_up, &ReadOpts::default()).await.unwrap_err(),
+            TilerError::NotImplemented(_)
+        ));
+        assert!(matches!(
+            multi.render(&south_up, &plan).await.unwrap_err(),
+            TilerError::NotImplemented(_)
+        ));
     }
 }

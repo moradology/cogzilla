@@ -1779,10 +1779,25 @@ mod tests {
                 .await
                 .expect("first mosaic")
                 .expect("non-empty mosaic");
-            assert!(
-                selected.values.iter().all(|v| v.is_finite()),
-                "needed={needed}: all pixels should be filled"
-            );
+            assert_eq!(selected.values.len(), (tile_size * tile_size) as usize);
+            for y in 0..(tile_size as usize) {
+                for x in 0..(tile_size as usize) {
+                    let expected_scene = (0..needed)
+                        .find(|&s| {
+                            let x_lo = (s * (tile_size as usize)) / needed;
+                            let x_hi = ((s + 1) * (tile_size as usize)) / needed;
+                            x >= x_lo && x < x_hi
+                        })
+                        .expect("pixel covered by some scene");
+                    let expected_val = (expected_scene + 1) as f32 * 10.0;
+                    let got_val = selected.values[y * (tile_size as usize) + x];
+                    assert_eq!(
+                        got_val, expected_val,
+                        "needed={needed} px=({x},{y}): expected scene {} value {expected_val}, got {got_val}",
+                        expected_scene + 1
+                    );
+                }
+            }
             let got_calls = calls.load(Ordering::Relaxed);
             assert!(
                 got_calls <= expected_max_calls,
