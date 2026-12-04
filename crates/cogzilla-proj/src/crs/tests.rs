@@ -1255,6 +1255,7 @@ fn crs_model_from_crs_and_to_crs_roundtrip() {
         CrsModel::from_crs(&Crs::Epsg(900913)).unwrap(),
         CrsModel::Epsg3857
     );
+    assert_eq!(CrsModel::from_epsg(4979).unwrap(), CrsModel::Geographic);
     assert_eq!(
         CrsModel::from_crs(&Crs::Epsg(4979)).unwrap(),
         CrsModel::Geographic

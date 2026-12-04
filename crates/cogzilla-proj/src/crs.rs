@@ -392,15 +392,13 @@ impl CrsModel {
 
     /// Construct a `CrsModel` from a canonical [`Crs`] identifier (EPSG code, WKT1/WKT2, or PROJ4).
     ///
-    /// - [`Crs::Epsg`] resolves via [`Self::from_epsg`] (plus `EPSG:900913` -> `Epsg3857` and
-    ///   `EPSG:4979` -> `Geographic`).
+    /// - [`Crs::Epsg`] resolves via [`Self::from_epsg`] (plus legacy `EPSG:900913` -> `Epsg3857`).
     /// - [`Crs::Wkt`] extracts the top-level EPSG authority code via
     ///   [`crate::extract_epsg_from_wkt`] and resolves it with [`Self::from_epsg`].
     /// - [`Crs::Proj4`] delegates to [`Self::from_user_str`].
     pub fn from_crs(crs: &Crs) -> Result<Self, ProjError> {
         match crs {
             Crs::Epsg(900913) => Ok(Self::Epsg3857),
-            Crs::Epsg(4979) => Ok(Self::Geographic),
             Crs::Epsg(code) => {
                 let code16 = u16::try_from(*code).map_err(|_| ProjError::UnsupportedCrs {
                     reason: format!("EPSG:{code} is not in the supported list"),
@@ -422,11 +420,13 @@ impl CrsModel {
         self.epsg().map(|code| Crs::Epsg(u32::from(code)))
     }
 
-    /// Construct a `CrsModel` directly from an EPSG code (supporting `4326`, `3857`, all 270+
-    /// WGS84-compatible geographic codes, 3,260+ projected EPSG codes, plus Equirectangular,
+    /// Construct a `CrsModel` directly from an EPSG code (supporting `4326`, `4979`, `3857`, all
+    /// 270+ WGS84-compatible geographic codes, 3,260+ projected EPSG codes, plus Equirectangular,
     /// Mercator variants, Oblique Stereographic, Swiss LV95/LV03, OSGB36 BNG, and NAD27).
     pub fn from_epsg(code: u16) -> Result<Self, ProjError> {
-        if code == 4326 || crate::epsg_table::WGS84_LIKE_GCS.binary_search(&code).is_ok() {
+        if matches!(code, 4326 | 4979)
+            || crate::epsg_table::WGS84_LIKE_GCS.binary_search(&code).is_ok()
+        {
             return Ok(Self::Geographic);
         }
         if matches!(code, 3857 | 3785) {
