@@ -1561,6 +1561,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             if self.query.pixel_selection == Selection::First
                 && self.query.quality_expr.is_none()
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(product, ValidatedProduct::GeoTiff(_)) {
+                    crate::reader::check_geotiff_render_dims(&target_geobox)?;
+                }
                 return self.render_first_selection_bbox(&target_geobox, &plan).await;
             }
 

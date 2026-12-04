@@ -1095,16 +1095,38 @@ mod tests {
             );
         }
 
-        // Legal numeric MultiBand output still succeeds and preserves planes.
+        // Legal numeric MultiBand output preserves shape (2, h, w) and both distinguishable planes.
+        let p0 = vec![1.5_f32; 64];
+        let p1 = vec![42.25_f32; 64];
+        let two_band_buf = RasterBuffer {
+            geobox: geobox.clone(),
+            storage: RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::from_f32_planes(&[&p0, &p1]),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default(), BandMeta::default()],
+        };
         let npy_plan = RenderPlan::new(
             RenderStyle::MultiBand {
-                bands_1based: vec![1],
+                bands_1based: vec![1, 2],
             },
             TilerOutputFormat::Raster(OutputFormat::Npy),
         );
-        let npy_out = render_via_read(&reader, &geobox, &npy_plan).await.unwrap();
+        let npy_out = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
         assert_eq!(npy_out.content_type, raster_content_type(OutputFormat::Npy));
         assert!(npy_out.bytes.starts_with(b"\x93NUMPY"));
+        let hdr_len = u16::from_le_bytes([npy_out.bytes[8], npy_out.bytes[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy_out.bytes[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("(2, 8, 8)"), "expected (2, 8, 8) NPY shape, got: {hdr}");
+        let payload = &npy_out.bytes[10 + hdr_len..];
+        assert_eq!(payload.len(), 2 * 64 * 4);
+        let vals: Vec<f32> = payload
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(vals[..64].iter().all(|&v| v == 1.5));
+        assert!(vals[64..].iter().all(|&v| v == 42.25));
     }
 
     #[test]

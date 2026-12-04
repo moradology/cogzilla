@@ -408,6 +408,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     async fn read_impl(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        let grid = ValidatedGrid::try_new(geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::read")?;
+
         match &opts.bands {
             BandSelection::ExprMulti(_) => {
                 return Err(TilerError::NotImplemented(
@@ -437,8 +440,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             | BandSelection::Complex { .. } => {}
         }
 
-        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-        let north_up = grid.require_north_up("ZarrReader::read")?;
         let out_w = grid.width();
         let out_h = grid.height();
         let halo = opts.bands.halo_pixels();
