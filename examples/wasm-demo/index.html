@@ -98,6 +98,35 @@
     text-align: center; font-size: 11.5px; color: var(--muted); flex: none;
   }
   #dropzone.over { border-color: var(--accent); color: var(--accent); }
+  #export-btn {
+    padding: 4px 9px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer;
+    display: none;
+  }
+  #export-btn.visible { display: inline-block; }
+  #export-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: rgba(95,208,138,0.12); }
+  #export-bar {
+    position: absolute; top: 58px; left: 12px; z-index: 6; display: none;
+    flex-direction: column; gap: 6px; width: 290px; padding: 10px 11px;
+    background: rgba(20,23,28,0.94); border: 1px solid var(--line); border-radius: 7px;
+    backdrop-filter: blur(6px); font-size: 11.5px;
+  }
+  #export-bar.active { display: flex; }
+  #export-bar .ex-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  #export-bar label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); font-size: 10.5px; }
+  #export-bar select {
+    padding: 4px 6px; border-radius: 5px; font-size: 11.5px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text);
+  }
+  #export-extent { font-family: ui-monospace, monospace; font-size: 10px; color: var(--muted); }
+  #export-bar .ex-actions { display: flex; gap: 6px; }
+  #export-bar button {
+    flex: 1; padding: 5px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer;
+  }
+  #export-bar button.primary { background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent); }
+  #export-bar button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #export-status { font-size: 11px; color: #f0a35e; min-height: 15px; }
   #stac-panel {
     display: none; flex-direction: column; gap: 6px; margin-top: 8px; padding: 9px;
     background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
@@ -246,6 +275,39 @@
     <div><b id="s-hit">–</b><span>cache hit</span></div>
     <div><b id="s-bytes">0 B</b><span>fetched</span></div>
     <button id="compare-btn" type="button" aria-pressed="false">Split Compare</button>
+    <button id="export-btn" type="button" aria-pressed="false">Export COG</button>
+  </div>
+  <div id="export-bar" aria-label="Export Cloud Optimized GeoTIFF">
+    <div class="ex-row">
+      <label>Output Size
+        <select id="ex-size">
+          <option value="256">256 × 256</option>
+          <option value="512" selected>512 × 512</option>
+          <option value="1024">1024 × 1024</option>
+          <option value="2048">2048 × 2048</option>
+        </select>
+      </label>
+      <label>Output CRS
+        <select id="ex-crs">
+          <option value="native" selected>Source native</option>
+          <option value="EPSG:3857">EPSG:3857</option>
+          <option value="EPSG:4326">EPSG:4326</option>
+        </select>
+      </label>
+    </div>
+    <label>Product
+      <select id="ex-mode">
+        <option value="product" selected>Active product (derived / mosaic / crop)</option>
+        <option value="crop">Plain source crop (preserve native dtype)</option>
+      </select>
+    </label>
+    <div id="export-extent"></div>
+    <div class="ex-actions">
+      <button id="ex-save" type="button" class="primary">Download COG</button>
+      <button id="ex-cancel" type="button" disabled>Cancel</button>
+      <button id="ex-reopen" type="button" disabled>Re-open</button>
+    </div>
+    <div id="export-status"></div>
   </div>
 </div>
 
@@ -1109,6 +1171,12 @@ async function showDemo(d) {
   cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
   if (compareOn && !d.compareBaseline) await setCompare(false);
   if (!isCurrentDemo()) return;
+  const canExport = d.kind !== 'zarr';
+  $('export-btn').classList.toggle('visible', canExport);
+  if (!canExport) {
+    $('export-bar').classList.remove('active');
+    $('export-btn').setAttribute('aria-pressed', 'false');
+  }
 
   const isStac = d.kind === 'stac';
   $('stac-panel').classList.toggle('active', isStac);
@@ -1238,6 +1306,128 @@ setInterval(async () => {
   }
 }, 500);
 
+let exportAbort = null;
+let lastExport = null;
+
+function exportViewportDimensions(maxDim) {
+  const rect = $('mapwrap').getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    if (rect.width >= rect.height) {
+      return { width: maxDim, height: Math.max(16, Math.round(maxDim * (rect.height / rect.width))) };
+    }
+    return { width: Math.max(16, Math.round(maxDim * (rect.width / rect.height))), height: maxDim };
+  }
+  return { width: maxDim, height: maxDim };
+}
+
+function updateExportExtentLabel() {
+  const b = map.getBounds();
+  const arr = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map((v) => v.toFixed(4));
+  const dims = exportViewportDimensions(Number($('ex-size').value) || 512);
+  $('export-extent').textContent = `Grid: ${dims.width}×${dims.height} · [${arr.join(', ')}]`;
+}
+map.on('moveend', () => {
+  if ($('export-bar').classList.contains('active')) updateExportExtentLabel();
+});
+$('ex-size').addEventListener('change', () => {
+  if ($('export-bar').classList.contains('active')) updateExportExtentLabel();
+});
+$('export-btn').addEventListener('click', () => {
+  const on = !$('export-bar').classList.contains('active');
+  $('export-bar').classList.toggle('active', on);
+  $('export-btn').setAttribute('aria-pressed', String(on));
+  if (on) updateExportExtentLabel();
+});
+
+async function exportCurrentView({ download = true, overrides = {} } = {}) {
+  const sourceDemo = activeDemo;
+  if (!sourceDemo || sourceDemo.kind === 'zarr') {
+    throw new Error('COG export is available for COG, derived, and mosaic layers');
+  }
+  const isStac = sourceDemo.kind === 'stac';
+  const targetUrl = isStac ? lastCatalogState?.spec?.url : sourceDemo.url;
+  const targetOpts = isStac ? (lastCatalogState?.spec?.opts || {}) : (sourceDemo.opts || {});
+  if (!targetUrl) {
+    throw new Error('Run a STAC search first so there is an active mosaic to export');
+  }
+  if (exportAbort) exportAbort.abort();
+  exportAbort = new AbortController();
+  const ac = exportAbort;
+
+  const size = Number($('ex-size').value) || 512;
+  const { width, height } = exportViewportDimensions(size);
+  const crs = $('ex-crs').value || 'native';
+  const mode = $('ex-mode').value || 'product';
+  const b = map.getBounds();
+  const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...targetOpts };
+  const request = {
+    bounds,
+    bounds_crs: 'EPSG:4326',
+    crs,
+    width,
+    height,
+    ...renderOpts,
+    write: { compression: 'deflate', predictor: 0, tile_size: 256, overviews: true },
+    ...overrides,
+  };
+
+  $('ex-save').disabled = true;
+  $('ex-cancel').disabled = false;
+  $('export-status').textContent = 'Exporting COG in worker…';
+  try {
+    const res = await engine.exportCog(targetUrl, request, {
+      signal: ac.signal,
+      onProgress: ({ stage, fraction }) => {
+        $('export-status').textContent = `Exporting (${stage} · ${Math.round(fraction * 100)}%)…`;
+      },
+    });
+    const filename = `cogzilla-${(sourceDemo.id || 'export').replace(/[^a-z0-9_-]+/gi, '_')}-${request.width}x${request.height}.tif`;
+    lastExport = { ...res, filename, request };
+    $('ex-reopen').disabled = false;
+    $('export-status').textContent = `Ready: ${filename} (${fmtBytes(res.bytes.byteLength)})`;
+    if (download && res.blob) {
+      const a = document.createElement('a');
+      const objUrl = URL.createObjectURL(res.blob);
+      a.href = objUrl;
+      a.download = filename;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    }
+    return lastExport;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      $('export-status').textContent = 'Export canceled (no partial file saved).';
+    } else {
+      $('export-status').textContent = `Export error: ${err?.message || err}`;
+    }
+    throw err;
+  } finally {
+    if (exportAbort === ac) exportAbort = null;
+    $('ex-save').disabled = false;
+    $('ex-cancel').disabled = true;
+  }
+}
+
+async function reopenLastExport() {
+  if (!lastExport || !lastExport.blob) throw new Error('No exported COG available to re-open');
+  const vurl = 'local://' + lastExport.filename;
+  await engine.registerLocalFile(vurl, lastExport.blob);
+  await showDemo({
+    id: vurl,
+    name: lastExport.filename,
+    url: vurl,
+    opts: { reproject: 'bilinear' },
+  });
+  return vurl;
+}
+
+$('ex-save').addEventListener('click', () => { void exportCurrentView({ download: true }).catch(() => {}); });
+$('ex-cancel').addEventListener('click', () => { if (exportAbort) exportAbort.abort(); });
+$('ex-reopen').addEventListener('click', () => { void reopenLastExport().catch((e) => { $('export-status').textContent = String(e); }); });
+
 const compSelect = $('stac-comp');
 for (const mode of COMPOSITING_MODES) {
   const opt = document.createElement('option');
@@ -1245,7 +1435,6 @@ for (const mode of COMPOSITING_MODES) {
   opt.textContent = mode.label;
   compSelect.append(opt);
 }
-
 const urlParams = new URLSearchParams(location.search);
 applyStacPreset(urlParams.get('preset') || 'earth-search-puget');
 if (urlParams.get('catalog')) $('stac-url').value = urlParams.get('catalog');
@@ -1268,6 +1457,18 @@ window.__cogzillaDemo = {
     const cfg = cfgId ? activeConfigs.get(cfgId) : null;
     if (!cfg) throw new Error('no active raster layer');
     return await engine.renderTileRgba(cfg.url, z, x, y, cfg.handle);
+  },
+};
+
+window.__cogzillaExport = {
+  engine,
+  exportCurrentView,
+  reopenLastExport,
+  getLastExport: () => lastExport,
+  openDemoById: async (id) => {
+    const d = DEMOS.find((x) => x.id === id);
+    if (!d) throw new Error('unknown demo: ' + id);
+    await showDemo(d);
   },
 };
 
