@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights};
+use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 use cogzilla_io::{
-    ByteBudget, FlightLockGuard, FlightLockRegistry, SingleflightLruCache, StampedMapEvictTarget,
-    SyncMap,
+    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    SingleflightLruCache, StampedMapEvictTarget, SyncMap,
 };
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
@@ -233,6 +233,46 @@ impl ZarrGeoCache {
         }
         true
     }
+
+    pub(crate) fn enroll_inflight(
+        &self,
+        key: (String, String),
+    ) -> (u64, FlightLockGuard<'_, (String, String)>) {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let flight = self.inflight.enroll(key);
+        (epoch, flight)
+    }
+}
+
+impl EvictTarget for ZarrGeoCache {
+    type Key = (String, String);
+
+    fn current_usage(&self) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
+    }
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .sample_candidates(start_shard, shard_count)
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .remove_if_cold(key, expected_stamp)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
+    }
 }
 
 /// Freshness model for a cached Zarr store hierarchy.
@@ -400,6 +440,36 @@ impl ZarrRefCache {
     }
 }
 
+impl EvictTarget for ZarrRefCache {
+    type Key = String;
+
+    fn current_usage(&self) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
+    }
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .sample_candidates(start_shard, shard_count)
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .remove_if_cold(key, expected_stamp)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
+    }
+}
+
 /// `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
@@ -554,6 +624,36 @@ impl ZarrHierarchyCache {
     }
 }
 
+impl EvictTarget for ZarrHierarchyCache {
+    type Key = String;
+
+    fn current_usage(&self) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
+    }
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .sample_candidates(start_shard, shard_count)
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
+            .remove_if_cold(key, expected_stamp)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
+    }
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) type RangeFlightOutcome = Result<Option<Bytes>, Arc<cogzilla_io::IoError>>;
 
@@ -561,7 +661,6 @@ pub(crate) type RangeFlightOutcome = Result<Option<Bytes>, Arc<cogzilla_io::IoEr
 pub(crate) struct OwnedRangeFlight<'a> {
     owner: StripedFlightOwner<'a, RangeFlightOutcome>,
     cache: &'a ZarrRemoteChunkCache,
-    start_epoch: u64,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -572,10 +671,12 @@ impl OwnedRangeFlight<'_> {
         // stripe lock order), so a leader detached by a concurrent `clear()` sweep can never
         // overwrite a replacement flight's cached value (#1703, #1842).
         let len = compact.len() as u64;
-        self.owner
-            .publish_if_current(&self.cache.inner, self.start_epoch, |inner| {
-                inner.put_assuming_gate_held(Arc::clone(self.owner.key()), compact.clone(), len);
-            });
+        self.owner.put_if_current(
+            &self.cache.inner,
+            Arc::clone(self.owner.key()),
+            compact.clone(),
+            len,
+        );
         self.owner.finish(Ok(Some(compact)));
     }
 
@@ -635,9 +736,8 @@ impl ZarrRemoteChunkCache {
     /// without fragmenting identical multi-range misses across leaders.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn claim_many(&self, uri: &str, keys: &[Arc<str>]) -> Vec<RangeClaim<'_>> {
-        let start_epoch = self.inner.clear_epoch();
         self.range_flights
-            .claim_many(uri, keys, |k| self.inner.get(k))
+            .claim_many(uri, keys, || self.inner.clear_epoch(), |k| self.inner.get(k))
             .into_iter()
             .map(|claim| match claim {
                 FlightClaim::Hit(hit) => RangeClaim::Hit(hit),
@@ -645,7 +745,6 @@ impl ZarrRemoteChunkCache {
                 FlightClaim::Owner(owner) => RangeClaim::Owner(OwnedRangeFlight {
                     owner,
                     cache: self,
-                    start_epoch,
                 }),
             })
             .collect()
@@ -753,13 +852,12 @@ pub(crate) type TailFlightOutcome =
 pub(crate) struct OwnedTailFlight<'a> {
     owner: StripedFlightOwner<'a, TailFlightOutcome>,
     cache: &'a ZarrShardIndexCache,
-    start_epoch: u64,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl OwnedTailFlight<'_> {
     pub(crate) fn is_fresh(&self) -> bool {
-        self.cache.inner.clear_epoch() == self.start_epoch
+        self.cache.inner.clear_epoch() == self.owner.start_epoch()
     }
 
     pub(crate) fn put_index_if_fresh(
@@ -775,9 +873,7 @@ impl OwnedTailFlight<'_> {
         // cached shard index.
         let len = bytes.len() as u64;
         self.owner
-            .publish_if_current(&self.cache.inner, self.start_epoch, |inner| {
-                inner.put_assuming_gate_held(key, (bytes, total_size, validator), len);
-            });
+            .put_if_current(&self.cache.inner, key, (bytes, total_size, validator), len);
     }
 
     pub(crate) fn finish(self, outcome: TailFlightOutcome) {
@@ -848,17 +944,14 @@ impl ZarrShardIndexCache {
     /// tail buffer before waking.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn claim_tail_flight(&self, canonical_key: &Arc<str>) -> TailClaim<'_> {
-        let start_epoch = self.inner.clear_epoch();
         match self
             .tail_flights
-            .claim_one(canonical_key, |_| Option::<()>::None)
+            .claim_one_unprobed(canonical_key, || self.inner.clear_epoch())
         {
-            FlightClaim::Hit(()) => unreachable!("tail flight probe always returns None"),
-            FlightClaim::Follower(rx) => TailClaim::Follower(rx),
-            FlightClaim::Owner(owner) => TailClaim::Owner(OwnedTailFlight {
+            UnprobedFlightClaim::Follower(rx) => TailClaim::Follower(rx),
+            UnprobedFlightClaim::Owner(owner) => TailClaim::Owner(OwnedTailFlight {
                 owner,
                 cache: self,
-                start_epoch,
             }),
         }
     }
@@ -1289,11 +1382,10 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        // Snapshot `start_epoch` before enrolling in `gc.inflight.lock(...)` so a concurrent
-        // `ZarrGeoCache::clear()` detaching the slot cannot let a waking follower publish stale
-        // pre-clear geo metadata into the post-clear generation.
-        let start_epoch = gc.clear_epoch();
-        let _guard = gc.inflight.lock(key.clone()).await;
+        // Bind `start_epoch` capture and flight-slot enrollment atomically under
+        // `gc.publish_lock.read()`, then drop the read guard BEFORE awaiting the per-key mutex.
+        let (start_epoch, mut guard) = gc.enroll_inflight(key.clone());
+        guard.acquire().await;
         if let Some(hit) = gc.get(&key) {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);

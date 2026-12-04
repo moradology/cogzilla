@@ -162,7 +162,7 @@ pub use budget::{
     SingleflightLruCache, StampedMapEvictTarget,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights};
+pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
 pub use byte_store::{ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore};
