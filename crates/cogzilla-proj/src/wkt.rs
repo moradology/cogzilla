@@ -1360,33 +1360,48 @@ struct Proj4ExtensionHints {
 /// cross-check `+proj`, `+h`, `+lon_0`, `+x_0`, `+y_0` for contradictions.
 fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, String> {
     let mut hints = Proj4ExtensionHints::default();
-    for child in root.children() {
-        if !child.keyword.eq_ignore_ascii_case("EXTENSION") {
-            continue;
+    let set_num = |slot: &mut Option<f64>,
+                   key: &str,
+                   val: &str,
+                   diff: fn(f64, f64) -> f64,
+                   tol: f64|
+     -> Result<(), String> {
+        let v = val
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid '+{key}={val}' in EXTENSION[\"PROJ4\"]"))?;
+        if let Some(prev) = *slot
+            && diff(prev, v) > tol
+        {
+            return Err(format!(
+                "conflicting +{key} parameters in EXTENSION[\"PROJ4\"]"
+            ));
         }
-        let Some(ext_name) = child.first_str() else {
-            continue;
-        };
-        if !ext_name.eq_ignore_ascii_case("PROJ4") {
+        *slot = Some(v);
+        Ok(())
+    };
+    let abs_diff = |a: f64, b: f64| (a - b).abs();
+
+    for child in root.children() {
+        if !child.keyword.eq_ignore_ascii_case("EXTENSION")
+            || !child
+                .first_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("PROJ4"))
+        {
             continue;
         }
         let Some(WktArg::Str(proj4)) = child.args.get(1) else {
             continue;
         };
         let lower = proj4.to_ascii_lowercase();
-        for tok in lower
-            .split_whitespace()
-            .map(|t| t.trim_start_matches('+'))
-            .filter(|t| !t.is_empty())
-        {
+        for tok in crate::parse::iter_proj_tokens(&lower) {
             let Some((key, val)) = tok.split_once('=') else {
                 continue;
             };
             match key {
                 "proj" => {
-                    if let Some(ref prev) = hints.proj
-                        && prev != val
-                    {
+                    if hints.proj.as_deref().is_some_and(|prev| prev != val) {
                         return Err(
                             "conflicting +proj parameters in EXTENSION[\"PROJ4\"]".to_string()
                         );
@@ -1394,76 +1409,22 @@ fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, Stri
                     hints.proj = Some(val.to_string());
                 }
                 "sweep" => {
-                    let parsed = match val {
-                        "x" => SweepAxis::X,
-                        "y" => SweepAxis::Y,
-                        other => {
-                            return Err(format!(
-                                "unsupported '+sweep={other}' in EXTENSION[\"PROJ4\"] (expected 'x' or 'y')"
-                            ));
-                        }
-                    };
-                    if let Some(prev) = hints.sweep
-                        && prev != parsed
-                    {
+                    let parsed = crate::parse::parse_proj_sweep(val).ok_or_else(|| {
+                        format!(
+                            "unsupported '+sweep={val}' in EXTENSION[\"PROJ4\"] (expected 'x' or 'y')"
+                        )
+                    })?;
+                    if hints.sweep.is_some_and(|prev| prev != parsed) {
                         return Err(
                             "conflicting +sweep parameters in EXTENSION[\"PROJ4\"]".to_string()
                         );
                     }
                     hints.sweep = Some(parsed);
                 }
-                "h" => {
-                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                        format!("invalid '+h={val}' in EXTENSION[\"PROJ4\"]")
-                    })?;
-                    if let Some(prev) = hints.h_m
-                        && (prev - v).abs() > 1.0
-                    {
-                        return Err(
-                            "conflicting +h parameters in EXTENSION[\"PROJ4\"]".to_string()
-                        );
-                    }
-                    hints.h_m = Some(v);
-                }
-                "lon_0" => {
-                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                        format!("invalid '+lon_0={val}' in EXTENSION[\"PROJ4\"]")
-                    })?;
-                    if let Some(prev) = hints.lon0_deg
-                        && angular_diff_deg(prev, v) > 1e-3
-                    {
-                        return Err(
-                            "conflicting +lon_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
-                        );
-                    }
-                    hints.lon0_deg = Some(v);
-                }
-                "x_0" => {
-                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                        format!("invalid '+x_0={val}' in EXTENSION[\"PROJ4\"]")
-                    })?;
-                    if let Some(prev) = hints.x0_m
-                        && (prev - v).abs() > 1.0
-                    {
-                        return Err(
-                            "conflicting +x_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
-                        );
-                    }
-                    hints.x0_m = Some(v);
-                }
-                "y_0" => {
-                    let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                        format!("invalid '+y_0={val}' in EXTENSION[\"PROJ4\"]")
-                    })?;
-                    if let Some(prev) = hints.y0_m
-                        && (prev - v).abs() > 1.0
-                    {
-                        return Err(
-                            "conflicting +y_0 parameters in EXTENSION[\"PROJ4\"]".to_string()
-                        );
-                    }
-                    hints.y0_m = Some(v);
-                }
+                "h" => set_num(&mut hints.h_m, "h", val, abs_diff, 1.0)?,
+                "lon_0" => set_num(&mut hints.lon0_deg, "lon_0", val, angular_diff_deg, 1e-3)?,
+                "x_0" => set_num(&mut hints.x0_m, "x_0", val, abs_diff, 1.0)?,
+                "y_0" => set_num(&mut hints.y0_m, "y_0", val, abs_diff, 1.0)?,
                 _ => {}
             }
         }

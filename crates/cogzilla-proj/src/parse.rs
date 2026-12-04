@@ -37,11 +37,7 @@ impl CrsModel {
         }
         // Common PROJ4 strings (both `%2Bproj=...` and raw `+proj=...` where `+` was decoded as space)
         if lower.contains("proj=") || lower.contains("init=epsg:") {
-            let tokens: Vec<&str> = lower
-                .split_whitespace()
-                .map(|t| t.trim_start_matches('+'))
-                .filter(|t| !t.is_empty())
-                .collect();
+            let tokens: Vec<&str> = iter_proj_tokens(&lower).collect();
             return parse_proj4(&tokens, &invalid);
         }
         let digits = if let Some(rest) = lower.strip_prefix("epsg:") {
@@ -135,10 +131,76 @@ enum ProjEllps {
     Clarke1866,
 }
 
+/// Split a lowercased PROJ4 string into bare tokens with leading `+` stripped.
+pub(crate) fn iter_proj_tokens(lower: &str) -> impl Iterator<Item = &str> {
+    lower
+        .split_whitespace()
+        .map(|t| t.trim_start_matches('+'))
+        .filter(|t| !t.is_empty())
+}
+
+/// Parse a PROJ4 `+sweep=` value (`"x"` or `"y"`, already lowercased).
+pub(crate) fn parse_proj_sweep(val: &str) -> Option<SweepAxis> {
+    match val {
+        "x" => Some(SweepAxis::X),
+        "y" => Some(SweepAxis::Y),
+        _ => None,
+    }
+}
+
+fn parse_proj_unit_metres(
+    u: &str,
+    invalid: &impl Fn(String) -> ProjError,
+) -> Result<f64, ProjError> {
+    match u {
+        "m" | "metre" | "meter" => Ok(1.0),
+        "km" | "kilometre" | "kilometer" => Ok(1000.0),
+        "dm" => Ok(0.1),
+        "cm" => Ok(0.01),
+        "mm" => Ok(0.001),
+        "ft" | "foot" => Ok(0.3048),
+        "us-ft" => Ok(1200.0 / 3937.0),
+        "yd" => Ok(0.9144),
+        "mi" => Ok(1609.344),
+        _ => Err(invalid(format!(
+            "unsupported linear units '+units={u}' in PROJ string"
+        ))),
+    }
+}
+
+fn resolve_proj_linear_unit(
+    units: Option<&str>,
+    to_meter: Option<f64>,
+    invalid: &impl Fn(String) -> ProjError,
+) -> Result<f64, ProjError> {
+    let named_unit_m = units
+        .map(|u| parse_proj_unit_metres(u, invalid))
+        .transpose()?;
+    match (named_unit_m, to_meter) {
+        (Some(u), Some(tm)) => {
+            if (u - tm).abs() / u.max(tm) > 1e-6 {
+                return Err(invalid(format!(
+                    "conflicting '+units=' ({u} m) and '+to_meter={tm}' in PROJ string"
+                )));
+            }
+            Ok(tm)
+        }
+        (Some(u), None) => Ok(u),
+        (None, Some(tm)) => Ok(tm),
+        (None, None) => Ok(1.0),
+    }
+}
+
 fn parse_proj4(
     tokens: &[&str],
     invalid: &impl Fn(String) -> ProjError,
 ) -> Result<(CrsModel, u16), ProjError> {
+    let parse_finite = |label: &str, val: &str| -> Result<f64, ProjError> {
+        val.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| invalid(format!("invalid '+{label}={val}' in PROJ string")))
+    };
     let mut init_epsg: Option<&str> = None;
     let mut proj_name: Option<&str> = None;
     let mut zone: Option<&str> = None;
@@ -279,37 +341,11 @@ fn parse_proj4(
                 }
                 has_pm = true;
             }
-            "a" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+a={val}' in PROJ string")))?;
-                a = Some(v);
-            }
-            "b" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+b={val}' in PROJ string")))?;
-                b = Some(v);
-            }
-            "r" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+R={val}' in PROJ string")))?;
-                r = Some(v);
-            }
+            "a" => a = Some(parse_finite("a", val)?),
+            "b" => b = Some(parse_finite("b", val)?),
+            "r" => r = Some(parse_finite("R", val)?),
             "rf" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+rf={val}' in PROJ string")))?;
-                rf = Some(v);
+                rf = Some(parse_finite("rf", val)?);
                 has_custom_ellps_param = true;
             }
             "f" | "es" | "e" => {
@@ -325,11 +361,7 @@ fn parse_proj4(
                 to_meter = Some(v);
             }
             "h" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+h={val}' in PROJ string")))?;
+                let v = parse_finite("h", val)?;
                 if let Some(prev) = h
                     && (prev - v).abs() > 1e-6
                 {
@@ -338,15 +370,11 @@ fn parse_proj4(
                 h = Some(v);
             }
             "sweep" => {
-                let parsed = match val {
-                    "x" => SweepAxis::X,
-                    "y" => SweepAxis::Y,
-                    other => {
-                        return Err(invalid(format!(
-                            "unsupported '+sweep={other}' in PROJ string (expected 'x' or 'y')"
-                        )));
-                    }
-                };
+                let parsed = parse_proj_sweep(val).ok_or_else(|| {
+                    invalid(format!(
+                        "unsupported '+sweep={val}' in PROJ string (expected 'x' or 'y')"
+                    ))
+                })?;
                 if let Some(prev) = sweep
                     && prev != parsed
                 {
@@ -356,46 +384,11 @@ fn parse_proj4(
                 }
                 sweep = Some(parsed);
             }
-            "lon_0" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+lon_0={val}' in PROJ string")))?;
-                lon_0 = Some(v);
-            }
-            "lat_ts" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+lat_ts={val}' in PROJ string")))?;
-                lat_ts = Some(v);
-            }
-            "x_0" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+x_0={val}' in PROJ string")))?;
-                x_0 = Some(v);
-            }
-            "y_0" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+y_0={val}' in PROJ string")))?;
-                y_0 = Some(v);
-            }
-            "k" | "k_0" => {
-                let v = val
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid(format!("invalid '+{key}={val}' in PROJ string")))?;
-                k = Some(v);
-            }
+            "lon_0" => lon_0 = Some(parse_finite("lon_0", val)?),
+            "lat_ts" => lat_ts = Some(parse_finite("lat_ts", val)?),
+            "x_0" => x_0 = Some(parse_finite("x_0", val)?),
+            "y_0" => y_0 = Some(parse_finite("y_0", val)?),
+            "k" | "k_0" => k = Some(parse_finite(key, val)?),
             other => {
                 return Err(invalid(format!(
                     "unsupported PROJ parameter '+{other}={val}' in PROJ string"
@@ -445,22 +438,7 @@ fn parse_proj4(
                     "linear units '+units={u}' cannot be used with geographic EPSG:{code}"
                 )));
             }
-            let unit_m = match u {
-                "m" | "metre" | "meter" => 1.0,
-                "km" | "kilometre" | "kilometer" => 1000.0,
-                "dm" => 0.1,
-                "cm" => 0.01,
-                "mm" => 0.001,
-                "ft" | "foot" => 0.3048,
-                "us-ft" => 1200.0 / 3937.0,
-                "yd" => 0.9144,
-                "mi" => 1609.344,
-                _ => {
-                    return Err(invalid(format!(
-                        "unsupported linear units '+units={u}' in PROJ string"
-                    )));
-                }
-            };
+            let unit_m = parse_proj_unit_metres(u, invalid)?;
             let expected_unit = model.linear_unit_metres();
             if (unit_m - expected_unit).abs() / expected_unit.max(unit_m) > 1e-6 {
                 return Err(invalid(format!(
@@ -513,6 +491,127 @@ fn parse_proj4(
             )),
         }
     };
+
+    let check_common_proj_unsupported =
+        |proj_label: &str, allow_geos_params: bool| -> Result<(), ProjError> {
+            if zone.is_some() || is_south || lat_ts.is_some() || k.is_some() {
+                return Err(invalid(format!(
+                    "unsupported parameters (+zone/+south/+lat_ts/+k) for '{proj_label}'"
+                )));
+            }
+            if !allow_geos_params && (h.is_some() || sweep.is_some() || to_meter.is_some()) {
+                return Err(invalid(format!(
+                    "unsupported parameters (+h/+sweep/+to_meter) for '{proj_label}'"
+                )));
+            }
+            if nadgrids.is_some() {
+                return Err(invalid(format!(
+                    "unsupported '+nadgrids' for '{proj_label}' in PROJ string"
+                )));
+            }
+            Ok(())
+        };
+
+    let resolve_wgs84_or_sphere_ellipsoid =
+        |proj_label: &str, allow_explicit_ab_rf: bool| -> Result<Ellipsoid, ProjError> {
+            if let Some(radius) = r {
+                if a.is_some() || b.is_some() || has_custom_ellps_param {
+                    return Err(invalid(format!(
+                        "conflicting ellipsoid parameters with '+R=' for '{proj_label}'"
+                    )));
+                }
+                if !(6.35e6..=6.40e6).contains(&radius) {
+                    return Err(invalid(format!(
+                        "sphere radius '+R={radius}' is outside Earth range"
+                    )));
+                }
+                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(format!(
+                        "conflicting datum/ellipsoid on '{proj_label}' PROJ string"
+                    )));
+                }
+                Ok(Ellipsoid::sphere(radius))
+            } else if allow_explicit_ab_rf && (a.is_some() || b.is_some() || rf.is_some()) {
+                if has_custom_ellps_param && rf.is_none() {
+                    return Err(invalid(format!(
+                        "unsupported custom ellipsoid parameter (+f/+es/+e) for '{proj_label}'"
+                    )));
+                }
+                if datum.is_some_and(|d| !matches!(d, ProjDatum::Wgs84 | ProjDatum::Nad83))
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(format!(
+                        "conflicting datum/ellipsoid on '{proj_label}' PROJ string"
+                    )));
+                }
+                let a_val = a.ok_or_else(|| {
+                    invalid(format!(
+                        "incomplete ellipsoid for '{proj_label}': missing '+a='"
+                    ))
+                })?;
+                if !a_val.is_finite() || a_val <= 0.0 {
+                    return Err(invalid(format!("invalid '+a={a_val}' for '{proj_label}'")));
+                }
+                let inv_f = match (b, rf) {
+                    (Some(_), Some(_)) => {
+                        return Err(invalid(format!(
+                            "conflicting '+b=' and '+rf=' for '{proj_label}'"
+                        )));
+                    }
+                    (None, Some(rf_val)) => {
+                        if !rf_val.is_finite() || (rf_val != 0.0 && rf_val <= 1.0) {
+                            return Err(invalid(format!(
+                                "invalid '+rf={rf_val}' for '{proj_label}'"
+                            )));
+                        }
+                        rf_val
+                    }
+                    (Some(b_val), None) => {
+                        if !b_val.is_finite() || b_val <= 0.0 || b_val > a_val {
+                            return Err(invalid(format!(
+                                "invalid '+b={b_val}' for '{proj_label}'"
+                            )));
+                        }
+                        if (a_val - b_val).abs() < 1e-6 {
+                            0.0
+                        } else {
+                            a_val / (a_val - b_val)
+                        }
+                    }
+                    (None, None) => {
+                        return Err(invalid(format!(
+                            "incomplete ellipsoid for '{proj_label}': missing '+b=' or '+rf='"
+                        )));
+                    }
+                };
+                if inv_f == 0.0 {
+                    if !(6.35e6..=6.40e6).contains(&a_val) {
+                        return Err(invalid(format!(
+                            "sphere radius '+a={a_val}' is outside Earth range"
+                        )));
+                    }
+                    Ok(Ellipsoid::sphere(a_val))
+                } else if (a_val - Ellipsoid::WGS84.a).abs() <= 1.0
+                    && (inv_f - 298.257_223_563).abs() <= 0.01
+                {
+                    Ok(Ellipsoid::new(a_val, inv_f))
+                } else {
+                    Err(invalid(format!(
+                        "unsupported ellipsoid (a={a_val}, 1/f={inv_f}) for '{proj_label}'"
+                    )))
+                }
+            } else {
+                let eff_datum = resolve_datum()?;
+                if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {
+                    return Err(invalid(format!(
+                        "unsupported datum for '{proj_label}' in PROJ string"
+                    )));
+                }
+                Ok(Ellipsoid::WGS84)
+            }
+        };
 
     match proj_name {
         Some("longlat" | "latlong") => {
@@ -642,67 +741,9 @@ fn parse_proj4(
             ))
         }
         Some("moll") => {
-            if zone.is_some()
-                || is_south
-                || lat_ts.is_some()
-                || k.is_some()
-                || h.is_some()
-                || sweep.is_some()
-                || to_meter.is_some()
-            {
-                return Err(invalid(
-                    "unsupported parameters (+zone/+south/+lat_ts/+k/+h/+sweep/+to_meter) for '+proj=moll'".into(),
-                ));
-            }
-            if nadgrids.is_some() {
-                return Err(invalid(
-                    "unsupported '+nadgrids' for '+proj=moll' in PROJ string".into(),
-                ));
-            }
-            let unit_m = match units {
-                None | Some("m" | "metre" | "meter") => 1.0,
-                Some("km" | "kilometre" | "kilometer") => 1000.0,
-                Some("dm") => 0.1,
-                Some("cm") => 0.01,
-                Some("mm") => 0.001,
-                Some("ft" | "foot") => 0.3048,
-                Some("us-ft") => 1200.0 / 3937.0,
-                Some("yd") => 0.9144,
-                Some("mi") => 1609.344,
-                Some(u) => {
-                    return Err(invalid(format!(
-                        "unsupported linear units '+units={u}' in PROJ string"
-                    )));
-                }
-            };
-            let ellip = if let Some(radius) = r {
-                if a.is_some() || b.is_some() || has_custom_ellps_param {
-                    return Err(invalid(
-                        "conflicting ellipsoid parameters with '+R=' for '+proj=moll'".into(),
-                    ));
-                }
-                if !(6.35e6..=6.40e6).contains(&radius) {
-                    return Err(invalid(format!(
-                        "sphere radius '+R={radius}' is outside Earth range"
-                    )));
-                }
-                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
-                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
-                {
-                    return Err(invalid(
-                        "conflicting datum/ellipsoid on '+proj=moll' PROJ string".into(),
-                    ));
-                }
-                Ellipsoid::sphere(radius)
-            } else {
-                let eff_datum = resolve_datum()?;
-                if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {
-                    return Err(invalid(
-                        "unsupported datum for '+proj=moll' in PROJ string".into(),
-                    ));
-                }
-                Ellipsoid::WGS84
-            };
+            check_common_proj_unsupported("+proj=moll", false)?;
+            let unit_m = resolve_proj_linear_unit(units, None, invalid)?;
+            let ellip = resolve_wgs84_or_sphere_ellipsoid("+proj=moll", false)?;
             let lon0_deg = lon_0.unwrap_or(0.0);
             let fe_m = x_0.unwrap_or(0.0);
             let fn_m = y_0.unwrap_or(0.0);
@@ -717,147 +758,15 @@ fn parse_proj4(
             Ok((CrsModel::Mollweide(m), code))
         }
         Some("geos") => {
-            if zone.is_some() || is_south || lat_ts.is_some() || k.is_some() {
-                return Err(invalid(
-                    "unsupported parameters (+zone/+south/+lat_ts/+k) for '+proj=geos'".into(),
-                ));
-            }
-            if nadgrids.is_some() {
-                return Err(invalid(
-                    "unsupported '+nadgrids' for '+proj=geos' in PROJ string".into(),
-                ));
-            }
+            check_common_proj_unsupported("+proj=geos", true)?;
             let h_m = h.ok_or_else(|| invalid("missing required '+h=' for '+proj=geos'".into()))?;
             if !h_m.is_finite() || h_m <= 0.0 {
                 return Err(invalid(format!(
                     "invalid '+h={h_m}' for '+proj=geos' (must be finite and > 0)"
                 )));
             }
-            let named_unit_m = match units {
-                None => None,
-                Some("m" | "metre" | "meter") => Some(1.0),
-                Some("km" | "kilometre" | "kilometer") => Some(1000.0),
-                Some("dm") => Some(0.1),
-                Some("cm") => Some(0.01),
-                Some("mm") => Some(0.001),
-                Some("ft" | "foot") => Some(0.3048),
-                Some("us-ft") => Some(1200.0 / 3937.0),
-                Some("yd") => Some(0.9144),
-                Some("mi") => Some(1609.344),
-                Some(u) => {
-                    return Err(invalid(format!(
-                        "unsupported linear units '+units={u}' in PROJ string"
-                    )));
-                }
-            };
-            let unit_m = match (named_unit_m, to_meter) {
-                (Some(u), Some(tm)) => {
-                    if (u - tm).abs() / u.max(tm) > 1e-6 {
-                        return Err(invalid(format!(
-                            "conflicting '+units=' ({u} m) and '+to_meter={tm}' in PROJ string"
-                        )));
-                    }
-                    tm
-                }
-                (Some(u), None) => u,
-                (None, Some(tm)) => tm,
-                (None, None) => 1.0,
-            };
-            let ellip = if let Some(radius) = r {
-                if a.is_some() || b.is_some() || has_custom_ellps_param {
-                    return Err(invalid(
-                        "conflicting ellipsoid parameters with '+R=' for '+proj=geos'".into(),
-                    ));
-                }
-                if !(6.35e6..=6.40e6).contains(&radius) {
-                    return Err(invalid(format!(
-                        "sphere radius '+R={radius}' is outside Earth range"
-                    )));
-                }
-                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
-                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
-                {
-                    return Err(invalid(
-                        "conflicting datum/ellipsoid on '+proj=geos' PROJ string".into(),
-                    ));
-                }
-                Ellipsoid::sphere(radius)
-            } else if a.is_some() || b.is_some() || rf.is_some() {
-                if has_custom_ellps_param && rf.is_none() {
-                    return Err(invalid(
-                        "unsupported custom ellipsoid parameter (+f/+es/+e) for '+proj=geos'".into(),
-                    ));
-                }
-                if datum.is_some_and(|d| !matches!(d, ProjDatum::Wgs84 | ProjDatum::Nad83))
-                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
-                {
-                    return Err(invalid(
-                        "conflicting datum/ellipsoid on '+proj=geos' PROJ string".into(),
-                    ));
-                }
-                let a_val = a.ok_or_else(|| {
-                    invalid("incomplete ellipsoid for '+proj=geos': missing '+a='".into())
-                })?;
-                if !a_val.is_finite() || a_val <= 0.0 {
-                    return Err(invalid(format!("invalid '+a={a_val}' for '+proj=geos'")));
-                }
-                let inv_f = match (b, rf) {
-                    (Some(_), Some(_)) => {
-                        return Err(invalid(
-                            "conflicting '+b=' and '+rf=' for '+proj=geos'".into(),
-                        ));
-                    }
-                    (None, Some(rf_val)) => {
-                        if !rf_val.is_finite() || (rf_val != 0.0 && rf_val <= 1.0) {
-                            return Err(invalid(format!(
-                                "invalid '+rf={rf_val}' for '+proj=geos'"
-                            )));
-                        }
-                        rf_val
-                    }
-                    (Some(b_val), None) => {
-                        if !b_val.is_finite() || b_val <= 0.0 || b_val > a_val {
-                            return Err(invalid(format!(
-                                "invalid '+b={b_val}' for '+proj=geos'"
-                            )));
-                        }
-                        if (a_val - b_val).abs() < 1e-6 {
-                            0.0
-                        } else {
-                            a_val / (a_val - b_val)
-                        }
-                    }
-                    (None, None) => {
-                        return Err(invalid(
-                            "incomplete ellipsoid for '+proj=geos': missing '+b=' or '+rf='".into(),
-                        ));
-                    }
-                };
-                if inv_f == 0.0 {
-                    if !(6.35e6..=6.40e6).contains(&a_val) {
-                        return Err(invalid(format!(
-                            "sphere radius '+a={a_val}' is outside Earth range"
-                        )));
-                    }
-                    Ellipsoid::sphere(a_val)
-                } else if (a_val - Ellipsoid::WGS84.a).abs() <= 1.0
-                    && (inv_f - 298.257_223_563).abs() <= 0.01
-                {
-                    Ellipsoid::new(a_val, inv_f)
-                } else {
-                    return Err(invalid(format!(
-                        "unsupported ellipsoid (a={a_val}, 1/f={inv_f}) for '+proj=geos'"
-                    )));
-                }
-            } else {
-                let eff_datum = resolve_datum()?;
-                if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {
-                    return Err(invalid(
-                        "unsupported datum for '+proj=geos' in PROJ string".into(),
-                    ));
-                }
-                Ellipsoid::WGS84
-            };
+            let unit_m = resolve_proj_linear_unit(units, to_meter, invalid)?;
+            let ellip = resolve_wgs84_or_sphere_ellipsoid("+proj=geos", true)?;
             let lon0_deg = lon_0.unwrap_or(0.0);
             let fe_m = x_0.unwrap_or(0.0);
             let fn_m = y_0.unwrap_or(0.0);
