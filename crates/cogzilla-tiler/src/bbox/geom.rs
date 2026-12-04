@@ -36,16 +36,52 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
     w: usize,
     h: usize,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
+    select_ifd_for_bbox_with_affine(engine, primary, bbox, None, dst_crs, native_preview, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    primary: &OpenedCog,
+    bbox: [f64; 4],
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
     let crs = if native_preview && !primary.index.is_georeferenced {
         cogzilla_proj::CrsModel::Geographic
     } else {
         engine.get_or_build_crs(primary)?
     };
 
-    let cx = 0.5 * (bbox[0] + bbox[2]);
-    let cy = 0.5 * (bbox[1] + bbox[3]);
-    let dlx = (bbox[2] - bbox[0]) / (w as f64);
-    let dly = (bbox[3] - bbox[1]) / (h as f64);
+    let (cx, cy, step_xx, step_xy, step_yx, step_yy, dlx, dly) = if let Some(aff) = dst_affine {
+        let (cx, cy) = aff.forward(0.5 * (w as f64), 0.5 * (h as f64));
+        (
+            cx,
+            cy,
+            aff.a,
+            aff.d,
+            aff.b,
+            aff.e,
+            aff.a.hypot(aff.d),
+            aff.b.hypot(aff.e),
+        )
+    } else {
+        let dlx = (bbox[2] - bbox[0]) / (w as f64);
+        let dly = (bbox[3] - bbox[1]) / (h as f64);
+        (
+            0.5 * (bbox[0] + bbox[2]),
+            0.5 * (bbox[1] + bbox[3]),
+            dlx,
+            0.0,
+            0.0,
+            dly,
+            dlx,
+            dly,
+        )
+    };
 
     let (ifd_idx, target_rx, target_ry) = if native_preview {
         let full = primary.index.full_res();
@@ -78,8 +114,8 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
         // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
         let probe_res = |px: f64, py: f64| -> (f64, f64) {
             let (s0x, s0y) = to_src_crs(px, py);
-            let (s1x, s1y) = to_src_crs(px + dlx, py);
-            let (s2x, s2y) = to_src_crs(px, py + dly);
+            let (s1x, s1y) = to_src_crs(px + step_xx, py + step_xy);
+            let (s2x, s2y) = to_src_crs(px + step_yx, py + step_yy);
             let dx1 = if crs.is_geographic() {
                 (s1x - s0x + 180.0).rem_euclid(360.0) - 180.0
             } else {
@@ -145,6 +181,7 @@ pub(super) struct BboxGridGeomParams<'a> {
     pub crs: &'a CrsModel,
     pub ifd_idx: usize,
     pub bbox: [f64; 4],
+    pub dst_affine: Option<cogzilla_raster::Affine2D>,
     pub dst_crs: &'a CrsModel,
     pub native_preview: bool,
     pub w: usize,
@@ -169,6 +206,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         crs,
         ifd_idx,
         bbox,
+        dst_affine,
         dst_crs,
         native_preview,
         w,
@@ -215,7 +253,8 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         let max_v = v_rows.last().copied().unwrap_or(0.0);
         (BboxCoordMap::Separable { u_cols, v_rows }, min_u, max_u, min_v, max_v)
     } else {
-        let is_separable_fast = rpc_ctx.is_none()
+        let is_separable_fast = dst_affine.is_none()
+            && rpc_ctx.is_none()
             && ifd.gcp_poly.is_none()
             && ifd.crs_to_pixel.is_axis_aligned()
             && is_separable_crs(dst_crs)
@@ -333,11 +372,11 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     rpc_scale_y,
                 };
                 let project_px = |px_f: f64, py_f: f64| -> (f32, f32) {
-                    let (u, v) = project_dst_to_ifd_uv(
-                        &uv_ctx,
-                        bbox[0] + (px_f + 0.5) * dlx,
-                        bbox[3] - (py_f + 0.5) * dly,
-                    );
+                    let (x_coord, y_coord) = match dst_affine {
+                        Some(aff) => aff.forward(px_f + 0.5, py_f + 0.5),
+                        None => (bbox[0] + (px_f + 0.5) * dlx, bbox[3] - (py_f + 0.5) * dly),
+                    };
+                    let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x_coord, y_coord);
                     (u as f32, v as f32)
                 };
                 let mut grid_u = [0.0f32; 289];
@@ -553,10 +592,17 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     let gh = h.div_ceil(STEP) + 1;
                     let mut grid_u = vec![f64::NAN; gw * gh];
                     let mut grid_v = vec![f64::NAN; gw * gh];
+                    let dst_xy = |col: f64, row: f64| -> (f64, f64) {
+                        match dst_affine {
+                            Some(aff) => aff.forward(col, row),
+                            None => (bbox[0] + col * dlx, bbox[3] - row * dly),
+                        }
+                    };
                     for gy in 0..gh {
-                        let y_coord = bbox[3] - ((gy * STEP).min(h) as f64) * dly;
+                        let row = (gy * STEP).min(h) as f64;
                         for gx in 0..gw {
-                            let x_coord = bbox[0] + ((gx * STEP).min(w) as f64) * dlx;
+                            let col = (gx * STEP).min(w) as f64;
+                            let (x_coord, y_coord) = dst_xy(col, row);
                             let (u, v) = dst_to_ifd_uv(x_coord, y_coord);
                             if u.is_finite() && v.is_finite() {
                                 grid_u[gy * gw + gx] = u;
@@ -614,8 +660,10 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                 } else {
                                     let mut mid_ok = true;
                                     for &(fx, fy) in sub_pts {
-                                        let x_sub = bbox[0] + ((x0 as f64) + fx * ((x1 - x0) as f64)) * dlx;
-                                        let y_sub = bbox[3] - ((y0 as f64) + fy * ((y1 - y0) as f64)) * dly;
+                                        let (x_sub, y_sub) = dst_xy(
+                                            (x0 as f64) + fx * ((x1 - x0) as f64),
+                                            (y0 as f64) + fy * ((y1 - y0) as f64),
+                                        );
                                         let (mu, mv) = dst_to_ifd_uv(x_sub, y_sub);
                                         let u_bi = (1.0 - fy) * ((1.0 - fx) * u00 + fx * u10)
                                             + fy * ((1.0 - fx) * u01 + fx * u11);
@@ -645,7 +693,6 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                             for py in y0..y1 {
                                 let row_off = py * w;
                                 let ty = (py as f64 + 0.5 - y0 as f64) * inv_dy;
-                                let lat = bbox[3] - (py as f64 + 0.5) * dly;
                                 if use_bilinear {
                                     let ul = u00 + (u01 - u00) * ty;
                                     let ur = u10 + (u11 - u10) * ty;
@@ -680,8 +727,9 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                         {
                                             continue;
                                         }
-                                        let lon = bbox[0] + (px as f64 + 0.5) * dlx;
-                                        let (u, v) = dst_to_ifd_uv(lon, lat);
+                                        let (x_coord, y_coord) =
+                                            dst_xy(px as f64 + 0.5, py as f64 + 0.5);
+                                        let (u, v) = dst_to_ifd_uv(x_coord, y_coord);
                                         let (uu, vv) = (u as f32, v as f32);
                                         if uu >= -1.0
                                             && uu <= ifd_w_f
@@ -784,6 +832,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let max_c = (ifd.width as i32 - 1).max(0);
     let max_r = (ifd.height as i32 - 1).max(0);
     let widen_kernel = resample != ResampleMode::Nearest
+        && dst_affine.is_none_or(|a| a.is_axis_aligned())
         && cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
     let (c0, c1, r0, r1) = if empty_but_overlapping {
         (0u32, 0u32, 0u32, 0u32)
@@ -1099,6 +1148,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: [0.0, 0.0, 64.0, 64.0],
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: true,
                 w: 32,
@@ -1147,6 +1197,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: sub_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 32,
@@ -1181,6 +1232,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: sub_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 32,
@@ -1218,6 +1270,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: sub_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 32,
@@ -1274,6 +1327,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: center_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 16,
@@ -1321,6 +1375,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: oob_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 8,
@@ -1370,6 +1425,7 @@ mod tests {
             crs: &crs,
             ifd_idx,
             bbox: inner_bbox,
+            dst_affine: None,
             dst_crs: &CrsModel::Geographic,
             native_preview: false,
             w: 15,
@@ -1423,6 +1479,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: tile_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 4,
@@ -1452,6 +1509,7 @@ mod tests {
                 crs: &crs,
                 ifd_idx,
                 bbox: tile_bbox,
+                dst_affine: None,
                 dst_crs: &CrsModel::Geographic,
                 native_preview: false,
                 w: 4,

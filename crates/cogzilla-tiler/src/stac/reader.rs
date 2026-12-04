@@ -476,6 +476,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 );
             }
 
+            // Envelope-only polymorphic multi-asset paths require a north-up GeoBox.
+            crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?
+                .require_north_up("StacReader multi-asset render")?;
+
             // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;

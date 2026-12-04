@@ -23,7 +23,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ifd_idx: usize,
         ifd: &IfdMeta,
         req: TileDispatch<'_>,
-    ) -> Result<Option<Bytes>, TilerError> {
+    ) -> Result<Option<(Bytes, crate::dispatch::ExecutionReceipt)>, TilerError> {
         let Some((tx, ty)) =
             aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
         else {
@@ -40,7 +40,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             self.stats
                 .empty_short_circuits
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(empty_tile_bytes(N as u32, req.format, 3)));
+            return Ok(Some((
+                empty_tile_bytes(N as u32, req.format, 3),
+                crate::dispatch::ExecutionReceipt::synthesized_empty(),
+            )));
         };
 
         let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
@@ -59,7 +62,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
 
         self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(out))
+        Ok(Some((out, crate::dispatch::ExecutionReceipt::passthrough())))
     }
 
     /// Try zero-decode JPEG passthrough for `TilerOutputFormat::Auto` on a WebMercator XYZ tile.
@@ -674,11 +677,12 @@ mod tests {
         let cog = make_3857_cog("mem://spliced.tif", ifd.clone());
         let ctx = TilerContext::new(store, 1024 * 1024);
 
-        let out = ctx
+        let (out, receipt) = ctx
             .try_zero_decode_passthrough::<256>(&cog, &CrsModel::Epsg3857, 0, &cog.index.ifds[0], req)
             .await
             .expect("passthrough ok")
             .expect("expected Some(bytes)");
+        assert_eq!(receipt, crate::dispatch::ExecutionReceipt::passthrough());
         assert_eq!(
             out.as_ref(),
             &[0xFF, 0xD8, 0xFF, 0xDB, 0x11, 0x22, 0xFF, 0xC0, 0x33, 0x44, 0xFF, 0xD9]
@@ -700,7 +704,11 @@ mod tests {
             )
             .await
             .expect("sparse passthrough ok");
-        assert!(empty.is_some());
+        let (_, empty_receipt) = empty.expect("expected synthesized empty");
+        assert_eq!(
+            empty_receipt,
+            crate::dispatch::ExecutionReceipt::synthesized_empty()
+        );
         assert_eq!(ctx.stats.empty_short_circuits.load(Ordering::Relaxed), 1);
         assert_eq!(ctx.stats.passthrough_hits.load(Ordering::Relaxed), 1);
 

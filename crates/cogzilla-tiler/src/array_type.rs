@@ -6,62 +6,229 @@
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_raster::SampleType;
 
-/// The type that holds the numbers of both, as numpy promotes them when it stacks bands.
-pub fn wider_type(a: SampleType, b: SampleType) -> SampleType {
-    use SampleType as T;
-    if a == b {
-        return a;
+/// Associative, commutative, idempotent sample-type promotion accumulator (SM-1).
+///
+/// Accumulates original [`SampleType`] inputs in a bitset so multi-band and multi-scene dtype
+/// resolution is strictly order- and partition-independent. Unlike a pairwise fold of
+/// [`wider_type`], merging `[Uint16, Int16]` and then `Float32` does not lose the fact that the
+/// integer inputs were 16-bit and therefore still fit losslessly in `Float32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DtypeRule {
+    mask: u32,
+}
+
+impl DtypeRule {
+    const ALL_TYPES: [SampleType; 19] = [
+        SampleType::Bool,
+        SampleType::Uint1,
+        SampleType::Uint4,
+        SampleType::Uint8,
+        SampleType::Int8,
+        SampleType::Uint12,
+        SampleType::Uint16,
+        SampleType::Int16,
+        SampleType::Uint32,
+        SampleType::Int32,
+        SampleType::Uint64,
+        SampleType::Int64,
+        SampleType::Float16,
+        SampleType::Float32,
+        SampleType::Float64,
+        SampleType::CInt16,
+        SampleType::CInt32,
+        SampleType::CFloat32,
+        SampleType::CFloat64,
+    ];
+
+    const fn bit(st: SampleType) -> u32 {
+        let idx: u32 = match st {
+            SampleType::Bool => 0,
+            SampleType::Uint1 => 1,
+            SampleType::Uint4 => 2,
+            SampleType::Uint8 => 3,
+            SampleType::Int8 => 4,
+            SampleType::Uint12 => 5,
+            SampleType::Uint16 => 6,
+            SampleType::Int16 => 7,
+            SampleType::Uint32 => 8,
+            SampleType::Int32 => 9,
+            SampleType::Uint64 => 10,
+            SampleType::Int64 => 11,
+            SampleType::Float16 => 12,
+            SampleType::Float32 => 13,
+            SampleType::Float64 => 14,
+            SampleType::CInt16 => 15,
+            SampleType::CInt32 => 16,
+            SampleType::CFloat32 => 17,
+            SampleType::CFloat64 => 18,
+        };
+        1u32 << idx
     }
-    let float = |t| {
-        matches!(
-            t,
-            T::Float16
-                | T::Float32
-                | T::Float64
-                | T::CInt16
-                | T::CInt32
-                | T::CFloat32
-                | T::CFloat64
-        )
-    };
-    let signed = |t| matches!(t, T::Int8 | T::Int16 | T::Int32 | T::Int64);
-    let bits = |t| match t {
-        T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Int8 => 8u32,
-        T::Uint12 | T::Uint16 | T::Int16 | T::Float16 => 16,
-        T::Uint32 | T::Int32 | T::Float32 | T::CInt16 | T::CFloat32 => 32,
-        T::Uint64 | T::Int64 | T::Float64 | T::CInt32 | T::CFloat64 => 64,
-    };
-    if float(a) || float(b) {
-        // float32 holds whole numbers of 16 bits and no more (and Float16 promotes to Float32).
-        let narrow = |t| if float(t) { bits(t) <= 32 } else { bits(t) <= 16 };
-        return if narrow(a) && narrow(b) { T::Float32 } else { T::Float64 };
+
+    const ANY_FLOAT_MASK: u32 = Self::bit(SampleType::Float16)
+        | Self::bit(SampleType::Float32)
+        | Self::bit(SampleType::Float64)
+        | Self::bit(SampleType::CInt16)
+        | Self::bit(SampleType::CInt32)
+        | Self::bit(SampleType::CFloat32)
+        | Self::bit(SampleType::CFloat64);
+
+    const NARROW_FOR_F32_MASK: u32 = Self::bit(SampleType::Bool)
+        | Self::bit(SampleType::Uint1)
+        | Self::bit(SampleType::Uint4)
+        | Self::bit(SampleType::Uint8)
+        | Self::bit(SampleType::Int8)
+        | Self::bit(SampleType::Uint12)
+        | Self::bit(SampleType::Uint16)
+        | Self::bit(SampleType::Int16)
+        | Self::bit(SampleType::Float16)
+        | Self::bit(SampleType::Float32)
+        | Self::bit(SampleType::CInt16)
+        | Self::bit(SampleType::CFloat32);
+
+    /// Empty accumulator (no inputs observed yet).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { mask: 0 }
     }
-    let sized = |kinds: [SampleType; 4], width: u32| {
-        kinds[match width {
-            8 => 0,
-            16 => 1,
-            32 => 2,
-            _ => 3,
-        }]
-    };
-    match (signed(a), signed(b)) {
-        (false, false) => sized([T::Uint8, T::Uint16, T::Uint32, T::Uint64], bits(a).max(bits(b))),
-        (true, true) => sized([T::Int8, T::Int16, T::Int32, T::Int64], bits(a).max(bits(b))),
-        // A signed type one size up from the unsigned one, or the signed one's own if larger.
-        _ => {
-            let (own, unsigned) = if signed(a) { (bits(a), bits(b)) } else { (bits(b), bits(a)) };
-            if own == 64 && unsigned < 64 {
-                T::Int64
-            } else {
-                match (unsigned * 2).max(own) {
-                    16 => T::Int16,
-                    32 => T::Int32,
-                    64 => T::Int64,
-                    _ => T::Float64,
-                }
-            }
+
+    /// Accumulator containing a single sample type.
+    #[inline]
+    pub const fn of(st: SampleType) -> Self {
+        Self {
+            mask: Self::bit(st),
         }
     }
+
+    /// Returns `true` if no sample types have been accumulated.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.mask == 0
+    }
+
+    /// Record another sample type into this accumulator.
+    #[inline]
+    pub fn insert(&mut self, st: SampleType) {
+        self.mask |= Self::bit(st);
+    }
+
+    /// Merge two accumulators (associative, commutative, idempotent).
+    #[inline]
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            mask: self.mask | other.mask,
+        }
+    }
+
+    /// Resolve the accumulated set of sample types into the promoted output [`SampleType`].
+    pub const fn resolve(self) -> Option<SampleType> {
+        use SampleType as T;
+        if self.mask == 0 {
+            return None;
+        }
+        if self.mask.is_power_of_two() {
+            return Some(Self::ALL_TYPES[self.mask.trailing_zeros() as usize]);
+        }
+        if (self.mask & Self::ANY_FLOAT_MASK) != 0 {
+            return Some(if (self.mask & !Self::NARROW_FOR_F32_MASK) == 0 {
+                T::Float32
+            } else {
+                T::Float64
+            });
+        }
+        let u64_b = (self.mask & Self::bit(T::Uint64)) != 0;
+        let u32_b = (self.mask & Self::bit(T::Uint32)) != 0;
+        let u16_b = (self.mask & (Self::bit(T::Uint12) | Self::bit(T::Uint16))) != 0;
+        let u8_b = (self.mask
+            & (Self::bit(T::Bool) | Self::bit(T::Uint1) | Self::bit(T::Uint4) | Self::bit(T::Uint8)))
+            != 0;
+        let max_u: u32 = if u64_b {
+            64
+        } else if u32_b {
+            32
+        } else if u16_b {
+            16
+        } else if u8_b {
+            8
+        } else {
+            0
+        };
+
+        let i64_b = (self.mask & Self::bit(T::Int64)) != 0;
+        let i32_b = (self.mask & Self::bit(T::Int32)) != 0;
+        let i16_b = (self.mask & Self::bit(T::Int16)) != 0;
+        let i8_b = (self.mask & Self::bit(T::Int8)) != 0;
+        let max_s: u32 = if i64_b {
+            64
+        } else if i32_b {
+            32
+        } else if i16_b {
+            16
+        } else if i8_b {
+            8
+        } else {
+            0
+        };
+
+        let out = match (max_s > 0, max_u > 0) {
+            (false, true) => match max_u {
+                8 => T::Uint8,
+                16 => T::Uint16,
+                32 => T::Uint32,
+                _ => T::Uint64,
+            },
+            (true, false) => match max_s {
+                8 => T::Int8,
+                16 => T::Int16,
+                32 => T::Int32,
+                _ => T::Int64,
+            },
+            (true, true) => {
+                if max_s == 64 && max_u < 64 {
+                    T::Int64
+                } else {
+                    let needed = if max_u * 2 > max_s {
+                        max_u * 2
+                    } else {
+                        max_s
+                    };
+                    match needed {
+                        16 => T::Int16,
+                        32 => T::Int32,
+                        64 => T::Int64,
+                        _ => T::Float64,
+                    }
+                }
+            }
+            (false, false) => return None,
+        };
+        Some(out)
+    }
+}
+
+impl FromIterator<SampleType> for DtypeRule {
+    fn from_iter<I: IntoIterator<Item = SampleType>>(iter: I) -> Self {
+        let mut rule = Self::empty();
+        for st in iter {
+            rule.insert(st);
+        }
+        rule
+    }
+}
+
+/// The type that holds the numbers of both, as numpy promotes them when it stacks bands.
+#[inline]
+pub fn wider_type(a: SampleType, b: SampleType) -> SampleType {
+    DtypeRule::of(a)
+        .merge(DtypeRule::of(b))
+        .resolve()
+        .unwrap_or(a)
+}
+
+/// Associatively promote any collection of [`SampleType`]s via [`DtypeRule`].
+#[inline]
+pub fn wider_type_many(types: impl IntoIterator<Item = SampleType>) -> Option<SampleType> {
+    types.into_iter().collect::<DtypeRule>().resolve()
 }
 
 /// Split a top-level `where(cond, a, b)` call into its `(then_branch, else_branch)` substrings.
@@ -243,15 +410,11 @@ pub fn band_math_type<'a>(
     expressions: impl Iterator<Item = &'a String>,
     read: SampleType,
 ) -> SampleType {
-    let mut out: Option<SampleType> = None;
+    let mut rule = DtypeRule::empty();
     for e in expressions {
-        let t = single_expr_type(e, read);
-        out = Some(match out {
-            Some(prev) => wider_type(prev, t),
-            None => t,
-        });
+        rule.insert(single_expr_type(e, read));
     }
-    out.unwrap_or(SampleType::Float64)
+    rule.resolve().unwrap_or(SampleType::Float64)
 }
 
 /// Default rescale range matching TiTiler's `dtype_ranges` when `?rescale=` is omitted.
@@ -401,11 +564,13 @@ impl ArrayRule {
         reads: &[SampleType],
         expressions: Option<impl Iterator<Item = &'a String>>,
     ) -> Option<SampleType> {
-        let first = *reads.first()?;
+        if reads.is_empty() {
+            return None;
+        }
         let read = if self.unscales() {
             SampleType::Float32
         } else {
-            let widened = reads[1..].iter().fold(first, |a, b| wider_type(a, *b));
+            let widened = wider_type_many(reads.iter().copied())?;
             if widened.is_complex() {
                 if widened.needs_f64() { SampleType::Float64 } else { SampleType::Float32 }
             } else {
@@ -452,15 +617,15 @@ impl ArrayRule {
             return None;
         }
         let unscale = self.unscales();
-        let stacked = own
-            .iter()
-            .zip(reads)
-            .map(|(own, read)| match own {
-                Some(expr) => Self::Math { unscale }.kind(&[*read], Some(expr)),
-                None => Self::Data { unscale, resampled: false }.kind(&[*read], None),
-            })
-            .reduce(|a, b| Some(wider_type(a?, b?)))
-            .flatten()?;
+        let mut stacked_rule = DtypeRule::empty();
+        for (own, read) in own.iter().zip(reads) {
+            let t = match own {
+                Some(expr) => Self::Math { unscale }.kind(&[*read], Some(expr))?,
+                None => Self::Data { unscale, resampled: false }.kind(&[*read], None)?,
+            };
+            stacked_rule.insert(t);
+        }
+        let stacked = stacked_rule.resolve()?;
         let after_math = if request.is_empty() {
             stacked
         } else {
@@ -731,5 +896,53 @@ mod tests {
                 .kind(&[T::Uint16], None),
             Some(T::Float32)
         );
+    }
+
+    #[test]
+    fn dtype_rule_is_associative_commutative_and_preserves_intended_types() {
+        use SampleType as T;
+
+        // Every permutation and partition of [Uint16, Int16, Float32] must resolve to Float32
+        // (both 16-bit integers fit losslessly in Float32; pairwise folding wrongly produced Float64
+        // by promoting Uint16+Int16 -> Int32 first).
+        let perms = [
+            [T::Uint16, T::Int16, T::Float32],
+            [T::Uint16, T::Float32, T::Int16],
+            [T::Int16, T::Uint16, T::Float32],
+            [T::Int16, T::Float32, T::Uint16],
+            [T::Float32, T::Uint16, T::Int16],
+            [T::Float32, T::Int16, T::Uint16],
+        ];
+        for p in perms {
+            assert_eq!(wider_type_many(p), Some(T::Float32), "perm {p:?}");
+            let left = DtypeRule::of(p[0]).merge(DtypeRule::of(p[1])).merge(DtypeRule::of(p[2]));
+            let right = DtypeRule::of(p[0]).merge(DtypeRule::of(p[1]).merge(DtypeRule::of(p[2])));
+            assert_eq!(left.resolve(), Some(T::Float32));
+            assert_eq!(right.resolve(), Some(T::Float32));
+            assert_eq!(
+                ArrayRule::Data { unscale: false, resampled: false }.kind(&p, None),
+                Some(T::Float32)
+            );
+        }
+
+        // An actual Int32 combined with Float32 must still promote to Float64 regardless of order.
+        let with_i32 = [
+            [T::Uint16, T::Int16, T::Int32, T::Float32],
+            [T::Float32, T::Int32, T::Int16, T::Uint16],
+            [T::Int32, T::Float32, T::Uint16, T::Int16],
+        ];
+        for p in with_i32 {
+            assert_eq!(wider_type_many(p), Some(T::Float64), "with_i32 {p:?}");
+        }
+
+        // Pure integer mix [Uint16, Int16] still resolves to Int32.
+        assert_eq!(wider_type_many([T::Uint16, T::Int16]), Some(T::Int32));
+        assert_eq!(wider_type_many([T::Int16, T::Uint16]), Some(T::Int32));
+        // Empty resolves to None.
+        assert_eq!(DtypeRule::empty().resolve(), None);
+        // Single element returns itself unchanged.
+        for st in DtypeRule::ALL_TYPES {
+            assert_eq!(DtypeRule::of(st).resolve(), Some(st));
+        }
     }
 }

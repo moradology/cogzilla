@@ -807,17 +807,20 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 elem_b,
             ])
             .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
-            let _stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
                 engine.working_mem.try_acquire(stats_est)?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
             };
             let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
-            StatsTiles::Chunky {
-                tiles,
-                tile_masks,
-                mask_total_pixels,
-            }
+            crate::work::Admitted::with_lease(
+                StatsTiles::Chunky {
+                    tiles,
+                    tile_masks,
+                    mask_total_pixels,
+                },
+                stats_lease,
+            )
         }
         PlanarConfig::Planar => {
             // Only fetch and decode bands actually referenced by `?expression=` or `?bidx=`.
@@ -889,7 +892,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     .ok_or_else(|| {
                         TilerError::Work(engine.working_mem.reject_too_large(u64::MAX))
                     })?;
-            let _stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
                 engine.working_mem.try_acquire(stats_est)?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
@@ -901,16 +904,20 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 band_tiles.push(flat);
                 flat = tail;
             }
-            StatsTiles::Planar {
-                band_tiles,
-                tile_masks,
-                mask_total_pixels,
-            }
+            crate::work::Admitted::with_lease(
+                StatsTiles::Planar {
+                    band_tiles,
+                    tile_masks,
+                    mask_total_pixels,
+                },
+                stats_lease,
+            )
         }
     };
 
     // Offload large (>256x256) statistics accumulation/Quickselect to bounded spawn_blocking so
     // heavy analytics requests never stall Tokio's async I/O reactor on mixed workloads.
+    // The `WorkingMemoryLease` inside `fetched` stays held for the entire CPU computation (#1842).
     if total_pixels > 256 * 256 {
         let cog_owned = cog.clone();
         let pm_owned = poly_mask.cloned();
@@ -918,6 +925,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let gpu_owned = engine.gpu.clone();
         let val = engine
             .run_heavy_cpu(move || {
+                let (tiles, _stats_lease) = fetched.into_parts();
                 compute_statistics_cpu(
                     &CpuStatsParams {
                         cog: &cog_owned,
@@ -930,12 +938,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         opts: &opts_owned,
                         gpu: gpu_owned.as_deref(),
                     },
-                    fetched,
+                    tiles,
                 )
             })
             .await;
         Ok(val)
     } else {
+        let (tiles, _stats_lease) = fetched.into_parts();
         Ok(compute_statistics_cpu(
             &CpuStatsParams {
                 cog,
@@ -948,7 +957,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 opts,
                 gpu: engine.gpu.as_deref(),
             },
-            fetched,
+            tiles,
         ))
     }
 }

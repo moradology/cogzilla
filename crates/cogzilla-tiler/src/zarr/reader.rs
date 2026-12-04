@@ -432,8 +432,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             | BandSelection::Speckle { post: None, .. } => {}
         }
 
-        let out_w = geobox.width;
-        let out_h = geobox.height;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::read")?;
+        let out_w = grid.width();
+        let out_h = grid.height();
         let halo = opts.bands.halo_pixels();
         let pre_layout = crate::zarr::grid_coords::WindowLayout::new(
             out_w as usize,
@@ -444,7 +446,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let n_px = pre_layout.core_len();
         let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
             dst_crs: &geobox.crs,
-            dst_bounds: geobox.bounds(),
+            dst_bounds: north_up.bbox(),
             geo: &self.asset.geo,
             out_w,
             out_h,
@@ -590,9 +592,11 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         } else {
             geobox.clone()
         };
-        let dst_bounds = target_geobox.bounds();
-        let out_w = target_geobox.width;
-        let out_h = target_geobox.height;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::render")?;
+        let dst_bounds = north_up.bbox();
+        let out_w = grid.width();
+        let out_h = grid.height();
 
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
         #[cfg(target_arch = "wasm32")]
