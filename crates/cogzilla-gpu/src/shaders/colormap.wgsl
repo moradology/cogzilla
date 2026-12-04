@@ -8,7 +8,7 @@ struct ColormapParams {
     mode: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 control grid), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
     /// GDAL widened kernel scales (>= 1.0); values <= 1.0 take the fixed-tap fast path.

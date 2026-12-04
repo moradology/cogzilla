@@ -11,7 +11,7 @@ struct BatchParams {
     scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     /// GDAL widened vertical kernel scale (>= 1.0); values <= 1.0 take the fixed-tap fast path.
     scale_y: f32,
 }

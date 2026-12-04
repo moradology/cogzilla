@@ -9,7 +9,10 @@ use std::sync::{Arc, OnceLock};
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
-use crate::wgpu_util::create_buffer_checked;
+use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+
+const MAX_RETAINED_SRC_BYTES: usize = 1024 * 1024 * 4;
+const MAX_RETAINED_OUT_WORDS: usize = 64 * 64 * 192;
 
 // Standard JPEG Annex K quantization tables (natural raster order)
 const STD_LUMA_Q: [u8; 64] = [
@@ -523,42 +526,25 @@ impl JpegReadbackTicket {
     }
 }
 
-/// GPU-accelerated Baseline JFIF (4:2:0) encoder.
-pub struct GpuJpegEncoder {
-    encoder_id: u64,
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
-    health: Arc<GpuHealth>,
-    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
-    bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
-    params_buf: wgpu::Buffer,
-    inv_q_buf: wgpu::Buffer,
-    src_buf: wgpu::Buffer,
-    src_cap_bytes: usize,
-    out_buf: wgpu::Buffer,
-    staging_buf: wgpu::Buffer,
-    active_ticket_gen: Option<u64>,
-    next_ticket_gen: u64,
-    out_cap_words: usize,
+/// Immutable compiled WGSL compute pipeline and bind-group layout for 4:2:0 JPEG FDCT
+/// (`jpeg_dct.wgsl`).
+///
+/// Shared via `Arc` between [`GpuJpegEncoder`] and [`crate::GpuCoalescer`] so startup compiles
+/// the shader once instead of twice.
+pub struct JpegDctPipeline {
+    pub(crate) bgl: wgpu::BindGroupLayout,
+    pub(crate) pipeline: wgpu::ComputePipeline,
 }
 
-impl std::fmt::Debug for GpuJpegEncoder {
+impl std::fmt::Debug for JpegDctPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuJpegEncoder")
-            .field("src_cap_bytes", &self.src_cap_bytes)
-            .field("out_cap_words", &self.out_cap_words)
-            .finish_non_exhaustive()
+        f.debug_struct("JpegDctPipeline").finish_non_exhaustive()
     }
 }
 
-impl GpuJpegEncoder {
-    pub fn new(ctx: &GpuContext) -> Self {
-        let device = Arc::clone(&ctx.device);
-        let queue = Arc::clone(&ctx.queue);
-        let health = ctx.health_handle();
-        let poller = ctx.poller();
-
+impl JpegDctPipeline {
+    /// Compile `jpeg_dct.wgsl` and its bind-group layout on `device`.
+    pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-jpeg-dct-wgsl"),
             source: wgpu::ShaderSource::Wgsl(crate::shaders::JPEG_DCT_WGSL.into()),
@@ -587,6 +573,52 @@ impl GpuJpegEncoder {
             compilation_options: Default::default(),
             cache: None,
         });
+        Self { bgl, pipeline }
+    }
+}
+
+/// GPU-accelerated Baseline JFIF (4:2:0) encoder.
+pub struct GpuJpegEncoder {
+    encoder_id: u64,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
+    pipeline: Arc<JpegDctPipeline>,
+    params_buf: wgpu::Buffer,
+    inv_q_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    src_cap_bytes: usize,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    active_ticket_gen: Option<u64>,
+    next_ticket_gen: u64,
+    out_cap_words: usize,
+    shrink_tracker: IdleShrinkTracker,
+    used_oversized_this_job: bool,
+}
+
+impl std::fmt::Debug for GpuJpegEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuJpegEncoder")
+            .field("src_cap_bytes", &self.src_cap_bytes)
+            .field("out_cap_words", &self.out_cap_words)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuJpegEncoder {
+    pub fn new(ctx: &GpuContext) -> Self {
+        let pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
+        Self::with_pipeline(ctx, pipeline)
+    }
+
+    /// Construct a `GpuJpegEncoder` reusing a precompiled [`JpegDctPipeline`].
+    pub fn with_pipeline(ctx: &GpuContext, pipeline: Arc<JpegDctPipeline>) -> Self {
+        let device = Arc::clone(&ctx.device);
+        let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-jpeg-params"),
@@ -600,9 +632,9 @@ impl GpuJpegEncoder {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let src_cap_bytes = 1024 * 1024 * 4;
+        let src_cap_bytes = MAX_RETAINED_SRC_BYTES;
         let src_buf = Self::alloc_src(&device, src_cap_bytes);
-        let out_cap_words = 64 * 64 * 192;
+        let out_cap_words = MAX_RETAINED_OUT_WORDS;
         let (out_buf, staging_buf) = Self::alloc_out(&device, out_cap_words);
 
         static NEXT_ENCODER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -613,7 +645,6 @@ impl GpuJpegEncoder {
             queue,
             health,
             poller,
-            bgl,
             pipeline,
             params_buf,
             inv_q_buf,
@@ -624,7 +655,15 @@ impl GpuJpegEncoder {
             active_ticket_gen: None,
             next_ticket_gen: 1,
             out_cap_words,
+            shrink_tracker: IdleShrinkTracker::new(),
+            used_oversized_this_job: false,
         }
+    }
+
+    /// Shared handle to the compiled JPEG DCT pipeline used by this encoder.
+    #[inline]
+    pub fn pipeline(&self) -> &Arc<JpegDctPipeline> {
+        &self.pipeline
     }
 
     fn alloc_src(device: &wgpu::Device, bytes: usize) -> wgpu::Buffer {
@@ -678,6 +717,9 @@ impl GpuJpegEncoder {
             return Err(GpuError::InvalidDimensions(format!(
                 "JPEG RGBA8 input ({expected} bytes) exceeds adapter max_storage_buffer_binding_size ({max_binding} bytes)"
             )));
+        }
+        if expected > MAX_RETAINED_SRC_BYTES {
+            self.used_oversized_this_job = true;
         }
         if expected > self.src_cap_bytes {
             let next_cap = expected.next_power_of_two().min(max_binding);
@@ -747,6 +789,9 @@ impl GpuJpegEncoder {
                 total_words.saturating_mul(4)
             )));
         }
+        if total_words > MAX_RETAINED_OUT_WORDS {
+            self.used_oversized_this_job = true;
+        }
         if total_words > self.out_cap_words {
             let next_cap = total_words.next_power_of_two().min(max_words);
             let bytes = (next_cap.max(1) * 4) as u64;
@@ -787,7 +832,7 @@ impl GpuJpegEncoder {
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cogzilla-jpeg-bg"),
-            layout: &self.bgl,
+            layout: &self.pipeline.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -814,7 +859,7 @@ impl GpuJpegEncoder {
                 label: Some("cogzilla-jpeg-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.pipeline.pipeline);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(mcu_w, mcu_h, 1);
         }
@@ -847,10 +892,65 @@ impl GpuJpegEncoder {
             ));
         }
         self.active_ticket_gen = None;
-        self.poller
-            .readback_staging(&mut self.staging_buf, ticket.out_bytes, |mapped| {
-                huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality)
-            })
+        let res = self.poller.readback_staging(
+            &mut self.staging_buf,
+            ticket.out_bytes,
+            |mapped| huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality),
+        );
+        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
+        if res.is_ok() {
+            self.maybe_shrink_oversized(used_oversized);
+        }
+        res
+    }
+
+    fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        let is_oversized = self.src_cap_bytes > MAX_RETAINED_SRC_BYTES
+            || self.out_cap_words > MAX_RETAINED_OUT_WORDS;
+        if !self
+            .shrink_tracker
+            .record_completion(is_oversized, used_oversized)
+        {
+            return;
+        }
+        if self.src_cap_bytes > MAX_RETAINED_SRC_BYTES
+            && let Ok(buf) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-src"),
+                    size: MAX_RETAINED_SRC_BYTES as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.src_buf = buf;
+            self.src_cap_bytes = MAX_RETAINED_SRC_BYTES;
+        }
+        if self.out_cap_words > MAX_RETAINED_OUT_WORDS {
+            let bytes = (MAX_RETAINED_OUT_WORDS * 4) as u64;
+            if let Ok(o) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-out"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            ) && let Ok(s) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-staging"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ) {
+                self.out_buf = o;
+                self.staging_buf = s;
+                self.out_cap_words = MAX_RETAINED_OUT_WORDS;
+            }
+        }
     }
 
     fn encode_rgba8_from_buffer_inner(

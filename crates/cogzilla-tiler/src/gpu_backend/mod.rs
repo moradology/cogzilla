@@ -31,7 +31,8 @@ use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
-    GpuTileBatcher, GpuWeightedStatsReducer, OwnedCoordPlan, PolicyOverride,
+    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, OwnedCoordPlan, PolicyOverride,
+    StatsPipeline,
 };
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
@@ -916,11 +917,19 @@ impl GpuBackend {
             "cogzilla GPU backend initialized"
         );
         let coalesce_us = if ctx.info.unified_memory { 400 } else { 250 };
-        let coalescer = GpuCoalescer::new(&ctx, 32, coalesce_us);
+        let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
+        let stats_pipeline = Arc::new(StatsPipeline::new(&ctx.device));
+        let coalescer = GpuCoalescer::with_shared_pipelines(
+            &ctx,
+            32,
+            coalesce_us,
+            Arc::clone(&jpeg_pipeline),
+            Arc::clone(&stats_pipeline),
+        );
         let mosaic = Mutex::new(GpuMosaicCompositor::new(&ctx));
         let batcher = Mutex::new(GpuTileBatcher::new(&ctx));
-        let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
-        let stats = Mutex::new(GpuStatsReducer::new(&ctx));
+        let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
+        let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
         Some(Arc::new(Self {
@@ -1117,6 +1126,12 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
+        // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
+        // `PolicyOverride::Always` cannot dispatch unsupported band counts.
+        if srcs.is_empty() || srcs.len() > 8 {
+            self.record_fallback(GpuFallbackReason::Unsupported);
+            return None;
+        }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
         let band_upload_bytes: usize = if warm_slab.is_some() {
             0
@@ -1219,11 +1234,25 @@ impl GpuBackend {
         }
     }
 
-    /// Encode an RGBA8 image buffer, automatically routing large `.jpg` outputs through
-    /// `GpuJpegEncoder` (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) above the
-    /// adapter-calibrated pixel crossover:
-    /// - Discrete / Vulkan (`!unified_memory`): `>= 512×512` (`262_144` px, 2.12×–3.23× faster)
-    /// - Unified / Metal (`unified_memory`): `>= 1024×1024` (`1_048_576` px, 1.01×–2.48× faster)
+    fn jpeg_dispatch_request(&self, dst_w: usize, dst_h: usize, fused_vram: bool) -> DispatchRequest {
+        let pixels = dst_w.saturating_mul(dst_h);
+        let mcu_bytes = dst_w
+            .div_ceil(16)
+            .saturating_mul(dst_h.div_ceil(16))
+            .saturating_mul(192 * 4);
+        DispatchRequest {
+            op: GpuOp::Jpeg,
+            dst_pixels: pixels,
+            upload_bytes: if fused_vram { 0 } else { pixels.saturating_mul(4) },
+            readback_bytes: mcu_bytes,
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        }
+    }
+
+    /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`
+    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) when [`DispatchPolicy`] (`GpuOp::Jpeg`)
+    /// selects GPU offload.
     pub fn encode_rgba_output(
         &self,
         dst_w: usize,
@@ -1232,31 +1261,43 @@ impl GpuBackend {
         format: OutputFormat,
         return_mask: bool,
     ) -> Bytes {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px
-                && let Ok(mut enc) = self.jpeg.lock()
-                    && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality) {
-                        return Bytes::from(jpg);
-                    }
+        if let OutputFormat::Jpeg { quality } = format
+            && self.ctx.is_healthy()
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, false))
+            && let Ok(mut enc) = self.jpeg.lock()
+            && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
+        {
+            return Bytes::from(jpg);
         }
         crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }
 
+    /// Non-recording query used when estimating readback bytes before the primary dispatch gate.
+    fn would_use_fused_jpeg(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> bool {
+        matches!(format, OutputFormat::Jpeg { .. })
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self
+                .policy
+                .decide(&self.jpeg_dispatch_request(dst_w, dst_h, true))
+                .use_gpu
+    }
+
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px {
-                return Some(quality);
-            }
+        if let OutputFormat::Jpeg { quality } = format
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, true))
+        {
+            return Some(quality);
         }
         None
     }

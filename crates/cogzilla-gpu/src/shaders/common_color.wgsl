@@ -1,4 +1,4 @@
-// ---- Shared CIE LCH (D65) Saturation matching cogzilla-kernel::color_formula ----
+// ---- Shared sRGB transfer & CIE LCH (D65) Saturation matching cogzilla-kernel::color_formula ----
 
 fn srgb_to_lin(u: f32) -> f32 {
     if (u <= 0.04045) {
@@ -7,15 +7,26 @@ fn srgb_to_lin(u: f32) -> f32 {
     return pow((u + 0.055) * (1.0 / 1.055), 2.4);
 }
 
-fn lin_to_srgb_u32(u: f32) -> u32 {
+fn srgb_u32_to_lin(u: u32) -> f32 {
+    return srgb_to_lin(f32(u) * (1.0 / 255.0));
+}
+
+fn lin_to_srgb(u: f32) -> f32 {
     let c = clamp(u, 0.0, 1.0);
-    var s: f32;
     if (c <= 0.0031308) {
-        s = c * 12.92;
-    } else {
-        s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+        return c * 12.92;
     }
-    return u32(clamp(s, 0.0, 1.0) * 255.0);
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+/// Truncating linear-to-sRGB byte conversion (matches rio-tiler / cogzilla-kernel LCH saturation).
+fn lin_to_srgb_u32(u: f32) -> u32 {
+    return u32(clamp(lin_to_srgb(u), 0.0, 1.0) * 255.0);
+}
+
+/// Rounding (`+ 0.5`) linear-to-sRGB byte conversion (matches OKLab shaded relief).
+fn lin_to_srgb_u32_rounded(u: f32) -> u32 {
+    return u32(clamp(lin_to_srgb(u) * 255.0 + 0.5, 0.0, 255.0));
 }
 
 fn lab_f(t: f32) -> f32 {

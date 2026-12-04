@@ -247,20 +247,33 @@ impl GpuBackend {
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
-        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0
             || dst_h == 0
             || srcs.is_empty()
             || srcs.len() > 8
             || Self::speckle_out_channels(srcs.len(), speckle.post) != 1
-            || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels()
         {
+            self.record_fallback(if dst_w == 0 || dst_h == 0 {
+                GpuFallbackReason::InvalidDimensions
+            } else {
+                GpuFallbackReason::Unsupported
+            });
             return None;
         }
         let gpu_post = Self::translate_speckle_post(speckle.post)?;
-        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
-        let (_active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            PolicyGate {
+                op: GpuOp::SpeckleWindowed,
+                dst_pixels: dst_w * dst_h * srcs.len(),
+                coord_upload_bytes,
+                readback_bytes: 12 * 1024,
+                active,
+            },
+        )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Speckle {
@@ -438,7 +451,7 @@ impl GpuBackend {
         let pan_upload = Self::estimate_upload_bytes(&warm_pan, req.pan_src);
         let readback_bytes = if is_float {
             dst_w * dst_h * 12
-        } else if self.fused_jpeg_quality(dst_w, dst_h, req.format).is_some() {
+        } else if self.would_use_fused_jpeg(dst_w, dst_h, req.format) {
             dst_w.div_ceil(16) * dst_h.div_ceil(16) * 192 * 4
         } else {
             dst_w * dst_h * 4

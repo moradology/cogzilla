@@ -101,33 +101,14 @@ fn eval_multidir_dot(gx: f32, gy: f32) -> f32 {
     return (weighted_p * params.sun_e + params.sun_u) / sqrt(r_sq + 1.0);
 }
 
-fn srgb_to_linear_ch(u: u32) -> f32 {
-    let c = f32(u) * (1.0 / 255.0);
-    if (c <= 0.04045) {
-        return c * (1.0 / 12.92);
-    }
-    return pow((c + 0.055) * (1.0 / 1.055), 2.4);
-}
-
-fn linear_to_srgb_ch(c_in: f32) -> u32 {
-    let c = clamp(c_in, 0.0, 1.0);
-    var s: f32;
-    if (c <= 0.0031308) {
-        s = c * 12.92;
-    } else {
-        s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-    }
-    return u32(clamp(s * 255.0 + 0.5, 0.0, 255.0));
-}
-
 fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u32 {
     let blend = clamp(blend_in, 0.0, 1.0);
     if (blend <= 0.0) {
         return word;
     }
-    let lr = srgb_to_linear_ch(word & 0xffu);
-    let lg = srgb_to_linear_ch((word >> 8u) & 0xffu);
-    let lb = srgb_to_linear_ch((word >> 16u) & 0xffu);
+    let lr = srgb_u32_to_lin(word & 0xffu);
+    let lg = srgb_u32_to_lin((word >> 8u) & 0xffu);
+    let lb = srgb_u32_to_lin((word >> 16u) & 0xffu);
 
     let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
     let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
@@ -194,9 +175,9 @@ fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u3
         ob = g_gray + tc * (ob - g_gray);
     }
 
-    let r8 = linear_to_srgb_ch(or_);
-    let g8 = linear_to_srgb_ch(og);
-    let b8 = linear_to_srgb_ch(ob);
+    let r8 = lin_to_srgb_u32_rounded(or_);
+    let g8 = lin_to_srgb_u32_rounded(og);
+    let b8 = lin_to_srgb_u32_rounded(ob);
     return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
 }
 
@@ -1031,9 +1012,9 @@ fn oklab_modulate_rgba8_horizon(
         dot = shadow_target + (dot - shadow_target) * clamp(shadow_lit, 0.0, 1.0);
     }
 
-    let lr = srgb_to_linear_ch(word & 0xffu);
-    let lg = srgb_to_linear_ch((word >> 8u) & 0xffu);
-    let lb = srgb_to_linear_ch((word >> 16u) & 0xffu);
+    let lr = srgb_u32_to_lin(word & 0xffu);
+    let lg = srgb_u32_to_lin((word >> 8u) & 0xffu);
+    let lb = srgb_u32_to_lin((word >> 16u) & 0xffu);
 
     let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
     let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
@@ -1105,9 +1086,9 @@ fn oklab_modulate_rgba8_horizon(
         ob = g_gray + tc * (ob - g_gray);
     }
 
-    let r8 = linear_to_srgb_ch(or_);
-    let g8 = linear_to_srgb_ch(og);
-    let b8 = linear_to_srgb_ch(ob);
+    let r8 = lin_to_srgb_u32_rounded(or_);
+    let g8 = lin_to_srgb_u32_rounded(og);
+    let b8 = lin_to_srgb_u32_rounded(ob);
     return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
 }
 

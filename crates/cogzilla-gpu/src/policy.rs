@@ -75,6 +75,12 @@ pub enum GpuOp {
     SpeckleWindowed,
     Pansharpen,
     TemporalWelford,
+    MosaicSimple,
+    MosaicOrder,
+    MosaicOrderHeavy,
+    Stats,
+    WeightedStats,
+    Jpeg,
 }
 
 /// Startup-calibrated hardware profile for a `GpuContext`.
@@ -304,6 +310,12 @@ impl DispatchPolicy {
             GpuOp::SpeckleWindowed => 0.0180,
             GpuOp::Pansharpen => 0.0045,
             GpuOp::TemporalWelford => 0.0150,
+            GpuOp::MosaicSimple => 0.0022,
+            GpuOp::MosaicOrder => 0.0085,
+            GpuOp::MosaicOrderHeavy => 0.0650,
+            GpuOp::Stats => 0.0040,
+            GpuOp::WeightedStats => 0.0090,
+            GpuOp::Jpeg => 0.0035,
         }
     }
 
@@ -311,11 +323,18 @@ impl DispatchPolicy {
     fn gpu_compute_us_per_pixel(op: GpuOp) -> f64 {
         match op {
             GpuOp::ResampleBilinear | GpuOp::FusedColormapBilinear => 0.00008,
-            GpuOp::ResampleCubic | GpuOp::FusedColormapCubic | GpuOp::DemTerrainRgbCubic => 0.00020,
-            GpuOp::DemHornCubic | GpuOp::Pansharpen => 0.00030,
-            GpuOp::ResampleLanczos3 | GpuOp::FusedColormapLanczos3 | GpuOp::DemHornLanczos3 => {
-                0.00050
-            }
+            GpuOp::MosaicSimple => 0.00010,
+            GpuOp::Stats => 0.00015,
+            GpuOp::ResampleCubic
+            | GpuOp::FusedColormapCubic
+            | GpuOp::DemTerrainRgbCubic
+            | GpuOp::Jpeg => 0.00020,
+            GpuOp::WeightedStats => 0.00025,
+            GpuOp::DemHornCubic | GpuOp::Pansharpen | GpuOp::MosaicOrder => 0.00030,
+            GpuOp::ResampleLanczos3
+            | GpuOp::FusedColormapLanczos3
+            | GpuOp::DemHornLanczos3
+            | GpuOp::MosaicOrderHeavy => 0.00050,
             GpuOp::TpiWindowed | GpuOp::TemporalWelford => 0.00070,
             GpuOp::SpeckleWindowed => 0.00090,
         }
@@ -626,6 +645,12 @@ mod tests {
             GpuOp::SpeckleWindowed,
             GpuOp::Pansharpen,
             GpuOp::TemporalWelford,
+            GpuOp::MosaicSimple,
+            GpuOp::MosaicOrder,
+            GpuOp::MosaicOrderHeavy,
+            GpuOp::Stats,
+            GpuOp::WeightedStats,
+            GpuOp::Jpeg,
         ];
 
         for op in all_ops {
