@@ -1449,7 +1449,10 @@ impl GpuBackend {
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
     }
 
-    pub(super) fn submit_coalesced_sync(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+    pub(super) fn submit_coalesced_sync(
+        &self,
+        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+    ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -1472,10 +1475,7 @@ impl GpuBackend {
             } => {
                 if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
                     let coeffs = self
-                        .submit_coalesced_async(CoalescedJob::WithJpeg {
-                            inner: Box::new(prepared.job),
-                            quality,
-                        })
+                        .submit_coalesced_async(prepared.job.with_jpeg(quality))
                         .await?;
                     return Some(CompletedGpuBboxJob {
                         raw: coeffs,
@@ -1787,7 +1787,10 @@ impl GpuBackend {
         }
     }
 
-    async fn submit_coalesced_async(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+    async fn submit_coalesced_async(
+        &self,
+        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+    ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -1943,10 +1946,7 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self.submit_coalesced_sync(CoalescedJob::WithJpeg {
-                inner: Box::new(job),
-                quality,
-            })?;
+            let coeffs = self.submit_coalesced_sync(job.with_jpeg(quality))?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,
@@ -1972,10 +1972,7 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
             let coeffs = self
-                .submit_coalesced_async(CoalescedJob::WithJpeg {
-                    inner: Box::new(job),
-                    quality,
-                })
+                .submit_coalesced_async(job.with_jpeg(quality))
                 .await?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,

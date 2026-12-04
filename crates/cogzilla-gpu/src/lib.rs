@@ -109,9 +109,9 @@ pub use batch::{BatchRenderOptions, GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
 pub use coalesce::{
     COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
-    CoalescedJob, CoalescedOutput, CoalescerRejectionReason, CoalescerStats,
-    CoalescerTelemetrySnapshot, GpuCoalescer, GpuSpecklePost, MAX_GPU_WIDENED_SCALE,
-    OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
+    CoalescedJob, CoalescedOutput, CoalescedPostPass, CoalescedSubmission,
+    CoalescerRejectionReason, CoalescerStats, CoalescerTelemetrySnapshot, GpuCoalescer,
+    GpuSpecklePost, MAX_GPU_WIDENED_SCALE, OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
 };
 pub use colormap::{GpuColormapMode, GpuPixelOutput, pack_rgb_lut};
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions, gpu_required_by_env};

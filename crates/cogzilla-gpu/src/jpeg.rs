@@ -294,7 +294,7 @@ fn std_huff_tables() -> &'static StdHuffTables {
 }
 
 /// Huffman-encode quantized zigzagged `i16` MCU coefficients produced by `jpeg_dct.wgsl`
-/// (e.g. from `CoalescedJob::WithJpeg`) into a complete Baseline JFIF `.jpg` byte vector.
+/// (e.g. from `CoalescedJob::with_jpeg`) into a complete Baseline JFIF `.jpg` byte vector.
 ///
 /// Lock-free and uses SWAR 32-bit `BitWriter` + 128-bit zero-tail scan + multi-threaded
 /// `DRI`/`RST0..RST7` encoding for large images (`>= 8192` MCUs).
