@@ -219,6 +219,7 @@ struct ClassWindow {
     last_inc_ms: AtomicI64,
     last_dec_ms: AtomicI64,
     last_activity_ms: AtomicI64,
+    slow_window: AtomicU64,
     idle_recovery_interval_ms: i64,
     admitted: AtomicU64,
     rejected_429: AtomicU64,
@@ -240,6 +241,7 @@ impl ClassWindow {
             last_inc_ms: AtomicI64::new(-1000),
             last_dec_ms: AtomicI64::new(-1000),
             last_activity_ms: AtomicI64::new(0),
+            slow_window: AtomicU64::new(0),
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
             admitted: AtomicU64::new(0),
             rejected_429: AtomicU64::new(0),
@@ -291,12 +293,34 @@ impl ClassWindow {
         let work_us = local_work.as_micros() as u64;
         if work_us > self.target_us {
             // Only treat elevated local latency as concurrency contention when multiple requests
-            // were concurrently in flight. A single uncontended slow request (e.g. a heavy
-            // single-tile render) cannot be sped up by shrinking the concurrency limit, and
-            // decreasing on `prev_in_flight == 1` would ratchet `limit` down to `min_limit`
-            // under sequential traffic.
+            // were concurrently in flight. At high concurrency, require a small burst of slow
+            // completions in the current 100 ms window (up to 8) so a single 1-in-2500 p99.96
+            // jitter outlier cannot ratchet `limit` down to `min_limit` while p99 is healthy.
             if prev_in_flight > 1 {
-                self.decrease_limit(epoch);
+                let threshold = (prev_in_flight / 16).clamp(1, 8) as u32;
+                let win_id = (now_ms.max(0) / 100) as u32;
+                let mut cur = self.slow_window.load(Ordering::Relaxed);
+                let slow_cnt = loop {
+                    let cur_win = (cur >> 32) as u32;
+                    let next_cnt = if cur_win == win_id {
+                        (cur as u32).saturating_add(1)
+                    } else {
+                        1
+                    };
+                    let next = ((win_id as u64) << 32) | (next_cnt as u64);
+                    match self.slow_window.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break next_cnt,
+                        Err(actual) => cur = actual,
+                    }
+                };
+                if slow_cnt >= threshold {
+                    self.decrease_limit(epoch);
+                }
             }
         } else {
             self.increase_limit(epoch, prev_in_flight);

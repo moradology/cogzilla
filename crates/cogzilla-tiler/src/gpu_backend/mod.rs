@@ -395,6 +395,67 @@ impl CompletedGpuBboxJob {
     }
 }
 
+/// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations so
+/// repeated 4096² `.npy` exports avoid 65k kernel page faults and cross-core TLB shootdowns.
+fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
+    static POOL: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<Vec<u8>>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+}
+
+fn bulk_npy_pool_max_cached() -> usize {
+    static MAX_CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_CACHED.get_or_init(|| {
+        std::env::var("COGZILLA_BULK_BUF_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
+    if bulk_npy_pool_max_cached() > 0 && out_len >= 64 * 1024 * 1024 {
+        if let Ok(mut pool) = bulk_npy_pool().lock() {
+            if let Some(pos) = pool.iter().position(|v| v.capacity() >= out_len) {
+                let mut buf = pool.swap_remove(pos);
+                if buf.len() != out_len {
+                    buf.resize(out_len, 0);
+                }
+                return buf;
+            }
+        }
+    }
+    vec![0u8; out_len]
+}
+
+struct PooledNpyBytes {
+    buf: Vec<u8>,
+    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    max_cached: usize,
+}
+
+impl AsRef<[u8]> for PooledNpyBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledNpyBytes {
+    fn drop(&mut self) {
+        if self.max_cached == 0 {
+            return;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() >= 64 * 1024 * 1024
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.len() < self.max_cached
+        {
+            pool.push(buf);
+        }
+    }
+}
+
 struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
@@ -1288,10 +1349,10 @@ impl GpuBackend {
                                 );
                                 let hdr_len = hdr.len();
                                 let out_len = hdr_len + out_bands * plane_bytes;
-                                // Allocate and zero-fill the 256 MiB output buffer on a blocking
-                                // thread so 65k kernel page faults never stall Tokio async workers.
+                                // Checkout a pre-faulted buffer from the bulk pool (or allocate on
+                                // a blocking thread) so 65k page faults never stall Tokio workers.
                                 let mut out = tokio::task::spawn_blocking(move || {
-                                    let mut buf = vec![0u8; out_len];
+                                    let mut buf = checkout_bulk_npy_buf(out_len);
                                     buf[..hdr_len].copy_from_slice(&hdr);
                                     buf
                                 })
@@ -1484,8 +1545,18 @@ impl GpuBackend {
 
     pub(crate) fn finish_prepared_bbox_job(&self, completed: CompletedGpuBboxJob) -> Bytes {
         match completed.post {
-            CompletedGpuBboxPost::RawF32 | CompletedGpuBboxPost::PreEncodedNpy => {
-                Bytes::from(completed.raw)
+            CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
+            CompletedGpuBboxPost::PreEncodedNpy => {
+                let max_cached = bulk_npy_pool_max_cached();
+                if max_cached > 0 && completed.raw.capacity() >= 64 * 1024 * 1024 {
+                    Bytes::from_owner(PooledNpyBytes {
+                        buf: completed.raw,
+                        pool: Arc::clone(bulk_npy_pool()),
+                        max_cached,
+                    })
+                } else {
+                    Bytes::from(completed.raw)
+                }
             }
             CompletedGpuBboxPost::Rgba {
                 dst_w,
