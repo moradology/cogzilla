@@ -9,7 +9,7 @@ use cogzilla_kernel::{
 use crate::plan::RenderStyle;
 use crate::gpu::{
     BboxCoordSource, DecodeMask, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput,
-    GpuBboxResult, MultiBandSlabKey, SlabKey,
+    GpuBboxResult, MultiBandSlabKey, PreparedGpuBboxJob, SlabKey,
 };
 
 use super::sampler::BboxSampler;
@@ -266,6 +266,116 @@ impl<'a> GpuBboxDispatcher<'a> {
             rescale_max,
             resample: self.sampler.resample,
             format: self.format,
+        }
+    }
+
+    pub(super) fn try_prepare_f32(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
+        let f32_out = GpuBboxOutput::F32 {
+            resample: self.sampler.resample,
+        };
+        match bands {
+            RenderStyle::SingleBand { band_1based, .. } => {
+                let refs = self.sampler.band_refs(*band_1based);
+                let src = self.sampler.make_src(&refs);
+                let (cid, b0, decode_mask) = self.single_band_key(*band_1based);
+                let cache_key = GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src);
+                self.gpu.prepare_bbox_job(
+                    self.coords,
+                    &GpuBboxBands::Single {
+                        cache_key,
+                        src: &src,
+                    },
+                    &f32_out,
+                )
+            }
+            RenderStyle::Rgb { bands_1based, .. } => {
+                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
+                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
+                let cache_key = self.mb_key(bands_1based, &srcs);
+                self.gpu.prepare_bbox_job(
+                    self.coords,
+                    &GpuBboxBands::MultiBand {
+                        cache_key,
+                        srcs: &srcs,
+                    },
+                    &f32_out,
+                )
+            }
+            RenderStyle::MultiBand { bands_1based }
+                if !bands_1based.is_empty() && bands_1based.len() <= 8 =>
+            {
+                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
+                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
+                let cache_key = self.mb_key(bands_1based, &srcs);
+                self.gpu.prepare_bbox_job(
+                    self.coords,
+                    &GpuBboxBands::MultiBand {
+                        cache_key,
+                        srcs: &srcs,
+                    },
+                    &f32_out,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_prepare_rgba(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
+        match bands {
+            RenderStyle::SingleBand {
+                band_1based,
+                rescale,
+                colormap,
+            } => {
+                let rgb_lut = GpuBackend::resolve_styled_rgb_lut(
+                    *colormap,
+                    self.custom_lut,
+                    self.color_formula,
+                )?;
+                let style = self.single_style(*rescale, *colormap);
+                let out = GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: self.return_mask,
+                };
+                let refs = self.sampler.band_refs(*band_1based);
+                let src = self.sampler.make_src(&refs);
+                let (cid, b0, decode_mask) = self.single_band_key(*band_1based);
+                let cache_key = GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src);
+                self.gpu.prepare_bbox_job(
+                    self.coords,
+                    &GpuBboxBands::Single {
+                        cache_key,
+                        src: &src,
+                    },
+                    &out,
+                )
+            }
+            RenderStyle::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } if self.custom_lut.is_none() => {
+                let style = self.rgb_style(*rescale_min, *rescale_max);
+                let out = GpuBboxOutput::StyledRgb {
+                    style: &style,
+                    color_formula: self.color_formula,
+                    return_mask: self.return_mask,
+                };
+                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
+                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
+                let cache_key = self.mb_key(bands_1based, &srcs);
+                let arr: &[BandSource<'_>; 3] = srcs.as_slice().try_into().ok()?;
+                self.gpu.prepare_bbox_job(
+                    self.coords,
+                    &GpuBboxBands::Rgb {
+                        cache_key,
+                        srcs: arr,
+                    },
+                    &out,
+                )
+            }
+            _ => None,
         }
     }
 

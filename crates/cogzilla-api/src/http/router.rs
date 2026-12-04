@@ -92,6 +92,35 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
 /// so large JSON/GeoJSON/SVG/HTML/TIFF responses never stall async worker threads.
 const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
+/// Payloads at or above this byte size acquire a nonblocking bulk-compression slot so concurrent
+/// large-body compressions cannot saturate `heavy_cpu_sem` or blow host RSS.
+const LARGE_COMPRESS_THRESHOLD: usize = 1024 * 1024;
+
+/// Maximum uncompressed response body size eligible for in-memory HTTP gzip/Brotli compression.
+/// Defaults to 16 MiB (overridable via `COGZILLA_MAX_COMPRESS_BYTES`; `0` disables the cap).
+/// Larger binary arrays (e.g. 256 MiB 4096² `.npy` exports) are served identity with `Vary`.
+fn max_compress_body_bytes() -> usize {
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        std::env::var("COGZILLA_MAX_COMPRESS_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16 * 1024 * 1024)
+    })
+}
+
+fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::env::var("COGZILLA_MAX_BULK_COMPRESS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
 fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
     match enc {
         PreferredEncoding::Brotli => cogzilla_tiler::deps::codec::compress_brotli(raw).ok().map(|b| (b, "br")),
@@ -106,15 +135,16 @@ async fn compress_body(
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     lease: Option<cogzilla_tiler::deps::raster::WorkingMemoryLease>,
+    large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit and
-        // working-memory lease into `spawn_blocking`) so cancelled HTTP requests cannot accumulate
-        // unbounded background compression work (#1666) or release memory credit early (#1755),
-        // while holding the AIMD slot across compression (#1691).
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
+        // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
+        // HTTP requests cannot release permits or memory credit while compression is still running.
         store
             .run_heavy_cpu(move || {
                 let _permit = permit;
+                let _large_comp_permit = large_comp_permit;
                 let res = compress_body_sync(&raw, enc);
                 res.map(|(buf, name)| {
                     let b = match lease {
@@ -129,6 +159,7 @@ async fn compress_body(
             .flatten()
     } else {
         let _permit = permit;
+        let _large_comp_permit = large_comp_permit;
         compress_body_sync(&raw, enc).map(|(buf, name)| {
             let b = match lease {
                 Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
@@ -404,6 +435,14 @@ where
     let ct_str = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     if resp.status() == StatusCode::OK && ct_str.is_some_and(is_compressible_content_type) {
         let is_tiff = ct_str.is_some_and(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/tiff"));
+        let is_text_like = ct_str.is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.starts_with("text/")
+                || media.eq_ignore_ascii_case("application/json")
+                || media.eq_ignore_ascii_case("application/geo+json")
+                || media.eq_ignore_ascii_case("application/xml")
+                || media.eq_ignore_ascii_case("image/svg+xml")
+        });
         if preferred_enc != PreferredEncoding::None
             && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
@@ -411,10 +450,29 @@ where
             let (mut parts, body) = resp.into_parts();
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
-            let compressed = if !already_compressed_tiff && raw.len() >= 500 {
+            let max_comp = max_compress_body_bytes();
+            let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
+            let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
+                // Nonblocking bulkhead for >= 1 MiB bodies so large-body compression never
+                // saturates `heavy_cpu_sem` or piles up duplicate multi-megabyte buffers.
+                let large_comp_permit = if raw.len() >= LARGE_COMPRESS_THRESHOLD {
+                    let p = Arc::clone(large_compress_sem()).try_acquire_owned().ok();
+                    if p.is_none() {
+                        engine
+                            .http_telemetry
+                            .record_compression_denial(crate::engine::OptionalDenialReason::Busy);
+                    }
+                    p
+                } else {
+                    None
+                };
+                let large_comp_allowed =
+                    raw.len() < LARGE_COMPRESS_THRESHOLD || large_comp_permit.is_some();
                 // Best-effort transient working-memory reservation for large compression buffers;
                 // skips compression gracefully on pressure without inflating 503/413 counters (#1755).
-                let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
+                let comp_lease = if !large_comp_allowed {
+                    None
+                } else if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
                     let lease = engine.tiler.working_mem.try_acquire_optional(raw.len() as u64);
                     if lease.is_none() {
                         let reason = if (raw.len() as u64) > engine.tiler.working_mem.limit_bytes() {
@@ -435,7 +493,15 @@ where
                         p.ignore_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
-                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit, Some(lease)).await
+                    compress_body(
+                        &engine.store,
+                        raw.clone(),
+                        preferred_enc,
+                        owned_permit,
+                        Some(lease),
+                        large_comp_permit,
+                    )
+                    .await
                 } else {
                     None
                 }
@@ -678,12 +744,12 @@ mod tests {
         let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None, None).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None, None).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }

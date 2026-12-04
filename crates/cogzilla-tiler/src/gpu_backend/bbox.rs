@@ -953,21 +953,112 @@ impl GpuBackend {
         self.submit_styled(job, out_kind, (dst_w, dst_h), out)
     }
 
-    /// Attempt GPU-accelerated raw `f32` single-band resampling for `.npy`, `.tif`, `.f32`,
-    /// and multi-scene mosaic scene fetches across `Separable`, `Grid2D`, and `Exact2D`.
-    pub(super) fn try_render_bbox_single_band_f32(
+    /// Prepare an owned GPU job for the hot async bbox paths (SingleBand/MultiBand Float32 and
+    /// SingleBand/RGB styled visual) so callers can drop CPU/heavy permits before awaiting GPU
+    /// execution. Returns `None` for styles not yet split into prepare/await/finish (which fall
+    /// back to [`Self::try_render_bbox`]).
+    pub(crate) fn prepare_bbox_job(
+        &self,
+        coords: BboxCoordSource<'_>,
+        bands: &GpuBboxBands<'_>,
+        out: &GpuBboxOutput<'_>,
+    ) -> Option<PreparedGpuBboxJob> {
+        let active = self.in_flight().saturating_add(1);
+        match (bands, out) {
+            (GpuBboxBands::Single { cache_key, src }, GpuBboxOutput::F32 { resample }) => {
+                let job = self.prepare_bbox_single_band_f32(*cache_key, coords, src, *resample, active)?;
+                Some(PreparedGpuBboxJob {
+                    job,
+                    post: PreparedGpuBboxPost::RawF32,
+                })
+            }
+            (GpuBboxBands::MultiBand { cache_key, srcs }, GpuBboxOutput::F32 { resample }) => {
+                let job = self.prepare_bbox_multiband_f32(*cache_key, coords, srcs, *resample, active)?;
+                Some(PreparedGpuBboxJob {
+                    job,
+                    post: PreparedGpuBboxPost::RawF32,
+                })
+            }
+            (
+                GpuBboxBands::Single { cache_key, src },
+                GpuBboxOutput::StyledLut {
+                    style,
+                    rgb_lut,
+                    return_mask,
+                },
+            ) => {
+                let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_single_band(
+                    *cache_key,
+                    coords,
+                    src,
+                    StyledOutput {
+                        style,
+                        rgb_lut,
+                        return_mask: *return_mask,
+                    },
+                    active,
+                )?;
+                let post = match out_kind {
+                    GpuPixelOutput::IndexedU8 => PreparedGpuBboxPost::StyledIndexed {
+                        dst_w,
+                        dst_h,
+                        rgb_lut: Box::new(**rgb_lut),
+                    },
+                    GpuPixelOutput::Rgba8 => PreparedGpuBboxPost::Rgba {
+                        dst_w,
+                        dst_h,
+                        format: style.format,
+                        return_mask: *return_mask,
+                    },
+                };
+                Some(PreparedGpuBboxJob { job, post })
+            }
+            (
+                GpuBboxBands::Rgb { cache_key, srcs },
+                GpuBboxOutput::StyledRgb {
+                    style,
+                    color_formula,
+                    return_mask,
+                },
+            ) => {
+                let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    RgbRenderOpts {
+                        style,
+                        lupton: None,
+                        color_formula: *color_formula,
+                    },
+                    active,
+                )?;
+                Some(PreparedGpuBboxJob {
+                    job,
+                    post: PreparedGpuBboxPost::Rgba {
+                        dst_w,
+                        dst_h,
+                        format: style.format,
+                        return_mask: *return_mask,
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn prepare_bbox_single_band_f32(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         let gpu_mode = map_resample_on_widened(resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
@@ -980,18 +1071,29 @@ impl GpuBackend {
             },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
-        let raw = self
-            .coalescer
-            .submit(CoalescedJob::Colormap {
-                slab,
-                plan,
-                mode: gpu_mode,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            })
-            .ok()?;
+        Some(CoalescedJob::Colormap {
+            slab,
+            plan,
+            mode: gpu_mode,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::RawF32,
+        })
+    }
+
+    /// Attempt GPU-accelerated raw `f32` single-band resampling for `.npy`, `.tif`, `.f32`,
+    /// and multi-scene mosaic scene fetches across `Separable`, `Grid2D`, and `Exact2D`.
+    pub(super) fn try_render_bbox_single_band_f32(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let job = self.prepare_bbox_single_band_f32(cache_key, coords, src, resample, active)?;
+        let raw = self.submit_coalesced_sync(job)?;
         Some(Bytes::from(raw))
     }
 
