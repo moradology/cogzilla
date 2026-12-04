@@ -13,9 +13,10 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::array_resolve::finalize_image_output;
+use crate::http::array_resolve::finalize_image_output_with_nodata;
+use crate::http::cog::effective_nodata_override;
 use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
-use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
+use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp, resolve_geotiff_nodata};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
@@ -351,12 +352,12 @@ async fn handle_registered_tile(
             format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(out_fmt) },
             resample: treq.resample,
             unscale: pq.unscale,
-            nodata_override: pq.nodata,
+            nodata_override: effective_nodata_override(&cogs, pq.nodata),
             return_mask: pq.return_mask,
             buffer_px,
             custom_colormap: custom_lut,
             color_formula: cf,
-            ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
+            ortho: pq.ortho_options(),
         };
         if auto_fmt
             && cogs.len() == 1
@@ -369,6 +370,7 @@ async fn handle_registered_tile(
         if auto_fmt {
             plan.format = TilerOutputFormat::Raster(out_fmt);
         }
+        let geotiff_nodata = resolve_geotiff_nodata(pq, cogs.first().map(Arc::as_ref));
         let raw_data = if cogs.len() == 1 {
             use cogzilla_tiler::DatasetReader;
             cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
@@ -383,9 +385,9 @@ async fn handle_registered_tile(
                 .await?
                 .bytes
         };
-        let (data, out_ct) = finalize_image_output(
+        let (data, out_ct) = finalize_image_output_with_nodata(
             raw_data, ct, out_fmt, auto_fmt, out_dim, out_dim, out_bbox, 3857,
-            pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options(),
+            pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options(),
         );
         Ok((data, out_ct, auto_etag))
     }).await;
@@ -1010,5 +1012,46 @@ mod tests {
         ));
         let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, true).unwrap();
         assert_eq!(resp_other.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn registered_tile_geotiff_propagates_nodata_tag() {
+        use cogzilla_tiler::deps::raster::SampleType;
+        use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+        use http_body_util::{BodyExt, Full};
+
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_dispatch_registered_nodata_{}.tif",
+            std::process::id()
+        ));
+        let tif = write_geotiff_typed_f64(
+            &[10.0, 20.0, 30.0, 40.0],
+            1,
+            SampleType::Int64,
+            GeoTiffGridSpec::uncompressed(2, 2, [-10.0, -10.0, 10.0, 10.0], 4326, false),
+        );
+        std::fs::write(&path, tif.as_ref()).unwrap();
+
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        engine.store.register_local("demo_nodata", &path).unwrap();
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/tiles/demo_nodata/0/0/0.tif?nodata=9007199254740993&return_mask=false")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = crate::http::router::handle_request(Arc::clone(&engine), req)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(hyper::header::CONTENT_TYPE).unwrap(),
+            crate::http::format::GEOTIFF_CONTENT_TYPE
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let idx = cogzilla_tiler::deps::tiff::parse_cog(&bytes).expect("parse registered tile geotiff");
+        assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
     }
 }
