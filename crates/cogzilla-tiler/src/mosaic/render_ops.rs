@@ -1029,11 +1029,166 @@ where
     })
 }
 
+/// Rendered mosaic tile bytes together with exact pre-encoding pixel coverage.
+#[derive(Debug, Clone)]
+pub struct MosaicStyledTile {
+    pub bytes: Bytes,
+    /// `true` iff at least one output pixel had no valid data across all folded scenes
+    /// (evaluated before output encoding / `return_mask=false` strips alpha or mask planes).
+    ///
+    /// Populated for [`Selection::First`]; always `false` for non-`First` selections,
+    /// which do not use two-phase coverage-pruning fallback.
+    pub has_unfilled_pixels: bool,
+}
+
+/// Inspects an encoded tile produced with `return_mask == true` (for example from the fused
+/// single-scene XYZ fast path) to determine whether any pixel remains unfilled/nodata.
+pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: usize) -> bool {
+    if n_px == 0 || bytes.is_empty() {
+        return false;
+    }
+    match fmt {
+        OutputFormat::RawRgba => bytes.chunks_exact(4).any(|px| px[3] == 0),
+        OutputFormat::Png => cogzilla_codec::decode_png_rgba(bytes)
+            .is_ok_and(|(_, _, rgba)| rgba.chunks_exact(4).any(|px| px[3] == 0)),
+        OutputFormat::RawF32 => {
+            if bytes.len() < n_px * 4 || !bytes.len().is_multiple_of(n_px * 4) {
+                return false;
+            }
+            let nb = bytes.len() / (n_px * 4);
+            (0..n_px).any(|i| {
+                (0..nb).all(|b| {
+                    let off = (b * n_px + i) * 4;
+                    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                        .is_nan()
+                })
+            })
+        }
+        OutputFormat::RawF64 => {
+            if bytes.len() < n_px * 8 || !bytes.len().is_multiple_of(n_px * 8) {
+                return false;
+            }
+            let nb = bytes.len() / (n_px * 8);
+            (0..n_px).any(|i| {
+                (0..nb).all(|b| {
+                    let off = (b * n_px + i) * 8;
+                    f64::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                        bytes[off + 4],
+                        bytes[off + 5],
+                        bytes[off + 6],
+                        bytes[off + 7],
+                    ])
+                    .is_nan()
+                })
+            })
+        }
+        OutputFormat::Npy | OutputFormat::NpyF64 => {
+            if bytes.len() <= 10 || &bytes[0..6] != b"\x93NUMPY" {
+                return false;
+            }
+            let (hdr_len, hdr_start): (usize, usize) = if bytes[6] == 1 {
+                (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
+            } else if bytes.len() >= 12 {
+                (
+                    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+                    12,
+                )
+            } else {
+                return false;
+            };
+            let data_start = hdr_start.saturating_add(hdr_len);
+            if data_start >= bytes.len() {
+                return false;
+            }
+            let Ok(hdr) = std::str::from_utf8(&bytes[hdr_start..data_start]) else {
+                return false;
+            };
+            enum MaskKind {
+                F64,
+                F32,
+                U(usize),
+                I8,
+                I16,
+                I32,
+                I64,
+            }
+            let mask_kind = if hdr.contains("f8") {
+                MaskKind::F64
+            } else if hdr.contains("f4") {
+                MaskKind::F32
+            } else if hdr.contains("u8") {
+                MaskKind::U(8)
+            } else if hdr.contains("u4") {
+                MaskKind::U(4)
+            } else if hdr.contains("u2") {
+                MaskKind::U(2)
+            } else if hdr.contains("u1") {
+                MaskKind::U(1)
+            } else if hdr.contains("i8") {
+                MaskKind::I64
+            } else if hdr.contains("i4") {
+                MaskKind::I32
+            } else if hdr.contains("i2") {
+                MaskKind::I16
+            } else if hdr.contains("i1") {
+                MaskKind::I8
+            } else {
+                return true;
+            };
+            let elem_bytes = match mask_kind {
+                MaskKind::F64 | MaskKind::I64 => 8,
+                MaskKind::F32 | MaskKind::I32 => 4,
+                MaskKind::I16 => 2,
+                MaskKind::I8 => 1,
+                MaskKind::U(n) => n,
+            };
+            let data = &bytes[data_start..];
+            let plane_bytes = n_px.saturating_mul(elem_bytes);
+            if plane_bytes == 0 || data.len() < plane_bytes || !data.len().is_multiple_of(plane_bytes)
+            {
+                return false;
+            }
+            let mask_plane = &data[data.len() - plane_bytes..];
+            match mask_kind {
+                MaskKind::F64 => mask_plane.chunks_exact(8).any(|c| {
+                    let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    !v.is_finite() || v <= 0.0
+                }),
+                MaskKind::F32 => mask_plane.chunks_exact(4).any(|c| {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    !v.is_finite() || v <= 0.0
+                }),
+                MaskKind::U(n) => mask_plane
+                    .chunks_exact(n)
+                    .any(|c| c.iter().all(|&b| b == 0)),
+                MaskKind::I8 => mask_plane.iter().any(|&b| (b as i8) <= 0),
+                MaskKind::I16 => mask_plane
+                    .chunks_exact(2)
+                    .any(|c| i16::from_le_bytes([c[0], c[1]]) <= 0),
+                MaskKind::I32 => mask_plane
+                    .chunks_exact(4)
+                    .any(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) <= 0),
+                MaskKind::I64 => mask_plane
+                    .chunks_exact(8)
+                    .any(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) <= 0),
+            }
+        }
+        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
+        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
+        // falls back to the unpruned scene list rather than silently dropping rear scenes.
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
-    mut treq: MosaicTileSpec,
+    treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     first_has_colormap: bool,
     first_on_one_grid: bool,
@@ -1043,8 +1198,41 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
     paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<Bytes, TilerError> {
+    render_mosaic_scenes_styled_with_coverage(
+        tiler,
+        scenes,
+        treq,
+        opts,
+        first_has_colormap,
+        first_on_one_grid,
+        false,
+        failed_out,
+        apply_unscale,
+        resolve_lut,
+        resolve_resample,
+        paint_fn,
+    )
+    .await
+    .map(|out| out.bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    scenes: &[Vec<String>],
+    mut treq: MosaicTileSpec,
+    opts: &MosaicTileRenderOpts<'_>,
+    first_has_colormap: bool,
+    first_on_one_grid: bool,
+    probe_unfilled: bool,
+    failed_out: &mut Vec<String>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+) -> Result<MosaicStyledTile, TilerError> {
     if opts.pixel_selection != Selection::First {
-        return render_mosaic_scenes_pixel_selection(
+        let bytes = render_mosaic_scenes_pixel_selection(
             tiler,
             scenes,
             treq,
@@ -1057,7 +1245,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 paint_fn,
             },
         )
-        .await;
+        .await?;
+        return Ok(MosaicStyledTile {
+            bytes,
+            has_unfilled_pixels: false,
+        });
     }
     let fast_check = crate::plan::XyzFastPathCheck {
         style: &treq.style,
@@ -1092,6 +1284,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // Only force per-scene masking when multiple scenes are being composited or when
+        // probing a coverage-pruned front scene for unfilled holes. For a single scene with
+        // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
+        // behind `alpha == 0` / nodata to match `/cog/tiles`.
+        let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let mut acc_f64: Option<(usize, Vec<f64>)> = None;
             let mut out_kind: Option<SampleType> = None;
@@ -1141,7 +1338,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask || scenes.len() > 1,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1186,6 +1383,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             {
                 return Err(err);
             }
+            let has_unfilled_pixels = n_px > 0 && filled < n_px;
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, acc) =
                 acc_f64.unwrap_or_else(|| (default_nb, vec![f64::NAN; default_nb * n_px]));
@@ -1195,21 +1393,27 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 } else {
                     out_kind.unwrap_or(SampleType::Float64)
                 };
-                return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                    &acc,
-                    nb,
-                    out_dim as usize,
-                    out_dim as usize,
-                    kind,
-                    None,
-                    opts.return_mask,
-                ));
+                return Ok(MosaicStyledTile {
+                    bytes: cogzilla_kernel::encode_npy_typed_f64(
+                        &acc,
+                        nb,
+                        out_dim as usize,
+                        out_dim as usize,
+                        kind,
+                        None,
+                        opts.return_mask,
+                    ),
+                    has_unfilled_pixels,
+                });
             }
             let mut out = BytesMut::with_capacity(acc.len() * 8);
             for v in acc {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            return Ok(out.freeze());
+            return Ok(MosaicStyledTile {
+                bytes: out.freeze(),
+                has_unfilled_pixels,
+            });
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let mut acc_f32: Option<(usize, Vec<f32>)> = None;
@@ -1254,7 +1458,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask || scenes.len() > 1,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1300,6 +1504,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             {
                 return Err(err);
             }
+            let has_unfilled_pixels = n_px > 0 && filled < n_px;
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, acc) =
                 acc_f32.unwrap_or_else(|| (default_nb, vec![f32::NAN; default_nb * n_px]));
@@ -1309,15 +1514,21 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             }
             let raw = out.freeze();
             if matches!(treq.format, OutputFormat::Npy) {
-                return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                    raw,
-                    nb,
-                    out_dim,
-                    out_dim,
-                    opts.return_mask,
-                ));
+                return Ok(MosaicStyledTile {
+                    bytes: cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                        raw,
+                        nb,
+                        out_dim,
+                        out_dim,
+                        opts.return_mask,
+                    ),
+                    has_unfilled_pixels,
+                });
             }
-            return Ok(raw);
+            return Ok(MosaicStyledTile {
+                bytes: raw,
+                has_unfilled_pixels,
+            });
         }
         let mut comp = vec![0u8; n_px * 4];
         let mut filled = 0usize;
@@ -1341,6 +1552,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 continue;
             };
             let mut scene_bands = treq.style.clone();
+            scene_bands.drop_terrain_nodata_height();
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -1362,7 +1574,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: opts.return_mask || scenes.len() > 1,
+                        return_mask: per_scene_mask,
                         unscale: opts.unscale,
                     },
                 )
@@ -1389,14 +1601,18 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         {
             return Err(err);
         }
-        return Ok(encode_mosaic_rgba_output(
-            &treq.style,
-            out_dim as usize,
-            out_dim as usize,
-            &comp,
-            treq.format,
-            opts.return_mask,
-        ));
+        let has_unfilled_pixels = n_px > 0 && filled < n_px;
+        return Ok(MosaicStyledTile {
+            bytes: encode_mosaic_rgba_output(
+                &treq.style,
+                out_dim as usize,
+                out_dim as usize,
+                &comp,
+                treq.format,
+                opts.return_mask,
+            ),
+            has_unfilled_pixels,
+        });
     }
 
     if (opts.color_formula.is_some() || !opts.return_mask)
@@ -1417,6 +1633,8 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         };
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || raw.chunks_exact(4).any(|px| px[3] == 0);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = opts.color_formula {
             let mut buf = raw.to_vec();
@@ -1425,7 +1643,10 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         } else {
             encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)
         };
-        Ok(data)
+        Ok(MosaicStyledTile {
+            bytes: data,
+            has_unfilled_pixels,
+        })
     } else {
         let dispatch = TileDispatch {
             tile: treq.tile,
@@ -1437,7 +1658,13 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         };
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
-        Ok(raw)
+        let n_px = (treq.tile_size as usize) * (treq.tile_size as usize);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || masked_output_has_unfilled_pixels(treq.format, &raw, n_px);
+        Ok(MosaicStyledTile {
+            bytes: raw,
+            has_unfilled_pixels,
+        })
     }
 }
 
