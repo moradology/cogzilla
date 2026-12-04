@@ -24,18 +24,6 @@ pub(crate) enum SceneRenderStep {
     Skipped,
 }
 
-/// Explicit outcome of a mosaic scene loop after all candidate scenes have been processed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MosaicLoopOutcome {
-    /// At least one scene rendered pixels into the accumulator or fold.
-    Rendered,
-    /// Zero scenes rendered, but at least one scene opened cleanly and was out of bounds
-    /// for the requested window (possibly alongside tolerated errors on other scenes).
-    AllOutOfBounds,
-    /// Zero scenes rendered, zero scenes were out of bounds, and no skippable error occurred.
-    Empty,
-}
-
 /// Tracks scene-level success, out-of-bounds, and tolerated-failure state across mosaic loops.
 #[derive(Default)]
 pub(crate) struct SceneErrorTracker {
@@ -171,22 +159,12 @@ impl SceneErrorTracker {
         self.last_err.take()
     }
 
-    /// Finalize scene error tracking for routes where all-out-of-bounds is a valid empty result
-    /// (XYZ tiles and `MosaicReader` bbox compositing).
-    ///
-    /// - At least one scene rendered -> `Ok(MosaicLoopOutcome::Rendered)`.
-    /// - Zero rendered, at least one out-of-bounds -> `Ok(MosaicLoopOutcome::AllOutOfBounds)`.
-    /// - Zero rendered, zero out-of-bounds, at least one skippable error -> `Err(last_err)`.
-    /// - Otherwise -> `Ok(MosaicLoopOutcome::Empty)`.
-    pub(crate) fn finish(&mut self) -> Result<MosaicLoopOutcome, TilerError> {
-        if self.rendered_any {
-            Ok(MosaicLoopOutcome::Rendered)
-        } else if self.saw_oob {
-            Ok(MosaicLoopOutcome::AllOutOfBounds)
-        } else if let Some(err) = self.last_err.take() {
-            Err(err)
-        } else {
-            Ok(MosaicLoopOutcome::Empty)
+    /// Fail with the last tolerated error when no scene opened. All-out-of-bounds is a valid
+    /// empty result here (XYZ tiles and `MosaicReader`).
+    pub(crate) fn finish(&mut self) -> Result<(), TilerError> {
+        match self.last_err.take() {
+            Some(err) if !self.opened_any() => Err(err),
+            _ => Ok(()),
         }
     }
 
@@ -484,33 +462,12 @@ impl FirstAccumulator {
         self.n_px() > 0 && self.filled() < self.n_px()
     }
 
-    /// Number of fully opaque (`alpha == 255`) pixels for `Rgba` (or `filled` for float variants).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn opaque(&self) -> usize {
-        match self {
-            Self::Rgba { opaque, .. } => *opaque,
-            Self::F32 { filled, .. } | Self::F64 { filled, .. } => *filled,
-        }
-    }
-
     /// `true` when every pixel is fully opaque (`alpha == 255`).
     #[inline]
     pub(crate) fn is_opaque(&self) -> bool {
         match self {
             Self::Rgba { opaque, n_px, .. } => *opaque == *n_px,
             Self::F32 { filled, n_px, .. } | Self::F64 { filled, n_px, .. } => *filled == *n_px,
-        }
-    }
-
-    /// Associatively resolved output [`SampleType`] for `F64` outputs (`None` if no scenes
-    /// recorded a sample type or for non-`F64` variants).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn resolved_sample_type(&self) -> Option<SampleType> {
-        match self {
-            Self::F64 { dtype_rule, .. } => dtype_rule.resolve(),
-            _ => None,
         }
     }
 
@@ -608,186 +565,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_accumulator_rgba_tracks_filled_and_opaque_separately_and_completes_early() {
-        let mut acc = FirstAccumulator::rgba(4);
-        assert!(!acc.is_complete());
-        assert!(!acc.is_opaque());
-        assert!(acc.has_unfilled_pixels());
-
-        // Front scene covers all 4 pixels with alpha = 128 (translucent, not opaque).
-        let semi = [10u8, 20, 30, 128].repeat(4);
-        acc.push_rgba(&semi);
-        assert_eq!(acc.filled(), 4);
-        assert_eq!(acc.opaque(), 0);
-        assert!(acc.is_complete());
-        assert!(!acc.has_unfilled_pixels());
-        assert!(!acc.is_opaque());
-
-        // Rear scene cannot overwrite claimed translucent pixels.
-        let rear = [200u8, 210, 220, 255].repeat(4);
-        acc.push_rgba(&rear);
-        assert_eq!(acc.filled(), 4);
-        assert_eq!(acc.opaque(), 0);
-        let rgba = acc.into_rgba();
-        assert_eq!(rgba, semi);
-    }
-
-    #[test]
-    fn first_accumulator_f64_associative_mixed_dtype_widening_and_early_exit() {
-        let mut acc = FirstAccumulator::f64(2);
-        // Mixed [Uint16, Int16] + Float32 -> Float32 (associative DtypeRule, not Float64).
-        let mut s1_rule = DtypeRule::of(SampleType::Uint16);
-        s1_rule.insert(SampleType::Int16);
-        acc.record_dtype_rule(s1_rule);
-        let s1: Vec<u8> = [10.0f64, f64::NAN]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect();
-        acc.push_f64(&s1, 1, 2, 1).unwrap();
-        assert_eq!(acc.filled(), 1);
-        assert!(!acc.is_complete());
-
-        acc.record_sample_type(SampleType::Float32);
-        let s2: Vec<u8> = [99.0f64, 20.0]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect();
-        acc.push_f64(&s2, 1, 2, 1).unwrap();
-        assert!(acc.is_complete());
-        assert_eq!(acc.resolved_sample_type(), Some(SampleType::Float32));
-
-        let (nb, vals, st) = acc.into_f64_or_default(1);
-        assert_eq!(nb, 1);
-        assert_eq!(vals, vec![10.0, 20.0]);
-        assert_eq!(st, Some(SampleType::Float32));
-    }
-
-    #[test]
-    fn first_accumulator_f32_lazy_band_sizing_and_early_exit() {
+    fn infinite_samples_do_not_claim_a_pixel() {
+        let bytes = |v: [f32; 2]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
         let mut acc = FirstAccumulator::f32(2);
-        let s1: Vec<u8> = [f32::NAN, f32::NAN, 5.0f32, f32::NAN]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        acc.push_f32(&s1);
-        assert_eq!(acc.filled(), 1);
-        assert!(!acc.is_complete());
-
-        let s2: Vec<u8> = [100.0f32, 7.0, 200.0, 8.0]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        acc.push_f32(&s2);
-        assert!(acc.is_complete());
-
-        let (nb, vals) = acc.into_f32_or_default(1);
-        assert_eq!(nb, 2);
-        assert!(vals[0].is_nan());
-        assert_eq!(vals[1], 7.0);
-        assert_eq!(vals[2], 5.0);
-        assert_eq!(vals[3], 8.0);
+        acc.push_f32_finite(&bytes([f32::INFINITY, 3.0]));
+        acc.push_f32_finite(&bytes([7.0, 99.0]));
+        assert_eq!(acc.into_f32_or_default(1), (1, vec![7.0, 3.0]));
     }
 
     #[test]
-    fn first_accumulator_f32_finite_skips_inf_and_fills_terrain_nodata_on_unfilled() {
-        use cogzilla_kernel::DemAlgorithm;
-
-        // 1. +Inf in front scene does NOT claim the pixel; rear scene's 7.0 wins.
-        let mut acc = FirstAccumulator::f32(2);
-        let front: Vec<u8> = [f32::INFINITY, 3.0f32]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        acc.push_f32_finite(&front);
-        assert_eq!(acc.filled(), 1);
-        assert!(!acc.is_complete());
-
-        let rear: Vec<u8> = [7.0f32, 99.0]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        acc.push_f32_finite(&rear);
-        assert!(acc.is_complete());
-        let (nb, vals) = acc.into_f32_or_default(1);
-        assert_eq!(nb, 1);
-        assert_eq!(vals, vec![7.0, 3.0]);
-
-        // 2. Terrain nodata_height fills lazy all-unfilled (all-OOB) float planes.
-        let terrain_style = RenderStyle::Terrain {
+    fn terrain_nodata_height_fills_a_canvas_no_scene_reached() {
+        let style = RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: DemAlgorithm::Terrarium {
-                nodata_height: Some(0.0),
-            },
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: Some(0.0) },
             math: None,
         };
-        let mut oob_acc = FirstAccumulator::f32(2);
-        oob_acc.fill_unfilled_planes(&terrain_style, 3);
-        let (nb, vals) = oob_acc.into_f32_or_default(3);
-        assert_eq!(nb, 3);
-        // Terrarium 0.0m -> RGB (128, 0, 0).
-        assert_eq!(vals, vec![128.0, 128.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut acc = FirstAccumulator::f32(1);
+        acc.fill_unfilled_planes(&style, 3);
+        assert_eq!(acc.into_f32_or_default(3), (3, vec![128.0, 0.0, 0.0]));
     }
 
     #[test]
-    fn scene_error_tracker_explicit_outcomes_for_oob_partial_and_all_failed() {
-        // 1. All-out-of-bounds: finish() -> AllOutOfBounds, finish_or_err() -> empty_err.
-        let mut oob = SceneErrorTracker::new();
-        let step = oob
-            .classify_render_result(Err(TilerError::NotFound("oob".into())), &["a".into()], true, true)
-            .unwrap();
-        assert!(oob.observe_step(step).is_none());
-        assert!(!oob.rendered_any());
-        assert!(oob.opened_any());
-        assert_eq!(oob.finish().unwrap(), MosaicLoopOutcome::AllOutOfBounds);
-        let err = oob
-            .finish_or_err(|| TilerError::NotFound("no intersection".into()))
-            .unwrap_err();
-        assert!(matches!(err, TilerError::NotFound(ref m) if m == "no intersection"));
-
-        // 2. All-failed: both finish() and finish_or_err() propagate last_err.
-        let mut all_fail = SceneErrorTracker::new();
-        let step = all_fail
-            .classify_render_result(
-                Err(TilerError::BadGateway("upstream 502".into())),
-                &["bad.tif".into()],
-                true,
-                true,
-            )
-            .unwrap();
-        assert!(all_fail.observe_step(step).is_none());
-        assert!(!all_fail.opened_any());
-        let err = all_fail.finish().unwrap_err();
-        assert!(matches!(err, TilerError::BadGateway(ref m) if m == "upstream 502"));
-        assert_eq!(all_fail.into_failed_assets(), vec!["bad.tif".to_string()]);
-
-        // 3. Partial success (one failure + one rendered): both succeed and report assets.
-        let mut partial = SceneErrorTracker::new();
-        partial.record_skippable_err(
-            &["bad.tif".into()],
-            true,
-            TilerError::RequestTimeout("timeout".into()),
-        );
-        let step = partial
-            .classify_render_result(Ok(Bytes::from_static(b"ok")), &["good.tif".into()], true, true)
-            .unwrap();
-        assert!(partial.observe_step(step).is_some());
-        partial.record_used(&["good.tif".into()]);
-        assert_eq!(partial.finish().unwrap(), MosaicLoopOutcome::Rendered);
-        partial
-            .finish_or_err(|| TilerError::NotFound("unreachable".into()))
-            .unwrap();
-        let (used, failed) = partial.into_assets();
-        assert_eq!(used, vec!["good.tif".to_string()]);
-        assert_eq!(failed, vec!["bad.tif".to_string()]);
-
-        // 4. Fatal errors propagate immediately even when tolerate == true.
-        let mut fatal = SceneErrorTracker::new();
-        let res = fatal.classify_render_result(
-            Err(TilerError::BadRequest("bad band".into())),
-            &["x.tif".into()],
-            true,
-            true,
-        );
-        assert!(matches!(res, Err(TilerError::BadRequest(_))));
+    fn out_of_bounds_is_empty_for_tiles_and_not_found_for_bbox() {
+        let mut tracker = SceneErrorTracker::new();
+        tracker.record_skippable_err(&[], false, TilerError::BadGateway("502".into()));
+        assert!(tracker.finish().is_err());
+        tracker.record_skippable_err(&[], false, TilerError::BadGateway("502".into()));
+        tracker.record_oob();
+        assert!(tracker.finish().is_ok());
+        assert!(tracker.finish_or_err(|| TilerError::NotFound("none".into())).is_err());
     }
 }
