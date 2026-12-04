@@ -1,0 +1,52 @@
+name: EPSG Table Check
+
+# Verifies that the committed core and extended EPSG lookup tables and their
+# PROJ reference CSVs match `benches/gen_epsg_table.py` under the pinned
+# `benches/requirements-epsg.txt` environment (#1807).
+# Runs on a weekly schedule, on manual dispatch, or on any pull request
+# carrying the `check-epsg-table` label.
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epsg-table-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Regenerate and diff EPSG tables
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'check-epsg-table') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'check-epsg-table'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install pinned pyproj environment
+        run: |
+          uv venv --python 3.12 benches/.venv
+          uv pip install --python benches/.venv/bin/python -r benches/requirements-epsg.txt
+          benches/.venv/bin/python -c "import pyproj; print('pyproj', pyproj.__version__, 'PROJ', pyproj.proj_version_str)"
+
+      - name: Regenerate EPSG tables
+        run: benches/.venv/bin/python benches/gen_epsg_table.py
+
+      - name: Verify generated tables match committed files
+        run: |
+          git diff --exit-code -- \
+            crates/cogzilla-proj/src/epsg_table.rs \
+            crates/cogzilla-proj/tests/data/epsg_reference.csv \
+            crates/cogzilla-proj/src/epsg_extended_table.rs \
+            crates/cogzilla-proj/tests/data/extended_epsg_reference.csv

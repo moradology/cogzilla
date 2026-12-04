@@ -708,4 +708,83 @@ mod tests {
         };
         assert_eq!(reverse_lookup(&custom_proj), None);
     }
+
+    #[test]
+    fn extended_table_registry_counts_and_method_coverage() {
+        // Expected snapshot for PROJ 9.8.1 / EPSG v12.029 (pinned in benches/requirements-epsg.txt).
+        // Update these constants deliberately when bumping PROJ / EPSG versions (#1807).
+        const EXPECTED_HEADER_VERSION: &str = "PROJ 9.8.1 / EPSG v12.029";
+        const EXPECTED_PROJ_COUNT: usize = 842;
+        const EXPECTED_GCS_COUNT: usize = 70;
+        const EXPECTED_HELMERT_COUNT: usize = 85;
+        const EXPECTED_CSV_ROWS: usize = 8208;
+
+        let table_src = include_str!("epsg_extended_table.rs");
+        let first_line = table_src.lines().next().unwrap_or_default();
+        assert!(
+            first_line.contains(EXPECTED_HEADER_VERSION),
+            "epsg_extended_table.rs header `{first_line}` does not match expected `{EXPECTED_HEADER_VERSION}`; \
+             update coverage expectations when intentionally bumping PROJ/EPSG"
+        );
+
+        assert_eq!(
+            EXTENDED_PROJ_TABLE.len(),
+            EXPECTED_PROJ_COUNT,
+            "EXTENDED_PROJ_TABLE count drifted for {EXPECTED_HEADER_VERSION}"
+        );
+        assert_eq!(
+            EXTENDED_GCS_TABLE.len(),
+            EXPECTED_GCS_COUNT,
+            "EXTENDED_GCS_TABLE count drifted for {EXPECTED_HEADER_VERSION}"
+        );
+        assert_eq!(
+            EXTENDED_HELMERTS.len(),
+            EXPECTED_HELMERT_COUNT,
+            "EXTENDED_HELMERTS count drifted for {EXPECTED_HEADER_VERSION}"
+        );
+
+        let csv = include_str!("../tests/data/extended_epsg_reference.csv");
+        let csv_rows = csv.lines().skip(1).filter(|l| !l.is_empty()).count();
+        assert_eq!(
+            csv_rows, EXPECTED_CSV_ROWS,
+            "extended_epsg_reference.csv row count drifted for {EXPECTED_HEADER_VERSION}"
+        );
+
+        // Verify per-method counts and representative codes so silent generator filtering
+        // regressions cannot drop a projection family unnoticed.
+        let mut counts = [0usize; 17];
+        for def in EXTENDED_PROJ_TABLE {
+            counts[def.method as usize] += 1;
+        }
+        let expected_methods: &[(ExtMethod, usize, Option<u16>)] = &[
+            (ExtMethod::Tm, 812, Some(2006)),
+            (ExtMethod::Lcc2sp, 7, Some(3165)),
+            (ExtMethod::Lcc1sp, 8, Some(2085)),
+            (ExtMethod::Albers, 0, None),
+            (ExtMethod::PolarTs, 0, None),
+            (ExtMethod::PolarK, 0, None),
+            (ExtMethod::Laea, 0, None),
+            (ExtMethod::Sinusoidal, 0, None),
+            (ExtMethod::Cea, 0, None),
+            (ExtMethod::EqualEarth, 0, None),
+            (ExtMethod::OmercA, 0, None),
+            (ExtMethod::OmercB, 1, Some(2057)),
+            (ExtMethod::Merc1sp, 2, Some(3349)),
+            (ExtMethod::Merc2sp, 2, Some(3994)),
+            (ExtMethod::Eqc, 3, Some(4087)),
+            (ExtMethod::ObliqueStere, 7, Some(2171)),
+            (ExtMethod::Somerc, 0, None),
+        ];
+        for &(method, expected_count, representative) in expected_methods {
+            assert_eq!(
+                counts[method as usize], expected_count,
+                "unexpected count for {method:?} in EXTENDED_PROJ_TABLE"
+            );
+            if let Some(code) = representative {
+                let (actual_method, _, _, _, _) = lookup_proj_params(code)
+                    .unwrap_or_else(|| panic!("representative EPSG:{code} for {method:?} missing"));
+                assert_eq!(actual_method, method);
+            }
+        }
+    }
 }
