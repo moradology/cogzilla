@@ -435,7 +435,7 @@ impl GpuStatsReducer {
 }
 
 /// Decode the packed 12 KB readback buffer (`[ResolvedStats | hist_out | var_partials]`)
-/// emitted by `GpuStatsReducer` or `CoalescedJob::WithStats` into a `GpuBandStats`.
+/// emitted by `GpuStatsReducer` or `CoalescedJob::with_stats` into a `GpuBandStats`.
 pub fn decode_stats_readback(
     bytes: &[u8],
     total_pixels: usize,

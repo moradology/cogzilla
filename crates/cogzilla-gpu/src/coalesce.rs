@@ -751,23 +751,46 @@ pub enum CoalescedJob {
         formula: GpuColorFormula,
         output: CoalescedOutput,
     },
-    /// Chains `jpeg_dct.wgsl` directly onto an RGBA8-producing inner job inside the same
-    /// `CommandEncoder` (zero RGBA8 readback, zero RGBA8 re-upload), returning packed
-    /// quantized `i16` MCU coefficients ready for `crate::jpeg::huffman_encode_coeffs`.
-    WithJpeg {
-        inner: Box<CoalescedJob>,
-        quality: u8,
-    },
-    /// Chains the 3-stage `stats.wgsl` reducer directly onto a `RawF32`-producing inner job
-    /// (`Colormap`, `Terrain`, `Expr`) inside the same `CommandEncoder` (zero `f32` readback,
-    /// zero `f32` re-upload), returning a packed ~12 KB buffer ready for
-    /// `crate::stats::decode_stats_readback`.
-    WithStats {
-        inner: Box<CoalescedJob>,
+}
+
+/// Optional fused post-processing pass chained onto a base [`CoalescedJob`] inside the same
+/// `CommandEncoder` (zero intermediate readback or re-upload).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoalescedPostPass {
+    /// Return the base render job's output directly.
+    None,
+    /// Chains `jpeg_dct.wgsl` directly onto an RGBA8-producing [`CoalescedJob`], returning packed
+    /// quantized `i16` MCU coefficients ready for [`crate::jpeg::huffman_encode_coeffs`].
+    Jpeg { quality: u8 },
+    /// Chains the 3-stage `stats.wgsl` reducer directly onto a `RawF32`-producing [`CoalescedJob`]
+    /// (`Colormap`, `Terrain`, `Expr`), returning a packed ~12 KB buffer ready for
+    /// [`crate::stats::decode_stats_readback`].
+    Stats {
         nodata: Option<f32>,
         num_bins: usize,
         hist_range: Option<(f64, f64)>,
     },
+}
+
+/// A coalesced GPU job paired with at most one fused post-processing pass.
+///
+/// Separating the base render job ([`CoalescedJob`]) from the optional post-pass
+/// ([`CoalescedPostPass`]) makes nested `WithJpeg` / `WithStats` wrappers unconstructible at
+/// compile time.
+#[derive(Debug)]
+pub struct CoalescedSubmission {
+    pub job: CoalescedJob,
+    pub post: CoalescedPostPass,
+}
+
+impl From<CoalescedJob> for CoalescedSubmission {
+    #[inline]
+    fn from(job: CoalescedJob) -> Self {
+        Self {
+            job,
+            post: CoalescedPostPass::None,
+        }
+    }
 }
 
 impl std::fmt::Debug for CoalescedJob {
@@ -827,23 +850,55 @@ impl std::fmt::Debug for CoalescedJob {
                 .field("params", params)
                 .field("output", output)
                 .finish_non_exhaustive(),
-            Self::WithJpeg { inner, quality } => f
-                .debug_struct("CoalescedJob::WithJpeg")
-                .field("inner", inner)
-                .field("quality", quality)
-                .finish(),
-            Self::WithStats { inner, nodata, num_bins, hist_range } => f
-                .debug_struct("CoalescedJob::WithStats")
-                .field("inner", inner)
-                .field("nodata", nodata)
-                .field("num_bins", num_bins)
-                .field("hist_range", hist_range)
-                .finish(),
         }
     }
 }
 
 impl CoalescedJob {
+    /// Wrap this base render job with a fused GPU JPEG DCT + quantization pass.
+    #[inline]
+    pub fn with_jpeg(self, quality: u8) -> CoalescedSubmission {
+        CoalescedSubmission {
+            job: self,
+            post: CoalescedPostPass::Jpeg { quality },
+        }
+    }
+
+    /// Wrap this base render job with a fused 3-stage GPU statistics reduction pass.
+    #[inline]
+    pub fn with_stats(
+        self,
+        nodata: Option<f32>,
+        num_bins: usize,
+        hist_range: Option<(f64, f64)>,
+    ) -> CoalescedSubmission {
+        CoalescedSubmission {
+            job: self,
+            post: CoalescedPostPass::Stats {
+                nodata,
+                num_bins,
+                hist_range,
+            },
+        }
+    }
+
+    fn output_dims(&self) -> (u64, u64) {
+        let (w, h) = match self {
+            Self::Colormap { plan, .. }
+            | Self::Terrain { plan, .. }
+            | Self::TerrainFromExpr { plan, .. }
+            | Self::Expr { plan, .. }
+            | Self::Rgb { plan, .. }
+            | Self::SarRgb { plan, .. }
+            | Self::ExprRgb { plan, .. }
+            | Self::MultiBandF32 { plan, .. }
+            | Self::ExprRgbF32 { plan, .. }
+            | Self::Speckle { plan, .. } => plan.dims(),
+            Self::Pansharpen { pan_plan, .. } => pan_plan.dims(),
+        };
+        (w as u64, h as u64)
+    }
+
     /// Conservative upper bound on `(staging_bytes, max_slot_storage_bytes)` required by this job.
     /// Used to guard `wgpu::Device::limits()` before submission and cap per-batch staging size.
     pub(crate) fn estimated_staging_and_slot_bytes(&self) -> (u64, u64) {
@@ -962,34 +1017,30 @@ impl CoalescedJob {
                 let b = channels.saturating_mul(w).saturating_mul(h).saturating_mul(4);
                 (b, b)
             }
-            CoalescedJob::WithJpeg { inner, .. } => {
-                let (_, inner_slot) = inner.estimated_staging_and_slot_bytes();
-                let (w, h) = match inner.as_ref() {
-                    CoalescedJob::Colormap { plan, .. }
-                    | CoalescedJob::Terrain { plan, .. }
-                    | CoalescedJob::TerrainFromExpr { plan, .. }
-                    | CoalescedJob::Expr { plan, .. }
-                    | CoalescedJob::Rgb { plan, .. }
-                    | CoalescedJob::SarRgb { plan, .. }
-                    | CoalescedJob::ExprRgb { plan, .. }
-                    | CoalescedJob::MultiBandF32 { plan, .. }
-                    | CoalescedJob::ExprRgbF32 { plan, .. }
-                    | CoalescedJob::Speckle { plan, .. } => plan_dims(plan),
-                    CoalescedJob::Pansharpen { pan_plan, .. } => plan_dims(pan_plan),
-                    _ => (0, 0),
-                };
+        }
+    }
+}
+
+impl CoalescedSubmission {
+    /// Conservative upper bound on `(staging_bytes, max_slot_storage_bytes)` required by this
+    /// submission (base render job plus optional fused post-pass).
+    pub(crate) fn estimated_staging_and_slot_bytes(&self) -> (u64, u64) {
+        let (base_staging, base_slot) = self.job.estimated_staging_and_slot_bytes();
+        match self.post {
+            CoalescedPostPass::None => (base_staging, base_slot),
+            CoalescedPostPass::Jpeg { .. } => {
+                let (w, h) = self.job.output_dims();
                 let jpeg_bytes = w
                     .div_ceil(16)
                     .saturating_mul(h.div_ceil(16))
                     .saturating_mul(192 * 4);
-                (jpeg_bytes, inner_slot.max(jpeg_bytes))
+                (jpeg_bytes, base_slot.max(jpeg_bytes))
             }
-            CoalescedJob::WithStats { inner, .. } => {
-                let (_, inner_slot) = inner.estimated_staging_and_slot_bytes();
+            CoalescedPostPass::Stats { .. } => {
                 let stats_bytes = (std::mem::size_of::<crate::stats::ResolvedStats>()
                     + 2 * crate::stats::CDF_BINS * 4
                     + (crate::stats::MAX_WG as usize) * 4) as u64;
-                (stats_bytes, inner_slot.max(stats_bytes))
+                (stats_bytes, base_slot.max(stats_bytes))
             }
         }
     }
@@ -1206,10 +1257,55 @@ pub struct CoalescerTelemetrySnapshot {
 type ReplyFn = Box<dyn FnOnce(Result<Vec<u8>, GpuError>) + Send>;
 
 struct PendingRequest {
-    job: CoalescedJob,
+    job: CoalescedSubmission,
     reply: ReplyFn,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     enqueued_at: Instant,
+}
+
+/// RAII permit bounding `GpuCoalescer::pending_count` to `max_pending` via an atomic CAS loop so
+/// concurrent submitters can never overshoot the queue limit (#1627).
+struct PendingPermit {
+    counter: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl PendingPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max_pending: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max_pending {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                        released: false,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PendingPermit {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl PendingRequest {
@@ -2738,11 +2834,6 @@ impl WorkerGpu {
                     output,
                 },
             ),
-            CoalescedJob::WithJpeg { .. } | CoalescedJob::WithStats { .. } => {
-                Err(GpuError::Unsupported(
-                    "nested WithJpeg/WithStats is not supported".into(),
-                ))
-            }
         }
     }
 
@@ -4253,25 +4344,29 @@ impl WorkerState {
 
         for (slot_idx, req) in batch.into_iter().enumerate() {
             let reply = req.reply;
-            let (inner_job, jpeg_quality, stats_cfg) = match req.job {
-                CoalescedJob::WithJpeg { inner, quality } => (*inner, Some(quality), None),
-                CoalescedJob::WithStats {
-                    inner,
-                    nodata,
-                    num_bins,
-                    hist_range,
-                } => (*inner, None, Some((nodata, num_bins, hist_range))),
-                other => (other, None, None),
-            };
+            let CoalescedSubmission { job: inner_job, post } = req.job;
             let slot = &mut frame.slots[slot_idx];
             let res = gpu
                 .prepare_job(slot_idx, slot, inner_job)
                 .and_then(|mut dispatch| {
-                    if let Some(quality) = jpeg_quality {
-                        gpu.attach_jpeg_pass(slot, &mut dispatch, quality)?;
-                    }
-                    if let Some((nodata, num_bins, hist_range)) = stats_cfg {
-                        gpu.attach_stats_pass(slot, &mut dispatch, nodata, num_bins, hist_range)?;
+                    match post {
+                        CoalescedPostPass::None => {}
+                        CoalescedPostPass::Jpeg { quality } => {
+                            gpu.attach_jpeg_pass(slot, &mut dispatch, quality)?;
+                        }
+                        CoalescedPostPass::Stats {
+                            nodata,
+                            num_bins,
+                            hist_range,
+                        } => {
+                            gpu.attach_stats_pass(
+                                slot,
+                                &mut dispatch,
+                                nodata,
+                                num_bins,
+                                hist_range,
+                            )?;
+                        }
                     }
                     Ok(dispatch)
                 });
@@ -5089,13 +5184,13 @@ impl GpuCoalescer {
         }
     }
 
-    /// Shared handle to the compiled JPEG DCT pipeline used by fused `WithJpeg` passes.
+    /// Shared handle to the compiled JPEG DCT pipeline used by fused `CoalescedPostPass::Jpeg` passes.
     #[inline]
     pub fn jpeg_pipeline(&self) -> &Arc<JpegDctPipeline> {
         &self.jpeg_pipeline
     }
 
-    /// Shared handle to the compiled statistics pipelines used by fused `WithStats` passes.
+    /// Shared handle to the compiled statistics pipelines used by fused `CoalescedPostPass::Stats` passes.
     #[inline]
     pub fn stats_pipeline(&self) -> &Arc<StatsPipeline> {
         &self.stats_pipeline
@@ -5106,10 +5201,10 @@ impl GpuCoalescer {
     /// waiting for the coalesced GPU command buffer).
     pub fn submit_with_callback(
         &self,
-        job: CoalescedJob,
+        job: impl Into<CoalescedSubmission>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
-        self.submit_inner(job, None, on_done)
+        self.submit_inner(job.into(), None, on_done)
     }
 
     /// Submit a cancellable job asynchronously. If `cancelled` becomes `true` before the worker
@@ -5117,16 +5212,16 @@ impl GpuCoalescer {
     /// the job is discarded immediately without consuming GPU work.
     pub fn submit_cancellable(
         &self,
-        job: CoalescedJob,
+        job: impl Into<CoalescedSubmission>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
-        self.submit_inner(job, Some(cancelled), on_done)
+        self.submit_inner(job.into(), Some(cancelled), on_done)
     }
 
     fn submit_inner(
         &self,
-        job: CoalescedJob,
+        job: CoalescedSubmission,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
@@ -5149,46 +5244,11 @@ impl GpuCoalescer {
                 "coalesced job output ({staging_bytes} B staging / {slot_bytes} B slot) exceeds adapter buffer limit"
             )));
         }
-        // Atomically reserve a `pending_count` permit via CAS so concurrent callers at
-        // `max_pending` can never overshoot the queue limit (#1627).
-        struct PendingPermit {
-            counter: Arc<AtomicUsize>,
-            released: bool,
-        }
-        impl PendingPermit {
-            fn release(&mut self) {
-                if !self.released {
-                    self.released = true;
-                    self.counter.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-        }
-        impl Drop for PendingPermit {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
-
-        let mut cur = self.pending_count.load(Ordering::Acquire);
-        loop {
-            if cur >= self.max_pending {
-                self.telemetry
-                    .record_rejection(CoalescerRejectionReason::QueueFull);
-                return Err(GpuError::BufferMap("coalescer queue full".into()));
-            }
-            match self.pending_count.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        let mut permit = PendingPermit {
-            counter: Arc::clone(&self.pending_count),
-            released: false,
+        let Some(mut permit) = PendingPermit::try_acquire(&self.pending_count, self.max_pending)
+        else {
+            self.telemetry
+                .record_rejection(CoalescerRejectionReason::QueueFull);
+            return Err(GpuError::BufferMap("coalescer queue full".into()));
         };
         let send_res = tx.send(CoalescerMsg::Job(Box::new(PendingRequest {
             job,
@@ -5212,7 +5272,7 @@ impl GpuCoalescer {
 
     /// Submit a job and wait synchronously for its result. Concurrent callers across threads
     /// are automatically packed into shared GPU command buffers.
-    pub fn submit(&self, job: CoalescedJob) -> Result<Vec<u8>, GpuError> {
+    pub fn submit(&self, job: impl Into<CoalescedSubmission>) -> Result<Vec<u8>, GpuError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.submit_with_callback(job, move |res| {
             let _ = reply_tx.send(res);
@@ -5841,7 +5901,8 @@ mod tests {
                     rescale_max: 1.0,
                     lut_u32: [0xFF00_00FF; 256],
                     output: CoalescedOutput::Rgba8,
-                },
+                }
+                .into(),
                 reply: Box::new(move |res| {
                     let _ = tx.send(res);
                 }),
@@ -6283,7 +6344,8 @@ mod tests {
                 rescale_max: 1.0,
                 lut_u32: [0xFF00_00FF; 256],
                 output: CoalescedOutput::Rgba8,
-            },
+            }
+            .into(),
             reply: Box::new(move |res| {
                 let _ = tx.send(res);
             }),
@@ -6451,25 +6513,25 @@ mod tests {
 
         let batch0 = vec![
             PendingRequest {
-                job: make_job_f32(slab_a, 4),
+                job: make_job_f32(slab_a, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_a.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
             },
             PendingRequest {
-                job: make_job_f32(slab_d, 4),
+                job: make_job_f32(slab_d, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_d.send(r); }),
                 cancelled: Some(cancel_flag),
                 enqueued_at: Instant::now(),
             },
             PendingRequest {
-                job: make_job_idx8(slab_c, 9),
+                job: make_job_idx8(slab_c, 9).into(),
                 reply: Box::new(move |r| { let _ = tx_c.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
             },
             PendingRequest {
-                job: make_job_f32(slab_b, 4),
+                job: make_job_f32(slab_b, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_b.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
@@ -6515,7 +6577,7 @@ mod tests {
         assert!(state.submit_batch(
             frame1,
             vec![PendingRequest {
-                job: make_job_f32(slab_e, 4),
+                job: make_job_f32(slab_e, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_e.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
@@ -6576,7 +6638,7 @@ mod tests {
         assert!(state.submit_batch(
             second_free,
             vec![PendingRequest {
-                job: make_job_f32(slab_f, 4),
+                job: make_job_f32(slab_f, 4).into(),
                 reply: Box::new(move |r| { let _ = tx_f.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
@@ -6648,7 +6710,7 @@ mod tests {
             0,
             vec![
                 PendingRequest {
-                    job: bad_job,
+                    job: bad_job.into(),
                     reply: Box::new(move |r| {
                         let _ = tx_bad.send(r);
                     }),
@@ -6656,7 +6718,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                 },
                 PendingRequest {
-                    job: small_job(Arc::clone(&slab)),
+                    job: small_job(Arc::clone(&slab)).into(),
                     reply: Box::new(move |r| {
                         let _ = tx_ok.send(r);
                     }),
@@ -6693,7 +6755,8 @@ mod tests {
                         rescale_max: 1.0,
                         lut_u32: [0u32; 256],
                         output: CoalescedOutput::Rgba8,
-                    },
+                    }
+                    .into(),
                     reply: Box::new(move |r| {
                         let _ = tx_big.send(r);
                     }),
@@ -6716,7 +6779,7 @@ mod tests {
                 assert!(state.submit_batch(
                     0,
                     vec![PendingRequest {
-                        job: small_job(Arc::clone(&slab)),
+                        job: small_job(Arc::clone(&slab)).into(),
                         reply: Box::new(move |r| {
                             let _ = tx_s.send(r);
                         }),
@@ -6773,6 +6836,94 @@ mod tests {
         let snap = coalescer.telemetry_snapshot();
         assert_eq!(snap.rejections[CoalescerRejectionReason::QueueFull.index()], 1);
         coalescer.pending_count.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn pending_permit_cas_never_overshoots_max_pending_under_concurrent_submitters() {
+        use std::sync::Barrier;
+
+        let max_pending = 4usize;
+        let threads = 16usize;
+        let rounds = 200usize;
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+
+        // Phase 1: Single contended wave where winners hold their permits across a barrier so
+        // exactly `max_pending` submitters must succeed and the rest must be rejected.
+        let start_barrier = Arc::new(Barrier::new(threads));
+        let hold_barrier = Arc::new(Barrier::new(threads));
+        let release_barrier = Arc::new(Barrier::new(threads));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let pending_count = Arc::clone(&pending_count);
+                let max_observed = Arc::clone(&max_observed);
+                let start_barrier = Arc::clone(&start_barrier);
+                let hold_barrier = Arc::clone(&hold_barrier);
+                let release_barrier = Arc::clone(&release_barrier);
+                let accepted = Arc::clone(&accepted);
+                let rejected = Arc::clone(&rejected);
+                s.spawn(move || {
+                    start_barrier.wait();
+                    let permit = PendingPermit::try_acquire(&pending_count, max_pending);
+                    let cur = pending_count.load(Ordering::Acquire);
+                    max_observed.fetch_max(cur, Ordering::AcqRel);
+                    if permit.is_some() {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Hold acquired permits until every thread has attempted acquisition and
+                    // observed the saturated counter.
+                    hold_barrier.wait();
+                    assert_eq!(pending_count.load(Ordering::Acquire), max_pending);
+                    release_barrier.wait();
+                    drop(permit);
+                });
+            }
+        });
+        assert_eq!(accepted.load(Ordering::Relaxed), max_pending);
+        assert_eq!(rejected.load(Ordering::Relaxed), threads - max_pending);
+        assert_eq!(pending_count.load(Ordering::Acquire), 0);
+        assert_eq!(max_observed.load(Ordering::Acquire), max_pending);
+
+        // Phase 2: Sustained concurrent acquire/release churn across many rounds, mixing explicit
+        // `release()` + `Drop` to verify both boundedness and idempotent release.
+        let churn_barrier = Arc::new(Barrier::new(threads));
+        std::thread::scope(|s| {
+            for tid in 0..threads {
+                let pending_count = Arc::clone(&pending_count);
+                let max_observed = Arc::clone(&max_observed);
+                let churn_barrier = Arc::clone(&churn_barrier);
+                s.spawn(move || {
+                    churn_barrier.wait();
+                    for iter in 0..rounds {
+                        if let Some(mut permit) =
+                            PendingPermit::try_acquire(&pending_count, max_pending)
+                        {
+                            let cur = pending_count.load(Ordering::Acquire);
+                            max_observed.fetch_max(cur, Ordering::AcqRel);
+                            assert!(
+                                cur <= max_pending,
+                                "pending_count {cur} overshot max_pending {max_pending}"
+                            );
+                            if (tid + iter) % 2 == 0 {
+                                permit.release();
+                            }
+                            // Drop runs either after `release()` (must be no-op) or as sole release.
+                            drop(permit);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(pending_count.load(Ordering::Acquire), 0);
+        assert!(
+            max_observed.load(Ordering::Acquire) <= max_pending,
+            "peak pending_count overshot max_pending"
+        );
     }
 
     #[test]
