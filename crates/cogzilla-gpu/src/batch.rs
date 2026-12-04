@@ -294,6 +294,28 @@ impl GpuTileBatcher {
             }
         }
 
+        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
+            (1.0, 1.0)
+        } else {
+            let (mut sx, mut sy) = (1.0f32, 1.0f32);
+            for t in tiles {
+                let (dx, dy) = crate::coalesce::separable_coord_scale(t.u_coords, t.v_coords);
+                let tx = crate::coalesce::snap_widened_scale(dx);
+                let ty = crate::coalesce::snap_widened_scale(dy);
+                if tx > crate::coalesce::MAX_GPU_WIDENED_SCALE
+                    || ty > crate::coalesce::MAX_GPU_WIDENED_SCALE
+                {
+                    return Err(GpuError::Unsupported(format!(
+                        "widened downsampling scale ({tx}x{ty}) exceeds GPU shader limit ({}x)",
+                        crate::coalesce::MAX_GPU_WIDENED_SCALE
+                    )));
+                }
+                sx = sx.max(tx);
+                sy = sy.max(ty);
+            }
+            (sx, sy)
+        };
+
         let words_per_row = match output {
             GpuPixelOutput::Rgba8 => tile_w,
             GpuPixelOutput::IndexedU8 => tile_w.div_ceil(4),
@@ -314,16 +336,6 @@ impl GpuTileBatcher {
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
-        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
-            (1.0, 1.0)
-        } else {
-            let (dx, dy) =
-                crate::coalesce::separable_coord_scale(tiles[0].u_coords, tiles[0].v_coords);
-            (
-                crate::coalesce::snap_widened_scale(dx),
-                crate::coalesce::snap_widened_scale(dy),
-            )
-        };
         let params = BatchParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -910,5 +922,69 @@ mod tests {
         assert_eq!(&out[4..8], &[0, 255, 42, 255]);
         assert_eq!(&out[8..12], &[128, 127, 42, 255]);
         assert_eq!(&out[12..16], &[255, 0, 42, 255]);
+    }
+
+    #[test]
+    fn render_batch_declines_widened_scale_above_max_limit() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "render_batch_declines_widened_scale_above_max_limit",
+        ) else {
+            return;
+        };
+        let mut batcher = GpuTileBatcher::new(&ctx);
+        let slab = GpuSlab::upload(&ctx.device, &[1.0f32; 64 * 64], 64, 64, 64).unwrap();
+        let lut = [0xff00_00ffu32; 256];
+        let u_ok = [0.0f32, 2.0, 4.0, 6.0];
+        let v_ok = [0.0f32, 2.0, 4.0, 6.0];
+        let u_over = [0.0f32, 8.0, 16.0, 24.0];
+        let v_over = [0.0f32, 8.0, 16.0, 24.0];
+        // Second tile exceeds 4.0x: batch must decline instead of silently clamping on GPU.
+        let tiles = [
+            TileCoordSlice {
+                u_coords: &u_ok,
+                v_coords: &v_ok,
+            },
+            TileCoordSlice {
+                u_coords: &u_over,
+                v_coords: &v_over,
+            },
+        ];
+        for mode in [
+            GpuColormapMode::Bilinear,
+            GpuColormapMode::Cubic,
+            GpuColormapMode::Lanczos3,
+        ] {
+            let err = batcher
+                .render_batch(
+                    &slab,
+                    &tiles,
+                    BatchRenderOptions {
+                        mode,
+                        rescale_min: 0.0,
+                        rescale_max: 2.0,
+                        lut_rgba_u32: &lut,
+                        output: GpuPixelOutput::Rgba8,
+                    },
+                )
+                .expect_err("batch with >4x widened scale must decline GPU dispatch");
+            assert!(
+                matches!(err, GpuError::Unsupported(_)),
+                "expected GpuError::Unsupported for {mode:?}, got {err:?}"
+            );
+        }
+
+        // Nearest at 8x must still succeed.
+        let ok = batcher.render_batch(
+            &slab,
+            &tiles,
+            BatchRenderOptions {
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 2.0,
+                lut_rgba_u32: &lut,
+                output: GpuPixelOutput::Rgba8,
+            },
+        );
+        assert!(ok.is_ok(), "Nearest batch at 8x must succeed: {ok:?}");
     }
 }

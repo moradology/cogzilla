@@ -176,6 +176,14 @@ pub enum OwnedCoordPlan {
 
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 
+/// Maximum post-overview GDAL widened convolution scale supported by the GPU shaders.
+///
+/// `common_sample_1band.wgsl` and `common_sample_multiband.wgsl` precompute horizontal weights into
+/// `wx_buf: array<f32, 32>`, which accommodates up to 24 taps for Lanczos3 at `scale = 4.0`.
+/// Requests with a snapped downsampling scale above this limit must decline GPU dispatch and fall
+/// back to the CPU widened sampler instead of silently clamping on the GPU.
+pub const MAX_GPU_WIDENED_SCALE: f32 = 4.0;
+
 /// Snap near-integer downsampling scale factors to their exact integer (matching `gdal_kernel_scale`
 /// / WGSL shader widening) and clamp upsampling or non-finite scales to `1.0`.
 #[inline]
@@ -253,13 +261,15 @@ fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32) {
 }
 
 impl OwnedCoordPlan {
-    /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`.
-    /// Returns `(1.0, 1.0)` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
+    /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`, or `None`
+    /// when either axis exceeds [`MAX_GPU_WIDENED_SCALE`] (declining GPU dispatch so callers fall
+    /// back to CPU instead of silently clamping in WGSL).
+    /// Returns `Some((1.0, 1.0))` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
     /// Matches `cogzilla_kernel::{separable,grid,exact}_coord_scale` so GPU shader widening agrees
     /// with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
-    pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> (f32, f32) {
+    pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> Option<(f32, f32)> {
         if matches!(mode, GpuColormapMode::Nearest) {
-            return (1.0, 1.0);
+            return Some((1.0, 1.0));
         }
         let (sx, sy) = match self {
             Self::Separable1D { u, v } => separable_coord_scale(u, v),
@@ -303,7 +313,11 @@ impl OwnedCoordPlan {
                 }
             }
         };
-        (snap_widened_scale(sx), snap_widened_scale(sy))
+        let (sx, sy) = (snap_widened_scale(sx), snap_widened_scale(sy));
+        if sx > MAX_GPU_WIDENED_SCALE || sy > MAX_GPU_WIDENED_SCALE {
+            return None;
+        }
+        Some((sx, sy))
     }
 
     fn dims(&self) -> (usize, usize) {
@@ -2602,6 +2616,18 @@ impl WorkerGpu {
         }
     }
 
+    #[inline]
+    fn checked_widened_scale(
+        plan: &OwnedCoordPlan,
+        mode: GpuColormapMode,
+    ) -> Result<(f32, f32), GpuError> {
+        plan.widened_scale(mode).ok_or_else(|| {
+            GpuError::Unsupported(format!(
+                "widened downsampling scale exceeds GPU shader limit ({MAX_GPU_WIDENED_SCALE}x)"
+            ))
+        })
+    }
+
     fn prepare_colormap(
         &self,
         slot_idx: usize,
@@ -2618,13 +2644,13 @@ impl WorkerGpu {
             output,
         } = args;
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let words_per_row = Self::words_per_row(dst_w, output);
         let out_words = words_per_row * dst_h;
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ColormapParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2974,13 +3000,13 @@ impl WorkerGpu {
                 "expr job requires non-zero dims and 1..=256 instrs".into(),
             ));
         }
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let words_per_row = Self::words_per_row(dst_w, output);
         let out_words = words_per_row * dst_h;
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -3073,6 +3099,7 @@ impl WorkerGpu {
                 "Rgb RawF32 requires lupton params; IndexedU8 unsupported".into(),
             ));
         }
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out_words = if output == CoalescedOutput::RawF32 {
             dst_w * dst_h * 3
         } else {
@@ -3087,7 +3114,6 @@ impl WorkerGpu {
         } else {
             crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max)
         };
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -3172,12 +3198,12 @@ impl WorkerGpu {
                 "expr_rgb job requires non-zero dims and valid 1..=256 packed instrs".into(),
             ));
         }
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out_words = dst_w * dst_h;
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -3244,10 +3270,10 @@ impl WorkerGpu {
                 "multiband_f32 job requires non-zero dims and 1..=8 bands".into(),
             ));
         }
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out_words = dst_w * dst_h * (slab.num_bands as usize);
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -3318,11 +3344,11 @@ impl WorkerGpu {
                 "expr_rgb_f32 job requires non-zero dims and valid 1..=256 packed instrs".into(),
             ));
         }
+        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out_words = dst_w * dst_h * 3;
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
-        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -5617,15 +5643,15 @@ mod tests {
 
     #[test]
     fn owned_coord_plan_widened_scale_small_exact2d() {
-        // 1×1 Exact2D must not panic and must return (1.0, 1.0).
+        // 1×1 Exact2D must not panic and must return Some((1.0, 1.0)).
         let plan_1x1 = OwnedCoordPlan::Exact2D {
             dst_w: 1,
             dst_h: 1,
             u: vec![5.0],
             v: vec![7.0],
         };
-        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Bilinear), (1.0, 1.0));
-        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Lanczos3), (1.0, 1.0));
+        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Bilinear), Some((1.0, 1.0)));
+        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Lanczos3), Some((1.0, 1.0)));
 
         // 2×2 Exact2D with 2.0x / 3.0x downsampling: mid_r = 0, mid_c = 0 -> no OOB panic.
         let plan_2x2 = OwnedCoordPlan::Exact2D {
@@ -5634,9 +5660,9 @@ mod tests {
             u: vec![0.0, 2.0, 0.0, 2.0],
             v: vec![0.0, 0.0, 3.0, 3.0],
         };
-        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Bilinear), (2.0, 3.0));
-        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Cubic), (2.0, 3.0));
-        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Nearest), (1.0, 1.0));
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Bilinear), Some((2.0, 3.0)));
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Cubic), Some((2.0, 3.0)));
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Nearest), Some((1.0, 1.0)));
 
         // 2×3 and 3×2 rectangular Exact2D plans must also stay strictly in bounds.
         let plan_2x3 = OwnedCoordPlan::Exact2D {
@@ -5645,7 +5671,7 @@ mod tests {
             u: vec![0.0, 1.5, 0.0, 1.5, 0.0, 1.5],
             v: vec![0.0, 0.0, 2.5, 2.5, 5.0, 5.0],
         };
-        assert_eq!(plan_2x3.widened_scale(GpuColormapMode::Lanczos3), (1.5, 2.5));
+        assert_eq!(plan_2x3.widened_scale(GpuColormapMode::Lanczos3), Some((1.5, 2.5)));
 
         let plan_3x2 = OwnedCoordPlan::Exact2D {
             dst_w: 3,
@@ -5653,7 +5679,7 @@ mod tests {
             u: vec![0.0, 4.0, 8.0, 0.0, 4.0, 8.0],
             v: vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
         };
-        assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), (4.0, 2.0));
+        assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), Some((4.0, 2.0)));
 
         // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
         // recover the true 2.0x downsampling scale (matching `cogzilla_kernel::exact_coord_scale`).
@@ -5677,8 +5703,137 @@ mod tests {
         };
         assert_eq!(
             plan_nan_center.widened_scale(GpuColormapMode::Bilinear),
-            (2.0, 2.0)
+            Some((2.0, 2.0))
         );
+    }
+
+    #[test]
+    fn owned_coord_plan_widened_scale_declines_above_max_limit() {
+        // Near-4.0 (4.04) snaps to 4.0 and remains eligible for GPU widened shading.
+        let plan_404 = OwnedCoordPlan::Separable1D {
+            u: (0..8).map(|i| i as f32 * 4.04).collect(),
+            v: (0..8).map(|i| i as f32 * 4.0).collect(),
+        };
+        assert_eq!(plan_404.widened_scale(GpuColormapMode::Lanczos3), Some((4.0, 4.0)));
+
+        // Anything above 4.0 after snapping (on X, Y, or both) must return None so callers fall
+        // back to CPU instead of silently clamping at 4.0 in WGSL.
+        let plan_x_over = OwnedCoordPlan::Separable1D {
+            u: (0..8).map(|i| i as f32 * 4.1).collect(),
+            v: (0..8).map(|i| i as f32 * 2.0).collect(),
+        };
+        for mode in [
+            GpuColormapMode::Bilinear,
+            GpuColormapMode::Cubic,
+            GpuColormapMode::Lanczos3,
+        ] {
+            assert_eq!(plan_x_over.widened_scale(mode), None, "mode={mode:?} must decline >4x X");
+        }
+        assert_eq!(
+            plan_x_over.widened_scale(GpuColormapMode::Nearest),
+            Some((1.0, 1.0)),
+            "Nearest never widens and must remain eligible"
+        );
+
+        let plan_y_over = OwnedCoordPlan::Separable1D {
+            u: (0..8).map(|i| i as f32 * 1.0).collect(),
+            v: (0..8).map(|i| i as f32 * 8.0).collect(),
+        };
+        assert_eq!(plan_y_over.widened_scale(GpuColormapMode::Bilinear), None);
+
+        // Exact2D > 4.0x must also decline.
+        let plan_exact_over = OwnedCoordPlan::Exact2D {
+            dst_w: 2,
+            dst_h: 2,
+            u: vec![0.0, 6.0, 0.0, 6.0],
+            v: vec![0.0, 0.0, 2.0, 2.0],
+        };
+        assert_eq!(plan_exact_over.widened_scale(GpuColormapMode::Cubic), None);
+
+        // Grid2D > 4.0x must also decline.
+        let mut grid_u = [0.0f32; 289];
+        let mut grid_v = [0.0f32; 289];
+        for r in 0..17 {
+            for c in 0..17 {
+                grid_u[r * 17 + c] = (c as f32) * 16.0 * 8.0; // 8x over 256px (cell_x = 16)
+                grid_v[r * 17 + c] = (r as f32) * 16.0 * 2.0;
+            }
+        }
+        let plan_grid_over = OwnedCoordPlan::Grid2D {
+            dst_w: 256,
+            dst_h: 256,
+            grid_u,
+            grid_v,
+        };
+        assert_eq!(plan_grid_over.widened_scale(GpuColormapMode::Lanczos3), None);
+    }
+
+    #[test]
+    fn coalescer_declines_widened_scale_above_max_limit() {
+        let Some(ctx) = crate::context::test_gpu_context("coalescer_declines_widened_scale_above_max_limit")
+        else {
+            return;
+        };
+        let coalescer = GpuCoalescer::new(&ctx, 4, 0);
+        let slab = Arc::new(
+            GpuSlab::upload(&ctx.device, &[1.0f32; 64 * 64], 64, 64, 64).expect("slab upload"),
+        );
+        let lut = [0xff00_00ffu32; 256];
+
+        // 8x downsampling with Bilinear/Cubic/Lanczos3 must be rejected as Unsupported.
+        for mode in [
+            GpuColormapMode::Bilinear,
+            GpuColormapMode::Cubic,
+            GpuColormapMode::Lanczos3,
+        ] {
+            let err = coalescer
+                .submit(CoalescedJob::Colormap {
+                    slab: Arc::clone(&slab),
+                    plan: OwnedCoordPlan::Separable1D {
+                        u: (0..4).map(|i| i as f32 * 8.0).collect(),
+                        v: (0..4).map(|i| i as f32 * 8.0).collect(),
+                    },
+                    mode,
+                    rescale_min: 0.0,
+                    rescale_max: 2.0,
+                    lut_u32: lut,
+                    output: CoalescedOutput::Rgba8,
+                })
+                .expect_err("8x widened job must decline GPU dispatch");
+            assert!(
+                matches!(err, GpuError::Unsupported(_)),
+                "expected GpuError::Unsupported for {mode:?}, got {err:?}"
+            );
+        }
+
+        // Nearest at 8x and Bilinear at 4x must still succeed on the same coalescer.
+        let nearest_ok = coalescer.submit(CoalescedJob::Colormap {
+            slab: Arc::clone(&slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..4).map(|i| i as f32 * 8.0).collect(),
+                v: (0..4).map(|i| i as f32 * 8.0).collect(),
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 2.0,
+            lut_u32: lut,
+            output: CoalescedOutput::Rgba8,
+        });
+        assert!(nearest_ok.is_ok(), "Nearest at 8x must succeed: {nearest_ok:?}");
+
+        let boundary_ok = coalescer.submit(CoalescedJob::Colormap {
+            slab,
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..4).map(|i| i as f32 * 4.0).collect(),
+                v: (0..4).map(|i| i as f32 * 4.0).collect(),
+            },
+            mode: GpuColormapMode::Lanczos3,
+            rescale_min: 0.0,
+            rescale_max: 2.0,
+            lut_u32: lut,
+            output: CoalescedOutput::Rgba8,
+        });
+        assert!(boundary_ok.is_ok(), "Lanczos3 at 4.0x must succeed: {boundary_ok:?}");
     }
 
     #[test]
