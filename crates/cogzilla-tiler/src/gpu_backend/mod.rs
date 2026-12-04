@@ -424,6 +424,18 @@ fn bulk_npy_pool_max_cached() -> usize {
 const MAX_POOLED_NPY_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const POOLED_NPY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Immediately drop all idle pooled `.npy` buffers (releasing their `WorkingMemoryLease`s)
+/// when an unrelated request encounters working-memory pressure. Returns bytes freed.
+pub(crate) fn drain_bulk_npy_pool() -> usize {
+    let mut freed = 0usize;
+    if let Ok(mut pool) = bulk_npy_pool().lock() {
+        for entry in pool.drain(..) {
+            freed = freed.saturating_add(entry.buf.capacity());
+        }
+    }
+    freed
+}
+
 fn purge_expired_pool_entries(pool: &mut Vec<PooledNpyEntry>, now: std::time::Instant) {
     pool.retain(|e| now.saturating_duration_since(e.returned_at) < POOLED_NPY_IDLE_TTL);
 }
@@ -520,6 +532,17 @@ impl Drop for PooledNpyBytes {
                     _lease: lease,
                     returned_at: now,
                 });
+                // Schedule an async reaper so idle buffers and their working-memory leases are
+                // released promptly at `POOLED_NPY_IDLE_TTL` even if no further `.npy` arrives.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let pool_ref = Arc::clone(&self.pool);
+                    handle.spawn(async move {
+                        tokio::time::sleep(POOLED_NPY_IDLE_TTL).await;
+                        if let Ok(mut g) = pool_ref.lock() {
+                            purge_expired_pool_entries(&mut g, std::time::Instant::now());
+                        }
+                    });
+                }
             }
         }
     }

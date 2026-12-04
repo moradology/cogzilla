@@ -1735,6 +1735,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 ..opts.clone()
             };
 
+            // Acquire one outer bulk-export permit for the entire multi-window diff so concurrent
+            // windows inherit it via `scope_bulk_export` rather than self-contending.
+            let _diff_bulk_permit = if geobox.width.saturating_mul(geobox.height)
+                > crate::context::BULK_EXPORT_PIXEL_THRESHOLD
+            {
+                Some(self.ctx.try_acquire_bulk_export_permit(0)?)
+            } else {
+                None
+            };
+
             // Evaluate all windows concurrently over `geobox`.
             let futs = self.windows.iter().map(|win| {
                 let mut q = self.base_query.clone();
@@ -1747,7 +1757,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 let ro = window_read_opts.clone();
                 async move { reader.read(&gb, &ro).await }
             });
-            let window_bufs = try_join_all(futs).await?;
+            let window_bufs = TilerContext::<S>::scope_bulk_export(try_join_all(futs)).await?;
 
             let mut window_bands: Vec<usize> = Vec::with_capacity(window_bufs.len());
             let mut all_planes: Vec<Vec<f32>> = Vec::new();

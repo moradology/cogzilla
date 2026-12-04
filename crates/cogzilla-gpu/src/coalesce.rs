@@ -276,6 +276,8 @@ impl OwnedCoordPlan {
         if dst_w == 0 || dst_h <= strip_rows {
             return false;
         }
+        let is_unit =
+            |(sx, sy): (f32, f32)| (snap_widened_scale(sx), snap_widened_scale(sy)) == (1.0, 1.0);
         match self {
             Self::Separable1D { u, v } => {
                 if v.len() != dst_h {
@@ -285,7 +287,7 @@ impl OwnedCoordPlan {
                 while y0 < dst_h {
                     let y1 = (y0 + strip_rows).min(dst_h);
                     if !matches!(mode, GpuColormapMode::Nearest)
-                        && separable_coord_scale(u, &v[y0..y1]) != (1.0, 1.0)
+                        && !is_unit(separable_coord_scale(u, &v[y0..y1]))
                     {
                         return false;
                     }
@@ -306,8 +308,12 @@ impl OwnedCoordPlan {
                     let start = y0 * dst_w;
                     let end = y1 * dst_w;
                     if !matches!(mode, GpuColormapMode::Nearest)
-                        && exact_coord_scale(&u[start..end], &v[start..end], dst_w, y1 - y0)
-                            != (1.0, 1.0)
+                        && !is_unit(exact_coord_scale(
+                            &u[start..end],
+                            &v[start..end],
+                            dst_w,
+                            y1 - y0,
+                        ))
                     {
                         return false;
                     }
@@ -355,7 +361,7 @@ impl OwnedCoordPlan {
                             sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
                         }
                     }
-                    if grid_coord_scale(&sub_u, &sub_v, *dst_w, y1 - y0) != (1.0, 1.0) {
+                    if !is_unit(grid_coord_scale(&sub_u, &sub_v, *dst_w, y1 - y0)) {
                         return false;
                     }
                     y0 = y1;
@@ -6749,5 +6755,23 @@ mod tests {
                 }
             }
         }
+
+        // Upsampled / near-1:1 scales (0.5, 0.99, 1.02) snap to 1.0 and MUST be strip-eligible;
+        // genuinely downsampled scales (> 1.05) must NOT strip.
+        let sep_up = OwnedCoordPlan::Separable1D {
+            u: (0..512).map(|i| i as f32 * 0.5).collect(),
+            v: (0..512).map(|i| i as f32 * 0.99).collect(),
+        };
+        assert!(sep_up.all_strips_unwidened(GpuColormapMode::Bilinear, 32));
+        let sep_near1 = OwnedCoordPlan::Separable1D {
+            u: (0..512).map(|i| i as f32 * 1.02).collect(),
+            v: (0..512).map(|i| i as f32 * 1.02).collect(),
+        };
+        assert!(sep_near1.all_strips_unwidened(GpuColormapMode::Bilinear, 32));
+        let sep_down = OwnedCoordPlan::Separable1D {
+            u: (0..512).map(|i| i as f32 * 1.5).collect(),
+            v: (0..512).map(|i| i as f32 * 1.5).collect(),
+        };
+        assert!(!sep_down.all_strips_unwidened(GpuColormapMode::Bilinear, 32));
     }
 }
