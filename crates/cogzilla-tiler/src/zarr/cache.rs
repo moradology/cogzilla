@@ -9,8 +9,8 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 use cogzilla_io::{
-    ByteBudget, FlightLockGuard, FlightLockRegistry, SingleflightLruCache, StampedMapEvictTarget,
-    SyncMap,
+    ByteBudget, ConditionalBytes, FlightLockGuard, FlightLockRegistry, RemoteValidator,
+    SingleflightLruCache, StampedMapEvictTarget, SyncMap,
 };
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
@@ -533,7 +533,7 @@ impl OwnedRangeFlight<'_> {
         self.owner.put_if_current(
             &self.cache.inner,
             Arc::clone(self.owner.key()),
-            compact.clone(),
+            compact.clone().into(),
             len,
         );
         self.owner.finish(Ok(Some(compact)));
@@ -555,11 +555,31 @@ pub(crate) enum RangeClaim<'a> {
     Follower(tokio::sync::watch::Receiver<Option<RangeFlightOutcome>>),
 }
 
+/// Bytes cached from a remote store, with what it takes to keep using them after the TTL.
+#[derive(Clone)]
+struct CachedChunk {
+    bytes: Bytes,
+    /// Strong `ETag` the bytes were served with.
+    validator: Option<RemoteValidator>,
+    /// Data generation that last confirmed the bytes against the origin.
+    generation: u64,
+}
+
+impl From<Bytes> for CachedChunk {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            validator: None,
+            generation: 0,
+        }
+    }
+}
+
 /// Bounded LRU remote Zarr chunk & shard-range cache backed by [`SingleflightLruCache`] with
 /// per-key singleflight deduplication, per-object striped batch singleflight (`claim_many`),
 /// and a bounded LRU `size_cache` (up to 8,192 entries).
 pub struct ZarrRemoteChunkCache {
-    inner: SingleflightLruCache<Bytes>,
+    inner: SingleflightLruCache<CachedChunk>,
     size_cache: SingleflightLruCache<Option<u64>>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     range_flights: StripedFlights<RangeFlightOutcome>,
@@ -599,7 +619,7 @@ impl ZarrRemoteChunkCache {
             uri,
             keys,
             || self.inner.clear_epoch(),
-            |k| self.inner.get(k),
+            |k| self.get(k),
             |claim| match claim {
                 FlightClaim::Hit(hit) => RangeClaim::Hit(hit),
                 FlightClaim::Follower(rx) => RangeClaim::Follower(rx),
@@ -612,7 +632,7 @@ impl ZarrRemoteChunkCache {
     }
 
     pub fn get(&self, uri: &str) -> Option<Bytes> {
-        self.inner.get(uri)
+        self.inner.get(uri).map(|c| c.bytes)
     }
 
     pub async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
@@ -621,9 +641,57 @@ impl ZarrRemoteChunkCache {
         Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
     {
         self.inner
-            .get_or_try_fetch_opt(key, |_, bytes| bytes.len() as u64, fetch)
+            .get_or_try_fetch_opt(
+                key,
+                |_, c| c.bytes.len() as u64,
+                || async move { Ok(fetch().await?.map(CachedChunk::from)) },
+            )
             .await
-            .map(|o| o.map(|b| b.to_vec()))
+            .map(|o| o.map(|c| c.bytes.to_vec()))
+    }
+
+    /// Like [`Self::get_or_fetch`], for an object that may be overwritten in place. Bytes last
+    /// confirmed before `generation` are only used again if `read`, given their `ETag`, reports
+    /// [`ConditionalBytes::NotModified`].
+    pub(crate) async fn get_or_revalidate<F, Fut>(
+        &self,
+        key: &str,
+        generation: u64,
+        read: F,
+    ) -> Result<Option<Vec<u8>>, ZarrError>
+    where
+        F: FnOnce(Option<RemoteValidator>) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<ConditionalBytes>, ZarrError>>,
+    {
+        let refresh = |stale: Option<CachedChunk>| async move {
+            let known = stale.as_ref().and_then(|c| c.validator.clone());
+            match (read(known).await?, stale) {
+                (None, _) => Ok(None),
+                (Some(ConditionalBytes::Modified { bytes, validator }), _) => {
+                    Ok(Some(CachedChunk {
+                        bytes,
+                        validator: validator.filter(|v| v.strong_etag().is_some()),
+                        generation,
+                    }))
+                }
+                (Some(ConditionalBytes::NotModified), Some(c)) => {
+                    Ok(Some(CachedChunk { generation, ..c }))
+                }
+                (Some(ConditionalBytes::NotModified), None) => Err(ZarrError::UpstreamError {
+                    key: cogzilla_io::redact_http_url(key),
+                    detail: "304 Not Modified for an unconditional read".into(),
+                }),
+            }
+        };
+        self.inner
+            .get_or_try_refresh(
+                key,
+                |_, c| c.bytes.len() as u64,
+                |c| c.generation >= generation,
+                refresh,
+            )
+            .await
+            .map(|o| o.map(|c| c.bytes.to_vec()))
     }
 
     pub async fn get_or_fetch_size<F, Fut>(
@@ -658,7 +726,8 @@ impl ZarrRemoteChunkCache {
 
     pub fn put_if_epoch(&self, uri: Arc<str>, bytes: Bytes, expected_epoch: u64) {
         let len = bytes.len() as u64;
-        self.inner.put_if_epoch(uri, bytes, len, expected_epoch);
+        self.inner
+            .put_if_epoch(uri, bytes.into(), len, expected_epoch);
     }
 
     pub fn cached_size(&self, uri: &str) -> Option<u64> {
@@ -676,7 +745,7 @@ impl ZarrRemoteChunkCache {
 
     pub fn put(&self, uri: Arc<str>, bytes: Bytes) {
         let len = bytes.len() as u64;
-        self.inner.put(uri, bytes, len);
+        self.inner.put(uri, bytes.into(), len);
     }
 
     pub fn clear(&self) {
@@ -713,10 +782,17 @@ pub(crate) type TailFlightOutcome =
 pub(crate) struct OwnedTailFlight<'a> {
     owner: StripedFlightOwner<'a, TailFlightOutcome>,
     cache: &'a ZarrShardIndexCache,
+    generation: u64,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl OwnedTailFlight<'_> {
+    /// Record what this flight publishes as confirmed by data generation `generation`.
+    pub(crate) fn confirming(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
     pub(crate) fn is_fresh(&self) -> bool {
         self.cache.inner.clear_epoch() == self.owner.start_epoch()
     }
@@ -733,8 +809,14 @@ impl OwnedTailFlight<'_> {
         // stripe lock order), so a detached leader can never overwrite a replacement flight's
         // cached shard index.
         let len = bytes.len() as u64;
+        let index = CachedShardIndex {
+            bytes,
+            total_size,
+            validator,
+            generation: self.generation,
+        };
         self.owner
-            .put_if_current(&self.cache.inner, key, (bytes, total_size, validator), len);
+            .put_if_current(&self.cache.inner, key, index, len);
     }
 
     pub(crate) fn finish(self, outcome: TailFlightOutcome) {
@@ -764,11 +846,33 @@ impl Drop for SpeculativeCreditGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+struct CachedShardIndex {
+    bytes: Bytes,
+    total_size: u64,
+    validator: Option<String>,
+    /// Data generation that last confirmed the index against the origin.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    generation: u64,
+}
+
+impl CachedShardIndex {
+    fn new(bytes: Bytes, total_size: u64, validator: Option<String>) -> Self {
+        Self {
+            bytes,
+            total_size,
+            validator,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            generation: 0,
+        }
+    }
+}
+
 /// Dedicated bounded LRU cache for Zarr v3 `sharding_indexed` footer bytes + shard sizes,
 /// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads can never evict tiny
 /// shard indexes.
 pub struct ZarrShardIndexCache {
-    inner: SingleflightLruCache<(Bytes, u64, Option<String>)>,
+    inner: SingleflightLruCache<CachedShardIndex>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     tail_flights: StripedFlights<TailFlightOutcome>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -813,6 +917,7 @@ impl ZarrShardIndexCache {
             UnprobedFlightClaim::Owner(owner) => TailClaim::Owner(OwnedTailFlight {
                 owner,
                 cache: self,
+                generation: 0,
             }),
         }
     }
@@ -854,12 +959,26 @@ impl ZarrShardIndexCache {
     }
 
     pub fn get(&self, key: &str) -> Option<(Bytes, u64)> {
-        self.inner.get(key).map(|(b, sz, _)| (b, sz))
+        self.inner.get(key).map(|i| (i.bytes, i.total_size))
     }
 
+    /// The cached index, whether or not it was confirmed since the last TTL expiry.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Bytes, u64, Option<String>)> {
-        self.inner.get(key)
+        self.get_confirmed(key, 0)
+    }
+
+    /// The cached index, if data generation `generation` or a later one confirmed it.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn get_confirmed(
+        &self,
+        key: &str,
+        generation: u64,
+    ) -> Option<(Bytes, u64, Option<String>)> {
+        self.inner
+            .get(key)
+            .filter(|i| i.generation >= generation)
+            .map(|i| (i.bytes, i.total_size, i.validator))
     }
 
     pub fn put(&self, key: Arc<str>, bytes: Bytes, total_size: u64) {
@@ -874,7 +993,8 @@ impl ZarrShardIndexCache {
         validator: Option<String>,
     ) {
         let len = bytes.len() as u64;
-        self.inner.put(key, (bytes, total_size, validator), len);
+        self.inner
+            .put(key, CachedShardIndex::new(bytes, total_size, validator), len);
     }
 
     pub(crate) fn remove_uri(&self, uri: &str) {
@@ -897,15 +1017,15 @@ impl ZarrShardIndexCache {
         self.inner
             .get_or_try_fetch_opt(
                 key,
-                |_, (bytes, _, _)| bytes.len() as u64,
+                |_, i| i.bytes.len() as u64,
                 || async move {
                     Ok(fetch()
                         .await?
-                        .map(|(b, sz)| (b, sz, None)))
+                        .map(|(b, sz)| CachedShardIndex::new(b, sz, None)))
                 },
             )
             .await
-            .map(|o| o.map(|(b, sz, _)| (b.to_vec(), sz)))
+            .map(|o| o.map(|i| (i.bytes.to_vec(), i.total_size)))
     }
 
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
@@ -919,9 +1039,17 @@ impl ZarrShardIndexCache {
         Fut: std::future::Future<Output = Result<Option<(Bytes, u64, Option<String>)>, ZarrError>>,
     {
         self.inner
-            .get_or_try_fetch_opt(key, |_, (bytes, _, _)| bytes.len() as u64, fetch)
+            .get_or_try_fetch_opt(
+                key,
+                |_, i| i.bytes.len() as u64,
+                || async move {
+                    Ok(fetch()
+                        .await?
+                        .map(|(b, sz, v)| CachedShardIndex::new(b, sz, v)))
+                },
+            )
             .await
-            .map(|o| o.map(|(b, sz, v)| (b.to_vec(), sz, v)))
+            .map(|o| o.map(|i| (i.bytes.to_vec(), i.total_size, i.validator)))
     }
 
     pub fn clear(&self) {

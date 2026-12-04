@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use cogzilla_io::{ByteStore, IoError, MaybeSend, MemoryByteStore, TileByteReq};
+use cogzilla_io::{
+    ByteStore, ConditionalBytes, IoError, MaybeSend, MemoryByteStore, RemoteValidator, TileByteReq,
+};
 use cogzilla_zarr::hierarchy::BoxFuture;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_zarr::FsStore;
@@ -42,6 +44,33 @@ pub trait ZarrByteStore: ByteStore {
         _uri: &str,
     ) -> impl Future<Output = Option<String>> + MaybeSend {
         async { None }
+    }
+
+    /// Read a whole object, unless the copy that had `validator` is still current.
+    fn zarr_get_object(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        _validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            let bytes = store.get_bytes_capped(&uri_owned, max_bytes).await?;
+            Ok(ConditionalBytes::Modified {
+                bytes,
+                validator: None,
+            })
+        }
+    }
+
+    /// Whether the origin confirms that `uri` still has `validator`.
+    fn zarr_is_unchanged(
+        &self,
+        _uri: &str,
+        _validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        async { false }
     }
 
     /// Remote metadata cache TTL (`Duration::ZERO` disables TTL short-circuiting).
@@ -252,6 +281,32 @@ impl ZarrByteStore for cogzilla_io::CogStore {
         async move { io.head_uri_validator(&uri_owned).await }
     }
 
+    fn zarr_get_object(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        let val = validator.cloned();
+        async move {
+            io.fetch_uri_bytes_conditional(&uri_owned, max_bytes, val.as_ref())
+                .await
+        }
+    }
+
+    fn zarr_is_unchanged(
+        &self,
+        uri: &str,
+        validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        let val = validator.clone();
+        async move { io.revalidate_uri(&uri_owned, &val).await.unwrap_or(false) }
+    }
+
     fn zarr_remote_cache_ttl(&self) -> Duration {
         self.remote_cache_ttl()
     }
@@ -363,6 +418,23 @@ impl<T: ZarrByteStore> ZarrByteStore for Arc<T> {
         uri: &str,
     ) -> impl Future<Output = Option<String>> + MaybeSend {
         (**self).zarr_head_validator(uri)
+    }
+
+    fn zarr_get_object(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
+        (**self).zarr_get_object(uri, max_bytes, validator)
+    }
+
+    fn zarr_is_unchanged(
+        &self,
+        uri: &str,
+        validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        (**self).zarr_is_unchanged(uri, validator)
     }
 
     fn zarr_remote_cache_ttl(&self) -> Duration {
@@ -762,7 +834,35 @@ fn decode_remote_validator(token: &str) -> Option<cogzilla_io::RemoteValidator> 
     rv.is_present().then_some(rv)
 }
 
+/// Cache scope of a mutable store: `root` identifies its root metadata, and `generation` advances
+/// each time the TTL expires.
+pub(crate) fn data_generation_scope(root: &str, generation: u64) -> String {
+    format!("{root}#mgen:{generation}")
+}
+
+/// Split a scope made by [`data_generation_scope`]. Other scopes never expire (generation `0`).
+fn split_data_generation(scope: Option<&str>) -> (Option<&str>, u64) {
+    scope
+        .and_then(|s| s.rsplit_once("#mgen:"))
+        .and_then(|(root, generation)| Some((Some(root), generation.parse().ok()?)))
+        .unwrap_or((scope, 0))
+}
+
+/// The validator in `token`, if it is a strong `ETag` and so identifies an object's exact bytes
+/// (`Last-Modified` misses a second write within the same second).
+fn strong_validator(token: Option<&str>) -> Option<RemoteValidator> {
+    token
+        .and_then(decode_remote_validator)
+        .filter(|v| v.strong_etag().is_some())
+}
+
+/// Cache scope for bytes read from one revision of an object. Bytes identified by a strong `ETag`
+/// stay usable when the data generation advances, so it is left out of their scope.
 fn combine_cache_scope(scope: Option<&str>, object_validator: Option<&str>) -> Option<String> {
+    let scope = match strong_validator(object_validator) {
+        Some(_) => split_data_generation(scope).0,
+        None => scope,
+    };
     match (
         scope.filter(|s| !s.is_empty()),
         object_validator.filter(|v| !v.is_empty()),
@@ -796,10 +896,37 @@ fn scoped_suffix_cache_key(uri: &str, scope: Option<&str>, suffix_bytes: u64) ->
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn scoped_whole_shard_cache_key(uri: &str, scope: Option<&str>) -> String {
-    match scope {
-        Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}#whole_shard"),
-        _ => format!("{uri}#whole_shard"),
+fn scoped_whole_shard_cache_key(
+    uri: &str,
+    scope: Option<&str>,
+    object_validator: Option<&str>,
+) -> String {
+    let scope = combine_cache_scope(scope, object_validator);
+    format!("{}#whole_shard", scoped_cache_key(uri, scope.as_deref()))
+}
+
+/// Keep using a shard index from before the last TTL expiry if its shard has not changed since.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn renew_shard_index<S: ZarrByteStore>(
+    store: &S,
+    caches: &ZarrCaches,
+    uri: &str,
+    index_key: &Arc<str>,
+    generation: u64,
+    flight: &super::cache::OwnedTailFlight<'_>,
+) {
+    if caches
+        .shard_indexes
+        .get_confirmed(index_key, generation)
+        .is_some()
+    {
+        return;
+    }
+    if let Some((index, total_size, token)) = caches.shard_indexes.get_with_validator(index_key)
+        && let Some(validator) = strong_validator(token.as_deref())
+        && store.zarr_is_unchanged(uri, &validator).await
+    {
+        flight.put_index_if_fresh(Arc::clone(index_key), index, total_size, token);
     }
 }
 
@@ -1719,7 +1846,8 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
+                let (root_scope, generation) = split_data_generation(cache_scope.as_deref());
+                let cache_key = scoped_cache_key(&uri, root_scope);
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
@@ -1736,12 +1864,16 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     }
                     caches
                         .remote_chunks
-                        .get_or_fetch(&cache_key, || async {
+                        .get_or_revalidate(&cache_key, generation, |known| async move {
                             match store
-                                .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                                .zarr_get_object(
+                                    &uri,
+                                    cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
+                                    known.as_ref(),
+                                )
                                 .await
                             {
-                                Ok(bytes) => Ok(Some(bytes)),
+                                Ok(read) => Ok(Some(read)),
                                 Err(err) => map_io_err(key_owned, err),
                             }
                         })
@@ -1840,8 +1972,11 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             caches.remote_chunks.remove_size(&size_key);
                             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                             {
-                                let whole_key =
-                                    scoped_whole_shard_cache_key(&uri, cache_scope.as_deref());
+                                let whole_key = scoped_whole_shard_cache_key(
+                                    &uri,
+                                    cache_scope.as_deref(),
+                                    validator_owned.as_deref(),
+                                );
                                 caches.remote_chunks.remove(&whole_key);
                             }
                             Err(err)
@@ -1929,16 +2064,25 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         // speculative batch read never issue two cold suffix GETs (#1628).
                         use super::cache::TailClaim;
                         let canonical_key: Arc<str> = Arc::from(cache_key.as_str());
+                        let (root_scope, generation) =
+                            split_data_generation(cache_scope.as_deref());
+                        let index_key: Arc<str> =
+                            Arc::from(scoped_suffix_cache_key(&uri, root_scope, suffix_bytes));
                         loop {
                             if let Some((footer, total_size, validator)) =
-                                caches.shard_indexes.get_with_validator(&canonical_key)
+                                caches.shard_indexes.get_confirmed(&index_key, generation)
                             {
                                 return Ok(Some((footer.to_vec(), total_size, validator)));
                             }
                             match caches.shard_indexes.claim_tail_flight(&canonical_key) {
                                 TailClaim::Owner(flight) => {
+                                    let flight = flight.confirming(generation);
+                                    renew_shard_index(
+                                        &store, &caches, &uri, &index_key, generation, &flight,
+                                    )
+                                    .await;
                                     if let Some((footer, total_size, validator)) =
-                                        caches.shard_indexes.get_with_validator(&canonical_key)
+                                        caches.shard_indexes.get_confirmed(&index_key, generation)
                                     {
                                         let start = total_size.saturating_sub(footer.len() as u64);
                                         let out = footer.to_vec();
@@ -2021,7 +2165,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                         Ok(Some((bytes, total_size, validator))) => {
                                             let start = total_size.saturating_sub(bytes.len() as u64);
                                             flight.put_index_if_fresh(
-                                                Arc::clone(&canonical_key),
+                                                Arc::clone(&index_key),
                                                 bytes.clone(),
                                                 total_size,
                                                 validator.clone(),
@@ -2179,10 +2323,13 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             cache_scope.as_deref(),
                             index_bytes,
                         ));
-                        let whole_shard_key: Arc<str> = Arc::from(scoped_whole_shard_cache_key(
-                            &uri,
-                            cache_scope.as_deref(),
-                        ));
+                        let (root_scope, generation) =
+                            split_data_generation(cache_scope.as_deref());
+                        let index_key: Arc<str> =
+                            Arc::from(scoped_suffix_cache_key(&uri, root_scope, index_bytes));
+                        let whole_shard_key = |validator: Option<&str>| {
+                            scoped_whole_shard_cache_key(&uri, cache_scope.as_deref(), validator)
+                        };
 
                         use super::cache::TailClaim;
                         const SPECULATIVE_MAX_BYTES: u64 = 256 * 1024;
@@ -2219,7 +2366,9 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             |expected_total_size: u64,
                              expected_validator: Option<&str>|
                              -> Option<(Bytes, u64, Option<String>)> {
-                                let packed = caches.remote_chunks.get(&whole_shard_key)?;
+                                let packed = caches
+                                    .remote_chunks
+                                    .get(&whole_shard_key(expected_validator))?;
                                 if packed.len() < 20 {
                                     return None;
                                 }
@@ -2254,7 +2403,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
                         loop {
                             if let Some((footer, total_size, validator)) =
-                                caches.shard_indexes.get_with_validator(&canonical_key)
+                                caches.shard_indexes.get_confirmed(&index_key, generation)
                             {
                                 if let Some((tail, start, tail_val)) =
                                     cached_speculative_tail(total_size, validator.as_deref())
@@ -2277,9 +2426,14 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
                             match caches.shard_indexes.claim_tail_flight(&canonical_key) {
                                 TailClaim::Owner(flight) => {
+                                    let flight = flight.confirming(generation);
+                                    renew_shard_index(
+                                        &store, &caches, &uri, &index_key, generation, &flight,
+                                    )
+                                    .await;
                                     // Re-check cache after claiming in case a predecessor just finished.
                                     if let Some((footer, total_size, validator)) =
-                                        caches.shard_indexes.get_with_validator(&canonical_key)
+                                        caches.shard_indexes.get_confirmed(&index_key, generation)
                                     {
                                         if let Some((tail, start, tail_val)) =
                                             cached_speculative_tail(
@@ -2329,7 +2483,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                         .or_else(|| uri.rsplit_once('/'))
                                         .map(|(prefix, _)| {
                                             let base = format!("{prefix}/#shard_size_hint");
-                                            scoped_cache_key(&base, cache_scope.as_deref())
+                                            scoped_cache_key(&base, root_scope)
                                         });
 
                                     // Decide speculative probe width under nonblocking credit budget.
@@ -2419,7 +2573,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                         validator.as_deref(),
                                                     );
                                                     caches.remote_chunks.put_if_epoch(
-                                                        Arc::clone(&whole_shard_key),
+                                                        Arc::from(whole_shard_key(validator.as_deref())),
                                                         packed,
                                                         remote_epoch,
                                                     );
@@ -2433,7 +2587,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                         &bytes[footer_start..],
                                                     );
                                                     flight.put_index_if_fresh(
-                                                        Arc::clone(&canonical_key),
+                                                        Arc::clone(&index_key),
                                                         compact_footer,
                                                         total_size,
                                                         validator.clone(),
@@ -2517,7 +2671,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                                 size_epoch,
                                                             );
                                                         flight.put_index_if_fresh(
-                                                            Arc::clone(&canonical_key),
+                                                            Arc::clone(&index_key),
                                                             compact.clone(),
                                                             total_size,
                                                             validator.clone(),
@@ -2676,8 +2830,11 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             caches.remote_chunks.remove_size(&size_key);
                             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                             {
-                                let whole_key =
-                                    scoped_whole_shard_cache_key(&uri, cache_scope.as_deref());
+                                let whole_key = scoped_whole_shard_cache_key(
+                                    &uri,
+                                    cache_scope.as_deref(),
+                                    validator_owned.as_deref(),
+                                );
                                 caches.remote_chunks.remove(&whole_key);
                             }
                             Err(err)
