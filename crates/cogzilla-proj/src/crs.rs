@@ -957,7 +957,12 @@ impl CrsModel {
                     9001 => 1.0,
                     9002 => 0.3048,
                     9003 => 1200.0 / 3937.0,
-                    _ => return Err(unsupported("linear units other than metres or feet")),
+                    9036 => 1000.0,
+                    _ => {
+                        return Err(unsupported(
+                            "linear units other than metres, kilometres, or feet",
+                        ));
+                    }
                 };
                 let model_unit = model.linear_unit_metres();
                 if (gk_unit - model_unit).abs() / gk_unit.max(model_unit) > 1e-6 {
@@ -966,13 +971,24 @@ impl CrsModel {
                     ));
                 }
             }
-            if (gk.semi_major_axis.is_some() || gk.ellipsoid.is_some())
-                && let Self::Mollweide(ref m) = model
-                && (m.a - ellip.a).abs() > 1.0
+            if gk.semi_major_axis.is_some()
+                || gk.semi_minor_axis.is_some()
+                || gk.inv_flattening.is_some()
+                || gk.ellipsoid.is_some()
             {
-                return Err(unsupported(
-                    "GeoKeys ellipsoid conflicts with ESRI PE String ellipsoid",
-                ));
+                let conflict = match model {
+                    Self::Mollweide(ref m) => (m.a - ellip.a).abs() > 1.0,
+                    Self::Geostationary(ref g) => {
+                        let ellip_b = ellip.a * (1.0 - ellip.f);
+                        (g.a - ellip.a).abs() > 1.0 || (g.b - ellip_b).abs() > 1.0
+                    }
+                    _ => false,
+                };
+                if conflict {
+                    return Err(unsupported(
+                        "GeoKeys ellipsoid conflicts with ESRI PE String ellipsoid",
+                    ));
+                }
             }
             return Ok(model);
         }

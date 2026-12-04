@@ -1463,3 +1463,113 @@ fn mollweide_from_geo_keys_esri_pe_string_and_bounds() {
         .expect("forward shifted Mollweide bbox must resolve");
     assert!(fwd[0] < -17_000_000.0 && fwd[2] > 17_000_000.0, "got {fwd:?}");
 }
+
+#[test]
+fn geostationary_from_geo_keys_gdal_esri_pe_string_goes_and_meteosat() {
+    // GOES-16 (sweep=x) as encoded by GDAL in PCSCitationGeoKey (GeoAsciiParamsTag 34737)
+    let goes_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs"]]"#;
+    let gk_goes = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        geographic_type: Some(4326),
+        geog_angular_units: Some(9102),
+        pcs_citation: Some(goes_pe.to_string()),
+        proj_linear_units: Some(9001),
+        ..Default::default()
+    };
+
+    let goes = CrsModel::from_geo_keys(&gk_goes).expect("GDAL GOES-16 GeoKeys should parse");
+    assert_eq!(goes.epsg(), None);
+    assert!(matches!(
+        goes,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::X
+                && (g.h - 35_786_023.0).abs() < 1e-6
+                && (g.lon0.to_degrees() + 75.0).abs() < 1e-9
+    ));
+    let (gx, gy) = goes.from_lonlat_deg(-100.0, 40.0);
+    assert!((gx - (-1_947_935.149)).abs() < 1.0 && (gy - 3_852_931.246).abs() < 1.0);
+    let (rlon, rlat) = goes.to_lonlat_deg(gx, gy);
+    assert!((rlon + 100.0).abs() < 1e-6 && (rlat - 40.0).abs() < 1e-6);
+
+    // Meteosat (sweep=y) via GTCitationGeoKey (1026)
+    let met_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",0],PARAMETER["satellite_height",35785831],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35785831 +lon_0=0 +sweep=y +datum=WGS84 +units=m +no_defs"]]"#;
+    let gk_met = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        gt_citation: Some(met_pe.to_string()),
+        proj_linear_units: Some(9001),
+        ..Default::default()
+    };
+    let met = CrsModel::from_geo_keys(&gk_met).expect("GDAL Meteosat GeoKeys should parse");
+    assert!(matches!(
+        met,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::Y && (g.h - 35_785_831.0).abs() < 1e-6
+    ));
+    let (mx, my) = met.from_lonlat_deg(15.0, 30.0);
+    let (mlon, mlat) = met.to_lonlat_deg(mx, my);
+    assert!((mlon - 15.0).abs() < 1e-6 && (mlat - 30.0).abs() < 1e-6);
+
+    // ProjectionGeoKey (3074) precedence, linear unit & ellipsoid reconciliation
+    let mut with_3074 = gk_goes.clone();
+    with_3074.projection_code = Some(16031);
+    assert!(CrsModel::from_geo_keys(&with_3074).is_err());
+
+    let mut bad_unit = gk_goes.clone();
+    bad_unit.proj_linear_units = Some(9002);
+    assert!(CrsModel::from_geo_keys(&bad_unit).is_err());
+
+    let mut km_unit = gk_goes.clone();
+    km_unit.proj_linear_units = Some(9036);
+    assert!(CrsModel::from_geo_keys(&km_unit).is_err());
+
+    let mut bad_ellip = gk_goes;
+    bad_ellip.geographic_type = Some(32767);
+    bad_ellip.semi_major_axis = Some(6_371_000.0);
+    bad_ellip.inv_flattening = Some(0.0);
+    assert!(CrsModel::from_geo_keys(&bad_ellip).is_err());
+
+    // Real GDAL 3.12 / rasterio 1.5 GeoTIFF outputs:
+    // 1. Meteosat ESRI PE String with PARAMETER["Height", ...] & Option=0 (no EXTENSION["PROJ4"])
+    let gdal_met_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Longitude_Of_Center",0.0],PARAMETER["Height",35785831.0],PARAMETER["Option",0.0],UNIT["Meter",1.0]]"#;
+    let gk_gdal_met = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        geographic_type: Some(4326),
+        geog_angular_units: Some(9102),
+        pcs_citation: Some(gdal_met_pe.to_string()),
+        proj_linear_units: Some(9001),
+        ..Default::default()
+    };
+    let gdal_met = CrsModel::from_geo_keys(&gk_gdal_met)
+        .expect("GDAL 3.12 Meteosat ESRI PE String should parse");
+    assert!(matches!(
+        gdal_met,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::Y && (g.h - 35_785_831.0).abs() < 1e-6
+    ));
+
+    // 2. GOES-16 in kilometres (ProjLinearUnitsGeoKey = 9036 + UNIT["kilometre", 1000] + Unknown based on GRS 1980)
+    let gdal_km_pe = r#"ESRI PE String = PROJCS["unnamed",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786.023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["kilometre",1000],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +a=6378137 +b=6356752.31414 +units=km +no_defs"]]"#;
+    let gk_gdal_km = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        geographic_type: Some(32767),
+        semi_major_axis: Some(6_378_137.0),
+        inv_flattening: Some(298.257_222_101),
+        geog_angular_units: Some(9102),
+        pcs_citation: Some(gdal_km_pe.to_string()),
+        proj_linear_units: Some(9036),
+        ..Default::default()
+    };
+    let gdal_km =
+        CrsModel::from_geo_keys(&gk_gdal_km).expect("GDAL 3.12 km GOES-16 GeoKeys should parse");
+    assert!(matches!(
+        gdal_km,
+        CrsModel::Geostationary(g)
+            if g.sweep == SweepAxis::X
+                && (g.h - 35_786_023.0).abs() < 1e-3
+                && (g.unit - 1000.0).abs() < 1e-9
+    ));
+}

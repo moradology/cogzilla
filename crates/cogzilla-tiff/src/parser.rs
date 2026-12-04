@@ -2488,6 +2488,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_geo_keys_extracts_gdal_geostationary_goes_and_meteosat_pe_strings() {
+        for (label, pe) in [
+            (
+                "GOES-16",
+                r#"ESRI PE String = PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs"]]"#,
+            ),
+            (
+                "Meteosat",
+                r#"ESRI PE String = PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",0],PARAMETER["satellite_height",35785831],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35785831 +lon_0=0 +sweep=y +datum=WGS84 +units=m +no_defs"]]"#,
+            ),
+        ] {
+            let ascii = format!("{pe}|\0");
+            let raw_keys: [u16; 4 + 5 * 4] = [
+                1, 1, 0, 5,
+                1024, 0, 1, 32767,
+                1025, 0, 1, 1,
+                2048, 0, 1, 4326,
+                3073, TAG_GEO_ASCII_PARAMS, (pe.len() + 1) as u16, 0,
+                3076, 0, 1, 9001,
+            ];
+            let gk = parse_geo_keys(&raw_keys, &[], Some(ascii.as_bytes()));
+            assert_eq!(gk.model_type, Some(32767), "{label}");
+            assert_eq!(gk.projected_cs_type, None, "{label}");
+            assert_eq!(gk.proj_coord_trans, None, "{label}");
+            assert_eq!(gk.proj_linear_units, Some(9001), "{label}");
+            assert_eq!(gk.pcs_citation.as_deref(), Some(pe), "{label}");
+        }
+    }
+
+    #[test]
     fn parse_cog_reads_gdal_esri_54009_geo_ascii_params_tag() {
         let ascii = concat!(
             "World_Mollweide|",
