@@ -8973,6 +8973,163 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         }
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() {
+        use crate::byte_store::ByteStore;
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        #[derive(Clone)]
+        struct CountingTiffStore {
+            tiff: Arc<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ByteStore for CountingTiffStore {
+            fn get_range(
+                &self,
+                _uri: &str,
+                offset: u64,
+                len: u64,
+            ) -> impl std::future::Future<Output = Result<crate::RangeResponse, IoError>> + crate::MaybeSend
+            {
+                let tiff = self.tiff.clone();
+                self.calls.fetch_add(1, AOrd::SeqCst);
+                async move {
+                    let start = offset as usize;
+                    let end = (start + len as usize).min(tiff.len());
+                    Ok(crate::RangeResponse {
+                        bytes: bytes::Bytes::copy_from_slice(&tiff[start..end]),
+                        etag: None,
+                        last_modified: None,
+                        total_size: Some(tiff.len() as u64),
+                    })
+                }
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<crate::RangeResponse>, IoError> {
+                Ok(None)
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(Some(self.tiff.len() as u64))
+            }
+            async fn get_bytes_capped(
+                &self,
+                _uri: &str,
+                _max_bytes: usize,
+            ) -> Result<bytes::Bytes, IoError> {
+                Ok(bytes::Bytes::new())
+            }
+        }
+
+        let tiff = Arc::new(build_non_sparse_tiled_u8_tiff(16));
+        let idx = parse_cog(&tiff).unwrap();
+        let cog = Arc::new(OpenedCog::from_index(1662, "mem://take-outcome-1662.tif", idx));
+        let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let store = CountingTiffStore {
+            tiff,
+            calls: calls.clone(),
+        };
+        let key = BlockKey {
+            dataset_id: cog.id,
+            ifd_idx: 0,
+            tile_idx: 0,
+        };
+
+        // 1. Leader fails while waiter is parked: peek_state == None, take_outcome == Some(Err).
+        //    Waiter must propagate the shared 503 error without issuing a store retry.
+        let LookupResult::Owner(f_err) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_err = cache.guard(key, f_err);
+        let waiter_err = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        guard_err.fail(Arc::new(IoError::HttpStatus {
+            status: 503,
+            url: "mem://take-outcome-1662.tif".into(),
+        }));
+        assert!(cache.peek_state(&key).is_none());
+        let err = waiter_err
+            .await
+            .unwrap()
+            .expect_err("waiter must observe leader's shared 503 error");
+        assert!(matches!(err.root(), IoError::HttpStatus { status: 503, .. }));
+        assert_eq!(calls.load(AOrd::SeqCst), 0, "failed leader must not trigger retry");
+
+        // 2. Leader completes and entry is immediately cleared so peek_state == None while
+        //    take_outcome == Some(Ok(tile)): waiter must return that exact tile with 0 retries.
+        let expected_tile = Arc::new(DecodedTile {
+            bands: vec![cogzilla_codec::DecodedBand {
+                data: cogzilla_codec::AlignedF32Slab::filled(16 * 16, 42.0).into(),
+                width: 16,
+                height: 16,
+                stats: cogzilla_codec::BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 42.0,
+                    max: 42.0,
+                },
+            }],
+        });
+        let LookupResult::Owner(f_ok) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_ok = cache.guard(key, f_ok);
+        let waiter_ok = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        guard_ok.complete(expected_tile.clone());
+        cache.clear();
+        assert!(cache.peek_state(&key).is_none());
+        let tiles = waiter_ok
+            .await
+            .unwrap()
+            .expect("waiter must recover completed tile via take_outcome even after clear");
+        let got = tiles[0].as_ref().expect("expected decoded tile");
+        assert!(Arc::ptr_eq(got, &expected_tile));
+        assert_eq!(calls.load(AOrd::SeqCst), 0, "completed+cleared leader must not trigger retry");
+
+        // 3. Leader is cancelled (guard dropped without outcome): peek_state == None and
+        //    take_outcome == None, so waiter must take over and fetch from store once.
+        let LookupResult::Owner(f_cancel) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_cancel = cache.guard(key, f_cancel);
+        let waiter_cancel = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(guard_cancel);
+        let tiles = waiter_cancel
+            .await
+            .unwrap()
+            .expect("waiter must take over after leader cancellation");
+        assert!(tiles[0].is_some());
+        assert_eq!(calls.load(AOrd::SeqCst), 1, "cancelled leader must trigger exactly 1 retry");
+    }
+
     #[test]
     fn heavy_lane_permits_matches_expected_core_counts() {
         assert_eq!(heavy_lane_permits(0), 1);

@@ -739,4 +739,95 @@ mod tests {
         .expect_err("unhealthy device must fail even with ready callback");
         assert!(matches!(err, MapWaitError::DeviceLost(_)), "got {err:?}");
     }
+
+    fn staging_buffer_with_bytes(ctx: &crate::context::GpuContext, data: &[u8]) -> wgpu::Buffer {
+        let len = data.len() as u64;
+        let src = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unmap-guard-test-src"),
+            size: len,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unmap-guard-test-staging"),
+            size: len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue.write_buffer(&src, 0, data);
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unmap-guard-test-copy"),
+            });
+        encoder.copy_buffer_to_buffer(&src, 0, &staging_buf, 0, len);
+        ctx.queue.submit([encoder.finish()]);
+        staging_buf
+    }
+
+    #[test]
+    fn readback_staging_unmaps_buffer_on_callback_panic_1666() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_unmaps_buffer_on_callback_panic_1666",
+        ) else {
+            return;
+        };
+        let poller = ctx.poller();
+        let expected = vec![0xA5u8; 64];
+        let mut staging_buf = staging_buffer_with_bytes(&ctx, &expected);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = poller.readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                assert_eq!(mapped, expected.as_slice());
+                panic!("intentional readback callback panic (#1666)");
+            });
+        }));
+        assert!(panicked.is_err(), "callback panic must unwind out of readback_staging");
+
+        // If UnmapGuard failed to drop BufferView first and unmap `staging_buf` during unwind,
+        // this immediate re-map on the same buffer would fail or poison the device.
+        let reread = poller
+            .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                mapped.to_vec()
+            })
+            .expect("staging_buf must be cleanly unmapped after callback panic");
+        assert_eq!(reread, expected);
+        ctx.check_healthy()
+            .expect("UnmapGuard unwind must not trigger any wgpu validation error");
+    }
+
+    #[test]
+    fn readback_staging_normal_and_early_error_unmap_without_double_unmap_1666() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_normal_and_early_error_unmap_without_double_unmap_1666",
+        ) else {
+            return;
+        };
+        let poller = ctx.poller();
+        let expected = vec![0x5Au8; 64];
+        let mut staging_buf = staging_buffer_with_bytes(&ctx, &expected);
+
+        // Early error return from the user closure must still unmap cleanly once.
+        let early: Result<Vec<u8>, &'static str> = poller
+            .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                if mapped.first() == Some(&0x5A) {
+                    return Err("early-return");
+                }
+                Ok(mapped.to_vec())
+            })
+            .expect("readback_staging itself must succeed");
+        assert_eq!(early, Err("early-return"));
+
+        // Two consecutive normal readbacks verify single unmap per call with no double-unmap.
+        for _ in 0..2 {
+            let reread = poller
+                .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                    mapped.to_vec()
+                })
+                .expect("repeated readback must succeed cleanly");
+            assert_eq!(reread, expected);
+        }
+        ctx.check_healthy()
+            .expect("repeated readbacks must not trigger any wgpu validation error");
+    }
 }
