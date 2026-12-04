@@ -8,7 +8,6 @@ import {
   createCatalogRequestGuard,
   discoverStacScenes,
   extractScenesFromPayload,
-  needsAllOverlaps,
   normalizeBbox,
 } from './stac-catalog.js';
 
@@ -75,7 +74,6 @@ test('discoverStacScenes queries POST /search, sorts newest-first, and supports 
   assert.equal(calls[0].url, 'https://earth-search.aws.element84.com/v1/search');
   assert.deepEqual(calls[0].body.collections, ['sentinel-2-l2a']);
   assert.deepEqual(calls[0].body.query, { 'eo:cloud_cover': { lte: 90 } });
-  assert.equal(res.needsAllOverlaps, true);
   assert.deepEqual(
     res.scenes.map((s) => s.id),
     ['scene-newest', 'scene-mid'],
@@ -88,12 +86,30 @@ test('discoverStacScenes queries POST /search, sorts newest-first, and supports 
   assert.equal(spec.opts.pixel_selection, 'p25');
 });
 
-test('needsAllOverlaps distinguishes first/last from multi-scene compositing modes', () => {
-  assert.equal(needsAllOverlaps('first'), false);
-  assert.equal(needsAllOverlaps('last'), false);
-  assert.equal(needsAllOverlaps('p25'), true);
-  assert.equal(needsAllOverlaps('median'), true);
-  assert.equal(needsAllOverlaps('medoid'), true);
+test('extractScenesFromPayload preserves null/empty eo:cloud_cover as null instead of 0', () => {
+  const scenes = extractScenesFromPayload({
+    type: 'FeatureCollection',
+    features: [
+      {
+        id: 'null-cloud',
+        properties: { datetime: '2025-08-03T00:00:00Z', 'eo:cloud_cover': null },
+        assets: { visual: { href: 'https://cdn.example/null.tif' } },
+      },
+      {
+        id: 'empty-cloud',
+        properties: { datetime: '2025-08-02T00:00:00Z', 'eo:cloud_cover': '' },
+        assets: { visual: { href: 'https://cdn.example/empty.tif' } },
+      },
+      {
+        id: 'zero-cloud',
+        properties: { datetime: '2025-08-01T00:00:00Z', 'eo:cloud_cover': 0 },
+        assets: { visual: { href: 'https://cdn.example/zero.tif' } },
+      },
+    ],
+  });
+  assert.equal(scenes[0].cloudCover, null);
+  assert.equal(scenes[1].cloudCover, null);
+  assert.equal(scenes[2].cloudCover, 0);
 });
 
 test('extractScenesFromPayload resolves relative assets via rel=self and extracts 3D bboxes', () => {

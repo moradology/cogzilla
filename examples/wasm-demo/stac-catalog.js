@@ -10,13 +10,13 @@
  */
 
 export const COMPOSITING_MODES = Object.freeze([
-  { id: 'first', label: 'first (newest scene)', needsAllOverlaps: false },
-  { id: 'p25', label: 'p25 (25th percentile)', needsAllOverlaps: true },
-  { id: 'median', label: 'median (50th percentile)', needsAllOverlaps: true },
-  { id: 'lowest', label: 'lowest (min pixel)', needsAllOverlaps: true },
-  { id: 'highest', label: 'highest (max pixel)', needsAllOverlaps: true },
-  { id: 'mean', label: 'mean (average)', needsAllOverlaps: true },
-  { id: 'medoid', label: 'medoid (spectral)', needsAllOverlaps: true },
+  { id: 'first', label: 'first (newest scene)' },
+  { id: 'p25', label: 'p25 (25th percentile)' },
+  { id: 'median', label: 'median' },
+  { id: 'lowest', label: 'lowest' },
+  { id: 'highest', label: 'highest' },
+  { id: 'mean', label: 'mean' },
+  { id: 'medoid', label: 'medoid' },
 ]);
 
 export const STAC_PRESETS = Object.freeze([
@@ -57,15 +57,6 @@ export const STAC_PRESETS = Object.freeze([
     maxCloudCover: null,
   },
 ]);
-
-/**
- * Returns true when the compositing mode requires all overlapping scenes
- * rather than stopping once pixels are covered by the first/newest scene.
- */
-export function needsAllOverlaps(compositing) {
-  const mode = String(compositing || 'first').trim().toLowerCase();
-  return mode !== 'first' && mode !== 'last';
-}
 
 /**
  * Normalizes and validates a WGS84 [west, south, east, north] bounding box.
@@ -128,8 +119,8 @@ function extract2dBbox(bbox) {
 }
 
 /**
- * Resolves a single asset href from a STAC item or pgSTAC asset record,
- * preferring the item's `rel=self` link as the base URL for relative hrefs.
+ * Resolves a single asset href from a STAC item, preferring the item's
+ * `rel=self` link as the base URL for relative hrefs.
  */
 export function resolveAssetHref(item, assetKey, baseUrl) {
   const assets = item?.assets;
@@ -167,8 +158,7 @@ export function resolveAssetHref(item, assetKey, baseUrl) {
 
 /**
  * Extracts ordered `{ id, datetime, cloudCover, href, bbox }` scene records from
- * either a STAC API FeatureCollection (`{ features: [...] }`) or a Cogzilla
- * pgSTAC `/assets` JSON array.
+ * a STAC API FeatureCollection (`{ features: [...] }`) or item array.
  *
  * When `sortNewestFirst` is true (default for STAC API `/search`), items are
  * deterministically ordered by `datetime` descending (then `id` descending) so
@@ -197,10 +187,14 @@ export function extractScenesFromPayload(
       continue;
     }
     const cloud = item?.properties?.['eo:cloud_cover'];
+    const cloudCover =
+      cloud !== null && cloud !== undefined && cloud !== '' && Number.isFinite(Number(cloud))
+        ? Number(cloud)
+        : null;
     parsed.push({
       id: String(item.id ?? item.item_id ?? href),
       datetime: item.datetime ?? item.properties?.datetime ?? null,
-      cloudCover: Number.isFinite(Number(cloud)) ? Number(cloud) : null,
+      cloudCover,
       href,
       bbox: extract2dBbox(item.bbox),
       geometry: item.geometry && typeof item.geometry === 'object' ? item.geometry : null,
@@ -256,7 +250,6 @@ export async function discoverStacScenes({
   const normBbox = normalizeBbox(bbox);
   const datetime = buildDatetimeRange(startDate, endDate);
   const cap = Math.max(1, Math.min(64, Number(maxScenes) || 8));
-  const allOverlaps = needsAllOverlaps(compositing);
   const cloudCap =
     maxCloudCover !== null && maxCloudCover !== '' && Number.isFinite(Number(maxCloudCover))
       ? Math.max(0, Math.min(100, Number(maxCloudCover)))
@@ -309,7 +302,6 @@ export async function discoverStacScenes({
     bbox: normBbox,
     datetime: datetime || null,
     compositing,
-    needsAllOverlaps: allOverlaps,
     scenes,
     missingAssetCount: scenes.missingAssetCount || 0,
     requests: {

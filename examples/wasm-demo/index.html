@@ -205,15 +205,7 @@
     </div>
     <div class="stac-row">
       <label>Compositing
-        <select id="stac-comp">
-          <option value="first">first (newest scene)</option>
-          <option value="p25">p25 (25th percentile)</option>
-          <option value="median">median</option>
-          <option value="lowest">lowest</option>
-          <option value="highest">highest</option>
-          <option value="mean">mean</option>
-          <option value="medoid">medoid</option>
-        </select>
+        <select id="stac-comp"></select>
       </label>
       <label>Max Scenes
         <input id="stac-max" type="number" min="1" max="32" value="8" />
@@ -260,6 +252,7 @@
 <script type="module">
 import { createCogzillaEngine } from './worker-pool.js';
 import {
+  COMPOSITING_MODES,
   STAC_PRESETS,
   buildFootprintsGeoJson,
   discoverStacScenes,
@@ -688,19 +681,30 @@ function clearRasterLayer(targetMap) {
   if (targetMap.getSource('cog')) targetMap.removeSource('cog');
   releaseConfig(mapLayerCfgIds.get(targetMap));
   mapLayerCfgIds.delete(targetMap);
+  if (targetMap.getTerrain && targetMap.getTerrain()) targetMap.setTerrain(null);
+  if (targetMap.getSource('dem')) targetMap.removeSource('dem');
+  if (targetMap === map && activeDemCfgId) {
+    releaseConfig(activeDemCfgId);
+    activeDemCfgId = null;
+  }
 }
 
 const catalogGuard = createCatalogRequestGuard();
-let lastCatalogState = { status: 'idle', scenes: [], spec: null, error: null, searchId: null };
+let lastCatalogState = { status: 'idle', scenes: [], spec: null, error: null };
 let demoSelectionGen = 0;
 
 function viewportBbox() {
   const b = map.getBounds();
+  const shift = 360 * Math.floor((map.getCenter().lng + 180) / 360);
+  const west = Math.max(-180, Math.min(180, b.getWest() - shift));
+  const east = Math.max(-180, Math.min(180, b.getEast() - shift));
+  const south = Math.max(-90, Math.min(90, b.getSouth()));
+  const north = Math.max(-90, Math.min(90, b.getNorth()));
   return [
-    Number(b.getWest().toFixed(5)),
-    Number(b.getSouth().toFixed(5)),
-    Number(b.getEast().toFixed(5)),
-    Number(b.getNorth().toFixed(5)),
+    Number(west.toFixed(5)),
+    Number(south.toFixed(5)),
+    Number(east.toFixed(5)),
+    Number(north.toFixed(5)),
   ];
 }
 
@@ -761,7 +765,7 @@ function highlightStacFootprint(sceneId) {
   map.setFilter('stac-footprints-hi', ['==', ['get', 'id'], sceneId || '']);
 }
 
-function renderStacSceneList(scenes, pixelSelection, missingAssetCount) {
+function renderStacSceneList(scenes, pixelSelection, missingAssetCount, skippedUnreadable = 0) {
   const list = $('stac-scenes');
   list.innerHTML = '';
   if (!scenes.length) {
@@ -771,7 +775,8 @@ function renderStacSceneList(scenes, pixelSelection, missingAssetCount) {
     return;
   }
   const orderNote = pixelSelection === 'first' ? 'newest first' : `${pixelSelection} over all ${scenes.length}`;
-  $('stac-summary').textContent = `${scenes.length} scene${scenes.length === 1 ? '' : 's'} (${orderNote})`;
+  const skipNote = skippedUnreadable ? ` · ${skippedUnreadable} unreadable skipped` : '';
+  $('stac-summary').textContent = `${scenes.length} scene${scenes.length === 1 ? '' : 's'} (${orderNote}${skipNote})`;
   scenes.forEach((sc, idx) => {
     const li = document.createElement('li');
     li.title = sc.href;
@@ -826,7 +831,7 @@ async function runStacSearch({ fitView = true } = {}) {
   try {
     bbox = normalizeBbox($('stac-bbox').value);
   } catch (err) {
-    lastCatalogState = { status: 'error', scenes: [], spec: null, error: String(err.message || err), searchId: null };
+    lastCatalogState = { status: 'error', scenes: [], spec: null, error: String(err.message || err) };
     clearRasterLayer(map);
     clearStacFootprints();
     $('stac-scenes').innerHTML = '';
@@ -857,7 +862,7 @@ async function runStacSearch({ fitView = true } = {}) {
       return lastCatalogState;
     }
     const msg = `Catalog error: ${err?.message || err}`;
-    lastCatalogState = { status: 'error', scenes: [], spec: null, error: msg, searchId: null };
+    lastCatalogState = { status: 'error', scenes: [], spec: null, error: msg };
     clearRasterLayer(map);
     clearStacFootprints();
     $('stac-scenes').innerHTML = '';
@@ -870,12 +875,7 @@ async function runStacSearch({ fitView = true } = {}) {
   if (!req.isCurrent()) return lastCatalogState;
 
   renderStacSceneList(discovery.scenes, compositing, discovery.missingAssetCount);
-  const spec = buildStacMosaicSpec(discovery.scenes, {
-    compositing,
-    reproject: 'bilinear',
-  });
-
-  if (!spec) {
+  if (!discovery.scenes.length) {
     clearRasterLayer(map);
     clearStacFootprints();
     const emptyMsg = discovery.missingAssetCount
@@ -886,70 +886,98 @@ async function runStacSearch({ fitView = true } = {}) {
       scenes: [],
       spec: null,
       error: null,
-      searchId: discovery.searchId,
     };
     status(emptyMsg);
     return lastCatalogState;
   }
 
   status(`Opening ${discovery.scenes.length} COG${discovery.scenes.length === 1 ? '' : 's'} in WASM (${compositing})…`);
-  let meta;
-  try {
-    const metas = await Promise.all(
-      spec.urls.map(async (u) => {
-        try {
-          return await engine.openCog(u);
-        } catch (err) {
-          throw new Error(`${u}: ${err?.message || err}`);
-        }
-      }),
-    );
-    let unionBounds = spec.bounds ? [...spec.bounds] : null;
-    let minzoom = Infinity;
-    let maxzoom = 0;
-    for (const m of metas) {
-      if (Array.isArray(m?.bounds) && m.bounds.length === 4) {
-        if (!unionBounds) {
-          unionBounds = [...m.bounds];
-        } else {
-          unionBounds[0] = Math.min(unionBounds[0], m.bounds[0]);
-          unionBounds[1] = Math.min(unionBounds[1], m.bounds[1]);
-          unionBounds[2] = Math.max(unionBounds[2], m.bounds[2]);
-          unionBounds[3] = Math.max(unionBounds[3], m.bounds[3]);
-        }
-      }
-      if (Number.isFinite(m?.minzoom)) minzoom = Math.min(minzoom, m.minzoom);
-      if (Number.isFinite(m?.maxzoom)) maxzoom = Math.max(maxzoom, m.maxzoom);
+  const settled = await Promise.allSettled(
+    discovery.scenes.map(async (scene) => ({
+      scene,
+      meta: await engine.openCog(scene.href),
+    })),
+  );
+  if (!req.isCurrent()) return lastCatalogState;
+
+  const survivingScenes = [];
+  const survivingMetas = [];
+  const failedErrors = [];
+  settled.forEach((res, idx) => {
+    if (res.status === 'fulfilled') {
+      survivingScenes.push(res.value.scene);
+      survivingMetas.push(res.value.meta);
+    } else {
+      const sc = discovery.scenes[idx];
+      failedErrors.push(`${sc.href}: ${res.reason?.message || res.reason}`);
     }
-    meta = {
-      ...metas[0],
-      bounds: unionBounds || metas[0]?.bounds,
-      minzoom: Number.isFinite(minzoom) ? minzoom : (metas[0]?.minzoom || 0),
-      maxzoom: maxzoom || metas[0]?.maxzoom || 14,
-    };
-  } catch (err) {
-    if (!req.isCurrent()) return lastCatalogState;
-    const msg = `Asset unreadable (${err?.message || err}). Ensure the COG host allows CORS + HTTP Range requests.`;
+  });
+
+  if (!survivingScenes.length) {
+    const msg = `Asset unreadable (${failedErrors[0] || 'unknown error'}). Ensure the COG host allows CORS + HTTP Range requests.`;
     lastCatalogState = {
       status: 'asset_error',
-      scenes: discovery.scenes,
-      spec,
+      scenes: [],
+      spec: null,
       error: msg,
-      searchId: discovery.searchId,
     };
     clearRasterLayer(map);
     clearStacFootprints();
+    $('stac-scenes').innerHTML = '';
+    $('stac-summary').textContent = msg;
     status(msg);
     return lastCatalogState;
   }
 
-  if (!req.isCurrent()) return lastCatalogState;
+  const spec = buildStacMosaicSpec(survivingScenes, {
+    compositing,
+    reproject: 'bilinear',
+  });
+  if (failedErrors.length > 0) {
+    renderStacSceneList(survivingScenes, compositing, discovery.missingAssetCount, failedErrors.length);
+  }
+
+  let unionBounds = spec.bounds ? [...spec.bounds] : null;
+  let minzoom = Infinity;
+  let maxzoom = 0;
+  for (const m of survivingMetas) {
+    if (Array.isArray(m?.bounds) && m.bounds.length === 4) {
+      if (!unionBounds) {
+        unionBounds = [...m.bounds];
+      } else {
+        unionBounds[0] = Math.min(unionBounds[0], m.bounds[0]);
+        unionBounds[1] = Math.min(unionBounds[1], m.bounds[1]);
+        unionBounds[2] = Math.max(unionBounds[2], m.bounds[2]);
+        unionBounds[3] = Math.max(unionBounds[3], m.bounds[3]);
+      }
+    }
+    if (Number.isFinite(m?.minzoom)) minzoom = Math.min(minzoom, m.minzoom);
+    if (Number.isFinite(m?.maxzoom)) maxzoom = Math.max(maxzoom, m.maxzoom);
+  }
+  const meta = {
+    ...survivingMetas[0],
+    bounds: unionBounds || survivingMetas[0]?.bounds,
+    minzoom: Number.isFinite(minzoom) ? minzoom : (survivingMetas[0]?.minzoom || 0),
+    maxzoom: maxzoom || survivingMetas[0]?.maxzoom || 14,
+  };
 
   const layerBounds = spec.bounds || meta.bounds;
-  const attached = await attachRasterLayer(map, spec, { ...meta, bounds: layerBounds }, req.isCurrent);
+  let attached;
+  try {
+    attached = await attachRasterLayer(map, spec, { ...meta, bounds: layerBounds }, req.isCurrent);
+  } catch (err) {
+    if (!req.isCurrent()) return lastCatalogState;
+    const msg = `Render setup error: ${err?.message || err}`;
+    lastCatalogState = { status: 'error', scenes: survivingScenes, spec, error: msg };
+    clearRasterLayer(map);
+    clearStacFootprints();
+    $('stac-summary').textContent = msg;
+    status(msg);
+    return lastCatalogState;
+  }
   if (!attached || !req.isCurrent()) return lastCatalogState;
 
-  updateStacFootprints(discovery.scenes, bbox);
+  updateStacFootprints(survivingScenes, bbox);
   map.setTerrain(null);
   if (map.getSource('dem')) map.removeSource('dem');
   if (fitView) {
@@ -964,10 +992,9 @@ async function runStacSearch({ fitView = true } = {}) {
   status('');
   lastCatalogState = {
     status: 'ready',
-    scenes: discovery.scenes,
+    scenes: survivingScenes,
     spec,
     error: null,
-    searchId: discovery.searchId,
   };
   return lastCatalogState;
 }
@@ -1037,11 +1064,12 @@ function finishDrawBox(e, commit) {
   if (!commit || Math.abs(endX - start.x) < 6 || Math.abs(endY - start.y) < 6) return;
   const p1 = map.unproject([Math.min(start.x, endX), Math.max(start.y, endY)]);
   const p2 = map.unproject([Math.max(start.x, endX), Math.min(start.y, endY)]);
+  const shift = 360 * Math.floor((map.getCenter().lng + 180) / 360);
   const drawn = [
-    Number(Math.max(-180, p1.lng).toFixed(5)),
-    Number(Math.max(-90, p1.lat).toFixed(5)),
-    Number(Math.min(180, p2.lng).toFixed(5)),
-    Number(Math.min(90, p2.lat).toFixed(5)),
+    Number(Math.max(-180, Math.min(180, p1.lng - shift)).toFixed(5)),
+    Number(Math.max(-90, Math.min(90, p1.lat)).toFixed(5)),
+    Number(Math.max(-180, Math.min(180, p2.lng - shift)).toFixed(5)),
+    Number(Math.max(-90, Math.min(90, p2.lat)).toFixed(5)),
   ];
   $('stac-bbox').value = drawn.join(',');
   void runStacSearch({ fitView: false });
@@ -1114,6 +1142,10 @@ async function showDemo(d) {
       // `nodata_height` writes the pixels the DEM does not cover as 0 m. MapLibre decodes the
       // colour alone, so left masked they would read as the encoding's floor, -32,768 m.
       const demHandle = await engine.compileOptions('cog', JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }));
+      if (!isCurrentDemo()) {
+        void engine.dropOptions(demHandle);
+        return;
+      }
       activeConfigs.set(demId, { kind: 'cog', url: d.url, handle: demHandle });
       activeDemCfgId = demId;
       map.addSource('dem', {
@@ -1205,6 +1237,14 @@ setInterval(async () => {
     statsBusy = false;
   }
 }, 500);
+
+const compSelect = $('stac-comp');
+for (const mode of COMPOSITING_MODES) {
+  const opt = document.createElement('option');
+  opt.value = mode.id;
+  opt.textContent = mode.label;
+  compSelect.append(opt);
+}
 
 const urlParams = new URLSearchParams(location.search);
 applyStacPreset(urlParams.get('preset') || 'earth-search-puget');
