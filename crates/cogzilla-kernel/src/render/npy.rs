@@ -431,39 +431,68 @@ pub fn wrap_raw_f32_as_npy_with_alpha_mask(
     let n_px = (height as usize).saturating_mul(width as usize);
     let plane_bytes = n_px * 4;
     let hdr = encode_npy_f32_header(bands + 1, height, width);
-    let mut out = BytesMut::with_capacity(hdr.len() + raw.len() + plane_bytes);
-    out.put_slice(&hdr);
-    out.put_slice(&raw);
+    let mut out = vec![0u8; hdr.len() + raw.len() + plane_bytes];
+    let hdr_len = hdr.len();
+    out[..hdr_len].copy_from_slice(&hdr);
+    out[hdr_len..hdr_len + raw.len()].copy_from_slice(&raw);
+    let mask_out = &mut out[hdr_len + raw.len()..];
     let valid_le = 255.0f32.to_le_bytes();
     let zero_le = 0.0f32.to_le_bytes();
-    for px in 0..n_px {
-        let px_off = px * 4;
-        let mut any_valid = false;
-        for b in 0..bands {
-            let off = b * plane_bytes + px_off;
-            if off + 4 <= raw.len() {
-                let v = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                if v.is_finite() {
+    if alpha_mask.is_none() && raw.len() >= bands * plane_bytes {
+        for (px, dst_slot) in mask_out.chunks_exact_mut(4).enumerate() {
+            let px_off = px * 4;
+            let mut any_valid = false;
+            for b in 0..bands {
+                let off = b * plane_bytes + px_off;
+                let bits = u32::from_le_bytes([
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                ]);
+                // IEEE-754 f32 is finite iff exponent bits (0x7f80_0000) are not all 1s.
+                if (bits & 0x7f80_0000) != 0x7f80_0000 {
                     any_valid = true;
                     break;
                 }
             }
+            dst_slot.copy_from_slice(if any_valid { &valid_le } else { &zero_le });
         }
-        if !any_valid {
-            out.put_slice(&zero_le);
-        } else if let Some(alpha) = alpha_mask {
-            let a = alpha.get(px).copied().unwrap_or(0.0);
-            let clamped = if a.is_finite() && a > 0.0 {
-                a.clamp(0.0, 255.0)
+    } else {
+        for (px, dst_slot) in mask_out.chunks_exact_mut(4).enumerate() {
+            let px_off = px * 4;
+            let mut any_valid = false;
+            for b in 0..bands {
+                let off = b * plane_bytes + px_off;
+                if off + 4 <= raw.len() {
+                    let bits = u32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]);
+                    if (bits & 0x7f80_0000) != 0x7f80_0000 {
+                        any_valid = true;
+                        break;
+                    }
+                }
+            }
+            if !any_valid {
+                dst_slot.copy_from_slice(&zero_le);
+            } else if let Some(alpha) = alpha_mask {
+                let a = alpha.get(px).copied().unwrap_or(0.0);
+                let clamped = if a.is_finite() && a > 0.0 {
+                    a.clamp(0.0, 255.0)
+                } else {
+                    0.0
+                };
+                dst_slot.copy_from_slice(&clamped.to_le_bytes());
             } else {
-                0.0
-            };
-            out.put_slice(&clamped.to_le_bytes());
-        } else {
-            out.put_slice(&valid_le);
+                dst_slot.copy_from_slice(&valid_le);
+            }
         }
     }
-    out.freeze()
+    Bytes::from(out)
 }
 
 #[cfg(test)]

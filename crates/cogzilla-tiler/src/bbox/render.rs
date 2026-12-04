@@ -704,7 +704,11 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     continuous_alpha,
                 } => {
                     // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
-                    let completed = gpu.await_prepared_bbox_job(prepared).await;
+                    let direct_npy_mask = (is_float
+                        && format == OutputFormat::Npy
+                        && continuous_alpha.is_none())
+                    .then_some(return_mask);
+                    let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
                     // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
                     return engine
                         .run_heavy_cpu(move || {
@@ -712,7 +716,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 stats
                                     .gpu_dispatches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let bytes = if is_float {
+                                let bytes = if completed.is_pre_encoded_npy() {
+                                    gpu.finish_prepared_bbox_job(completed)
+                                } else if is_float {
                                     let raw = gpu.finish_prepared_bbox_job(completed);
                                     encode_f32_float_sink(
                                         raw,

@@ -363,6 +363,7 @@ pub(crate) struct PreparedGpuBboxJob {
 
 pub(crate) enum CompletedGpuBboxPost {
     RawF32,
+    PreEncodedNpy,
     Rgba {
         dst_w: usize,
         dst_h: usize,
@@ -385,6 +386,13 @@ pub(crate) enum CompletedGpuBboxPost {
 pub(crate) struct CompletedGpuBboxJob {
     pub(super) raw: Vec<u8>,
     pub(super) post: CompletedGpuBboxPost,
+}
+
+impl CompletedGpuBboxJob {
+    #[inline]
+    pub(crate) fn is_pre_encoded_npy(&self) -> bool {
+        matches!(self.post, CompletedGpuBboxPost::PreEncodedNpy)
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -1197,6 +1205,7 @@ impl GpuBackend {
     pub(crate) async fn await_prepared_bbox_job(
         &self,
         prepared: PreparedGpuBboxJob,
+        direct_npy_mask: Option<bool>,
     ) -> Option<CompletedGpuBboxJob> {
         let (_active, _guard) = self.enter_in_flight();
         match prepared.post {
@@ -1250,22 +1259,103 @@ impl GpuBackend {
             }
             PreparedGpuBboxPost::RawF32 => {
                 const BULK_STRIP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
-                const BULK_STRIP_ROWS: usize = 256;
+                const DEFAULT_BULK_STRIP_ROWS: usize = 256;
                 match prepared.job {
                     CoalescedJob::MultiBandF32 { slab, plan, mode } => {
                         let (dst_w, dst_h) = plan.dst_dims();
                         let nb = slab.num_bands as usize;
                         let plane_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
                         let total_bytes = plane_bytes.saturating_mul(nb);
+                        let strip_rows = match &plan {
+                            OwnedCoordPlan::Grid2D { .. }
+                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
+                            {
+                                dst_h / 16
+                            }
+                            _ => DEFAULT_BULK_STRIP_ROWS,
+                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
-                            && dst_h > BULK_STRIP_ROWS
-                            && plan.slice_rows(0, 1).is_some()
+                            && dst_h > strip_rows
+                            && plan.slice_rows(0, strip_rows).is_some()
                         {
-                            let mut full_raw = vec![0u8; total_bytes];
                             let row_bytes = dst_w * 4;
+                            if let Some(return_mask) = direct_npy_mask {
+                                let out_bands = if return_mask { nb + 1 } else { nb };
+                                let hdr = cogzilla_kernel::encode_npy_f32_header(
+                                    out_bands,
+                                    dst_h as u32,
+                                    dst_w as u32,
+                                );
+                                let hdr_len = hdr.len();
+                                let mut out = vec![0u8; hdr_len + out_bands * plane_bytes];
+                                out[..hdr_len].copy_from_slice(&hdr);
+                                let valid_le = 255.0f32.to_le_bytes();
+                                let zero_le = 0.0f32.to_le_bytes();
+                                let mut y0 = 0usize;
+                                while y0 < dst_h {
+                                    let y1 = (y0 + strip_rows).min(dst_h);
+                                    let strip_h = y1 - y0;
+                                    let strip_plan = plan.slice_rows(y0, y1)?;
+                                    let strip_raw = self
+                                        .submit_coalesced_async(CoalescedJob::MultiBandF32 {
+                                            slab: Arc::clone(&slab),
+                                            plan: strip_plan,
+                                            mode,
+                                        })
+                                        .await?;
+                                    let strip_plane_bytes = strip_h * row_bytes;
+                                    if strip_raw.len() != strip_plane_bytes * nb {
+                                        return None;
+                                    }
+                                    for b in 0..nb {
+                                        let src_off = b * strip_plane_bytes;
+                                        let dst_off = hdr_len + b * plane_bytes + y0 * row_bytes;
+                                        out[dst_off..dst_off + strip_plane_bytes].copy_from_slice(
+                                            &strip_raw[src_off..src_off + strip_plane_bytes],
+                                        );
+                                    }
+                                    if return_mask {
+                                        // Compute validity mask while the 12 MiB strip is hot in L3.
+                                        let mask_dst_off =
+                                            hdr_len + nb * plane_bytes + y0 * row_bytes;
+                                        let mask_slice =
+                                            &mut out[mask_dst_off..mask_dst_off + strip_plane_bytes];
+                                        for (px, dst_slot) in
+                                            mask_slice.chunks_exact_mut(4).enumerate()
+                                        {
+                                            let px_off = px * 4;
+                                            let mut any_valid = false;
+                                            for b in 0..nb {
+                                                let off = b * strip_plane_bytes + px_off;
+                                                let bits = u32::from_le_bytes([
+                                                    strip_raw[off],
+                                                    strip_raw[off + 1],
+                                                    strip_raw[off + 2],
+                                                    strip_raw[off + 3],
+                                                ]);
+                                                if (bits & 0x7f80_0000) != 0x7f80_0000 {
+                                                    any_valid = true;
+                                                    break;
+                                                }
+                                            }
+                                            dst_slot.copy_from_slice(if any_valid {
+                                                &valid_le
+                                            } else {
+                                                &zero_le
+                                            });
+                                        }
+                                    }
+                                    y0 = y1;
+                                }
+                                return Some(CompletedGpuBboxJob {
+                                    raw: out,
+                                    post: CompletedGpuBboxPost::PreEncodedNpy,
+                                });
+                            }
+                            let mut full_raw = vec![0u8; total_bytes];
                             let mut y0 = 0usize;
                             while y0 < dst_h {
-                                let y1 = (y0 + BULK_STRIP_ROWS).min(dst_h);
+                                let y1 = (y0 + strip_rows).min(dst_h);
                                 let strip_h = y1 - y0;
                                 let strip_plan = plan.slice_rows(y0, y1)?;
                                 let strip_raw = self
@@ -1312,14 +1402,22 @@ impl GpuBackend {
                     } => {
                         let (dst_w, dst_h) = plan.dst_dims();
                         let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                        let strip_rows = match &plan {
+                            OwnedCoordPlan::Grid2D { .. }
+                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
+                            {
+                                dst_h / 16
+                            }
+                            _ => DEFAULT_BULK_STRIP_ROWS,
+                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
-                            && dst_h > BULK_STRIP_ROWS
-                            && plan.slice_rows(0, 1).is_some()
+                            && dst_h > strip_rows
+                            && plan.slice_rows(0, strip_rows).is_some()
                         {
                             let mut full_raw = Vec::with_capacity(total_bytes);
                             let mut y0 = 0usize;
                             while y0 < dst_h {
-                                let y1 = (y0 + BULK_STRIP_ROWS).min(dst_h);
+                                let y1 = (y0 + strip_rows).min(dst_h);
                                 let strip_plan = plan.slice_rows(y0, y1)?;
                                 let strip_raw = self
                                     .submit_coalesced_async(CoalescedJob::Colormap {
@@ -1370,7 +1468,9 @@ impl GpuBackend {
 
     pub(crate) fn finish_prepared_bbox_job(&self, completed: CompletedGpuBboxJob) -> Bytes {
         match completed.post {
-            CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
+            CompletedGpuBboxPost::RawF32 | CompletedGpuBboxPost::PreEncodedNpy => {
+                Bytes::from(completed.raw)
+            }
             CompletedGpuBboxPost::Rgba {
                 dst_w,
                 dst_h,

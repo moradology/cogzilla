@@ -49,6 +49,13 @@ pub(crate) struct PreparedGpuBboxJob;
 /// Zero-cost CPU-only stub for `CompletedGpuBboxJob`.
 pub(crate) struct CompletedGpuBboxJob;
 
+impl CompletedGpuBboxJob {
+    #[inline(always)]
+    pub(crate) fn is_pre_encoded_npy(&self) -> bool {
+        false
+    }
+}
+
 /// CPU-only stub for `GpuBackend`: [`Self::try_init`] always returns `None`.
 #[derive(Debug, Default)]
 pub struct GpuBackend {
@@ -390,6 +397,7 @@ impl GpuBackend {
     pub(crate) async fn await_prepared_bbox_job(
         &self,
         _prepared: PreparedGpuBboxJob,
+        _direct_npy_mask: Option<bool>,
     ) -> Option<CompletedGpuBboxJob> {
         None
     }

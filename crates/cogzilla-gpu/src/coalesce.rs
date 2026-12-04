@@ -200,6 +200,46 @@ impl OwnedCoordPlan {
                 u: u.clone(),
                 v: v[y0..y1].to_vec(),
             }),
+            Self::Grid2D {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
+            } => {
+                // Exact sub-grid evaluation when the strip aligns to the 16-cell vertical grid
+                // (e.g. 256-row strips on 4096px = 1 cell/strip, 128-row on 2048px, etc.).
+                let strip_h = y1 - y0;
+                if *dst_h == 0 || (y0 * 16) % *dst_h != 0 || (y1 * 16) % *dst_h != 0 {
+                    return None;
+                }
+                let cell0 = (y0 * 16) / *dst_h;
+                let cell1 = (y1 * 16) / *dst_h;
+                // Only exact across a single linear cell (or multi-cell if strip spans integer
+                // cells evenly); for 1 cell (`cell1 == cell0 + 1`) every row is exact linear.
+                if cell1 != cell0 + 1 {
+                    return None;
+                }
+                let mut sub_u = [0.0f32; 289];
+                let mut sub_v = [0.0f32; 289];
+                let r0 = cell0 * 17;
+                let r1 = (cell0 + 1) * 17;
+                for j in 0..17usize {
+                    let ty = (j as f32) / 16.0;
+                    let dst_row = j * 17;
+                    for i in 0..17usize {
+                        let u0 = grid_u[r0 + i];
+                        let v0 = grid_v[r0 + i];
+                        sub_u[dst_row + i] = u0 + (grid_u[r1 + i] - u0) * ty;
+                        sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
+                    }
+                }
+                Some(Self::Grid2D {
+                    dst_w: *dst_w,
+                    dst_h: strip_h,
+                    grid_u: sub_u,
+                    grid_v: sub_v,
+                })
+            }
             Self::Exact2D { u, v, .. } => {
                 let start = y0.checked_mul(dst_w)?;
                 let end = y1.checked_mul(dst_w)?;
