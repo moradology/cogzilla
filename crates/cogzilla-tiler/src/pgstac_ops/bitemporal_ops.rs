@@ -64,19 +64,10 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
     reads_whole: impl Fn(&BandRequest, SampleType) -> bool,
 ) -> Result<(Selected, Vec<String>, Vec<String>), TilerError> {
-    if let Some(win) = windows.iter().find(|w| w.selection.requires_quality_expr())
-        && p.quality_expr.is_none()
-    {
-        return Err(TilerError::BadRequest(format!(
-            "pixel_selection={} requires quality_expr",
-            win.selection.name()
-        )));
-    }
-    if p.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    crate::mosaic::bitemporal::validate_window_quality_expr(
+        windows.iter().map(|w| w.selection),
+        p.quality_expr,
+    )?;
     let out_w = p.out_w.clamp(1, 4096);
     let out_h = p.out_h.clamp(1, 4096);
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -316,19 +307,10 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     mode: EpochFootprintMode,
     max_scenes_per_tile: usize,
 ) -> Result<CompositeWindowsPointResult, TilerError> {
-    if let Some(win) = windows.iter().find(|w| w.selection.requires_quality_expr())
-        && quality_expr.is_none()
-    {
-        return Err(TilerError::BadRequest(format!(
-            "pixel_selection={} requires quality_expr",
-            win.selection.name()
-        )));
-    }
-    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    crate::mosaic::bitemporal::validate_window_quality_expr(
+        windows.iter().map(|w| w.selection),
+        quality_expr,
+    )?;
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NoContent);
     };

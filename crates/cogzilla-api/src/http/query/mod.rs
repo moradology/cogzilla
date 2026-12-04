@@ -55,7 +55,7 @@ pub(super) struct ZarrParams {
     pub(super) temporal_op: Option<String>,
     pub(super) trend_unit: Option<String>,
     pub(super) threshold_explicit: Option<f64>,
-    pub(super) bidx: Option<u64>,
+    pub(super) bidx: Vec<u64>,
     pub(super) resample: ResampleMode,
     pub(super) coord_crs_raw_epsg: Option<u16>,
     pub(super) dst_crs_raw_epsg: Option<u16>,
@@ -66,7 +66,7 @@ impl Default for ZarrParams {
         Self {
             variable: None, group: None, snapshot: None, branch: None, tag: None,
             decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
-            threshold_explicit: None, bidx: None, resample: ResampleMode::Nearest,
+            threshold_explicit: None, bidx: Vec::new(), resample: ResampleMode::Nearest,
             coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
         }
     }
@@ -95,7 +95,7 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
                     .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
                     && b >= 1
                 {
-                    zp.bidx = Some(b - 1);
+                    zp.bidx.push(b);
                 }
             }
         }

@@ -192,6 +192,39 @@ fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
     }
 }
 
+/// Validate `pixel_selection` and `quality_expr` pairing across temporal windows before any
+/// scene lookup or empty-window/empty-mask short-circuit.
+pub(crate) fn validate_window_quality_expr(
+    selections: impl IntoIterator<Item = Selection>,
+    quality_expr: Option<&str>,
+) -> Result<(), TilerError> {
+    let eff_qe = quality_expr.map(str::trim).filter(|s| !s.is_empty());
+    let mut requires = None;
+    let mut any_accepts = false;
+    for sel in selections {
+        if sel.requires_quality_expr() && requires.is_none() {
+            requires = Some(sel);
+        }
+        if sel.accepts_quality_expr() {
+            any_accepts = true;
+        }
+    }
+    if let Some(sel) = requires
+        && eff_qe.is_none()
+    {
+        return Err(TilerError::BadRequest(format!(
+            "pixel_selection={} requires quality_expr",
+            sel.name()
+        )));
+    }
+    if quality_expr.is_some() && !any_accepts {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -208,19 +241,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
-    if let Some(win) = windows.iter().find(|w| w.selection.requires_quality_expr())
-        && opts.quality_expr.is_none()
-    {
-        return Err(TilerError::BadRequest(format!(
-            "pixel_selection={} requires quality_expr",
-            win.selection.name()
-        )));
-    }
-    if opts.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     check_windows_availability(window_urls, &referenced_epochs, mode, empty_err)?;
 
     let out_w = out_w.clamp(1, 4096);
@@ -454,6 +475,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(opts.assets)?;
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     if mask.is_empty() {
         return Ok((
             crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
@@ -515,6 +537,7 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
     let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
