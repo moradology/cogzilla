@@ -23,7 +23,6 @@ use crate::tile_cache::TileCache;
 /// The most scenes of a mosaic that are read at once.
 pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
-pub(crate) use cogzilla_tiler::multi_cog::cogs_share_base_grid;
 
 /// Unified server error type (alias of [`cogzilla_tiler::TilerError`]).
 pub type EngineError = cogzilla_tiler::TilerError;

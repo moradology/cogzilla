@@ -12,7 +12,7 @@ use cogzilla_tiler::deps::kernel::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::deps::raster::ComplexMode;
 use cogzilla_tiler::zarr::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
+    ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
     compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
     resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
@@ -224,44 +224,9 @@ async fn render_zarr_raw_f32(
     spec: &ZarrRenderSpec,
 ) -> Result<Bytes, ZarrError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
-    if let Some(ZarrAlg::Vector(name)) = spec.alg {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
-            ),
-        });
-    }
-    let opts = q.to_render_opts();
-    let (mut plane, rem_spec, halo) = reader
-        .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, &opts, spec.clone(), None)
-        .await?;
-    let w = out_w as usize;
-    let h = out_h as usize;
-    let rw = w + 2 * halo;
-    if let Some(mask) = poly_mask {
-        let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-        let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
-        for row in 0..h {
-            let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
-            for col in 0..w {
-                let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
-                let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-                if !mask.contains(lon, lat) {
-                    plane[(row + halo) * rw + (col + halo)] = f32::NAN;
-                }
-            }
-        }
-    }
-    Ok(cogzilla_tiler::zarr::encode_zarr_plane_raw_f32(
-        &plane,
-        out_w,
-        out_h,
-        halo,
-        dst_bounds,
-        dst_epsg,
-        &opts,
-        &rem_spec,
-    ))
+    reader
+        .render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &q.to_render_opts(), spec.clone())
+        .await
 }
 
 pub(super) fn resolve_zarr_tile_size(

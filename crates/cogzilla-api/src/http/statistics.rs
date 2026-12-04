@@ -68,22 +68,13 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ZonesStatsRequest<'a> {
-    pub(super) zones_url: &'a str,
-    pub(super) id_field: Option<&'a str>,
-    pub(super) columns: Option<&'a [String]>,
-    pub(super) return_geometry: bool,
-    pub(super) explicit_coord_crs: Option<&'a CrsModel>,
-    pub(super) dataset_wgs84_bounds: Option<[f64; 4]>,
-    pub(super) bbox_param: Option<[f64; 4]>,
-    pub(super) bbox_crs: Option<&'a CrsModel>,
-    pub(super) ndjson: bool,
-}
-
 pub(super) async fn execute_zones_statistics<F, Fut>(
     engine: &Arc<TileEngine>,
-    req: &ZonesStatsRequest<'_>,
+    pq: &crate::http::query::ParsedQuery,
+    zones_url: &str,
+    explicit_coord_crs: Option<&CrsModel>,
+    dataset_wgs84_bounds: Option<[f64; 4]>,
+    ndjson: bool,
     compute: F,
 ) -> Result<Resp, EngineError>
 where
@@ -92,25 +83,17 @@ where
         + Send
         + 'static,
 {
-    let ZonesStatsRequest {
-        zones_url,
-        id_field,
-        columns,
-        return_geometry,
-        explicit_coord_crs,
-        dataset_wgs84_bounds,
-        bbox_param,
-        bbox_crs,
-        ndjson,
-    } = *req;
     let source = engine.store.open_source(zones_url)?;
-    let intersected_wgs84 =
-        intersect_dataset_and_query_bbox(dataset_wgs84_bounds, bbox_param, bbox_crs)?;
+    let intersected_wgs84 = intersect_dataset_and_query_bbox(
+        dataset_wgs84_bounds,
+        pq.bbox_param,
+        pq.bbox_crs.as_ref().map(|(c, _)| c),
+    )?;
     let max_workers = fc_worker_count(64);
     let stream_opts = ZoneStreamOptions {
-        id_field: id_field.map(str::to_string),
-        columns: columns.map(|c| c.to_vec()),
-        return_geometry,
+        id_field: pq.id_field.clone(),
+        columns: pq.columns.clone(),
+        return_geometry: pq.return_geometry,
         explicit_coord_crs: explicit_coord_crs.cloned(),
         wgs84_bounds: intersected_wgs84,
         max_zones_bytes: crate::config::Config::global().max_zones_bytes as u64,

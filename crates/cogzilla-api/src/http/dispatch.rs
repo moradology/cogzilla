@@ -1,6 +1,5 @@
 
 use cogzilla_tiler::deps::proj::TileCoord;
-use cogzilla_tiler::RenderPlan;
 use crate::http::{RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -12,17 +11,14 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 #[cfg(feature = "pgstac")]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::array_resolve::finalize_image_output_with_nodata;
-use crate::http::cog::effective_nodata_override;
-use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
-use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp, resolve_geotiff_nodata};
+use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
+use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
 use crate::http::query::QueryErrorKind;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, plain_resp, resolve_custom_lut};
+use crate::http::request_helpers::plain_resp;
 use crate::http::responses::{attach_tile_geo_headers, json_error_resp, to_http_response, to_http_response_cached};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
 use crate::stats::{get_algorithm_json, list_algorithms_json};
@@ -321,62 +317,11 @@ async fn handle_registered_tile(
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, true);
         }
-        let auto_fmt = ext.is_none() && pq.format_param.is_none();
-        if auto_fmt {
-            treq.format = OutputFormat::RawRgba;
-        } else if wants_u16_png(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st) {
-            treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
-        }
-        let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
-        let cf = pq.parse_color_formula()?;
-        let tms_def = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
-            .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
-        let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
-            build_tile_geobox(tms_def, "WebMercatorQuad", z, x, y, treq.tile_size, pq.buffer)?;
-        let out_fmt = treq.format;
-        let mut plan = RenderPlan {
-            style: treq.style,
-            format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(out_fmt) },
-            resample: treq.resample,
-            unscale: pq.unscale,
-            nodata_override: effective_nodata_override(&cogs, pq.nodata),
-            return_mask: pq.return_mask,
-            buffer_px,
-            custom_colormap: custom_lut,
-            color_formula: cf,
-            ortho: pq.ortho_options(),
-        };
-        if auto_fmt
-            && cogs.len() == 1
-            && let Some(out) = cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
-                .try_auto_jpeg_passthrough(&geobox, &plan)
-                .await?
-        {
-            return Ok((out.bytes, out.content_type, auto_etag));
-        }
-        if auto_fmt {
-            plan.format = TilerOutputFormat::Raster(out_fmt);
-        }
-        let geotiff_nodata = resolve_geotiff_nodata(pq, cogs.first().map(Arc::as_ref));
-        let raw_data = if cogs.len() == 1 {
-            use cogzilla_tiler::DatasetReader;
-            cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
-                .render(&geobox, &plan)
-                .await?
-                .bytes
-        } else {
-            let _ = crate::engine::cogs_share_base_grid;
-            use cogzilla_tiler::DatasetReader;
-            cogzilla_tiler::MultiCogReader::new(Arc::clone(&engine.tiler), cogs)
-                .render(&geobox, &plan)
-                .await?
-                .bytes
-        };
-        let (data, out_ct) = finalize_image_output_with_nodata(
-            raw_data, ct, out_fmt, auto_fmt, out_dim, out_dim, out_bbox, 3857,
-            pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options(),
-        );
-        Ok((data, out_ct, auto_etag))
+        super::cog::render_cog_raster_tile_tail(
+            engine, pq, &cogs, &mut treq, ct, "WebMercatorQuad", z, x, y, ext, st,
+            pq.ortho_options(), pq.geotiff_write_options(), auto_etag,
+        )
+        .await
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);

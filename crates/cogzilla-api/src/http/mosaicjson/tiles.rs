@@ -401,18 +401,7 @@ where
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
         return crate::http::statistics::execute_zones_statistics(
-            engine,
-            &crate::http::statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: pq.id_field.as_deref(),
-                columns: pq.columns.as_deref(),
-                return_geometry: pq.return_geometry,
-                explicit_coord_crs: pq.coord_crs.as_ref(),
-                dataset_wgs84_bounds: mosaic.bounds_wgs84(),
-                bbox_param: pq.bbox_param,
-                bbox_crs: pq.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &pq, zones_url, pq.coord_crs.as_ref(), mosaic.bounds_wgs84(), ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         ).await;
     }
