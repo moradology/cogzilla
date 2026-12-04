@@ -253,7 +253,7 @@ pub fn try_gpu_weighted_polygon_exprs(
 
     let mut compiled: Vec<(Vec<GpuInstr>, u32)> = Vec::with_capacity(exprs.len());
     for (_, prog) in exprs {
-        let mut instrs = GpuBackend::compile_expr_to_gpu(prog)?;
+        let mut instrs = GpuBackend::compile_expr_to_gpu(prog).ok()?;
         let mut band_mask = 0u32;
         let mut slot_remap: Vec<u32> = Vec::with_capacity(prog.used_bands.len());
         for &b1 in &prog.used_bands {

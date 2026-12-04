@@ -304,7 +304,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(prog).ok()?;
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);

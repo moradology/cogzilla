@@ -15,15 +15,24 @@ use super::*;
 
 impl GpuBackend {
     /// Translate a slice of `cogzilla-kernel::expr_vm::Op` into GPU WGSL VM bytecode.
-    /// Returns `None` if any op is unsupported by the GPU VM (e.g. `Median(n)`), causing seamless
+    /// Returns a structured [`GpuExprFallback`] reason if the program cannot run on GPU
+    /// (e.g. unsupported op like `Median(n)` or `IsFinite`, or >256 ops), causing seamless
     /// CPU fallback.
-    pub(crate) fn compile_ops_to_gpu(ops: &[Op]) -> Option<Vec<GpuInstr>> {
-        if ops.is_empty() || ops.len() > 256 {
-            return None;
+    pub(crate) fn compile_ops_to_gpu(ops: &[Op]) -> Result<Vec<GpuInstr>, GpuExprFallback> {
+        if ops.is_empty() {
+            return Err(GpuExprFallback::EmptyProgram);
+        }
+        if ops.len() > 256 {
+            return Err(GpuExprFallback::TooManyOps {
+                count: ops.len(),
+                max: 256,
+            });
         }
         let mut out = Vec::with_capacity(ops.len());
         for &op in ops {
-            let opcode = op.wire_opcode()?;
+            let Some(opcode) = op.wire_opcode() else {
+                return Err(GpuExprFallback::UnsupportedOp(op));
+            };
             let ins = match op {
                 Op::PushConst(v) => GpuInstr::push_const(v),
                 Op::LoadBand(slot) => GpuInstr::load_band(slot as u32),
@@ -84,17 +93,27 @@ impl GpuBackend {
                 | Op::Median(_)
                 | Op::Std(_)
                 | Op::Var(_)
-                | Op::LoadStage(_) => return None,
+                | Op::LoadStage(_) => return Err(GpuExprFallback::UnsupportedOp(op)),
             };
             out.push(ins);
         }
-        Some(out)
+        Ok(out)
     }
 
-    /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode.
-    pub(crate) fn compile_expr_to_gpu(prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
-        if prog.used_bands.len() > 8 || prog.halo_pixels() > 0 {
-            return None;
+    /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode,
+    /// returning a structured [`GpuExprFallback`] reason when CPU evaluation is required.
+    pub(crate) fn compile_expr_to_gpu(
+        prog: &ExprProgram,
+    ) -> Result<Vec<GpuInstr>, GpuExprFallback> {
+        if prog.used_bands.len() > 8 {
+            return Err(GpuExprFallback::TooManyBands {
+                count: prog.used_bands.len(),
+                max: 8,
+            });
+        }
+        let halo = prog.halo_pixels();
+        if halo > 0 {
+            return Err(GpuExprFallback::SpatialHalo { halo_pixels: halo });
         }
         Self::compile_ops_to_gpu(&prog.ops)
     }
@@ -119,7 +138,7 @@ impl GpuBackend {
     /// Compile a built-in `SpectralExpr` (`Db`, `NormalizedDiff`, `Savi`, `Ratio`, `Diff`, `Evi`)
     /// directly into GPU VM bytecode via `SpectralExpr::to_ops()` (single source of truth).
     pub(crate) fn compile_spectral_to_gpu(expr: SpectralExpr) -> Option<Vec<GpuInstr>> {
-        Self::compile_ops_to_gpu(expr.to_ops()?)
+        Self::compile_ops_to_gpu(expr.to_ops()?).ok()
     }
 
     pub(super) fn prepare_bbox_instrs(
@@ -205,7 +224,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         self.try_render_bbox_instrs(expr.cache_key, coords, expr.srcs, &instrs, out)
     }
 
@@ -233,7 +252,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(prog).ok()?;
         self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
@@ -292,7 +311,7 @@ impl GpuBackend {
         let mut packed = Vec::new();
         let mut lens = [0u8; 3];
         for (c, prog) in progs.iter().enumerate() {
-            let mut instrs = Self::compile_expr_to_gpu(prog)?;
+            let mut instrs = Self::compile_expr_to_gpu(prog).ok()?;
             if instrs.len() > 255 {
                 return None;
             }
