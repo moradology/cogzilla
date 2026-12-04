@@ -963,6 +963,17 @@ async fn wait_for_publication(
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+enum ColdSuffixFetch {
+    /// Returned directly by `zarr_fetch_suffix_with_meta` (may be wider than
+    /// `fallback_suffix_bytes` when `probe_bytes > fallback_suffix_bytes`).
+    Direct(ShardTailPayload),
+    /// Returned by the bounded `size + range` fallback (always exact `fallback_suffix_bytes`).
+    Fallback(ShardTailPayload),
+    /// Object is absent (404 / NotFound on direct suffix GET, or `zarr_fetch_size` returned `None`).
+    Missing,
+}
+
 /// Shared shard-tail singleflight election, TTL renewal, and clear-epoch capture loop used by
 /// both exact suffix reads (`get_suffix_with_size_and_validator`) and speculative shard-tail reads
 /// (`get_shard_index_tail`).
@@ -995,6 +1006,11 @@ async fn resolve_or_claim_shard_tail_flight<'a, S: ZarrByteStore>(
         }
         match caches.shard_indexes.claim_tail_flight(canonical_key) {
             TailClaim::Owner(flight) => {
+                // Capture remote/size clear epochs before awaiting renewal so a `clear()` during
+                // `renew_shard_index` fences any subsequent cold-fetch cache writes from this
+                // detached flight.
+                let remote_epoch = caches.remote_chunks.clear_epoch();
+                let size_epoch = caches.remote_chunks.size_clear_epoch();
                 let flight = flight.confirming(generation);
                 renew_shard_index(store, caches, uri, index_key, generation, &flight).await;
                 // Re-check cache after claiming/renewal in case a predecessor just finished
@@ -1006,8 +1022,6 @@ async fn resolve_or_claim_shard_tail_flight<'a, S: ZarrByteStore>(
                     flight.finish(Ok(Some(resolved.clone())));
                     return ShardTailFlightResolution::Ready(Ok(Some(resolved)));
                 }
-                let remote_epoch = caches.remote_chunks.clear_epoch();
-                let size_epoch = caches.remote_chunks.size_clear_epoch();
                 return ShardTailFlightResolution::Owner {
                     flight,
                     remote_epoch,
@@ -1024,20 +1038,46 @@ async fn resolve_or_claim_shard_tail_flight<'a, S: ZarrByteStore>(
     }
 }
 
-/// Fallback for origins without suffix-range support: fetch object size and the trailing
-/// `suffix_bytes` range, retrying once if reported `total_size` or returned byte length disagree
-/// due to a concurrent overwrite (`#1703`).
+/// Cold shard-tail fetch: issue a suffix GET for `probe_bytes` (releasing any speculative credit
+/// immediately after the suffix GET), and if the origin lacks suffix-range support or omits
+/// `total_size`, fall back to `size + range` for `fallback_suffix_bytes` with a bounded 2-attempt
+/// resize-retry loop when reported `total_size` or returned byte length disagree (`#1703`).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
     store: &S,
     uri: &str,
-    suffix_bytes: u64,
-) -> Result<Option<ShardTailPayload>, IoError> {
+    probe_bytes: u64,
+    fallback_suffix_bytes: u64,
+    credit: Option<super::cache::SpeculativeCreditGuard<'_>>,
+) -> Result<ColdSuffixFetch, IoError> {
+    let fetched = store.zarr_fetch_suffix_with_meta(uri, probe_bytes).await;
+    drop(credit);
+    match fetched {
+        Ok(Some(rr)) if rr.total_size.is_some() => {
+            let total_size = rr.total_size.unwrap_or(0);
+            let start = total_size.saturating_sub(rr.bytes.len() as u64);
+            let validator =
+                encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref());
+            return Ok(ColdSuffixFetch::Direct((
+                rr.bytes, start, total_size, validator,
+            )));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let is_missing = matches!(&err, IoError::HttpStatus { status: 404, .. })
+                || matches!(&err, IoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound);
+            if is_missing {
+                return Ok(ColdSuffixFetch::Missing);
+            }
+            return Err(err);
+        }
+    }
+
     for attempt in 0..2 {
         let Some(total_size) = store.zarr_fetch_size(uri).await? else {
-            return Ok(None);
+            return Ok(ColdSuffixFetch::Missing);
         };
-        let start = total_size.saturating_sub(suffix_bytes);
+        let start = total_size.saturating_sub(fallback_suffix_bytes);
         let expected_len = total_size.saturating_sub(start);
         let rr = store
             .zarr_fetch_range_with_meta(uri, start, total_size, None)
@@ -1053,7 +1093,9 @@ async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
             });
         }
         let validator = encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref());
-        return Ok(Some((rr.bytes, start, total_size, validator)));
+        return Ok(ColdSuffixFetch::Fallback((
+            rr.bytes, start, total_size, validator,
+        )));
     }
     Err(IoError::SourceChanged {
         url: uri.to_string(),
@@ -2308,41 +2350,32 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             } => (flight, size_epoch),
                         };
 
-                        let fetched: Result<Option<ShardTailPayload>, IoError> = async {
-                            match store
-                                .zarr_fetch_suffix_with_meta(&uri, suffix_bytes)
-                                .await
-                            {
-                                Ok(Some(rr)) => {
-                                    if let Some(total_size) = rr.total_size {
-                                        let start =
-                                            total_size.saturating_sub(rr.bytes.len() as u64);
-                                        let val = encode_remote_validator(
-                                            rr.etag.as_deref(),
-                                            rr.last_modified.as_deref(),
-                                        );
-                                        return Ok(Some((rr.bytes, start, total_size, val)));
-                                    }
+                        match fetch_suffix_with_size_retry(
+                            &store,
+                            &uri,
+                            suffix_bytes,
+                            suffix_bytes,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(
+                                ColdSuffixFetch::Direct((bytes, start, total_size, validator))
+                                | ColdSuffixFetch::Fallback((bytes, start, total_size, validator)),
+                            ) => {
+                                if flight.is_fresh() {
+                                    caches.remote_chunks.record_size_if_epoch(
+                                        &size_key,
+                                        Some(total_size),
+                                        size_epoch,
+                                    );
+                                    flight.put_index_if_fresh(
+                                        Arc::clone(&index_key),
+                                        bytes.clone(),
+                                        total_size,
+                                        validator.clone(),
+                                    );
                                 }
-                                Ok(None) => {}
-                                Err(err) => return Err(err),
-                            }
-                            fetch_suffix_with_size_retry(&store, &uri, suffix_bytes).await
-                        }
-                        .await;
-                        match fetched {
-                            Ok(Some((bytes, start, total_size, validator))) => {
-                                caches.remote_chunks.record_size_if_epoch(
-                                    &size_key,
-                                    Some(total_size),
-                                    size_epoch,
-                                );
-                                flight.put_index_if_fresh(
-                                    Arc::clone(&index_key),
-                                    bytes.clone(),
-                                    total_size,
-                                    validator.clone(),
-                                );
                                 let out = bytes.to_vec();
                                 flight.finish(Ok(Some((
                                     bytes,
@@ -2352,7 +2385,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                 ))));
                                 Ok(Some((out, total_size, validator)))
                             }
-                            Ok(None) => {
+                            Ok(ColdSuffixFetch::Missing) => {
                                 flight.finish(Ok(None));
                                 Ok(None)
                             }
@@ -2558,31 +2591,34 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         };
 
                         let extra = desired_probe.saturating_sub(index_bytes);
-                        let _credit = if extra > 0 {
+                        let credit = if extra > 0 {
                             caches
                                 .shard_indexes
                                 .try_reserve_speculative(extra, SPECULATIVE_INFLIGHT_BUDGET)
                         } else {
                             None
                         };
-                        let probe_bytes = if _credit.is_some() {
+                        let probe_bytes = if credit.is_some() {
                             desired_probe
                         } else {
                             index_bytes
                         };
 
-                        let fetched = store.zarr_fetch_suffix_with_meta(&uri, probe_bytes).await;
-                        drop(_credit);
-
-                        match fetched {
-                            Ok(Some(rr)) if rr.total_size.is_some() => {
-                                let total_size = rr.total_size.unwrap_or(0);
-                                let validator = encode_remote_validator(
-                                    rr.etag.as_deref(),
-                                    rr.last_modified.as_deref(),
-                                );
-                                let bytes = rr.bytes;
-                                let tail_start = total_size.saturating_sub(bytes.len() as u64);
+                        match fetch_suffix_with_size_retry(
+                            &store,
+                            &uri,
+                            probe_bytes,
+                            index_bytes,
+                            credit,
+                        )
+                        .await
+                        {
+                            Ok(ColdSuffixFetch::Direct((
+                                bytes,
+                                tail_start,
+                                total_size,
+                                validator,
+                            ))) => {
                                 if flight.is_fresh() {
                                     caches.remote_chunks.record_size_if_epoch(
                                         &size_key,
@@ -2644,61 +2680,40 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                     validator,
                                 }))
                             }
-                            Ok(_) => {
-                                match fetch_suffix_with_size_retry(&store, &uri, index_bytes).await
-                                {
-                                    Ok(Some((bytes, start, total_size, validator))) => {
-                                        let compact = Bytes::copy_from_slice(&bytes);
-                                        if flight.is_fresh() {
-                                            caches.remote_chunks.record_size_if_epoch(
-                                                &size_key,
-                                                Some(total_size),
-                                                size_epoch,
-                                            );
-                                            flight.put_index_if_fresh(
-                                                Arc::clone(&index_key),
-                                                compact.clone(),
-                                                total_size,
-                                                validator.clone(),
-                                            );
-                                        }
-                                        let raw = compact.to_vec();
-                                        flight.finish(Ok(Some((
-                                            compact,
-                                            start,
-                                            total_size,
-                                            validator.clone(),
-                                        ))));
-                                        Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                            raw,
-                                            start,
-                                            total_size,
-                                            validator,
-                                        }))
-                                    }
-                                    Ok(None) => {
-                                        flight.finish(Ok(None));
-                                        Ok(None)
-                                    }
-                                    Err(err) => {
-                                        let shared = Arc::new(err);
-                                        flight.finish(Err(Arc::clone(&shared)));
-                                        map_io_err(key_owned, IoError::Shared(shared))
-                                    }
+                            Ok(ColdSuffixFetch::Fallback((bytes, start, total_size, validator))) => {
+                                let compact = Bytes::copy_from_slice(&bytes);
+                                if flight.is_fresh() {
+                                    caches.remote_chunks.record_size_if_epoch(
+                                        &size_key,
+                                        Some(total_size),
+                                        size_epoch,
+                                    );
+                                    flight.put_index_if_fresh(
+                                        Arc::clone(&index_key),
+                                        compact.clone(),
+                                        total_size,
+                                        validator.clone(),
+                                    );
                                 }
+                                let raw = compact.to_vec();
+                                flight.finish(Ok(Some((
+                                    compact,
+                                    start,
+                                    total_size,
+                                    validator.clone(),
+                                ))));
+                                Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                    raw,
+                                    start,
+                                    total_size,
+                                    validator,
+                                }))
+                            }
+                            Ok(ColdSuffixFetch::Missing) => {
+                                flight.finish(Ok(None));
+                                Ok(None)
                             }
                             Err(err) => {
-                                let is_missing = matches!(
-                                    &err,
-                                    IoError::HttpStatus { status: 404, .. }
-                                ) || matches!(
-                                    &err,
-                                    IoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound
-                                );
-                                if is_missing {
-                                    flight.finish(Ok(None));
-                                    return Ok(None);
-                                }
                                 let shared = Arc::new(err);
                                 flight.finish(Err(Arc::clone(&shared)));
                                 map_io_err(key_owned, IoError::Shared(shared))
@@ -4137,6 +4152,9 @@ mod tests {
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    type ScriptQueue<T> = Arc<std::sync::Mutex<std::collections::VecDeque<T>>>;
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[derive(Clone)]
     struct ScriptedTailStore {
         suffix_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -4145,20 +4163,10 @@ mod tests {
         unchanged_calls: Arc<std::sync::atomic::AtomicUsize>,
         requested_suffix_lens: Arc<std::sync::Mutex<Vec<u64>>>,
         requested_ranges: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
-        suffix_script: Arc<
-            std::sync::Mutex<
-                std::collections::VecDeque<
-                    Result<Option<cogzilla_io::RangeResponse>, IoError>,
-                >,
-            >,
-        >,
-        size_script: Arc<std::sync::Mutex<std::collections::VecDeque<Result<Option<u64>, IoError>>>>,
-        range_script: Arc<
-            std::sync::Mutex<
-                std::collections::VecDeque<Result<cogzilla_io::RangeResponse, IoError>>,
-            >,
-        >,
-        unchanged_script: Arc<std::sync::Mutex<std::collections::VecDeque<bool>>>,
+        suffix_script: ScriptQueue<Result<Option<cogzilla_io::RangeResponse>, IoError>>,
+        size_script: ScriptQueue<Result<Option<u64>, IoError>>,
+        range_script: ScriptQueue<Result<cogzilla_io::RangeResponse, IoError>>,
+        unchanged_script: ScriptQueue<bool>,
         gate_suffix_call: Option<usize>,
         gate_unchanged_call: Option<usize>,
         entered: Arc<tokio::sync::Notify>,
@@ -4838,6 +4846,99 @@ mod tests {
                 caches.remote_chunks.get(&whole_key).is_none(),
                 "speculative path suppresses payload write when flight is stale"
             );
+        }
+
+        // 3. `caches.clear()` during TTL renewal (`zarr_is_unchanged`):
+        //    Detached exact reader A pauses in renewal while `caches.clear()` runs, resumes
+        //    (`false`), misses `get_confirmed`, and pauses in cold suffix GET. Replacement B then
+        //    caches a 20-byte revision, and A finishes last with a stale 16-byte response.
+        //    Neither cached size nor footer may revert to 16.
+        {
+            let mut store = ScriptedTailStore::new();
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"SEED_PAYLOAD_000"),
+                total_size: Some(16),
+                etag: Some("\"rev-0\"".to_string()),
+                last_modified: None,
+            })));
+            store.gate_unchanged_call = Some(0);
+            store.gate_suffix_call = Some(1);
+            store.push_unchanged(false);
+            // Detached A enters suffix call 1 (stale 16B), then replacement B runs suffix call 2 (20B).
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"AAAA_STALE_16B!!"),
+                total_size: Some(16),
+                etag: Some("\"rev-A\"".to_string()),
+                last_modified: None,
+            })));
+            store.push_suffix(Ok(Some(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"BBBB_TWENTY_BYTE_REV"),
+                total_size: Some(20),
+                etag: Some("\"rev-B\"".to_string()),
+                last_modified: None,
+            })));
+
+            let caches = Arc::new(ZarrCaches::new());
+            let base = ByteStoreZarrAdapter::from_url(
+                "https://example.com/fence-renewal-clear",
+                store.clone(),
+                Arc::clone(&caches),
+            )
+            .unwrap();
+            let gen0 = base.with_cache_scope("root#mgen:0");
+            let _ = gen0
+                .get_suffix_with_size_and_validator("c/0", 4)
+                .await
+                .unwrap()
+                .expect("seeded");
+
+            let gen1 = base.with_cache_scope("root#mgen:1");
+            let a_adapter = gen1.clone();
+            let task_a = tokio::spawn(async move {
+                a_adapter
+                    .get_suffix_with_size_and_validator("c/0", 4)
+                    .await
+                    .unwrap()
+                    .expect("detached A")
+            });
+            store.entered.notified().await;
+
+            // Clear while A is paused in renewal, then let A proceed into its cold suffix GET.
+            caches.clear();
+            store.release.notify_one();
+            store.entered.notified().await;
+
+            // Now run replacement B to completion while A is paused in its cold suffix GET.
+            let (b_footer, b_total, b_val) = gen1
+                .get_suffix_with_size_and_validator("c/0", 4)
+                .await
+                .unwrap()
+                .expect("replacement B");
+            assert_eq!(b_footer, b"_REV");
+            assert_eq!(b_total, 20);
+            assert_eq!(b_val.as_deref(), Some("e:\"rev-B\""));
+
+            // Release detached A so it completes last with the stale 16-byte response.
+            store.release.notify_one();
+            let (a_footer, a_total, _) = task_a.await.unwrap();
+            assert_eq!(a_footer, b"6B!!");
+            assert_eq!(a_total, 16);
+
+            let uri = "https://example.com/fence-renewal-clear/c/0";
+            let size_key = scoped_cache_key(uri, Some("root#mgen:1"));
+            let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(uri, Some("root"), 4));
+            assert_eq!(
+                caches.remote_chunks.cached_size(&size_key),
+                Some(20),
+                "detached exact reader must not overwrite post-clear cached size"
+            );
+            let (cached_footer, cached_total, cached_val) = caches
+                .shard_indexes
+                .get_confirmed(&index_key, 1)
+                .expect("B footer remains cached");
+            assert_eq!(cached_footer.as_ref(), b"_REV");
+            assert_eq!(cached_total, 20);
+            assert_eq!(cached_val.as_deref(), Some("e:\"rev-B\""));
         }
     }
 
