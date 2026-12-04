@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
-use crate::wgpu_util::{create_buffer_checked, retire_staging_buffer};
+use crate::wgpu_util::create_buffer_checked;
 use crate::stats::{CDF_BINS, MAX_WG};
 
 /// Shared coverage mask, per-row area weights, and histogram/percentile options for
@@ -375,11 +375,6 @@ impl GpuWeightedStatsReducer {
         Ok(())
     }
 
-    fn wait_map_async(&self, slice: &wgpu::BufferSlice<'_>) -> Result<(), GpuError> {
-        self.poller
-            .wait_map_async_with_timeout(slice, self.poller.timeout())
-    }
-
     /// Reduce one or more aligned band buffers sharing the same coverage mask `covs` and
     /// per-row areas `row_areas` (`covs` and `row_areas` are uploaded only ONCE).
     pub fn reduce_weighted_bands(
@@ -665,33 +660,22 @@ impl GpuWeightedStatsReducer {
 
         let _sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
-        let map_res = {
-            let slice = self.staging_buf.slice(0..total_readback);
-            self.wait_map_async(&slice)
-        };
-        if let Err(e) = map_res {
-            retire_staging_buffer(&self.device, &mut self.staging_buf, &self.health);
-            return Err(e);
-        }
-
-        let slice = self.staging_buf.slice(0..total_readback);
-        let mapped = slice.get_mapped_range();
         let stride_bytes = per_band_bytes as usize;
-        let mut results = Vec::with_capacity(n_slots);
-        for bi in 0..n_slots {
-            let off = bi * stride_bytes;
-            results.push(decode_weighted_readback(
-                &mapped[off..off + stride_bytes],
-                num_wg as usize,
-                n_bins,
-                hist_range,
-                percentiles,
-            ));
-        }
-        drop(mapped);
-        self.staging_buf.unmap();
-
-        Ok(results)
+        self.poller
+            .readback_staging(&mut self.staging_buf, total_readback, |mapped| {
+                let mut results = Vec::with_capacity(n_slots);
+                for bi in 0..n_slots {
+                    let off = bi * stride_bytes;
+                    results.push(decode_weighted_readback(
+                        &mapped[off..off + stride_bytes],
+                        num_wg as usize,
+                        n_bins,
+                        hist_range,
+                        percentiles,
+                    ));
+                }
+                results
+            })
     }
 
     /// 1-pass fused GPU expression VM + exact weighted zonal statistics across `E` expressions
@@ -1730,5 +1714,50 @@ mod tests {
                 r.area_valid_m2
             );
         }
+    }
+
+    #[test]
+    fn readback_staging_unmaps_on_decode_panic_so_subsequent_reduce_succeeds() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_unmaps_on_decode_panic_so_subsequent_reduce_succeeds",
+        ) else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let vals = [10.0f32, 20.0, 30.0, 40.0];
+        let cov = [1.0f32; 4];
+        let row_areas = [1.0f32; 2];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &row_areas,
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[50.0],
+        };
+
+        // 1. Baseline reduction works.
+        let before = red.reduce_weighted_bands(&[&vals], req).unwrap();
+        assert_eq!(before[0].valid_pixels, 4);
+        assert!((before[0].mean - 25.0).abs() < 1e-5);
+
+        // 2. Simulate a panic inside the readback decode closure; UnmapGuard inside
+        //    `readback_staging` must unmap `staging_buf` during unwind.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = red
+                .poller
+                .readback_staging(&mut red.staging_buf, 64, |_mapped| -> () {
+                    panic!("simulated decode panic");
+                });
+        }));
+        assert!(panicked.is_err(), "closure must have panicked");
+
+        // 3. Subsequent reduction reuses `red.staging_buf` cleanly (would fail/panic if left mapped).
+        let after = red.reduce_weighted_bands(&[&vals], req).unwrap();
+        assert_eq!(after[0].valid_pixels, 4);
+        assert!((after[0].mean - 25.0).abs() < 1e-5);
     }
 }

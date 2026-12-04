@@ -129,6 +129,9 @@ fn sample_band(band: u32, u: f32, v: f32) -> f32 {
     }
 }
 
+/// Evaluate widened GDAL convolution on a single band of a multiband slab for `(sx, sy) in [1.0, 4.0]`
+/// (host dispatch declines scales `> 4.0` to CPU; `min(s, 4.0)` is a defensive bounds guard for
+/// `wx_buf: array<f32, 32>`).
 fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec2<f32> {
     let sx_c = min(sx, 4.0);
     let sy_c = min(sy, 4.0);

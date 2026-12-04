@@ -1903,8 +1903,9 @@ async fn fetch_s3_inner(
             if let Some(v) = validator {
                 let empty_body = resp.content_length() == Some(0);
                 if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
+                    let redacted_url = crate::error::redact_http_url(&url);
                     v.check_headers(
-                        &url,
+                        &redacted_url,
                         resp_etag.as_deref(),
                         resp_lm.as_deref(),
                         strong_etag.is_some(),
@@ -2517,6 +2518,318 @@ mod uri_tests {
                 );
             }
             other => panic!("expected HttpStatus 403, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::error::RemoteValidator;
+        use crate::limiter::AimdLimiter;
+        use crate::IoMetrics;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let headers_sent = Arc::new(tokio::sync::Notify::new());
+        let headers_sent_srv = Arc::clone(&headers_sent);
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                headers_sent_srv.notify_one();
+                // Intentionally withhold the 1-byte body to stall the drain while keeping the
+                // listener and socket alive until the test aborts this task.
+                std::future::pending::<()>().await;
+            }
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1));
+        let metrics = Arc::new(IoMetrics::default());
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let mut reval_fut = Box::pin(revalidate_s3_object(
+            &ctx,
+            "test-bucket",
+            "trickle.tif",
+            &validator,
+        ));
+
+        tokio::select! {
+            _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
+            _ = headers_sent.notified() => {}
+        }
+        tokio::select! {
+            _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        assert_eq!(
+            limiter.in_flight(),
+            1,
+            "origin AimdPermit must stay held while S3 206 body drain is stalled"
+        );
+
+        drop(reval_fut);
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "dropping stalled S3 revalidation must release origin AimdPermit immediately"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::error::RemoteValidator;
+        use crate::limiter::AimdLimiter;
+        use crate::IoMetrics;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                std::future::pending::<()>().await;
+            }
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1).with_fetch_deadline(Duration::from_millis(120)));
+        let metrics = Arc::new(IoMetrics::default());
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let unchanged = tokio::time::timeout(
+            Duration::from_secs(5),
+            revalidate_s3_object(&ctx, "test-bucket", "deadline.tif", &validator),
+        )
+        .await
+        .expect("S3 206 body drain must be bounded by overall_deadline")
+        .expect("matching ETag 206 with timed-out drain should still return Ok(true)");
+
+        assert!(unchanged);
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "origin AimdPermit must be released after bounded S3 206 drain timeout"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_retry_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use crate::IoMetrics;
+        use crate::limiter::AimdLimiter;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_conn_closed_tx, first_conn_closed_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+
+            // Attempt 1: send 503 with Retry-After and an unread stalled body; verify the client
+            // drops the response (closing the connection) before releasing the permit & retrying.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock1.read(&mut buf).await;
+            let hdr503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 1024\r\n\r\n";
+            let _ = sock1.write_all(hdr503.as_bytes()).await;
+            let _ = sock1.flush().await;
+            tokio::spawn(async move {
+                let mut eof = [0u8; 16];
+                if let Ok(0) | Err(_) = sock1.read(&mut eof).await {
+                    let _ = first_conn_closed_tx.send(());
+                }
+            });
+
+            // Attempt 2: fresh connection returns 206 Partial Content.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let resp206 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nABCD";
+            let _ = sock2.write_all(resp206.as_bytes()).await;
+            let _ = sock2.flush().await;
+
+            std::future::pending::<()>().await;
+            #[allow(unreachable_code)]
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 1,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1));
+        let metrics = Arc::new(IoMetrics::default());
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let rr = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_s3_range_with_meta(&ctx, "test-bucket", "retry.tif", "bytes=0-3", 4, None),
+        )
+        .await
+        .expect("S3 503 retry test timed out")
+        .expect("second attempt should succeed with 206");
+
+        assert_eq!(rr.bytes.as_ref(), b"ABCD");
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(limiter.throttle_events(), 1);
+        tokio::time::timeout(Duration::from_secs(2), first_conn_closed_rx)
+            .await
+            .expect("unread 503 response connection was not closed before retry")
+            .expect("connection-closed notifier dropped unexpectedly");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "ETag: \"etag-new\"\r\n",
+                "Content-Range: bytes 0-3/100\r\n",
+                "Content-Length: 4\r\n",
+                "\r\n",
+                "ABCD",
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://user:supersecret@{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"etag-old\"".to_string()),
+            last_modified: None,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_s3_range_with_meta(
+                &S3RequestContext {
+                    client: &client,
+                    cfg: &cfg,
+                    dynamic_creds: None,
+                    limiter: None,
+                    metrics: None,
+                },
+                "priv-bucket",
+                "scene.tif",
+                "bytes=0-3",
+                4,
+                Some(&validator),
+            )
+            .await
+            .unwrap_err();
+            srv.await.unwrap();
+            err
+        })
+        .await
+        .expect("S3 validator redaction test timed out");
+
+        match err {
+            IoError::SourceChanged { url } => {
+                assert!(
+                    !url.contains("supersecret") && !url.contains("user:"),
+                    "expected credentials/query to be redacted in SourceChanged url, got: {url}"
+                );
+                assert!(
+                    url.contains("/priv-bucket/scene.tif"),
+                    "expected bucket/key path preserved in redacted url, got: {url}"
+                );
+            }
+            other => panic!("expected SourceChanged, got {other:?}"),
         }
     }
 }

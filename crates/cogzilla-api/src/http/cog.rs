@@ -45,7 +45,7 @@ fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog
 /// Normalize `?nodata=` to `None` when it already matches every opened COG's own nodata
 /// (including `NaN` on a COG with no declared nodata), keeping downstream fused/passthrough
 /// fast paths active.
-fn effective_nodata_override(
+pub(super) fn effective_nodata_override(
     cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
     nodata: Option<f64>,
 ) -> Option<f64> {

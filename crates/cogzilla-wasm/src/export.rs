@@ -151,14 +151,12 @@ pub struct CogExportRequest {
     /// Maximum allowed output pixels (`width * height`, default [`DEFAULT_MAX_EXPORT_PIXELS`]).
     /// Fails fast with `code = "OUTPUT_LIMIT_EXCEEDED"` before reading any pixels.
     pub max_pixels: Option<u64>,
-    /// Explicit 1-based band indices to export (e.g. `[1, 2, 3]` or `[4, 3, 2]`).
-    /// Ignored when `render.expression` / `render.algorithm` / `render.speckle` is set.
-    pub bands: Option<Vec<u16>>,
     /// Include an explicit alpha/validity mask band when output has masked pixels (`None` = auto:
     /// include mask iff any pixel is invalid; `Some(true)` = always include; `Some(false)` = omit).
     pub include_mask: Option<bool>,
-    /// Optional calculation & reading options (`expression`, `algorithm`, `speckle`, `extra_urls`,
-    /// `pixel_selection`, `reproject`, `nodata`, `unscale`, etc.).
+    /// Optional calculation, band selection (`bidx` / `bands` scalar or array), and reading options
+    /// (`expression`, `algorithm`, `extra_urls`, `pixel_selection`, `reproject`, `nodata`,
+    /// `unscale`, etc.).
     #[serde(flatten)]
     pub render: RenderOptions,
     /// COG encoding options (lossless DEFLATE, 256×256 tiles, internal overviews by default).
@@ -643,11 +641,6 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
 /// expressions, DEM algorithms, or SAR filters) into a `RasterBuffer` and encode via the unified
 /// tiled COG encoder (`encode_raster_buffer`).
 fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
-    if let Some(ref b) = req.bands
-        && !b.is_empty()
-    {
-        return b.clone();
-    }
     if let Some(ref b) = req.render.bidx {
         let v = b.clone().into_vec();
         if !v.is_empty() {
@@ -1198,5 +1191,15 @@ mod tests {
             huge_tile.to_geotiff_options().unwrap_err().code,
             WasmError::OUTPUT_LIMIT_EXCEEDED
         );
+
+        // Both scalar `"bands": 2` and array `"bidx": [4, 3, 2]` deserialize via flattened RenderOptions.
+        let scalar_req: CogExportRequest =
+            serde_json::from_str(r#"{"bands": 2, "width": 32, "height": 32}"#)
+                .expect("deserialize scalar bands");
+        assert_eq!(scalar_req.render.bidx.unwrap().into_vec(), vec![2]);
+        let list_req: CogExportRequest =
+            serde_json::from_str(r#"{"bidx": [4, 3, 2], "width": 32, "height": 32}"#)
+                .expect("deserialize array bidx");
+        assert_eq!(list_req.render.bidx.unwrap().into_vec(), vec![4, 3, 2]);
     }
 }

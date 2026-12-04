@@ -222,21 +222,18 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         src,
     );
     let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
-        let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let eff_alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
-        if matches!(eff_alg, DemAlgorithm::Curvature { .. })
-            && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
-        {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-            dx = (dx * mx).max(1e-9);
-            dy = (dy * my).max(1e-9);
-        }
+        let (raw_dx, raw_dy) = super::render_encode::zarr_ground_meters_dxy(
+            dst_bounds, dst_epsg, out_w, out_h, false, 1e-12,
+        );
+        let eff_alg = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
+        let (dx, dy) = super::render_encode::zarr_ground_meters_dxy(
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            eff_alg.uses_ground_meters(),
+            1e-9,
+        );
         (eff_alg, dx as f32, dy as f32)
     };
 

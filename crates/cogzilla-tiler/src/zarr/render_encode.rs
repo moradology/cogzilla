@@ -349,6 +349,12 @@ pub fn encode_zarr_raw_tif(
 }
 
 /// Convert pixel `(dx, dy)` in `dst_epsg` units to physical ground meters when requested.
+///
+/// Geographic CRSs (e.g. EPSG:4326) always convert degree spacing into meters via
+/// WGS84 `meters_per_degree(mid_lat)` so elevation derivatives never divide meters by
+/// raw degrees. Web Mercator (`EPSG:3857`) only applies `cos(lat)` scaling when
+/// `scale_ground_meters` is `true`, preserving `gdaldem` projection-meter parity for
+/// `Slope`, `Hillshade`, etc.
 pub(super) fn zarr_ground_meters_dxy(
     dst_bounds: [f64; 4],
     dst_epsg: u16,
@@ -363,15 +369,13 @@ pub(super) fn zarr_ground_meters_dxy(
     let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
         .abs()
         .max(1e-12);
-    if scale_ground_meters
-        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
-    {
+    if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
         let mid_y = 0.5 * (dst_bounds[1] + dst_bounds[3]);
         if dst_model.is_geographic() {
             let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_y);
             dx = (dx * mx).max(min_clamp);
             dy = (dy * my).max(min_clamp);
-        } else if matches!(dst_model, CrsModel::Epsg3857) {
+        } else if scale_ground_meters && matches!(dst_model, CrsModel::Epsg3857) {
             let c = cogzilla_proj::mercator_cos_lat(mid_y);
             dx = (dx * c).max(min_clamp);
             dy = (dy * c).max(min_clamp);
@@ -1395,20 +1399,26 @@ mod tests {
 
     #[test]
     fn zarr_ground_meters_dxy_scales_geographic_mercator_and_leaves_utm_in_meters() {
-        // scale_ground_meters = false returns raw pixel size
-        let (dx_raw, dy_raw) = zarr_ground_meters_dxy([0.0, 0.0, 10.0, 5.0], 4326, 10, 5, false, 1e-6);
-        assert!((dx_raw - 1.0).abs() < 1e-9);
-        assert!((dy_raw - 1.0).abs() < 1e-9);
+        // Geographic EPSG:4326 always converts degrees to meters (even when scale_ground_meters = false)
+        let (dx_eq_false, dy_eq_false) =
+            zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, false, 1e-6);
+        let (dx_eq, dy_eq) = zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, true, 1e-6);
+        assert!((dx_eq_false - dx_eq).abs() < 1e-9);
+        assert!((dy_eq_false - dy_eq).abs() < 1e-9);
 
         // Geographic EPSG:4326 at equator vs 60 deg N
-        let (dx_eq, dy_eq) = zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, true, 1e-6);
-        let (dx_60, dy_60) = zarr_ground_meters_dxy([0.0, 59.0, 2.0, 61.0], 4326, 2, 2, true, 1e-6);
+        let (dx_60, dy_60) = zarr_ground_meters_dxy([0.0, 59.0, 2.0, 61.0], 4326, 2, 2, false, 1e-6);
         assert!(dx_eq > 100_000.0 && dy_eq > 100_000.0);
         // At 60 deg N, east-west meters/deg is ~0.5 of equator while north-south stays ~equal
         assert!((dx_60 / dx_eq - 0.5).abs() < 0.02);
         assert!((dy_60 / dy_eq - 1.0).abs() < 0.02);
 
-        // EPSG:3857 scales by cos(lat) at mid_y
+        // EPSG:3857 preserves raw projection meters when scale_ground_meters = false (gdaldem parity),
+        // and scales by cos(lat) at mid_y when scale_ground_meters = true.
+        let (dx_mhi_raw, dy_mhi_raw) =
+            zarr_ground_meters_dxy([0.0, 6_000_000.0, 100.0, 6_000_100.0], 3857, 10, 10, false, 1e-6);
+        assert!((dx_mhi_raw - 10.0).abs() < 1e-9);
+        assert!((dy_mhi_raw - 10.0).abs() < 1e-9);
         let (dx_m0, _) = zarr_ground_meters_dxy([0.0, 0.0, 100.0, 100.0], 3857, 10, 10, true, 1e-6);
         let (dx_mhi, _) =
             zarr_ground_meters_dxy([0.0, 6_000_000.0, 100.0, 6_000_100.0], 3857, 10, 10, true, 1e-6);
@@ -1670,5 +1680,85 @@ mod tests {
             &sar_plane, 4, 4, bounds, 32610, &opts, &spec_speckle, OutputFormat::Png, SampleType::Float32, false,
         );
         assert!(speckle_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn zarr_geographic_dem_slope_scales_degrees_to_meters_at_60n_and_preserves_3857_1823() {
+        let w = 8u32;
+        let h = 8u32;
+        let halo = 1usize;
+        let rw = w as usize + 2 * halo;
+        let rh = h as usize + 2 * halo;
+        let bounds = [9.7, 59.7, 10.3, 60.3];
+        let dx_deg = (bounds[2] - bounds[0]) / w as f64;
+        let dy_deg = (bounds[3] - bounds[1]) / h as f64;
+        let cos60 = 60.0_f64.to_radians().cos();
+        let expected_slope = 0.5_f32.atan().to_degrees(); // 26.565°
+
+        let mut east = vec![0.0f32; rw * rh];
+        let mut north = vec![0.0f32; rw * rh];
+        for r in 0..rh {
+            let lat = bounds[3] - (r as f64 - halo as f64 + 0.5) * dy_deg;
+            for c in 0..rw {
+                let lon = bounds[0] + (c as f64 - halo as f64 + 0.5) * dx_deg;
+                east[r * rw + c] = (0.5 * (lon - 10.0) * 111_320.0 * cos60) as f32;
+                north[r * rw + c] = (0.5 * (lat - 60.0) * 111_320.0) as f32;
+            }
+        }
+
+        let opts = ZarrRenderOpts {
+            return_mask: false,
+            ..ZarrRenderOpts::default()
+        };
+        let spec = ZarrRenderSpec {
+            alg: Some(ZarrAlg::DemStencil {
+                alg: DemAlgorithm::Slope { z_factor: 1.0 },
+                default_rescale: (0.0, 90.0),
+                default_cmap: None,
+            }),
+            ..ZarrRenderSpec::default()
+        };
+
+        let read_center = |raw: &[u8]| -> f32 {
+            let idx = (h as usize / 2) * w as usize + (w as usize / 2);
+            f32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+
+        let out_east = encode_zarr_plane_raw_f32(
+            &east, w, h, halo, bounds, 4326, &opts, &spec,
+        );
+        let s_east = read_center(&out_east);
+        assert!(
+            (s_east - expected_slope).abs() < 0.25,
+            "Zarr east-facing EPSG:4326 slope at 60N: expected ~{expected_slope:.3}°, got {s_east:.4}°"
+        );
+
+        let out_north = encode_zarr_plane_raw_f32(
+            &north, w, h, halo, bounds, 4326, &opts, &spec,
+        );
+        let s_north = read_center(&out_north);
+        assert!(
+            (s_north - expected_slope).abs() < 0.25,
+            "Zarr north-facing EPSG:4326 slope at 60N: expected ~{expected_slope:.3}°, got {s_north:.4}°"
+        );
+
+        // Web Mercator EPSG:3857 at 60°N stays in projection meters (26.565°, not 45°)
+        let bounds_3857 = [1_111_000.0, 8_397_000.0, 1_115_000.0, 8_401_000.0];
+        let dx_3857 = (bounds_3857[2] - bounds_3857[0]) / w as f64;
+        let mut east_3857 = vec![0.0f32; rw * rh];
+        for r in 0..rh {
+            for c in 0..rw {
+                let x = bounds_3857[0] + (c as f64 - halo as f64 + 0.5) * dx_3857;
+                east_3857[r * rw + c] = (0.5 * (x - bounds_3857[0])) as f32;
+            }
+        }
+        let out_3857 = encode_zarr_plane_raw_f32(
+            &east_3857, w, h, halo, bounds_3857, 3857, &opts, &spec,
+        );
+        let s_3857 = read_center(&out_3857);
+        assert!(
+            (s_3857 - expected_slope).abs() < 0.25,
+            "Zarr EPSG:3857 projection-meter parity slope at 60N: expected ~{expected_slope:.3}°, got {s_3857:.4}°"
+        );
     }
 }

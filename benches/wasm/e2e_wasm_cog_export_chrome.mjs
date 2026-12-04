@@ -44,9 +44,7 @@ function parseArgs(argv) {
     workDir: join(tmpdir(), `cogzilla-export-e2e-${Date.now()}`),
     python: existsSync(resolve(REPO_ROOT, 'benches/.venv/bin/python'))
       ? resolve(REPO_ROOT, 'benches/.venv/bin/python')
-      : existsSync('/Users/nathan/code/cogzilla/benches/.venv/bin/python')
-        ? '/Users/nathan/code/cogzilla/benches/.venv/bin/python'
-        : 'python3',
+      : 'python3',
     chrome: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     timeoutMs: 60_000,
     keepWorkDir: false,

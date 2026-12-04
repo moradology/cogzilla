@@ -801,6 +801,7 @@ mod tests {
             dlx: 1.0,
             dly: 1.0,
             ground_meters_scale: None,
+            is_geographic_crs: false,
             coord_map,
             cog_tiles,
         }

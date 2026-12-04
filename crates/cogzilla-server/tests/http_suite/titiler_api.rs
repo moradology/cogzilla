@@ -3719,3 +3719,75 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
 
     srv.get_status(&format!("/cog/preview.npy?url={}", void_path.display()), 501).await;
 }
+
+#[tokio::test]
+async fn geographic_dem_slope_bbox_and_tms_1823() {
+    let tmp = TempDir::new("geo_dem_1823");
+    let (w, h) = (128u32, 128u32);
+    let src_bbox = [9.5, 59.5, 10.9, 60.9];
+    let dx_deg = (src_bbox[2] - src_bbox[0]) / w as f64;
+    let dy_deg = (src_bbox[3] - src_bbox[1]) / h as f64;
+    let cos60 = 60.0_f64.to_radians().cos();
+
+    let mut east_px = vec![0.0f32; (w * h) as usize];
+    let mut north_px = vec![0.0f32; (w * h) as usize];
+    for row in 0..h {
+        let lat = src_bbox[3] - (row as f64 + 0.5) * dy_deg;
+        for col in 0..w {
+            let lon = src_bbox[0] + (col as f64 + 0.5) * dx_deg;
+            let i = (row * w + col) as usize;
+            east_px[i] = (0.5 * (lon - 10.0) * 111_320.0 * cos60) as f32;
+            north_px[i] = (0.5 * (lat - 60.0) * 111_320.0) as f32;
+        }
+    }
+    let east_path = tmp.path("east_60n.tif");
+    let north_path = tmp.path("north_60n.tif");
+    GeoTiffBuilder::new(w, h).geo_4326_bbox(src_bbox).pixels_f32(&east_px).write(&east_path);
+    GeoTiffBuilder::new(w, h).geo_4326_bbox(src_bbox).pixels_f32(&north_px).write(&north_path);
+
+    let srv = TestServer::with_cache(16 * 1024 * 1024).await;
+    let expected = 0.5_f32.atan().to_degrees(); // 26.565°
+
+    for (label, path) in [("east", &east_path), ("north", &north_path)] {
+        let u = path.display();
+        for (route_name, url, dim) in [
+            (
+                "bbox",
+                format!("/cog/bbox/9.84375,59.765625,10.546875,60.46875/64x64.npy?url={u}&algorithm=slope&coord_crs=EPSG:4326&resampling=bilinear&return_mask=false"),
+                64usize,
+            ),
+            (
+                "WorldCRS84Quad",
+                format!("/cog/tiles/WorldCRS84Quad/8/270/42.npy?url={u}&algorithm=slope&resampling=bilinear&return_mask=false"),
+                256usize,
+            ),
+            (
+                "WGS1984Quad",
+                format!("/cog/tiles/WGS1984Quad/8/270/42.npy?url={u}&algorithm=slope&resampling=bilinear&return_mask=false"),
+                256usize,
+            ),
+        ] {
+            let vals = srv.get_npy(&url).await.as_f32();
+            assert_eq!(vals.len(), dim * dim, "{label}/{route_name} length");
+            let mid = vals[(dim / 2) * dim + (dim / 2)];
+            assert!(
+                (mid - expected).abs() < 0.3,
+                "{label}/{route_name}: expected ~{expected:.3}°, got {mid:.4}°"
+            );
+        }
+    }
+
+    // Hillshade on east-facing geographic plane at 60°N must not saturate to 0 or 255
+    let hs_vals = srv
+        .get_npy(&format!(
+            "/cog/bbox/9.84375,59.765625,10.546875,60.46875/64x64.npy?url={}&algorithm=hillshade&coord_crs=EPSG:4326&resampling=bilinear&return_mask=false",
+            east_path.display()
+        ))
+        .await
+        .as_f32();
+    let mid_hs = hs_vals[32 * 64 + 32];
+    assert!(
+        mid_hs > 20.0 && mid_hs < 240.0,
+        "geographic hillshade at 60N should be intermediate, got {mid_hs:.2}"
+    );
+}

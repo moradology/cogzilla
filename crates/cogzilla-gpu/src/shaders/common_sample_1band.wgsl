@@ -138,10 +138,11 @@ fn sample_mode_1band(mode: u32, u: f32, v: f32) -> f32 {
 }
 
 /// Evaluate widened GDAL convolution on a single band for `mode` (0=Bilinear, 1=Cubic, 2=Lanczos3)
-/// at `(u, v)` with per-axis scales `(sx, sy) >= 1.0` (clamped to `<= 4.0` so Lanczos3 has at most
-/// 24 taps). Precomputes 1D horizontal weights once per pixel into `wx_buf` (avoiding O(W*H) trig
-/// recomputation in the inner loop) and falls back to widened bilinear when a negative-lobe kernel
-/// loses >50% weight.
+/// at `(u, v)` with per-axis scales `(sx, sy) in [1.0, 4.0]` (host dispatch declines scales `> 4.0`
+/// to CPU; `min(s, 4.0)` below is a defensive bounds guard for `wx_buf: array<f32, 32>` so Lanczos3
+/// never exceeds 24 taps). Precomputes 1D horizontal weights once per pixel into `wx_buf` (avoiding
+/// O(W*H) trig recomputation in the inner loop) and falls back to widened bilinear when a
+/// negative-lobe kernel loses >50% weight.
 fn sample_widened_1band_pass(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec2<f32> {
     let sx_c = min(sx, 4.0);
     let sy_c = min(sy, 4.0);
