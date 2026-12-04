@@ -295,11 +295,15 @@ impl ClassWindow {
         }
         let work_us = local_work.as_micros() as u64;
         let is_slow = work_us > self.target_us;
-        let reset_idle = now_ms.saturating_sub(prev_act_ms) > self.idle_recovery_interval_ms;
-        // Atomically accumulate `(total: u32, slow: u32)` until the window reaches 20 samples
-        // (or triggers an acute >=50%-slow burst of >=4 slow samples), resetting after evaluation.
-        // Because the window rolls by sample count rather than a 100 ms wall clock, sparse
-        // multi-second slow completions still accumulate and back off promptly.
+        // Only treat a gap > idle_recovery_interval_ms as idle when no other requests remain in
+        // flight (`prev_in_flight <= 1`); when work is still in flight, preserve accumulated
+        // samples so sparse multi-second slow completions still trigger backoff.
+        let reset_idle = prev_in_flight <= 1
+            && now_ms.saturating_sub(prev_act_ms) > self.idle_recovery_interval_ms;
+        // Atomically accumulate `(total: u32, slow: u32)` until the window reaches 100 samples
+        // (requiring >= 5 slow completions for >= 5% p95 so isolated 0.3% tail jitter never
+        // ratchets the limit down) or triggers an acute >= 50%-slow burst of >= 4 slow samples.
+        const WINDOW_SAMPLES: u32 = 100;
         let mut cur = self.stats_window.load(Ordering::Relaxed);
         let (total_cnt, slow_cnt) = loop {
             let (base_total, base_slow) = if reset_idle {
@@ -309,7 +313,7 @@ impl ClassWindow {
             };
             let next_total = base_total.saturating_add(1);
             let next_slow = base_slow.saturating_add(u32::from(is_slow));
-            let window_full = next_total >= 20;
+            let window_full = next_total >= WINDOW_SAMPLES;
             let acute_burst = next_slow >= 4 && next_slow.saturating_mul(2) >= next_total;
             let stored = if window_full || acute_burst {
                 0u64
@@ -327,7 +331,8 @@ impl ClassWindow {
             }
         };
         if prev_in_flight > 1 {
-            let high_conc_backoff = (total_cnt >= 20 && slow_cnt.saturating_mul(20) >= total_cnt)
+            let high_conc_backoff = (total_cnt >= WINDOW_SAMPLES
+                && slow_cnt.saturating_mul(20) >= total_cnt)
                 || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
             if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
                 self.decrease_limit(epoch);
@@ -1227,59 +1232,68 @@ mod tests {
 
     #[test]
     fn aimd_high_rps_isolated_p997_outlier_does_not_ratchet_limit() {
+        // Saturated 20,000 RPS trace with 0.3% isolated slow samples must hold at max limit
+        // (256) instead of ratcheting down on single-sample jitter.
+        let jitter = ClassWindow::new(256, 32, 256, 150);
+        for completion in 0..100_000u64 {
+            let now_ms = completion / 20;
+            let epoch = Instant::now() - Duration::from_millis(now_ms);
+            while jitter.in_flight.load(Ordering::Relaxed) < jitter.limit.load(Ordering::Relaxed) {
+                assert!(jitter.try_reserve(epoch));
+                jitter.commit_admitted(epoch);
+            }
+            let is_slow = matches!(completion % 1000, 350 | 550 | 750);
+            jitter.release(
+                epoch,
+                Duration::from_micros(if is_slow { 200_000 } else { 500 }),
+                true,
+            );
+        }
+        assert_eq!(
+            jitter.limit.load(Ordering::Relaxed),
+            256,
+            "0.3% isolated tail jitter at 20k RPS must not shrink Tile limit"
+        );
+
+        // Reaching >= 5% slow completions in a 100-sample window MUST decrease limit.
         let lim = AimdLimiter::new(true, 128, 32, 256, 150);
-        // Hold > 16 concurrent permits so high-concurrency p95-ratio rules apply.
         let held: Vec<_> = (0..24)
             .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
             .collect();
-        for _ in 0..100 {
-            let p = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
-            drop(p);
-        }
         let before = lim.current_limit_for(WorkloadClass::Tile);
-        // 2 slow outliers out of 102 completions (< 5%) must NOT decrease limit.
-        for _ in 0..2 {
-            lim.tile
-                .release(lim.epoch, Duration::from_millis(200), true);
-            lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
-        }
-        assert_eq!(
-            lim.current_limit_for(WorkloadClass::Tile),
-            before,
-            "isolated <5% tail jitter must not shrink Tile limit"
-        );
-        // Reaching >= 5% slow completions in the same window MUST decrease limit.
-        for _ in 0..6 {
-            lim.tile
-                .release(lim.epoch, Duration::from_millis(200), true);
+        for i in 0..100 {
+            let dur = if i % 20 == 0 {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_micros(500)
+            };
+            lim.tile.release(lim.epoch, dur, true);
             lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
         }
         assert!(
             lim.current_limit_for(WorkloadClass::Tile) < before,
-            ">= 5% slow completions in window must trigger multiplicative decrease"
+            ">= 5% slow completions in 100-sample window must trigger multiplicative decrease"
         );
         drop(held);
     }
 
     #[test]
     fn aimd_high_concurrency_sparse_slow_completions_still_back_off() {
-        let lim = AimdLimiter::new(true, 128, 32, 256, 150);
-        // Simulate 32 in flight with slow completions arriving spaced > 100 ms apart (e.g. 1 s
-        // each): sample-count rolling window must accumulate them and trigger decrease.
-        let held: Vec<_> = (0..32)
-            .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
-            .collect();
-        let before = lim.current_limit_for(WorkloadClass::Tile);
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(120));
-            lim.tile
-                .release(lim.epoch, Duration::from_secs(1), true);
-            lim.tile.in_flight.fetch_add(1, Ordering::AcqRel);
+        // 8 slow completions spaced 2 seconds apart while 24 requests remain in flight must NOT
+        // treat the 2s gap as idle and must back off the limit.
+        let sparse = ClassWindow::new(128, 32, 128, 150);
+        for _ in 0..32 {
+            let epoch = Instant::now();
+            assert!(sparse.try_reserve(epoch));
+            sparse.commit_admitted(epoch);
+        }
+        for completion in 1..=8u64 {
+            let epoch = Instant::now() - Duration::from_secs(completion * 2);
+            sparse.release(epoch, Duration::from_secs(2), true);
         }
         assert!(
-            lim.current_limit_for(WorkloadClass::Tile) < before,
-            "sparse slow completions (>100ms apart) at 32 in flight must still back off"
+            sparse.limit.load(Ordering::Relaxed) < 128,
+            "sparse slow completions 2s apart with 24 requests still in flight must back off"
         );
-        drop(held);
     }
 }

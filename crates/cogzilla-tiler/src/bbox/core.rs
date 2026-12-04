@@ -340,21 +340,10 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 None
             };
         let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            match engine
-                .working_mem
-                .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, est_working_bytes)
-            {
-                Ok(l) => l,
-                Err(cogzilla_raster::WorkError::Busy { .. })
-                    if crate::gpu::drain_bulk_npy_pool() > 0 =>
-                {
-                    engine.working_mem.try_acquire_at(
-                        cogzilla_raster::WorkingMemorySite::BboxRender,
-                        est_working_bytes,
-                    )?
-                }
-                Err(e) => return Err(TilerError::Work(e)),
-            }
+            engine.working_mem.try_acquire_at(
+                cogzilla_raster::WorkingMemorySite::BboxRender,
+                est_working_bytes,
+            )?
         } else {
             cogzilla_raster::WorkingMemoryLease::inert()
         };

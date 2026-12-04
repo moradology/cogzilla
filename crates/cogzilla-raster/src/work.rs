@@ -154,6 +154,23 @@ pub struct WorkingMemoryDenialSnapshot {
     pub sites: [WorkingMemorySiteDenialSnapshot; 10],
 }
 
+type ReclaimerFn = Arc<dyn Fn() -> usize + Send + Sync>;
+
+struct Reclaimers(std::sync::Mutex<Vec<ReclaimerFn>>);
+
+impl Reclaimers {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+}
+
+impl std::fmt::Debug for Reclaimers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().map(|v| v.len()).unwrap_or(0);
+        f.debug_struct("Reclaimers").field("count", &count).finish()
+    }
+}
+
 /// Shared, lock-free transient working-memory budget.
 ///
 /// Construct one budget per host process / engine pool and share the same `Arc<WorkingMemoryBudget>`
@@ -167,6 +184,7 @@ pub struct WorkingMemoryBudget {
     rejected_busy: AtomicU64,
     rejected_too_large: AtomicU64,
     site_denials: [SiteDenials; 10],
+    reclaimers: Reclaimers,
 }
 
 impl WorkingMemoryBudget {
@@ -179,7 +197,32 @@ impl WorkingMemoryBudget {
             rejected_busy: AtomicU64::new(0),
             rejected_too_large: AtomicU64::new(0),
             site_denials: std::array::from_fn(|_| SiteDenials::new()),
+            reclaimers: Reclaimers::new(),
         }
+    }
+
+    /// Register a best-effort reclaimer invoked before rejecting a required reservation with
+    /// [`WorkError::Busy`] (e.g. to drop idle pooled buffers holding optional leases on this
+    /// budget). Deduplicated by `Arc::ptr_eq`; never called on the fast path or from
+    /// [`Self::try_acquire_optional`].
+    pub fn register_reclaimer(&self, reclaimer: Arc<dyn Fn() -> usize + Send + Sync>) {
+        if let Ok(mut list) = self.reclaimers.0.lock()
+            && !list.iter().any(|existing| Arc::ptr_eq(existing, &reclaimer))
+        {
+            list.push(reclaimer);
+        }
+    }
+
+    fn run_reclaimers(&self) -> usize {
+        let snapshot = match self.reclaimers.0.lock() {
+            Ok(list) if !list.is_empty() => list.clone(),
+            _ => return 0,
+        };
+        let mut freed = 0usize;
+        for cb in snapshot {
+            freed = freed.saturating_add(cb());
+        }
+        freed
     }
 
     /// Create an unbounded budget (`limit_bytes == u64::MAX`) for standalone library callers or
@@ -334,30 +377,30 @@ impl WorkingMemoryBudget {
         if total_needed > self.limit_bytes {
             return Err(self.reject_too_large_at(site, total_needed));
         }
+        let mut reclaimed = false;
         let mut cur = self.live_bytes.load(Ordering::Relaxed);
         loop {
-            let Some(next) = cur.checked_add(delta) else {
-                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
-                self.site_denials[site.index()]
-                    .busy
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(WorkError::Busy {
-                    needed: total_needed,
-                    available: self.limit_bytes.saturating_sub(cur),
-                    limit: self.limit_bytes,
-                });
+            let next = match cur.checked_add(delta) {
+                Some(n) if n <= self.limit_bytes => n,
+                _ => {
+                    if !reclaimed {
+                        reclaimed = true;
+                        if self.run_reclaimers() > 0 {
+                            cur = self.live_bytes.load(Ordering::Acquire);
+                            continue;
+                        }
+                    }
+                    self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                    self.site_denials[site.index()]
+                        .busy
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(WorkError::Busy {
+                        needed: total_needed,
+                        available: self.limit_bytes.saturating_sub(cur),
+                        limit: self.limit_bytes,
+                    });
+                }
             };
-            if next > self.limit_bytes {
-                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
-                self.site_denials[site.index()]
-                    .busy
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(WorkError::Busy {
-                    needed: total_needed,
-                    available: self.limit_bytes.saturating_sub(cur),
-                    limit: self.limit_bytes,
-                });
-            }
             match self.live_bytes.compare_exchange_weak(
                 cur,
                 next,
@@ -640,6 +683,35 @@ mod tests {
         assert_eq!(sum_busy, snap.rejected_busy);
         assert_eq!(sum_too_large, snap.rejected_too_large);
         drop(lease);
+        assert_eq!(budget.live_bytes(), 0);
+    }
+
+    #[test]
+    fn reclaimer_evicts_idle_leases_before_returning_busy() {
+        let budget = Arc::new(WorkingMemoryBudget::new(1024));
+        let idle = Arc::new(std::sync::Mutex::new(vec![
+            budget.try_acquire_optional(192).unwrap(),
+            budget.try_acquire_optional(192).unwrap(),
+        ]));
+        let idle_for_cb = Arc::clone(&idle);
+        let reclaimer: Arc<dyn Fn() -> usize + Send + Sync> = Arc::new(move || {
+            let mut g = idle_for_cb.lock().unwrap();
+            let freed: usize = g.iter().map(|l| l.bytes() as usize).sum();
+            g.clear();
+            freed
+        });
+        budget.register_reclaimer(Arc::clone(&reclaimer));
+        // Duplicate registration must be a no-op.
+        budget.register_reclaimer(reclaimer);
+
+        // 768 + 384 > 1024, so NativeZonal must trigger the reclaimer and succeed with 0 busy denials.
+        let zonal = budget
+            .try_acquire_at(WorkingMemorySite::NativeZonal, 768)
+            .expect("reclaimer should free idle optional leases before Busy");
+        assert_eq!(budget.snapshot().rejected_busy, 0);
+        assert_eq!(budget.live_bytes(), 768);
+        assert!(idle.lock().unwrap().is_empty());
+        drop(zonal);
         assert_eq!(budget.live_bytes(), 0);
     }
 }

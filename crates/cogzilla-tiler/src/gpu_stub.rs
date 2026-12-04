@@ -43,12 +43,6 @@ impl StubSlabCache {
     }
 }
 
-/// Zero-cost CPU-only stub for `drain_bulk_npy_pool`.
-#[inline(always)]
-pub(crate) fn drain_bulk_npy_pool() -> usize {
-    0
-}
-
 /// Zero-cost CPU-only stub for `PreparedGpuBboxJob`.
 pub(crate) struct PreparedGpuBboxJob;
 

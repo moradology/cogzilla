@@ -426,7 +426,7 @@ const POOLED_NPY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(
 
 /// Immediately drop all idle pooled `.npy` buffers (releasing their `WorkingMemoryLease`s)
 /// when an unrelated request encounters working-memory pressure. Returns bytes freed.
-pub(crate) fn drain_bulk_npy_pool() -> usize {
+fn drain_bulk_npy_pool() -> usize {
     let mut freed = 0usize;
     if let Ok(mut pool) = bulk_npy_pool().lock() {
         for entry in pool.drain(..) {
@@ -434,6 +434,74 @@ pub(crate) fn drain_bulk_npy_pool() -> usize {
         }
     }
     freed
+}
+
+fn bulk_npy_pool_reclaimer() -> &'static Arc<dyn Fn() -> usize + Send + Sync> {
+    static RECLAIMER: std::sync::OnceLock<Arc<dyn Fn() -> usize + Send + Sync>> =
+        std::sync::OnceLock::new();
+    RECLAIMER.get_or_init(|| Arc::new(drain_bulk_npy_pool))
+}
+
+/// Wake the single lazy OS-thread reaper so idle pooled `.npy` buffers and their
+/// `WorkingMemoryLease`s are released promptly after [`POOLED_NPY_IDLE_TTL`], regardless of
+/// whether the response was dropped inside a Tokio runtime or on a plain OS thread.
+fn notify_npy_pool_reaper() {
+    static REAPER: std::sync::OnceLock<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>> =
+        std::sync::OnceLock::new();
+    let signal = REAPER.get_or_init(|| {
+        let pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let bg_pair = Arc::clone(&pair);
+        let bg_pool = Arc::clone(bulk_npy_pool());
+        let _ = std::thread::Builder::new()
+            .name("cogzilla-npy-reaper".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg_pair;
+                loop {
+                    let next_wait = {
+                        let mut g = match bg_pool.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        let now = std::time::Instant::now();
+                        purge_expired_pool_entries(&mut g, now);
+                        g.iter()
+                            .map(|e| {
+                                POOLED_NPY_IDLE_TTL
+                                    .saturating_sub(now.saturating_duration_since(e.returned_at))
+                            })
+                            .min()
+                    };
+                    let mut pending = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if *pending {
+                        *pending = false;
+                        continue;
+                    }
+                    match next_wait {
+                        Some(dur) => {
+                            let (guard, _) = cvar
+                                .wait_timeout(
+                                    pending,
+                                    dur.max(std::time::Duration::from_millis(10)),
+                                )
+                                .unwrap_or_else(|e| e.into_inner());
+                            drop(guard);
+                        }
+                        None => {
+                            let guard = cvar.wait(pending).unwrap_or_else(|e| e.into_inner());
+                            drop(guard);
+                        }
+                    }
+                }
+            });
+        pair
+    });
+    if let Ok(mut pending) = signal.0.lock() {
+        *pending = true;
+        signal.1.notify_one();
+    }
 }
 
 fn purge_expired_pool_entries(pool: &mut Vec<PooledNpyEntry>, now: std::time::Instant) {
@@ -532,17 +600,10 @@ impl Drop for PooledNpyBytes {
                     _lease: lease,
                     returned_at: now,
                 });
-                // Schedule an async reaper so idle buffers and their working-memory leases are
-                // released promptly at `POOLED_NPY_IDLE_TTL` even if no further `.npy` arrives.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let pool_ref = Arc::clone(&self.pool);
-                    handle.spawn(async move {
-                        tokio::time::sleep(POOLED_NPY_IDLE_TTL).await;
-                        if let Ok(mut g) = pool_ref.lock() {
-                            purge_expired_pool_entries(&mut g, std::time::Instant::now());
-                        }
-                    });
-                }
+                drop(pool);
+                self.working_mem
+                    .register_reclaimer(Arc::clone(bulk_npy_pool_reclaimer()));
+                notify_npy_pool_reaper();
             }
         }
     }
