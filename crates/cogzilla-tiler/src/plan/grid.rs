@@ -162,6 +162,18 @@ impl<'a> ValidatedGrid<'a> {
         self.geobox.bounds()
     }
 
+    /// Expand this validated grid by `buffer_px` pixels on all four sides (or clone it when
+    /// `buffer_px == 0`), propagating padding overflow as [`TilerError::BadRequest`].
+    pub(crate) fn padded_geobox(&self, buffer_px: u32) -> Result<GeoBox, TilerError> {
+        if buffer_px > 0 {
+            self.geobox
+                .pad_pixels(buffer_px)
+                .map_err(|e| TilerError::BadRequest(format!("invalid buffer_px {buffer_px}: {e}")))
+        } else {
+            Ok(self.geobox.clone())
+        }
+    }
+
     /// Optional non-north-up affine override to pass into the bbox sampler.
     ///
     /// Returns `None` for north-up grids (keeping the zero-overhead separable fast path) and

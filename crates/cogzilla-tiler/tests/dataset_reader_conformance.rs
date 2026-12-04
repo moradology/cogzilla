@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, OutputFormat};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::{
@@ -25,7 +25,7 @@ use cogzilla_tiff::geotiff::{
 };
 use cogzilla_tiler::{
     CogReader, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
-    RenderStyle, TilerContext, TilerOutputFormat,
+    RenderStyle, TilerContext, TilerError, TilerOutputFormat,
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{StatCount, StatScalar};
@@ -252,6 +252,69 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         rendered.bytes.starts_with(PNG_MAGIC),
         "{label}: rendered PNG must start with PNG magic bytes"
     );
+
+    // 3b. render() invalid-input gate: ValidatedProduct + ValidatedGrid enforced uniformly
+    // across all 7 DatasetReader implementations before padding, routing, or I/O.
+    let mut zero_width_geobox = geobox.clone();
+    zero_width_geobox.width = 0;
+    let mut padded_plan = plan.clone();
+    padded_plan.buffer_px = 2;
+    let invalid_render_cases: [(&str, &GeoBox, RenderPlan); 5] = [
+        (
+            "MultiBand + PNG",
+            &geobox,
+            RenderPlan::new(
+                RenderStyle::MultiBand {
+                    bands_1based: vec![1],
+                },
+                TilerOutputFormat::Raster(OutputFormat::Png),
+            ),
+        ),
+        (
+            "ExprMulti + Auto",
+            &geobox,
+            RenderPlan::new(
+                RenderStyle::ExprMulti {
+                    progs: vec![ExprProgram::compile("b1").unwrap()],
+                },
+                TilerOutputFormat::Auto,
+            ),
+        ),
+        (
+            "raster style + MVT",
+            &geobox,
+            RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Viridis,
+                },
+                TilerOutputFormat::Mvt,
+            ),
+        ),
+        (
+            "constant DEM math",
+            &geobox,
+            RenderPlan::new(
+                RenderStyle::Dem {
+                    band_1based: 1,
+                    algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
+                    rescale: (0.0, 90.0),
+                    colormap: ColormapName::Terrain,
+                    math: Some(ExprProgram::compile("5").unwrap()),
+                },
+                TilerOutputFormat::Raster(OutputFormat::Png),
+            ),
+        ),
+        ("zero width + positive padding", &zero_width_geobox, padded_plan),
+    ];
+    for (case_name, case_gb, case_plan) in &invalid_render_cases {
+        let res = reader.render(case_gb, case_plan).await;
+        assert!(
+            matches!(res, Err(TilerError::BadRequest(_))),
+            "{label}: invalid render case '{case_name}' must return BadRequest, got {res:?}"
+        );
+    }
 
     // 4. point(): in-bounds returns finite values matching band count; OOB returns None or Err
     let pt = reader

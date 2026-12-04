@@ -19,9 +19,11 @@ use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+use crate::output::product::ValidatedProduct;
+use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPlan, RenderStyle,
 };
 use crate::reader::{DatasetReader, json_to_band_stats};
 #[cfg(not(target_arch = "wasm32"))]
@@ -422,16 +424,17 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
-            BandSelection::Speckle { post: Some(_), .. } => {
-                return Err(TilerError::NotImplemented(
-                    "ZarrReader::read does not support post-speckle spectral presets".into(),
-                ));
+            BandSelection::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+            } => {
+                validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
             BandSelection::All
             | BandSelection::Indices(_)
             | BandSelection::Expr(_)
-            | BandSelection::Complex { .. }
-            | BandSelection::Speckle { post: None, .. } => {}
+            | BandSelection::Complex { .. } => {}
         }
 
         let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
@@ -587,119 +590,121 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
-        let target_geobox = if plan.buffer_px > 0 {
-            geobox
-                .pad_pixels(plan.buffer_px)
-                .unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
-        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let caller_grid = ValidatedGrid::try_new(geobox)?;
+        let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+        let grid = ValidatedGrid::try_new(&target_geobox)?;
         let north_up = grid.require_north_up("ZarrReader::render")?;
         let dst_bounds = north_up.bbox();
         let out_w = grid.width();
         let out_h = grid.height();
 
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
-        #[cfg(target_arch = "wasm32")]
-        if matches!(plan.style, RenderStyle::Vector { .. }) {
-            return Err(TilerError::NotImplemented(
-                "vector tile extraction is not enabled on wasm32".into(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let RenderStyle::Vector {
-            math,
-            mode,
-            spec,
-            mvt_buffer,
-            ..
-        } = &plan.style
-        {
-            let render_opts = ZarrRenderOpts {
-                unscale: plan.unscale,
-                nodata: plan.nodata_override,
-                resample: plan.resample,
-                return_mask: plan.return_mask,
-                ..ZarrRenderOpts::default()
-            };
-            let render_spec = ZarrRenderSpec {
-                expr: math.clone(),
-                ..ZarrRenderSpec::default()
-            };
-            let sel_var = self.asset.selected_variable();
-            let (plane, render_spec, _) =
-                crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
-                    ZarrRectScalarParams {
-                        store: &self.asset.store,
-                        caches: &self.asset.caches,
-                        sel_var: &sel_var,
-                        geo: &self.asset.geo,
-                        selection: &self.selection,
-                        dst_crs: &target_geobox.crs,
-                        dst_bounds,
-                        out_w,
-                        out_h,
-                        opts: &render_opts,
-                        spec: render_spec,
-                        mode_override: None,
-                        gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-                    },
-                    &self.asset.caps,
+        if matches!(
+            product,
+            ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+        ) {
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let RenderStyle::Vector {
+                    math,
+                    mode,
+                    spec,
+                    mvt_buffer,
+                    ..
+                } = &plan.style
+                else {
+                    unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+                };
+                let render_opts = ZarrRenderOpts {
+                    unscale: plan.unscale,
+                    nodata: plan.nodata_override,
+                    resample: plan.resample,
+                    return_mask: plan.return_mask,
+                    ..ZarrRenderOpts::default()
+                };
+                let render_spec = ZarrRenderSpec {
+                    expr: math.clone(),
+                    ..ZarrRenderSpec::default()
+                };
+                let sel_var = self.asset.selected_variable();
+                let (plane, render_spec, _) =
+                    crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
+                        ZarrRectScalarParams {
+                            store: &self.asset.store,
+                            caches: &self.asset.caches,
+                            sel_var: &sel_var,
+                            geo: &self.asset.geo,
+                            selection: &self.selection,
+                            dst_crs: &target_geobox.crs,
+                            dst_bounds,
+                            out_w,
+                            out_h,
+                            opts: &render_opts,
+                            spec: render_spec,
+                            mode_override: None,
+                            gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+                        },
+                        &self.asset.caps,
+                    )
+                    .await
+                    .map_err(TilerError::Zarr)?;
+                let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+                let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
+                    dst_bounds,
+                    out_w as usize,
+                    out_h as usize,
+                    vals,
                 )
-                .await
-                .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-            let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
-                dst_bounds,
-                out_w as usize,
-                out_h as usize,
-                vals,
-            )
-            .map_err(TilerError::BadRequest)?;
-            let vec_mode = match mode {
-                crate::plan::VectorExtractMode::Contours => VecExtractMode::Contours,
-                crate::plan::VectorExtractMode::Isobands => VecExtractMode::Isobands,
-                crate::plan::VectorExtractMode::Polygonize => VecExtractMode::Polygonize,
-            };
-            let vec_spec = VecContourSpec::from_opts(
-                Some(f64::from(spec.increment)),
-                spec.minz.map(f64::from),
-                spec.maxz.map(f64::from),
-            )?;
-            return match plan.format {
-                TilerOutputFormat::Mvt => {
-                    let bytes = extract_vector_mvt(
-                        &grid,
-                        dst_bounds,
-                        vec_mode,
-                        &vec_spec,
-                        *mvt_buffer,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/vnd.mapbox-vector-tile",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                TilerOutputFormat::GeoJson => {
-                    let bytes = extract_vector_geojson(
-                        &grid,
-                        &target_geobox.crs,
-                        &target_geobox.crs,
-                        vec_mode,
-                        &vec_spec,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/geo+json",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                _ => Err(TilerError::BadRequest(
-                    "vector style requires MVT or GeoJSON output format".into(),
-                )),
-            };
+                .map_err(TilerError::BadRequest)?;
+                let vec_mode = match mode {
+                    crate::plan::VectorExtractMode::Contours => VecExtractMode::Contours,
+                    crate::plan::VectorExtractMode::Isobands => VecExtractMode::Isobands,
+                    crate::plan::VectorExtractMode::Polygonize => VecExtractMode::Polygonize,
+                };
+                let vec_spec = VecContourSpec::from_opts(
+                    Some(f64::from(spec.increment)),
+                    spec.minz.map(f64::from),
+                    spec.maxz.map(f64::from),
+                )?;
+                return match product {
+                    ValidatedProduct::VectorMvt => {
+                        let bytes = extract_vector_mvt(
+                            &grid,
+                            dst_bounds,
+                            vec_mode,
+                            &vec_spec,
+                            *mvt_buffer,
+                        )?;
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: "application/vnd.mapbox-vector-tile",
+                            path: crate::plan::RenderPath::FusedCpu,
+                        })
+                    }
+                    ValidatedProduct::VectorGeoJson => {
+                        let bytes = extract_vector_geojson(
+                            &grid,
+                            &target_geobox.crs,
+                            &target_geobox.crs,
+                            vec_mode,
+                            &vec_spec,
+                        )?;
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: "application/geo+json",
+                            path: crate::plan::RenderPath::FusedCpu,
+                        })
+                    }
+                    _ => unreachable!("handled above"),
+                };
+            }
         }
 
         let mut opts = ZarrRenderOpts {
@@ -764,13 +769,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 spec.alg = Some(ZarrAlg::TerrainRgb(*algorithm));
             }
             RenderStyle::Speckle {
+                bands_1based,
                 algorithm,
+                post,
                 rescale_min,
                 rescale_max,
                 colormap,
-                ..
             } => {
-                spec.alg = Some(ZarrAlg::Speckle(*algorithm));
+                let alg = validate_zarr_speckle(bands_1based, *algorithm, *post)?;
+                spec.alg = Some(ZarrAlg::Speckle(alg));
                 opts.rescale = Some((rescale_min[0], rescale_max[0]));
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
@@ -803,7 +810,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         }
 
-        if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
+        if matches!(product, ValidatedProduct::Numeric(OutputFormat::RawF32)) {
             let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
                 if target_geobox.crs.is_geographic() { 4326 } else { 0 }
             });
@@ -823,22 +830,22 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             });
         }
 
-        let (fmt, content_type, requires_geotiff_epsg) = match &plan.format {
-            TilerOutputFormat::GeoTiff(topt) => {
-                opts.tiff_options = *topt;
+        let (fmt, content_type, requires_geotiff_epsg) = match product {
+            ValidatedProduct::GeoTiff(topt) => {
+                opts.tiff_options = topt;
                 (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
             }
-            TilerOutputFormat::Raster(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
+            ValidatedProduct::Numeric(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
                 return Err(TilerError::NotImplemented(format!(
                     "Zarr render does not support format '{f:?}' directly; use GeoTIFF or NPY"
                 )));
             }
-            TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f), false),
-            TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
-            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-                return Err(TilerError::BadRequest(
-                    "vector output format requires a vector style".into(),
-                ));
+            ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => {
+                (f, raster_content_type(f), false)
+            }
+            ValidatedProduct::AutoVisual => (OutputFormat::Png, "image/png", false),
+            ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
+                unreachable!("handled above")
             }
         };
         let dst_epsg = if requires_geotiff_epsg {
@@ -1320,9 +1327,33 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     }
 }
 
+/// Validate a single-band Zarr speckle request shared by [`ZarrReader::read_impl`] and
+/// [`ZarrReader::render_impl`] before any window reads.
+///
+/// Accepts `bands_1based == [1]` with `post: None`; returns `NotImplemented` for `post: Some(_)`
+/// (e.g. `SarRgb`) and `BadRequest` for any other band selection.
+fn validate_zarr_speckle(
+    bands_1based: &[u16],
+    algorithm: cogzilla_kernel::SpeckleAlgorithm,
+    post: Option<cogzilla_kernel::SpectralExpr>,
+) -> Result<cogzilla_kernel::SpeckleAlgorithm, TilerError> {
+    if let Some(post) = post {
+        return Err(TilerError::NotImplemented(format!(
+            "ZarrReader does not support post-speckle spectral preset {post:?}"
+        )));
+    }
+    if bands_1based != [1] {
+        return Err(TilerError::BadRequest(format!(
+            "ZarrReader speckle requires bands_1based == [1], got {bands_1based:?}"
+        )));
+    }
+    Ok(algorithm)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::plan::TilerOutputFormat;
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
 
@@ -1839,6 +1870,69 @@ mod tests {
         assert!((union_read[row_y2 * 8 + 4] - expected_5_2).abs() < 1e-4);
         assert!((left_render[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
         assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
+
+        // Shared Speckle validation parity across read() and render():
+        // invalid band selections -> BadRequest; post: Some(SarRgb) -> NotImplemented.
+        for bad_bands in [vec![], vec![2], vec![1, 2]] {
+            let bad_read = ReadOpts {
+                bands: BandSelection::Speckle {
+                    bands_1based: bad_bands.clone(),
+                    algorithm: alg,
+                    post: None,
+                },
+                ..ReadOpts::default()
+            };
+            assert!(
+                matches!(reader.read(&left_gb, &bad_read).await, Err(TilerError::BadRequest(_))),
+                "expected BadRequest from read() for speckle bands {bad_bands:?}"
+            );
+            let bad_render = RenderPlan::new(
+                RenderStyle::Speckle {
+                    bands_1based: bad_bands.clone(),
+                    algorithm: alg,
+                    post: None,
+                    rescale_min: [0.0; 3],
+                    rescale_max: [500.0; 3],
+                    colormap: ColormapName::Viridis,
+                },
+                TilerOutputFormat::Raster(OutputFormat::RawF32),
+            );
+            assert!(
+                matches!(
+                    reader.render(&left_gb, &bad_render).await,
+                    Err(TilerError::BadRequest(_))
+                ),
+                "expected BadRequest from render() for speckle bands {bad_bands:?}"
+            );
+        }
+
+        let sar_read = ReadOpts {
+            bands: BandSelection::Speckle {
+                bands_1based: vec![1, 2],
+                algorithm: alg,
+                post: Some(cogzilla_kernel::SpectralExpr::SarRgb),
+            },
+            ..ReadOpts::default()
+        };
+        assert!(matches!(
+            reader.read(&left_gb, &sar_read).await,
+            Err(TilerError::NotImplemented(_))
+        ));
+        let sar_render = RenderPlan::new(
+            RenderStyle::Speckle {
+                bands_1based: vec![1, 2],
+                algorithm: alg,
+                post: Some(cogzilla_kernel::SpectralExpr::SarRgb),
+                rescale_min: [0.0; 3],
+                rescale_max: [500.0; 3],
+                colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        assert!(matches!(
+            reader.render(&left_gb, &sar_render).await,
+            Err(TilerError::NotImplemented(_))
+        ));
     }
 
     #[tokio::test]

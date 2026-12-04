@@ -746,7 +746,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        use crate::output::product::ValidatedProduct;
         use cogzilla_kernel::OutputFormat;
+
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
 
         if self.query.pixel_selection != Selection::First
             || self.query.quality_expr.is_some()
@@ -755,17 +759,19 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         {
             return Ok(None);
         }
-        let fmt = match plan.format {
-            TilerOutputFormat::Raster(f) => f,
-            TilerOutputFormat::Auto => OutputFormat::Png,
-            _ => return Ok(None),
+        let fmt = match product {
+            ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
+            ValidatedProduct::AutoVisual => OutputFormat::Png,
+            ValidatedProduct::GeoTiff(_)
+            | ValidatedProduct::VectorMvt
+            | ValidatedProduct::VectorGeoJson => return Ok(None),
         };
         let fast_check = crate::plan::XyzFastPathCheck {
             style: &plan.style,
             format: fmt,
             resample: plan.resample,
             unscale: plan.unscale,
-            tile_size: geobox.width,
+            tile_size: grid.width(),
             has_buffer: plan.buffer_px != 0,
             has_nodata_override: plan.nodata_override.is_some(),
             has_custom_colormap: plan.custom_colormap.is_some(),
@@ -776,7 +782,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         if !fast_check.can_use_fast_path() {
             return Ok(None);
         }
-        let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(geobox) else {
+        let Some(tile) = grid.webmercator_xyz() else {
             return Ok(None);
         };
 
@@ -973,14 +979,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     ) -> Result<EncodedOutput, TilerError> {
         crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
             .require_north_up("MosaicReader First render")?;
-        if matches!(
-            plan.format,
-            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt
-        ) {
-            return Err(TilerError::BadRequest(
-                "vector output format requires a vector style".into(),
-            ));
-        }
         let w = target_geobox.width as usize;
         let h = target_geobox.height as usize;
         let n_px = w.saturating_mul(h);
@@ -1423,71 +1421,82 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
-            let target_geobox = if plan.buffer_px > 0 {
-                geobox
-                    .pad_pixels(plan.buffer_px)
-                    .unwrap_or_else(|_| geobox.clone())
-            } else {
-                geobox.clone()
-            };
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.style, RenderStyle::Vector { .. }) {
-                return Err(TilerError::NotImplemented(
-                    "vector tile extraction is not enabled on wasm32".into(),
-                ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let RenderStyle::Vector {
-                band_1based,
-                ref math,
-                mode,
-                spec,
-                mvt_buffer,
-                corner_lattice,
-                ..
-            } = plan.style
-            {
-                let bands = match math {
-                    Some(prog) => BandSelection::Expr(prog.clone()),
-                    None => BandSelection::Indices(vec![band_1based]),
-                };
-                let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
-                let read_opts = ReadOpts {
-                    bands,
-                    resample: plan.resample,
-                    unscale: plan.unscale,
-                    nodata_override: plan.nodata_override,
-                    return_mask: true,
-                    ortho: plan.ortho.clone(),
-                };
-                let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
-                let plane = buf
-                    .band_to_f32(0)
-                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                return encode_vector_grid(
-                    grid_vals,
-                    &crate::cog_reader::EncodeVectorGridParams {
-                        target_geobox: &target_geobox,
-                        clip_bbox: geobox.bounds(),
-                        grid_w: sample_geobox.width,
-                        grid_h: sample_geobox.height,
+            use crate::output::product::ValidatedProduct;
+
+            let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+            let caller_grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+            let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+            let target_grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+
+            if matches!(
+                product,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+            ) {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err(TilerError::NotImplemented(
+                        "vector tile extraction is not enabled on wasm32".into(),
+                    ));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let RenderStyle::Vector {
+                        band_1based,
+                        ref math,
                         mode,
-                        spec: &spec,
+                        spec,
                         mvt_buffer,
                         corner_lattice,
-                        format: &plan.format,
-                    },
-                );
+                        ..
+                    } = plan.style
+                    else {
+                        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+                    };
+                    let bands = match math {
+                        Some(prog) => BandSelection::Expr(prog.clone()),
+                        None => BandSelection::Indices(vec![band_1based]),
+                    };
+                    let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
+                    let read_opts = ReadOpts {
+                        bands,
+                        resample: plan.resample,
+                        unscale: plan.unscale,
+                        nodata_override: plan.nodata_override,
+                        return_mask: true,
+                        ortho: plan.ortho.clone(),
+                    };
+                    let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
+                    let plane = buf
+                        .band_to_f32(0)
+                        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+                    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+                    return encode_vector_grid(
+                        grid_vals,
+                        &crate::cog_reader::EncodeVectorGridParams {
+                            target_geobox: &target_geobox,
+                            clip_bbox: geobox.bounds(),
+                            grid_w: sample_geobox.width,
+                            grid_h: sample_geobox.height,
+                            mode,
+                            spec: &spec,
+                            mvt_buffer,
+                            corner_lattice,
+                            format: &plan.format,
+                        },
+                    );
+                }
             }
 
             // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
             // composites scenes directly in styled RGBA/f32/f64 and preserves 1-scene zero-decode
             // JPEG/WebP passthrough and GPU/SIMD per-scene tile rendering.
-            let raster_fmt = match plan.format {
-                TilerOutputFormat::Raster(f) => Some(f),
-                TilerOutputFormat::Auto => Some(OutputFormat::Png),
-                _ => None,
+            let raster_fmt = match product {
+                ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => Some(f),
+                ValidatedProduct::AutoVisual => Some(OutputFormat::Png),
+                ValidatedProduct::GeoTiff(_) => None,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => {
+                    unreachable!("handled above")
+                }
             };
             if self.query.pixel_selection == Selection::First
                 && self.query.quality_expr.is_none()
@@ -1498,7 +1507,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 && plan.return_mask
                 && !plan.ortho.is_explicitly_requested()
                 && let Some(fmt) = raster_fmt
-                && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&target_geobox)
+                && let Some(tile) = target_grid.webmercator_xyz()
                 && !matches!(
                     plan.style,
                     RenderStyle::ExprRgb { .. }
@@ -1599,7 +1608,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ortho: plan.ortho.clone(),
             };
             let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
-            let mut out = encode_mosaic_composited_buffer(&buf, &plan)?;
+            let mut out = encode_mosaic_composited_buffer(&buf, &plan, product)?;
             if gpu_used {
                 out.path = RenderPath::Gpu;
             }
@@ -2032,6 +2041,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
 fn encode_mosaic_composited_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
+    product: crate::output::product::ValidatedProduct,
 ) -> Result<EncodedOutput, TilerError> {
     let w = buf.width();
     let h = buf.height();
@@ -2160,15 +2170,16 @@ fn encode_mosaic_composited_buffer(
         None => planes.clone(),
     };
 
-    match &plan.format {
+    use crate::output::product::ValidatedProduct;
+    match product {
         #[cfg(target_arch = "wasm32")]
-        TilerOutputFormat::GeoTiff(_) => {
+        ValidatedProduct::GeoTiff(_) => {
             return Err(TilerError::NotImplemented(
                 "GeoTIFF output encoding is not enabled on wasm32".into(),
             ));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        TilerOutputFormat::GeoTiff(gt_opts) => {
+        ValidatedProduct::GeoTiff(gt_opts) => {
             let epsg = geobox_geotiff_epsg(&buf.geobox)?;
             let nodata_str = buf
                 .band_meta
@@ -2207,7 +2218,7 @@ fn encode_mosaic_composited_buffer(
             let bytes = cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(
                 &spec,
                 affine,
-                *gt_opts,
+                gt_opts,
                 |out| {
                     for p in &raw_planes {
                         for &v in p.iter().take(n) {
@@ -2229,7 +2240,7 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::Raster(OutputFormat::Npy) => {
+        ValidatedProduct::Numeric(OutputFormat::Npy) => {
             let mut vals = Vec::with_capacity(raw_planes.len() * n);
             for p in &raw_planes {
                 vals.extend_from_slice(p);
@@ -2247,7 +2258,7 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::Raster(OutputFormat::NpyF64) => {
+        ValidatedProduct::Numeric(OutputFormat::NpyF64) => {
             let mut vals = Vec::with_capacity(raw_planes.len() * n);
             for p in &raw_planes {
                 vals.extend(p.iter().map(|&v| f64::from(v)));
@@ -2266,7 +2277,7 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::Raster(OutputFormat::RawF32) => {
+        ValidatedProduct::Numeric(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
             for p in &raw_planes {
                 for &v in *p {
@@ -2279,7 +2290,7 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::Raster(OutputFormat::RawF64) => {
+        ValidatedProduct::Numeric(OutputFormat::RawF64) => {
             let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
             for p in &raw_planes {
                 for &v in *p {
@@ -2292,12 +2303,13 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-            return Err(TilerError::BadRequest(
-                "vector output format requires a vector style".into(),
-            ));
+        ValidatedProduct::Numeric(_) => {
+            unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64")
         }
-        TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {}
+        ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
+            unreachable!("ValidatedProduct::Vector* handled before compositing")
+        }
+        ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {}
     }
 
     let custom_lut = plan.custom_colormap.as_ref();
@@ -2478,8 +2490,8 @@ fn encode_mosaic_composited_buffer(
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
 
-    let fmt = match &plan.format {
-        TilerOutputFormat::Auto => {
+    let fmt = match product {
+        ValidatedProduct::AutoVisual => {
             // A `nodata_height` fills every clear pixel below, leaving no mask to keep.
             let has_transparent = alpha_slice.is_some_and(|a| a.iter().any(|&v| v < 255));
             if plan.return_mask && has_transparent && plan.style.terrain_nodata_fill().is_none() {
@@ -2488,8 +2500,8 @@ fn encode_mosaic_composited_buffer(
                 OutputFormat::Jpeg { quality: 85 }
             }
         }
-        TilerOutputFormat::Raster(f) => *f,
-        _ => OutputFormat::Png,
+        ValidatedProduct::Visual(f) => f,
+        _ => unreachable!("visual arm only handles AutoVisual and Visual"),
     };
     Ok(EncodedOutput {
         bytes: encode_mosaic_rgba_output(&plan.style, w, h, &rgba, fmt, plan.return_mask),
