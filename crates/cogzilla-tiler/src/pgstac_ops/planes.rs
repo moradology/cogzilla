@@ -758,10 +758,9 @@ impl PlanesTile {
                 _ => open.bands(),
             };
             let step = if let Some(ref sb) = item.score_bands {
-                let score_flat: Vec<f32> = sb.iter().flatten().copied().collect();
-                open.push_scene_with_score_planes(
+                open.push_scene_with_score_slices(
                     item.bands.iter().flatten().copied(),
-                    &score_flat,
+                    sb,
                     item.dtype_rule,
                 )
             } else {
@@ -948,10 +947,9 @@ impl PlanesTile {
                 _ => open.bands(),
             };
             let step = if let Some(ref sb) = item.score_bands {
-                let score_flat: Vec<f64> = sb.iter().flatten().copied().collect();
-                open.push_scene_with_score_planes(
+                open.push_scene_with_score_slices(
                     item.bands.iter().flatten().copied(),
-                    &score_flat,
+                    sb,
                     item.dtype_rule,
                 )
             } else {

@@ -82,6 +82,24 @@ impl<FBands, FUnscale, FPaint, FRawSt> std::fmt::Debug
     }
 }
 
+fn band_request_is_full_identity(bands: &BandRequest, data_bands: u16) -> bool {
+    match bands {
+        BandRequest::Single { band_1based: 1, .. } => data_bands == 1,
+        BandRequest::Rgb {
+            bands_1based: [1, 2, 3],
+            ..
+        } => data_bands == 3,
+        BandRequest::MultiBand { bands_1based } => {
+            bands_1based.len() == usize::from(data_bands)
+                && bands_1based
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &b)| usize::from(b) == i + 1)
+        }
+        _ => false,
+    }
+}
+
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
 pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands, FUnscale, FPaint, FRawSt>(
     tiler: &TilerContext<S>,
@@ -155,6 +173,11 @@ where
             canvas = vec![0u8; width * height * 4];
         }
         let (mut bands, has_palette, reads_whole) = (cb.build_bands)(&cogs[0], cogs.len())?;
+        let scene_dtype_rule: DtypeRule = cogs
+            .iter()
+            .map(|c| c.index.full_res().sample_type)
+            .collect();
+        let reads_whole = reads_whole && scene_dtype_rule.is_all_integer();
         let taken = match &formula {
             Some(formula) if p.colormap_explicit => MapAfterFormula::take(formula, &mut bands),
             _ => None,
@@ -184,23 +207,20 @@ where
         };
         if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
             let count = value_bands(&bands);
-            let is_expr = matches!(
-                bands,
-                BandRequest::CustomExpr { .. }
-                    | BandRequest::CustomExprRgb { .. }
-                    | BandRequest::CustomExprMulti { .. }
-            );
             let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
-            let needs_raw_score = method.accepts_quality_expr() && is_expr && data_bands >= 1;
+            let needs_raw_score = method.accepts_quality_expr()
+                && data_bands >= 1
+                && !band_request_is_full_identity(&bands, data_bands);
             let score_count = if needs_raw_score {
                 usize::from(data_bands)
             } else {
                 count
             };
+            let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = p
                 .nodata
-                .or(cogs[0].index.nodata_f64)
-                .or_else(|| cogs[0].index.nodata.map(f64::from))
+                .or(absent_cog.index.nodata_f64)
+                .or_else(|| absent_cog.index.nodata.map(f64::from))
                 .unwrap_or(0.0);
             let mut any_wide = raw_read_rules
                 .iter()
@@ -1295,6 +1315,133 @@ mod tests {
             vals64.iter().all(|&v| (v - 20.0).abs() < 1e-4),
             "f64 LastBandHigh negative sentinel: expected 20.0, got {:?}",
             &vals64[..4]
+        );
+
+        // Test 4: Lowered SingleBand (`band_1based: 1`, `quality_expr: "b2"`) on 2-band scenes
+        let mut p_sb = base_params(&qe_scenes, bbox, &CrsModel::Geographic);
+        p_sb.fixed_dims = Some((4, 4));
+        p_sb.selection = Some(Selection::QualityHigh);
+        p_sb.quality_expr = Some("b2");
+        p_sb.want_array = true;
+        p_sb.return_mask = false;
+        let cb_sb = CrsMosaicCallbacks {
+            build_bands: |_: &OpenedCog, _: usize| {
+                Ok((
+                    BandRequest::Single {
+                        band_1based: 1,
+                        rescale: (0.0, 100.0),
+                        colormap: ColormapName::Grayscale,
+                    },
+                    false,
+                    false,
+                ))
+            },
+            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
+        };
+        let (npy_sb, _) = render_crs_bbox_mosaic(&tiler, &p_sb, cb_sb).await.unwrap();
+        let vals_sb = parse_npy_f32(&npy_sb);
+        assert!(
+            vals_sb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
+            "SingleBand(1) + quality_expr=b2: expected 20.0, got {:?}",
+            &vals_sb[..4]
+        );
+
+        // Test 5: Multi-asset [Uint16, Float32] scene gates `reads_whole` via full DtypeRule (no int truncation)
+        let store2 = MemoryByteStore::new();
+        store2.insert(
+            "mem://crs_ma_u16_a.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 2.0),
+        );
+        store2.insert(
+            "mem://crs_ma_f32_a.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 1.5),
+        );
+        store2.insert(
+            "mem://crs_ma_u16_b.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 1.0),
+        );
+        store2.insert(
+            "mem://crs_ma_f32_b.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 2.0),
+        );
+        // Multi-asset LastBandHigh where asset 0 has no nodata and last asset has nodata=-9999.0
+        store2.insert(
+            "mem://crs_ma_lb_v1.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 10.0),
+        );
+        store2.insert(
+            "mem://crs_ma_lb_s1.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _, _| -9999.0),
+        );
+        store2.insert(
+            "mem://crs_ma_lb_v2.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 20.0),
+        );
+        store2.insert(
+            "mem://crs_ma_lb_s2.tif",
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _, _| -5.0),
+        );
+        let tiler2 = TilerContext::new(store2, 4 * 1024 * 1024);
+
+        let ma_mean_scenes = vec![
+            vec!["mem://crs_ma_u16_a.tif".to_string(), "mem://crs_ma_f32_a.tif".to_string()],
+            vec!["mem://crs_ma_u16_b.tif".to_string(), "mem://crs_ma_f32_b.tif".to_string()],
+        ];
+        let mut p_ma = base_params(&ma_mean_scenes, bbox, &CrsModel::Geographic);
+        p_ma.fixed_dims = Some((4, 4));
+        p_ma.selection = Some(Selection::Mean);
+        p_ma.want_array = true;
+        p_ma.return_mask = false;
+        let cb_ma = CrsMosaicCallbacks {
+            build_bands: |cog: &OpenedCog, _: usize| {
+                // Intentionally compute `whole` from `cogs[0]` (Uint16 -> true) to prove
+                // `render_crs_bbox_mosaic` gates it with the full scene `DtypeRule`!
+                let whole = cog.index.full_res().sample_type.storable_range().is_some();
+                Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, whole))
+            },
+            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
+        };
+        let (npy_ma, _) = render_crs_bbox_mosaic(&tiler2, &p_ma, cb_ma).await.unwrap();
+        let vals_ma = parse_npy_f32(&npy_ma);
+        assert_eq!(vals_ma.len(), 2 * 16);
+        assert!(
+            vals_ma[..16].iter().all(|&v| (v - 1.5).abs() < 1e-4),
+            "multi-asset band 1 mean: expected 1.5, got {:?}",
+            &vals_ma[..4]
+        );
+        assert!(
+            vals_ma[16..].iter().all(|&v| (v - 1.75).abs() < 1e-4),
+            "multi-asset band 2 mean: expected 1.75, got {:?}",
+            &vals_ma[16..20]
+        );
+
+        let ma_lb_scenes = vec![
+            vec!["mem://crs_ma_lb_v1.tif".to_string(), "mem://crs_ma_lb_s1.tif".to_string()],
+            vec!["mem://crs_ma_lb_v2.tif".to_string(), "mem://crs_ma_lb_s2.tif".to_string()],
+        ];
+        let mut p_malb = base_params(&ma_lb_scenes, bbox, &CrsModel::Geographic);
+        p_malb.fixed_dims = Some((4, 4));
+        p_malb.selection = Some(Selection::LastBandHigh);
+        p_malb.want_array = true;
+        p_malb.return_mask = false;
+        let cb_malb = CrsMosaicCallbacks {
+            build_bands: |_: &OpenedCog, _: usize| {
+                Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, false))
+            },
+            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
+        };
+        let (npy_malb, _) = render_crs_bbox_mosaic(&tiler2, &p_malb, cb_malb).await.unwrap();
+        let vals_malb = parse_npy_f32(&npy_malb);
+        assert!(
+            vals_malb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
+            "multi-asset LastBandHigh last-asset nodata: expected 20.0, got {:?}",
+            &vals_malb[..4]
         );
     }
 }

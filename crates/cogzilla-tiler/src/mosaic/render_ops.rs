@@ -52,11 +52,22 @@ pub fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, sample_type: Samp
         && sample_type.storable_range().is_some()
 }
 
-fn style_is_expr(style: &RenderStyle) -> bool {
-    matches!(
-        style,
-        RenderStyle::ExprVm { .. } | RenderStyle::ExprRgb { .. } | RenderStyle::ExprMulti { .. }
-    )
+fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
+    match style {
+        RenderStyle::SingleBand { band_1based: 1, .. } => data_bands == 1,
+        RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            ..
+        } => data_bands == 3,
+        RenderStyle::MultiBand { bands_1based } => {
+            bands_1based.len() == usize::from(data_bands)
+                && bands_1based
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &b)| usize::from(b) == i + 1)
+        }
+        _ => false,
+    }
 }
 
 pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
@@ -720,8 +731,8 @@ where
             );
             let score_raw = if matches!(step, Ok(SceneRenderStep::Rendered(_)))
                 && method.accepts_quality_expr()
-                && style_is_expr(&scene_bands)
                 && data_bands >= 1
+                && !style_is_full_identity_bands(&scene_bands, data_bands)
             {
                 let raw_style = RenderStyle::MultiBand {
                     bands_1based: (1..=data_bands).collect(),
@@ -756,10 +767,11 @@ where
             };
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
                 && scene_dtype_rule.is_all_integer();
+            let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = opts
                 .nodata
-                .or(cogs[0].index.nodata_f64)
-                .or_else(|| cogs[0].index.nodata.map(f64::from))
+                .or(absent_cog.index.nodata_f64)
+                .or_else(|| absent_cog.index.nodata.map(f64::from))
                 .unwrap_or(0.0);
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
@@ -2185,9 +2197,59 @@ mod tests {
         ];
         let prog = ExprProgram::compile("b1").unwrap();
 
-        for (method, expected) in [
-            (Selection::QualityHigh, 20.0f32),
-            (Selection::QualityLow, 80.0f32),
+        for (style, quality_expr, method, expected) in [
+            (
+                RenderStyle::ExprVm {
+                    prog: prog.clone(),
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                20.0f32,
+            ),
+            (
+                RenderStyle::ExprVm {
+                    prog: prog.clone(),
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityLow,
+                80.0f32,
+            ),
+            // Lowered `expression=b1&quality_expr=b2` -> SingleBand(1) must still score raw b2!
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                20.0f32,
+            ),
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityLow,
+                80.0f32,
+            ),
+            // Lowered `expression=b2&quality_expr=b1` -> SingleBand(2) must score raw b1 (Scene B: 80 > 20 -> b2=10)!
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 2,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b1",
+                Selection::QualityHigh,
+                10.0f32,
+            ),
         ] {
             let mut failed = Vec::new();
             let raw = render_mosaic_scenes_pixel_selection(
@@ -2196,11 +2258,7 @@ mod tests {
                 MosaicTileSpec {
                     tile,
                     tile_size,
-                    style: RenderStyle::ExprVm {
-                        prog: prog.clone(),
-                        rescale: (0.0, 100.0),
-                        colormap: ColormapName::Grayscale,
-                    },
+                    style,
                     resample: ResampleMode::Nearest,
                     format: OutputFormat::RawF32,
                     unscale: false,
@@ -2217,7 +2275,7 @@ mod tests {
                     has_custom_colormap: false,
                     colormap_explicit: false,
                     color_formula: None,
-                    quality_expr: Some("b2"),
+                    quality_expr: Some(quality_expr),
                 },
                 &mut failed,
                 MosaicPixelSelectionCallbacks {
@@ -2240,7 +2298,7 @@ mod tests {
                 .collect();
             assert!(
                 vals.iter().all(|&v| (v - expected).abs() < 1e-4),
-                "method={method:?}: expected {expected}, got {:?}",
+                "quality_expr={quality_expr} method={method:?}: expected {expected}, got {:?}",
                 &vals[..4]
             );
         }

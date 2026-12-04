@@ -270,7 +270,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .map(|(_, s, _)| *s)
             .unwrap_or(SampleType::Float32);
         let rule: DtypeRule = bufs.iter().map(|(_, s, _)| *s).collect();
-        let source_nodata = bufs.first().and_then(|(_, _, nd)| *nd);
+        // `LastBand*` compares the last stacked band, so take declared nodata from the last asset
+        // (identical to `first()` for single-asset scenes).
+        let source_nodata = bufs.last().and_then(|(_, _, nd)| *nd);
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
         let dst = slab.as_mut_slice();
         for (b, (buf, _, _)) in bufs.into_iter().enumerate() {

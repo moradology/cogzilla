@@ -526,7 +526,17 @@ impl<T: Sample> Fold<T> {
                 if scene.len() != kept.len() || *score_bands != bands {
                     return;
                 }
-                Self::score_and_keep(high, pixels, bands, *score_bands, &scene, &scene, kept, scores, program);
+                Self::score_and_keep(
+                    high,
+                    pixels,
+                    bands,
+                    *score_bands,
+                    &scene,
+                    &scene,
+                    kept,
+                    scores,
+                    program,
+                );
             }
             State::Moments { sum, squares, count } => {
                 let track_sq = !squares.is_empty();
@@ -593,6 +603,44 @@ impl<T: Sample> Fold<T> {
         }
     }
 
+    /// Take one scene whose `quality_expr` is evaluated on separate per-band `score_planes`
+    /// (`score_bands` slices of length `pixels` each) without flattening them into a contiguous
+    /// buffer, while `scene` (`bands * pixels`) provides the output values kept for winning
+    /// pixels. For non-quality methods this delegates to [`Fold::add`].
+    pub fn add_with_score_slices<P: AsRef<[T]>>(
+        &mut self,
+        scene: impl Iterator<Item = T>,
+        score_planes: &[P],
+    ) {
+        match &mut self.state {
+            State::Scored { kept, scores, program, score_bands } => {
+                self.scenes += 1;
+                let high = self.method != Selection::QualityLow;
+                let pixels = self.pixels;
+                let bands = self.bands;
+                let scene: Vec<T> = scene.take(kept.len()).collect();
+                if scene.len() != kept.len()
+                    || score_planes.len() != *score_bands
+                    || score_planes.iter().any(|p| p.as_ref().len() != pixels)
+                {
+                    return;
+                }
+                Self::score_and_keep_with(
+                    high,
+                    pixels,
+                    bands,
+                    *score_bands,
+                    &scene,
+                    |b, i| score_planes[b].as_ref()[i],
+                    kept,
+                    scores,
+                    program,
+                );
+            }
+            _ => self.add(scene),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep(
         high: bool,
@@ -605,10 +653,35 @@ impl<T: Sample> Fold<T> {
         scores: &mut [f64],
         program: &crate::point_expr::Program,
     ) {
+        Self::score_and_keep_with(
+            high,
+            pixels,
+            bands,
+            score_bands,
+            scene,
+            |b, i| score_scene[b * pixels + i],
+            kept,
+            scores,
+            program,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_and_keep_with(
+        high: bool,
+        pixels: usize,
+        bands: usize,
+        score_bands: usize,
+        scene: &[T],
+        score_at: impl Fn(usize, usize) -> T,
+        kept: &mut [T],
+        scores: &mut [f64],
+        program: &crate::point_expr::Program,
+    ) {
         let mut px_bands = vec![f64::NAN; score_bands];
         for i in 0..pixels {
             for (b, slot) in px_bands.iter_mut().enumerate() {
-                let v = score_scene[b * pixels + i];
+                let v = score_at(b, i);
                 *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
             }
             let score = program.eval(0, &px_bands);
