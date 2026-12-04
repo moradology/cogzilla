@@ -1718,4 +1718,302 @@ mod tests {
         let fp_shorter = build_resume_fingerprint(&patches[..1], &cfg).unwrap();
         assert_ne!(fp_shorter.manifest_hash, fp_base.manifest_hash);
     }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "cogzilla_ml_chip_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sorted_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_no_stray_temp_or_part_files(dir: &Path) {
+        let stray: Vec<String> = sorted_entry_names(dir)
+            .into_iter()
+            .filter(|n| n.contains(".tmp.") || n.contains(".tar.part"))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "expected zero stray temp/part files in {}, found: {stray:?}",
+            dir.display()
+        );
+    }
+
+    fn single_cog_recipe(uri: &str) -> DatasetRecipe {
+        DatasetRecipe {
+            version: Some(1),
+            modalities: vec![ModalitySpec {
+                name: "image".into(),
+                kind: ModalityKind::Cog,
+                uri: uri.into(),
+                bands: vec![],
+                assets: vec![],
+                variable: None,
+                expression: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            }],
+            labels: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_chip_webdataset_tar_atomic_write_and_overwrite_leave_no_part_or_tmp_files() {
+        use cogzilla_tiler::MemoryByteStore;
+
+        let tmp = TestTempDir::new("tar_atomic");
+        let patch0 = dummy_patch("patch_000000");
+        let cog_bytes = encode_modality_geotiff(&patch0, &dummy_modality("image", 1, 4, 4)).unwrap();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://tiny.tif", cog_bytes.to_vec());
+
+        let cfg = ChipConfig {
+            recipe: single_cog_recipe("mem://tiny.tif"),
+            format: ChipFormat::WebDatasetTar,
+            out_dir: tmp.path().to_path_buf(),
+            shard_size: 16,
+            resume: false,
+            continue_on_error: false,
+            concurrency: 2,
+            ..ChipConfig::default()
+        };
+
+        // Initial atomic shard creation.
+        let summary1 = run_chip_with_store(store.clone(), std::slice::from_ref(&patch0), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary1.patches_emitted, 1);
+        assert_eq!(summary1.shards_written, 1);
+        assert_no_stray_temp_or_part_files(tmp.path());
+
+        let shard_path = tmp.path().join("shard-00000.tar");
+        let entries1 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+        let names1: Vec<&str> = entries1.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names1,
+            vec!["patch_000000.image.safetensors", "patch_000000.json"]
+        );
+
+        // Atomic overwrite of the existing shard with 2 patches.
+        let patch1 = dummy_patch("patch_000001");
+        let summary2 = run_chip_with_store(store, &[patch0, patch1], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary2.patches_emitted, 2);
+        assert_eq!(summary2.shards_written, 1);
+        assert_no_stray_temp_or_part_files(tmp.path());
+
+        let entries2 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+        let names2: Vec<&str> = entries2.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names2,
+            vec![
+                "patch_000000.image.safetensors",
+                "patch_000000.json",
+                "patch_000001.image.safetensors",
+                "patch_000001.json",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_chip_webdataset_tar_error_cleans_up_part_file_and_preserves_existing_shard() {
+        use cogzilla_tiler::MemoryByteStore;
+
+        let tmp = TestTempDir::new("tar_err");
+        let shard_path = tmp.path().join("shard-00000.tar");
+        let sentinel = b"existing-good-shard-bytes";
+        std::fs::write(&shard_path, sentinel).unwrap();
+
+        let store = MemoryByteStore::new();
+        let cfg = ChipConfig {
+            recipe: single_cog_recipe("mem://missing.tif"),
+            format: ChipFormat::WebDatasetTar,
+            out_dir: tmp.path().to_path_buf(),
+            shard_size: 4,
+            resume: false,
+            continue_on_error: false,
+            concurrency: 1,
+            ..ChipConfig::default()
+        };
+
+        let err = run_chip_with_store(store, &[dummy_patch("patch_fail")], &cfg)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // Original shard must remain untouched and PartFileGuard must unlink the `.tar.part.*` file.
+        assert_eq!(std::fs::read(&shard_path).unwrap(), sentinel);
+        assert_no_stray_temp_or_part_files(tmp.path());
+    }
+
+    #[derive(Clone)]
+    struct PendingStore {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl ByteStore for PendingStore {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+
+        async fn get_bytes_capped(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+        ) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
+            self.entered.notify_waiters();
+            std::future::pending().await
+        }
+    }
+
+    impl CogBlockStore for PendingStore {}
+    impl ZarrByteStore for PendingStore {}
+
+    #[tokio::test]
+    async fn run_chip_webdataset_tar_drop_cancels_cleanly_and_unlinks_part_file() {
+        let tmp = TestTempDir::new("tar_cancel");
+        let shard_path = tmp.path().join("shard-00000.tar");
+        let sentinel = b"existing-good-shard-before-cancel";
+        std::fs::write(&shard_path, sentinel).unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let store = PendingStore {
+            entered: Arc::clone(&entered),
+        };
+        let cfg = ChipConfig {
+            recipe: single_cog_recipe("mem://hangs.tif"),
+            format: ChipFormat::WebDatasetTar,
+            out_dir: tmp.path().to_path_buf(),
+            shard_size: 4,
+            resume: false,
+            continue_on_error: false,
+            concurrency: 1,
+            ..ChipConfig::default()
+        };
+        let patches = vec![dummy_patch("patch_cancel")];
+
+        {
+            let mut fut = std::pin::pin!(run_chip_with_store(store, &patches, &cfg));
+            let notified = entered.notified();
+            tokio::select! {
+                _ = &mut fut => panic!("PendingStore must never resolve"),
+                () = notified => {}
+            }
+
+            // Confirm the `.tar.part.*` file is actually live on disk while suspended at `st.next().await`.
+            let part_files: Vec<String> = sorted_entry_names(tmp.path())
+                .into_iter()
+                .filter(|n| n.starts_with("shard-00000.tar.part."))
+                .collect();
+            assert_eq!(
+                part_files.len(),
+                1,
+                "expected active .tar.part.* file before cancellation, found: {part_files:?}"
+            );
+            // `fut` drops here, exercising `PartFileGuard::drop` after `TarWriter` drops.
+        }
+
+        assert_no_stray_temp_or_part_files(tmp.path());
+        assert_eq!(std::fs::read(&shard_path).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn write_dir_patch_atomic_write_overwrite_and_failure_cleanup() {
+        use crate::tensor::decode_safetensors;
+
+        let tmp = TestTempDir::new("dir_patch");
+        let ep_v1 = EvaluatedPatch {
+            patch: dummy_patch("patch_dir_01"),
+            modalities: vec![dummy_modality("image", 1, 4, 4)],
+            label: None,
+        };
+
+        write_dir_patch(tmp.path(), &ep_v1, ChipFormat::SafeTensorsDir).unwrap();
+        assert_eq!(
+            sorted_entry_names(tmp.path()),
+            vec!["patch_dir_01.json", "patch_dir_01.safetensors"]
+        );
+        let raw_v1 = std::fs::read(tmp.path().join("patch_dir_01.safetensors")).unwrap();
+        let decoded_v1 = decode_safetensors(&raw_v1).unwrap();
+        assert_eq!(decoded_v1.tensors["data"].1, vec![1, 4, 4]);
+
+        // Overwrite existing patch outputs atomically with 2 channels.
+        let ep_v2 = EvaluatedPatch {
+            patch: dummy_patch("patch_dir_01"),
+            modalities: vec![dummy_modality("image", 2, 4, 4)],
+            label: None,
+        };
+        write_dir_patch(tmp.path(), &ep_v2, ChipFormat::SafeTensorsDir).unwrap();
+        assert_eq!(
+            sorted_entry_names(tmp.path()),
+            vec!["patch_dir_01.json", "patch_dir_01.safetensors"]
+        );
+        let raw_v2 = std::fs::read(tmp.path().join("patch_dir_01.safetensors")).unwrap();
+        let decoded_v2 = decode_safetensors(&raw_v2).unwrap();
+        assert_eq!(decoded_v2.tensors["data"].1, vec![2, 4, 4]);
+
+        // Blocking the target `.json` with a directory causes atomic rename to fail;
+        // the directory stays intact and zero `.tmp.*` files leak.
+        let blocked = tmp.path().join("patch_dir_02.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let ep_blocked = EvaluatedPatch {
+            patch: dummy_patch("patch_dir_02"),
+            modalities: vec![dummy_modality("image", 1, 4, 4)],
+            label: None,
+        };
+        assert!(write_dir_patch(tmp.path(), &ep_blocked, ChipFormat::SafeTensorsDir).is_err());
+        assert!(blocked.is_dir());
+        assert_no_stray_temp_or_part_files(tmp.path());
+    }
 }
