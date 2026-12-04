@@ -331,6 +331,9 @@ impl Plan {
         // An item's document is large and stored out of line, so reading an href out of it
         // costs more than everything else a row needs. The first query of a walk reads
         // hrefs ($7), because most walks end in it; later ones leave them for the few rows kept.
+        // Ensure a deterministic total order across OFFSET pagination so tied rows across
+        // collections cannot shift between page 1 and continuation cursors.
+        let orderby = deterministic_orderby(&orderby);
         let sql = format!(
             "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, \
              tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF_WHEN_RELATIVE} END \
@@ -504,6 +507,26 @@ impl Plan {
             asked = Instant::now();
         }
     }
+}
+
+/// Append primary-key tie-breakers (`collection`, `id`) when absent so `OFFSET`
+/// pagination across `REPEATABLE READ` queries has a deterministic total order.
+fn deterministic_orderby(orderby: &str) -> String {
+    let mut out = orderby.trim().to_string();
+    let has_term = |col: &str| {
+        orderby.split(',').any(|term| {
+            term.split_whitespace()
+                .next()
+                .is_some_and(|head| head.trim_matches('"').eq_ignore_ascii_case(col))
+        })
+    };
+    if !has_term("collection") {
+        out.push_str(", collection ASC");
+    }
+    if !has_term("id") {
+        out.push_str(", id ASC");
+    }
+    out
 }
 
 /// The runs of a plan's chunks: one chunk with rows, then two, then four, each with the
@@ -716,6 +739,13 @@ mod tests {
 
     fn ts(secs: u64) -> Bound {
         Timestamp::Value(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn deterministic_orderby_appends_missing_pk_tiebreakers() {
+        assert_eq!(deterministic_orderby("datetime DESC, id DESC"), "datetime DESC, id DESC, collection ASC");
+        assert_eq!(deterministic_orderby("datetime ASC, collection DESC, id ASC"), "datetime ASC, collection DESC, id ASC");
+        assert_eq!(deterministic_orderby("datetime DESC"), "datetime DESC, collection ASC, id ASC");
     }
 
     #[test]
