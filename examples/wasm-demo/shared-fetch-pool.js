@@ -1385,6 +1385,9 @@ export class SharedFetchPool {
       stallTimer = setTimeout(() => {
         stallTimer = null;
         if (settled || parentSignal?.aborted) return;
+        // Never fire a hedge when the browser's 6-socket HTTP/1.1 pool is already saturated;
+        // otherwise the hedge just queues behind active flights and wastes tail bytes.
+        if (this._inFlight.size >= 5) return;
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
         const bps = received / elapsedSec;
         if (received >= 128 * 1024 && bps > this._peerFastBps) {
