@@ -3468,6 +3468,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ttl_expiry_keeps_unchanged_shard_bytes_and_notices_overwritten_ones() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://zarr/c/0", b"payload1idx1".to_vec());
+        let caches = Arc::new(ZarrCaches::default());
+        let base = ByteStoreZarrAdapter::from_url("mem://zarr", store.clone(), caches).unwrap();
+        let read = async |generation| {
+            let adapter = base.with_cache_scope(&data_generation_scope("root", generation));
+            let (index, _, etag) = adapter
+                .get_suffix_with_size_and_validator("c/0", 4)
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = adapter.get_range_validated("c/0", 0, 8, etag.as_deref()).await;
+            (index, payload.unwrap().unwrap())
+        };
+
+        let first = read(1).await;
+        let downloaded = store.bytes_read();
+        assert_eq!(read(2).await, first);
+        assert_eq!(store.bytes_read() - downloaded, 4, "only the index is read again");
+
+        store.insert("mem://zarr/c/0", b"payload2idx2".to_vec());
+        assert_eq!(read(3).await, (b"idx2".to_vec(), b"payload2".to_vec()));
+    }
+
+    #[tokio::test]
     async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_generations() {
         let store = MemoryByteStore::new();
         store.insert("mem://zarr/data/c/0/0", b"gen1-chunk".to_vec());
