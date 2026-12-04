@@ -20,7 +20,7 @@ pub enum TilerError {
     Tms(#[from] TmsError),
     #[cfg(feature = "zarr")]
     #[error("Zarr error: {0}")]
-    Zarr(#[from] ZarrError),
+    Zarr(ZarrError),
     #[error("invalid request: {0}")]
     BadRequest(String),
     #[error("payload too large: {0}")]
@@ -41,6 +41,16 @@ pub enum TilerError {
     Work(#[from] cogzilla_raster::WorkError),
     #[error("{0}")]
     Shared(Arc<TilerError>),
+}
+
+#[cfg(feature = "zarr")]
+impl From<ZarrError> for TilerError {
+    fn from(err: ZarrError) -> Self {
+        match err {
+            ZarrError::Work(w) => Self::Work(w),
+            other => Self::Zarr(other),
+        }
+    }
 }
 
 #[cfg(feature = "mosaic")]
@@ -363,6 +373,25 @@ mod tests {
                 .kind(),
                 ErrorKind::Io
             );
+            let too_large = TilerError::from(ZarrError::Work(
+                cogzilla_raster::WorkError::TooLarge {
+                    needed: 32,
+                    limit: 16,
+                },
+            ));
+            assert!(matches!(
+                too_large,
+                TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })
+            ));
+            let busy = TilerError::from(ZarrError::Work(cogzilla_raster::WorkError::Busy {
+                needed: 32,
+                available: 8,
+                limit: 32,
+            }));
+            assert!(matches!(
+                busy,
+                TilerError::Work(cogzilla_raster::WorkError::Busy { .. })
+            ));
         }
     }
 

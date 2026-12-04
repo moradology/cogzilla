@@ -232,17 +232,23 @@ impl PreparedZarrZone {
         Ok(Some((zone, work_lease)))
     }
 
-    /// Retained heap bytes held by `self.cov` and any per-cell geometry buffer (`PerCell` / `Line`).
+    /// Retained heap bytes held by `self.cov` and any geometry area/length buffer.
     #[inline]
     pub fn retained_bytes(&self) -> u64 {
         let cov_bytes = (self.cov.len() as u64).saturating_mul(8);
         let geom_bytes = match &self.geom {
-            PreparedZonalGeom::Polygon {
-                area_model: PixelAreaModel::PerCell { vals, .. },
-                ..
-            } => (vals.len() as u64).saturating_mul(8),
+            PreparedZonalGeom::Polygon { area_model, .. } => match area_model {
+                PixelAreaModel::Constant(_) => 0,
+                PixelAreaModel::PerRow(vals)
+                | PixelAreaModel::PerCell { vals, .. }
+                | PixelAreaModel::Lattice { vals, .. } => (vals.len() as u64).saturating_mul(8),
+                PixelAreaModel::Separable {
+                    col_widths,
+                    row_factors,
+                } => (col_widths.len().saturating_add(row_factors.len()) as u64).saturating_mul(8),
+            },
             PreparedZonalGeom::Line { line_len_m } => (line_len_m.len() as u64).saturating_mul(8),
-            _ => 0,
+            PreparedZonalGeom::Point => 0,
         };
         cov_bytes.saturating_add(geom_bytes)
     }
@@ -405,7 +411,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     };
     let var_name = sel_var.name.as_str();
     let var_meta = sel_var.meta;
-    let Some((zone, _zone_lease)) = PreparedZarrZone::prepare_with_working_mem(
+    let Some((zone, mut zone_lease)) = PreparedZarrZone::prepare_with_working_mem(
         var_meta,
         &sel_var.dims,
         geo,
@@ -443,21 +449,24 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
             bands.len().saturating_add(1),
             4,
         ])
+        .and_then(|b| zone.retained_bytes().checked_add(b))
         .ok_or_else(|| {
             ZarrError::Work(caches.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::NativeZonal,
                 u64::MAX,
             ))
         })?;
-        let _expr_planes_lease =
-            if expr_planes_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                caches.working_mem.try_acquire_at(
+        if expr_planes_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            if zone_lease.bytes() == 0 {
+                zone_lease = caches.working_mem.try_acquire_at(
                     cogzilla_raster::WorkingMemorySite::NativeZonal,
                     expr_planes_bytes,
-                )?
+                )?;
             } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+                zone_lease.try_grow_to(expr_planes_bytes)?;
+            }
+        }
+        let _zone_lease = zone_lease;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
             let wb = read_zarr_window(&ZarrWindowReadParams {
@@ -534,24 +543,28 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     let mut out = serde_json::Map::with_capacity(bands.len());
     let is_wide_f64 = var_meta.dtype.needs_f64()
         || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some());
-    let plane_bytes = cogzilla_raster::checked_working_bytes(&[
+    let total_plane_bytes = cogzilla_raster::checked_working_bytes(&[
         win_len,
         if is_wide_f64 { 8 } else { 4 },
     ])
+    .and_then(|b| zone.retained_bytes().checked_add(b))
     .ok_or_else(|| {
         ZarrError::Work(caches.working_mem.reject_too_large_at(
             cogzilla_raster::WorkingMemorySite::NativeZonal,
             u64::MAX,
         ))
     })?;
-    let _plane_lease = if plane_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        caches.working_mem.try_acquire_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            plane_bytes,
-        )?
-    } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
-    };
+    if total_plane_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        if zone_lease.bytes() == 0 {
+            zone_lease = caches.working_mem.try_acquire_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                total_plane_bytes,
+            )?;
+        } else {
+            zone_lease.try_grow_to(total_plane_bytes)?;
+        }
+    }
+    let _zone_lease = zone_lease;
     for (label, selection) in bands {
         let wb = read_zarr_window(&ZarrWindowReadParams {
             store,

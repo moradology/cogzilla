@@ -137,11 +137,20 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::Codec { .. }
         | ZarrError::UpstreamError { .. }
         | ZarrError::Io { .. } => super::HttpErrorClass::UpstreamFault,
+        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }) => {
+            super::HttpErrorClass::PayloadTooLarge
+        }
         _ => super::HttpErrorClass::Internal,
     }
 }
 
 pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
+    if matches!(
+        err,
+        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. })
+    ) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     classify_zarr_error(err).status()
 }
 
@@ -251,6 +260,15 @@ pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
+    if matches!(
+        err,
+        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. })
+    ) {
+        resp.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+    }
     append_vary_accept(resp.headers_mut());
     resp
 }

@@ -641,9 +641,8 @@ where
 }
 
 /// Estimate peak transient working memory (bytes) for [`compute_dataset_polygon_stats`]
-/// across the `alpha` mask (`N`), converted `f32` band planes (`4 * bands * N`), and
-/// exact-coverage rasterization (`24 * N + 8 * H`), optionally including the retained typed
-/// [`RasterBuffer`](crate::buffer::RasterBuffer) (`sample_bytes * bands * N`).
+/// after [`DatasetReader::read`] returns `buf`: the larger of the conversion peak
+/// (`typed_buf + alpha + f32_planes`) and the rasterization peak (`f32_planes + 24*N + 8*H`).
 pub(crate) fn estimate_dataset_zonal_working_bytes(
     w: usize,
     h: usize,
@@ -657,12 +656,8 @@ pub(crate) fn estimate_dataset_zonal_working_bytes(
         .checked_mul(24)?
         .checked_add((h as u64).checked_mul(8)?)?;
     let stats_peak = planes_bytes.checked_add(coverage_bytes)?;
-    if typed_sample_bytes == 0 {
-        // Pre-read reservation: alpha + f32 planes + coverage (reader.read accounts for its own
-        // typed buffer during I/O, avoiding double-charging).
-        return stats_peak.checked_add(n);
-    }
-    let typed_bytes = cogzilla_raster::checked_working_bytes(&[w, h, bands, typed_sample_bytes])?;
+    let typed_bytes =
+        cogzilla_raster::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
     let convert_peak = typed_bytes.checked_add(n)?.checked_add(planes_bytes)?;
     Some(convert_peak.max(stats_peak))
 }
@@ -685,35 +680,9 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
     } else {
         (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
     };
-    let est_bands = match &read_opts.bands {
-        crate::plan::BandSelection::Indices(v) if !v.is_empty() => v.len(),
-        crate::plan::BandSelection::Expr(_) | crate::plan::BandSelection::Complex { .. } => 1,
-        crate::plan::BandSelection::ExprMulti(v) if !v.is_empty() => v.len(),
-        _ => (reader.info().band_count as usize).max(1),
-    };
-    let mut work_lease = if let Some(budget) = reader.working_mem() {
-        let pre_est =
-            estimate_dataset_zonal_working_bytes(w as usize, h as usize, est_bands, 0).ok_or_else(
-                || {
-                    TilerError::Work(budget.reject_too_large_at(
-                        cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                        u64::MAX,
-                    ))
-                },
-            )?;
-        if pre_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            budget.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                pre_est,
-            )?
-        } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
-        }
-    } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
-    };
-
     let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
+    // Let `reader.read` admit its own I/O & decode buffers without holding a nested reservation
+    // for downstream conversion/coverage buffers that do not exist yet (#1904).
     let buf = reader.read(&geobox, read_opts).await?;
     let n = buf.pixels();
     let sample_bytes = match &buf.storage {
@@ -731,7 +700,7 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
             .unwrap_or(4)
             .max(1),
     };
-    if let Some(budget) = reader.working_mem() {
+    let mut work_lease = if let Some(budget) = reader.working_mem() {
         let exact_peak = estimate_dataset_zonal_working_bytes(
             buf.width(),
             buf.height(),
@@ -745,16 +714,16 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
             ))
         })?;
         if exact_peak >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            if work_lease.bytes() == 0 {
-                work_lease = budget.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                    exact_peak,
-                )?;
-            } else {
-                work_lease.try_grow_to(exact_peak)?;
-            }
+            budget.try_acquire_at(
+                cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
+                exact_peak,
+            )?
+        } else {
+            cogzilla_raster::WorkingMemoryLease::inert()
         }
-    }
+    } else {
+        cogzilla_raster::WorkingMemoryLease::inert()
+    };
     let alpha = buf.mask.to_alpha_vec(n);
     let (mut planes, mut keys, mut names) =
         (Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()));
@@ -1162,13 +1131,13 @@ mod unit_tests {
             PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
                 .unwrap();
 
-        // 1024x1024 1-band pre-read estimate: alpha (1 MiB) + f32 plane (4 MiB) + coverage (24 MiB + 8 KiB) = 29 MiB + 8 KiB.
+        // 1024x1024 1-band f32 post-read peak: max(4 + 1 + 4 = 9 MiB, 4 + 24 MiB + 8 KiB = 28 MiB + 8 KiB).
         assert_eq!(
-            estimate_dataset_zonal_working_bytes(1024, 1024, 1, 0),
-            Some(29 * 1024 * 1024 + 8 * 1024)
+            estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4),
+            Some(28 * 1024 * 1024 + 8 * 1024)
         );
 
-        // 1. Oversized (16 MiB budget) -> WorkError::TooLarge before reader.read.
+        // 1. Oversized (16 MiB budget < 28 MiB peak) -> WorkError::TooLarge.
         let store1 = MemoryByteStore::new();
         store1.insert("mem://ds_wm.tif", tif.clone());
         let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
@@ -1191,15 +1160,15 @@ mod unit_tests {
         );
         assert_eq!(tight.snapshot().live_bytes, 0);
 
-        // 2. Contended (40 MiB budget with 20 MiB held -> 20 MiB free < 29 MiB) -> WorkError::Busy.
+        // 2. Contended (32 MiB budget with 12 MiB held -> 20 MiB free < 28 MiB) -> WorkError::Busy.
         let store2 = MemoryByteStore::new();
         store2.insert("mem://ds_wm.tif", tif);
-        let shared = Arc::new(WorkingMemoryBudget::new(40 * 1024 * 1024));
+        let shared = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
         let ctx2 = Arc::new(
             TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared)),
         );
         let reader2 = CogReader::open(ctx2, "mem://ds_wm.tif").await.unwrap();
-        let held = shared.try_acquire(20 * 1024 * 1024).unwrap();
+        let held = shared.try_acquire(12 * 1024 * 1024).unwrap();
         let err_busy = compute_dataset_polygon_stats(
             &reader2,
             &pm,
@@ -1214,7 +1183,20 @@ mod unit_tests {
             matches!(err_busy, TilerError::Work(WorkError::Busy { .. })),
             "expected WorkError::Busy, got {err_busy:?}"
         );
+
+        // 3. Idle 32 MiB budget succeeds on a 1024x1024 1-band COG read (no nested Busy with reader.read).
         drop(held);
+        let ok = compute_dataset_polygon_stats(
+            &reader2,
+            &pm,
+            bbox,
+            1024,
+            &ReadOpts::default(),
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!((ok["b1"]["mean"].as_f64().unwrap() - 5.0).abs() < 1e-4);
         assert_eq!(shared.snapshot().live_bytes, 0);
     }
 }

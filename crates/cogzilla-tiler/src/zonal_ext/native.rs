@@ -53,11 +53,12 @@ pub fn burn_zones_to_geobox(
 
 /// Estimate peak transient working memory (bytes) for [`compute_native_exact_multi_cog_expr_stats`]:
 /// pinned decoded source tiles across all referenced slots + retained `f32` band planes +
-/// evaluated expression plane + exact-coverage rasterization (`24*N + 8*H`).
+/// evaluated expression output planes (`expr_count`) + exact-coverage rasterization (`24*N + 8*H`).
 fn estimate_multi_cog_expr_working_bytes(
     cogs: &[Arc<OpenedCog>],
     ifd_idx: usize,
     ref_slots: &[u16],
+    expr_count: usize,
     win: &TileWindow,
 ) -> Option<u64> {
     let n_blocks = win.blocks_x.checked_mul(win.blocks_y)?;
@@ -82,32 +83,27 @@ fn estimate_multi_cog_expr_working_bytes(
     }
     let stitched_bytes =
         cogzilla_raster::checked_working_bytes(&[win.n_px, ref_slots.len().max(1), 4])?;
-    let eval_plane_bytes = cogzilla_raster::checked_working_bytes(&[win.n_px, 4])?;
+    let eval_planes_bytes =
+        cogzilla_raster::checked_working_bytes(&[win.n_px, expr_count.max(1), 4])?;
     let win_h = win.r1.saturating_sub(win.r0);
     let coverage_bytes = (win.n_px as u64)
         .checked_mul(24)?
         .checked_add((win_h as u64).checked_mul(8)?)?;
     pinned_tiles_bytes
         .checked_add(stitched_bytes)?
-        .checked_add(eval_plane_bytes)?
+        .checked_add(eval_planes_bytes)?
         .checked_add(coverage_bytes)
 }
 
 #[cfg(feature = "mosaic")]
-#[allow(clippy::too_many_arguments)]
-fn estimate_mosaic_fold_working_bytes(
+fn max_mosaic_asset_tile_bytes(
     cogs: &[Arc<OpenedCog>],
     ifd_idx: usize,
-    method: Selection,
-    scenes: usize,
     nb: usize,
     win: &TileWindow,
 ) -> Option<u64> {
-    let scene_bytes = cogzilla_raster::checked_working_bytes(&[nb, win.n_px, 4])?;
-    let fold_working = Fold::<f32>::working_bytes(method, nb, win.n_px) as u64;
-    let fold_held = Fold::<f32>::held_bytes(method, scenes, nb, win.n_px) as u64;
     let grid_blocks = win.blocks_x.checked_mul(win.blocks_y)?;
-    let mut max_asset_tile_bytes: u64 = 0;
+    let mut max_bytes: u64 = 0;
     for cog in cogs {
         let asset_ifd = &cog.index.ifds[ifd_idx];
         let is_planar = matches!(asset_ifd.planar_config, PlanarConfig::Planar);
@@ -129,8 +125,22 @@ fn estimate_mosaic_fold_working_bytes(
             tile_bands,
             sample_bytes,
         ])?;
-        max_asset_tile_bytes = max_asset_tile_bytes.max(bytes);
+        max_bytes = max_bytes.max(bytes);
     }
+    Some(max_bytes)
+}
+
+#[cfg(feature = "mosaic")]
+fn estimate_mosaic_fold_working_bytes(
+    method: Selection,
+    scenes: usize,
+    nb: usize,
+    win: &TileWindow,
+    max_asset_tile_bytes: u64,
+) -> Option<u64> {
+    let scene_bytes = cogzilla_raster::checked_working_bytes(&[nb, win.n_px, 4])?;
+    let fold_working = Fold::<f32>::working_bytes(method, nb, win.n_px) as u64;
+    let fold_held = Fold::<f32>::held_bytes(method, scenes, nb, win.n_px) as u64;
     let win_h = win.r1.saturating_sub(win.r0);
     let coverage_bytes = (win.n_px as u64)
         .checked_mul(24)?
@@ -231,14 +241,15 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     }
 
     // Reserve peak working memory (pinned source tiles across all slots + stitched planes +
-    // expression eval + exact coverage) BEFORE issuing concurrent COG tile fetches (#1904).
-    let total_est_bytes = estimate_multi_cog_expr_working_bytes(cogs, ifd_idx, &ref_slots, &win)
-        .ok_or_else(|| {
-            TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
-        })?;
+    // expression eval outputs + exact coverage) BEFORE issuing concurrent COG tile fetches (#1904).
+    let total_est_bytes =
+        estimate_multi_cog_expr_working_bytes(cogs, ifd_idx, &ref_slots, exprs.len(), &win)
+            .ok_or_else(|| {
+                TilerError::Work(ctx.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::NativeZonal,
+                    u64::MAX,
+                ))
+            })?;
     let mut work_lease = if total_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem.try_acquire_at(
             cogzilla_raster::WorkingMemorySite::NativeZonal,
@@ -286,7 +297,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let win_h = win.r1.saturating_sub(win.r0);
     let post_stitch_bytes = cogzilla_raster::checked_working_bytes(&[
         win.n_px,
-        band_bufs.len().saturating_add(1),
+        band_bufs.len().saturating_add(exprs.len().max(1)),
         4,
     ])
     .and_then(|b| {
@@ -500,13 +511,22 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
 
     // Reserve working memory for scene buffer + mosaic fold buffers + per-asset tiles + coverage
     // BEFORE allocating `Fold` / `scene_buf` or fetching tiles (after route-specific 400 caps, #1904).
-    let init_est_bytes =
-        estimate_mosaic_fold_working_bytes(&cogs, ifd_idx, method, 1, nb, &win).ok_or_else(|| {
+    let max_asset_tile_bytes =
+        max_mosaic_asset_tile_bytes(&cogs, ifd_idx, nb, &win).ok_or_else(|| {
             TilerError::Work(ctx.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::NativeZonal,
                 u64::MAX,
             ))
         })?;
+    let init_est_bytes =
+        estimate_mosaic_fold_working_bytes(method, 1, nb, &win, max_asset_tile_bytes).ok_or_else(
+            || {
+                TilerError::Work(ctx.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::NativeZonal,
+                    u64::MAX,
+                ))
+            },
+        )?;
     let mut work_lease = if init_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem.try_acquire_at(
             cogzilla_raster::WorkingMemorySite::NativeZonal,
@@ -554,7 +574,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             .map_err(catalog_err_to_tiler)?;
         if taken > 1 {
             let grown_est =
-                estimate_mosaic_fold_working_bytes(&cogs, ifd_idx, method, taken, nb, &win)
+                estimate_mosaic_fold_working_bytes(method, taken, nb, &win, max_asset_tile_bytes)
                     .ok_or_else(|| {
                         TilerError::Work(ctx.working_mem.reject_too_large_at(
                             cogzilla_raster::WorkingMemorySite::NativeZonal,
@@ -1080,16 +1100,10 @@ mod tests {
 
     #[tokio::test]
     async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edges_and_nodata_1904() {
-        use cogzilla_zonal::CoverageModel;
         use crate::cog_reader::CogReader;
         use crate::plan::ReadOpts;
         use crate::statistics::compute_statistics_with_options;
         use crate::zonal_ext::stream::compute_dataset_polygon_stats;
-
-        // Verify explicit CoverageModel variants are distinct and documented.
-        assert_ne!(CoverageModel::ExactAreaFraction, CoverageModel::AllTouchedBinary);
-        assert_ne!(CoverageModel::ExactAreaFraction, CoverageModel::SubCellGrid(4));
-        assert_eq!(CoverageModel::SubCellGrid(4), CoverageModel::SubCellGrid(4));
 
         // 16x16 WGS84 Float32 raster on [-10, 40, -9, 41] (cell size = 0.0625 deg):
         // varying pixel values + NaN nodata on both an interior cell and a fractional-edge cell.
@@ -1188,10 +1202,15 @@ mod tests {
             )
         };
         let (ref_count, ref_sum, ref_mean) = extract(&r_native);
-        // Fractional polygon (9.0 x 10.0 = 90.0 cells minus 1.0 interior NaN and 0.5 edge NaN = 88.5).
+        // Fractional polygon (9.0 x 10.0 = 90.0 cells minus 1.0 interior NaN and 0.5 edge NaN = 88.5)
+        // with exact coverage-weighted sum 7599.0.
         assert!(
             (ref_count - 88.5).abs() < 1e-4,
             "expected fractional count 88.5, got {ref_count}"
+        );
+        assert!(
+            (ref_sum - 7599.0).abs() < 1e-3,
+            "expected exact coverage-weighted sum 7599.0, got {ref_sum}"
         );
 
         let mut routes: Vec<(&str, serde_json::Value)> = vec![

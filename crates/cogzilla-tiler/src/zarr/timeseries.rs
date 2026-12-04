@@ -115,6 +115,17 @@ pub fn prepare_mask_slots(
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
+    prepare_mask_slots_with_working_mem(params, None, active_map, active_chunks)
+}
+
+/// Like [`prepare_mask_slots`], but enforces transient working-memory admission against
+/// `working_mem` before rasterizing the zone's coverage and geometry buffers.
+pub(crate) fn prepare_mask_slots_with_working_mem(
+    params: &ZarrMaskSlotParams<'_>,
+    working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    active_map: &mut BTreeMap<(u32, u32), usize>,
+    active_chunks: &mut Vec<(u32, u32)>,
+) -> Result<PreparedFeatureSlots, TilerError> {
     let ZarrMaskSlotParams {
         meta,
         dims,
@@ -125,8 +136,15 @@ pub fn prepare_mask_slots(
         tile_w,
         tile_h,
     } = *params;
-    let Some(zone) = PreparedZarrZone::prepare(meta, dims, geo, mask, empty_if_outside)
-        .map_err(zarr_err_to_tiler_err)?
+    let Some((zone, _zone_lease)) = PreparedZarrZone::prepare_with_working_mem(
+        meta,
+        dims,
+        geo,
+        mask,
+        empty_if_outside,
+        working_mem,
+    )
+    .map_err(zarr_err_to_tiler_err)?
     else {
         return Ok(PreparedFeatureSlots {
             geom_kind: cogzilla_zonal::geom_kind_for_mask(mask),
@@ -434,7 +452,7 @@ pub async fn timeseries_over_zones(
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();
     let mut prepared: Vec<PreparedFeatureSlots> = Vec::with_capacity(zones.len());
     for mask in zones {
-        prepared.push(prepare_mask_slots(
+        prepared.push(prepare_mask_slots_with_working_mem(
             &ZarrMaskSlotParams {
                 meta: &meta,
                 dims,
@@ -445,6 +463,7 @@ pub async fn timeseries_over_zones(
                 tile_w,
                 tile_h,
             },
+            Some(&caches.working_mem),
             &mut active_map,
             &mut active_chunks,
         )?);

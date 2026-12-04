@@ -72,30 +72,6 @@ pub enum ZonalGeomKind {
     Point,
 }
 
-/// Pixel-coverage weighting model used by zonal statistics pipelines.
-///
-/// Zonal routes explicitly distinguish between analytical sub-pixel coverage,
-/// binary all-touched inclusion, and uniform sub-cell supersampling:
-/// - [`Self::ExactAreaFraction`]: Exact analytical sub-pixel polygon intersection
-///   fraction in `[0.0, 1.0]` (`exactextract`-style scanline coverage). Used by
-///   native COG zonal, Zarr zonal, multi-COG/mosaic native zonal, generic
-///   `DatasetReader` zonal, and resampled polygon fallback without explicit
-///   `width`/`height`.
-/// - [`Self::AllTouchedBinary`]: Binary `{0.0, 1.0}` inclusion for every pixel
-///   touched by the geometry (`all_touched=true`). Used by explicit-dimensions
-///   (`width`/`height`) `/cog/statistics` and `BurnMode::Constant { all_touched: true }`.
-/// - [`Self::SubCellGrid`]: Uniform `n × n` sub-cell supersampling grid per pixel
-///   (for example, `SubCellGrid(4)` for 16 sub-samples per pixel).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CoverageModel {
-    /// Exact analytical sub-pixel area fraction in `[0.0, 1.0]`.
-    ExactAreaFraction,
-    /// Binary `{0.0, 1.0}` all-touched inclusion (`all_touched=true`).
-    AllTouchedBinary,
-    /// Uniform `n × n` sub-cell supersampling grid per pixel.
-    SubCellGrid(u32),
-}
-
 /// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
 #[inline]
 pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
