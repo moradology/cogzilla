@@ -233,6 +233,21 @@ class WorkerClient {
 
 export { WorkerClient };
 
+const FETCH_POOL_COUNTER_KEYS = [
+  'cacheHitsExact',
+  'cacheHitsSubrange',
+  'inFlightDedupHits',
+  'originDispatches',
+  'prunedBeforeDispatch',
+  'abortedOriginFetches',
+  'sharedFetchesPreserved',
+  'preflightGateWaits',
+  'evictions',
+  'versionInvalidations',
+  'bytesServedFromCache',
+  'bytesSavedByDedup',
+];
+
 export class CogzillaWorkerPool {
   constructor({
     clients,
@@ -272,6 +287,7 @@ export class CogzillaWorkerPool {
     this._compiledOptions = new Set(); // active poolHandle objects
     this._readyPromise = Promise.resolve();
     this._compilePending = new WeakMap(); // poolHandle -> Map<client, Promise>
+    this._fetchStatsBaseline = this._snapshotFetchPoolCounters();
   }
 
   get size() {
@@ -948,15 +964,55 @@ export class CogzillaWorkerPool {
     return recycled;
   }
 
+  _snapshotFetchPoolCounters() {
+    if (!this._fetchPool || typeof this._fetchPool.stats !== 'function') return null;
+    const raw = this._fetchPool.stats();
+    const snap = {};
+    for (const key of FETCH_POOL_COUNTER_KEYS) {
+      snap[key] = raw[key] || 0;
+    }
+    return snap;
+  }
+
+  _readFetchPoolStats() {
+    if (!this._fetchPool || typeof this._fetchPool.stats !== 'function') return null;
+    const raw = this._fetchPool.stats();
+    const base = this._fetchStatsBaseline;
+    const delta = {};
+    for (const key of FETCH_POOL_COUNTER_KEYS) {
+      delta[key] = Math.max(0, (raw[key] || 0) - (base?.[key] || 0));
+    }
+    const cacheHits = delta.cacheHitsExact + delta.cacheHitsSubrange + delta.inFlightDedupHits;
+    const bytesSaved = delta.bytesServedFromCache + delta.bytesSavedByDedup;
+    return {
+      ...delta,
+      cacheHits,
+      bytesSaved,
+      cachedSpans: raw.cachedSpans || 0,
+      usedBytes: raw.usedBytes || 0,
+      inFlight: raw.inFlight || 0,
+    };
+  }
+
+  /**
+   * Aggregate telemetry across ready workers and (when enabled) the main-thread `SharedFetchPool`.
+   *
+   * When `sharedFetch` is active, each worker's Rust store counts every response delivered through
+   * its `fetch()` bridge as a worker-level miss and adds the payload to `remote_bytes_fetched`,
+   * even when the main-thread broker satisfied the request from its compressed-span cache or via
+   * in-flight deduplication (`#1890`). Top-level `remote_bytes_fetched`, `cache_hits`, and
+   * `cache_misses` reconcile both layers so they reflect true origin wire bytes and combined
+   * cache hits, while `worker_*` and `shared_fetch` expose each layer independently.
+   */
   async cacheStats() {
     const readyClients = this.clients.filter((c) => c.ready);
     const all = await Promise.all(readyClients.map((c) => c.call({ op: 'cache_stats' })));
-    return all.reduce(
+    const workers = all.reduce(
       (acc, s) => {
-        acc.tiles_rendered += s.tiles_rendered;
-        acc.cache_hits += s.cache_hits;
-        acc.cache_misses += s.cache_misses;
-        acc.remote_bytes_fetched += s.remote_bytes_fetched;
+        acc.tiles_rendered += s.tiles_rendered || 0;
+        acc.cache_hits += s.cache_hits || 0;
+        acc.cache_misses += s.cache_misses || 0;
+        acc.remote_bytes_fetched += s.remote_bytes_fetched || 0;
         acc.memory_bytes += s.memory_bytes || 0;
         return acc;
       },
@@ -968,6 +1024,35 @@ export class CogzillaWorkerPool {
         memory_bytes: 0,
       },
     );
+
+    const sharedFetch = this._readFetchPoolStats();
+    if (!sharedFetch) {
+      return {
+        tiles_rendered: workers.tiles_rendered,
+        cache_hits: workers.cache_hits,
+        cache_misses: workers.cache_misses,
+        remote_bytes_fetched: workers.remote_bytes_fetched,
+        memory_bytes: workers.memory_bytes,
+        worker_cache_hits: workers.cache_hits,
+        worker_cache_misses: workers.cache_misses,
+        worker_bytes_received: workers.remote_bytes_fetched,
+        shared_fetch: null,
+      };
+    }
+
+    const brokerHits = sharedFetch.cacheHits;
+    const brokerBytesSaved = sharedFetch.bytesSaved;
+    return {
+      tiles_rendered: workers.tiles_rendered,
+      cache_hits: workers.cache_hits + brokerHits,
+      cache_misses: Math.max(0, workers.cache_misses - brokerHits),
+      remote_bytes_fetched: Math.max(0, workers.remote_bytes_fetched - brokerBytesSaved),
+      memory_bytes: workers.memory_bytes,
+      worker_cache_hits: workers.cache_hits,
+      worker_cache_misses: workers.cache_misses,
+      worker_bytes_received: workers.remote_bytes_fetched,
+      shared_fetch: sharedFetch,
+    };
   }
 
   async clearCaches() {
@@ -981,6 +1066,7 @@ export class CogzillaWorkerPool {
     this._stateEpoch += 1;
     this._clearEpoch += 1;
     this._fetchPool?.clearCache();
+    this._fetchStatsBaseline = this._snapshotFetchPoolCounters();
     // Dispatch worker `clear_caches` messages synchronously BEFORE any `await` so
     // subsequent `compileOptions`/`registerLocalFile` calls cannot race ahead of the clear.
     const workerClears = this.clients
@@ -1125,6 +1211,10 @@ export async function createCogzillaEngine(opts = {}) {
           cache_misses: s.cache_misses,
           remote_bytes_fetched: s.remote_bytes_fetched,
           memory_bytes: 0,
+          worker_cache_hits: s.cache_hits,
+          worker_cache_misses: s.cache_misses,
+          worker_bytes_received: s.remote_bytes_fetched,
+          shared_fetch: null,
         };
       } finally {
         if (typeof s.free === 'function') s.free();
