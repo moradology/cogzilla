@@ -981,13 +981,26 @@ pub async fn read_zarr_window<Z: ZarrStore>(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
+            let Some(window) = cogzilla_zarr::PixelWindow::new(x0..x1, y0..y1) else {
+                let window = cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
+                    sel_var.meta,
+                    &sel_var.dims,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                )?;
+                let wb = ZarrWindowBlocks { window, blocks: Vec::new(), scale_offset: None };
+                caches.record_window_metrics(&wb);
+                return Ok(wb);
+            };
             cogzilla_zarr::TemporalWindowRequest::new(
                 &sel_var.store_prefix,
                 sel_var.meta,
                 &sel_var.dims,
                 plan.op,
                 &plan.slices,
-                cogzilla_zarr::PixelWindow::new(x0, y0, x1, y1),
+                window,
             )
             .with_time_axis(plan.time_axis)
             .with_pinned(&plan.pinned)

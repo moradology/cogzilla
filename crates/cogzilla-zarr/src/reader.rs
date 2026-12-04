@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+pub use cogzilla_raster::PixelWindow;
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
@@ -3007,22 +3008,6 @@ pub trait TemporalCubeGpu: crate::store::MaybeSync {
     -> Result<Box<dyn TemporalGpuSession>, String>;
 }
 
-/// Half-open pixel window `[x0..x1, y0..y1]` in array pixel coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelWindow {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-}
-
-impl PixelWindow {
-    /// Construct a half-open pixel window `[x0..x1, y0..y1]`.
-    pub const fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
-        Self { x0, y0, x1, y1 }
-    }
-}
-
 /// Request parameters for streaming temporal reductions over a 3-D or N-D Zarr window.
 ///
 /// Replaces the 14–18 positional argument lists of `read_temporal_window*` with a self-documenting
@@ -3072,10 +3057,10 @@ impl<'a> TemporalWindowRequest<'a> {
             op,
             params: TemporalParams::default(),
             slices,
-            x0: window.x0,
-            y0: window.y0,
-            x1: window.x1,
-            y1: window.y1,
+            x0: window.col_start(),
+            y0: window.row_start(),
+            x1: window.col_end(),
+            y1: window.row_end(),
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
@@ -5032,7 +5017,7 @@ mod tests {
                 &dims,
                 TemporalOp::TrendSlope,
                 &slices,
-                PixelWindow::new(0, 0, 4, 4),
+                PixelWindow::new(0..4, 0..4).unwrap(),
             )
             .with_concurrency(4)
             .with_caps(small_caps)
@@ -5052,7 +5037,7 @@ mod tests {
                 &dims,
                 TemporalOp::TrendSlope,
                 &slices,
-                PixelWindow::new(0, 0, 4, 4),
+                PixelWindow::new(0..4, 0..4).unwrap(),
             )
             .with_concurrency(4)
             .with_unscale(true),
@@ -5435,7 +5420,7 @@ mod tests {
                 &dims,
                 TemporalOp::TheilSen,
                 &over_slices,
-                PixelWindow::new(0, 0, 8, 8),
+                PixelWindow::new(0..8, 0..8).unwrap(),
             )
             .with_time_axis(0)
             .with_pinned(&[(1, 2)])
@@ -5665,7 +5650,7 @@ mod tests {
             &dims,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 4, 4),
+            PixelWindow::new(0..4, 0..4).unwrap(),
         )
         .with_concurrency(2)
         .with_caps(ZarrCaps::default());
@@ -6037,7 +6022,7 @@ mod tests {
                 &dims_t,
                 TemporalOp::Mean,
                 &slices,
-                PixelWindow::new(0, 0, 1, 1),
+                PixelWindow::new(0..1, 0..1).unwrap(),
             )
             .with_concurrency(4),
         )
@@ -6909,7 +6894,7 @@ mod tests {
         let arr = crate::ZarrArray::open(&store, "band").await.unwrap();
         assert_eq!(arr.meta().storage_fill_i64(), Some(fill_i64));
         let win = arr
-            .read_cf_window(cogzilla_raster::PixelWindow::new(0..2, 0..2).unwrap())
+            .read_cf_window(PixelWindow::new(0..2, 0..2).unwrap())
             .await
             .unwrap();
         assert_eq!(win.validity(), Some(&[false, true, true, false][..]));
@@ -7656,7 +7641,7 @@ mod tests {
             &dims_3d,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&sparse_3d)
         .await
@@ -7667,7 +7652,7 @@ mod tests {
             &dims_3d,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&explicit_3d)
         .await
@@ -7685,7 +7670,7 @@ mod tests {
             &dims_3d,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&sparse_3d)
         .await
@@ -7696,7 +7681,7 @@ mod tests {
             &dims_3d,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&explicit_3d)
         .await
@@ -7811,7 +7796,7 @@ mod tests {
             &dims_u64_t,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&u64_t_store)
         .await
@@ -7861,7 +7846,7 @@ mod tests {
             &dims_f16_3d,
             TemporalOp::Mean,
             &slices,
-            PixelWindow::new(0, 0, 2, 2),
+            PixelWindow::new(0..2, 0..2).unwrap(),
         )
         .read_temporal_window(&empty)
         .await
