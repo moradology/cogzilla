@@ -1810,90 +1810,81 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         }
     }
 
-    for (slot, key, mut flight) in waiting {
-        loop {
-            if let Some(outcome) = flight.take_outcome() {
-                match outcome {
-                    Ok(hit) => {
-                        results[slot] = Some(hit);
-                        break;
-                    }
-                    Err(err) => return Err(IoError::Shared(err)),
-                }
-            }
-            let switch_to = {
-                let fut = flight.notify.notified();
-                let mut fut = std::pin::pin!(fut);
-                fut.as_mut().enable();
-                if let Some(outcome) = flight.take_outcome() {
-                    match outcome {
-                        Ok(hit) => {
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Err(err) => return Err(IoError::Shared(err)),
-                    }
-                }
-                match cache.peek_state(&key) {
-                    Some(Ok(hit)) => {
-                        if let Some(Err(err)) = flight.take_outcome() {
-                            return Err(IoError::Shared(err));
-                        }
-                        results[slot] = Some(hit);
-                        break;
-                    }
-                    Some(Err(live_flight)) => {
-                        if !Arc::ptr_eq(&flight, &live_flight) {
-                            if let Some(outcome) = flight.take_outcome() {
-                                match outcome {
-                                    Ok(hit) => {
-                                        results[slot] = Some(hit);
-                                        break;
-                                    }
-                                    Err(err) => return Err(IoError::Shared(err)),
-                                }
-                            }
-                            Some(live_flight)
-                        } else {
-                            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                            let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
-                                .then(crate::upstream_wait::track_upstream_wait);
-                            fut.await;
-                            None
-                        }
-                    }
-                    None => {
-                        if let Some(outcome) = flight.take_outcome() {
-                            match outcome {
-                                Ok(hit) => {
-                                    results[slot] = Some(hit);
-                                    break;
-                                }
-                                Err(err) => return Err(IoError::Shared(err)),
-                            }
-                        }
-                        let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
-                            store,
-                            cache,
-                            raw_cache,
-                            cog,
-                            ifd_idx,
-                            &[key.tile_idx],
-                            1,
-                        ))
-                        .await?;
-                        results[slot] = retry.into_iter().next().flatten();
-                        break;
-                    }
-                }
-            };
-            if let Some(next_flight) = switch_to {
-                flight = next_flight;
-            }
-        }
+    for (slot, key, flight) in waiting {
+        results[slot] = wait_for_block(cache, key, flight, &cog.uri, || async {
+            let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
+                store,
+                cache,
+                raw_cache,
+                cog,
+                ifd_idx,
+                &[key.tile_idx],
+                1,
+            ))
+            .await?;
+            Ok(retry.into_iter().next().flatten())
+        })
+        .await?;
     }
 
     Ok(results)
+}
+
+async fn wait_for_block<Fut>(
+    cache: &SingleflightBlockCache,
+    key: BlockKey,
+    mut flight: Arc<crate::cache::InFlightBlock>,
+    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    uri: &str,
+    on_absent: impl FnOnce() -> Fut,
+) -> Result<Option<Arc<DecodedTile>>, IoError>
+where
+    Fut: std::future::Future<Output = Result<Option<Arc<DecodedTile>>, IoError>>,
+{
+    loop {
+        if let Some(outcome) = flight.take_outcome() {
+            return outcome.map(Some).map_err(IoError::Shared);
+        }
+        let switch_to = {
+            let fut = flight.notify.notified();
+            let mut fut = std::pin::pin!(fut);
+            fut.as_mut().enable();
+            if let Some(outcome) = flight.take_outcome() {
+                return outcome.map(Some).map_err(IoError::Shared);
+            }
+            match cache.peek_state(&key) {
+                Some(Ok(hit)) => {
+                    if let Some(Err(err)) = flight.take_outcome() {
+                        return Err(IoError::Shared(err));
+                    }
+                    return Ok(Some(hit));
+                }
+                Some(Err(live_flight)) => {
+                    if !Arc::ptr_eq(&flight, &live_flight) {
+                        if let Some(outcome) = flight.take_outcome() {
+                            return outcome.map(Some).map_err(IoError::Shared);
+                        }
+                        Some(live_flight)
+                    } else {
+                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                        let _upstream_wait = crate::allowlist::is_remote_uri(uri)
+                            .then(crate::upstream_wait::track_upstream_wait);
+                        fut.await;
+                        None
+                    }
+                }
+                None => {
+                    if let Some(outcome) = flight.take_outcome() {
+                        return outcome.map(Some).map_err(IoError::Shared);
+                    }
+                    return on_absent().await;
+                }
+            }
+        };
+        if let Some(next_flight) = switch_to {
+            flight = next_flight;
+        }
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -5549,80 +5540,14 @@ impl CogStore {
         results: &mut [Option<Arc<DecodedTile>>],
     ) -> Result<(), IoError> {
         let mut retry_slots: Vec<(usize, u32)> = Vec::new();
-        for BlockWaiter {
-            slot,
-            key,
-            mut flight,
-        } in waiters
-        {
-            loop {
-                if let Some(outcome) = flight.take_outcome() {
-                    match outcome {
-                        Ok(hit) => {
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Err(err) => return Err(IoError::Shared(err)),
-                    }
-                }
-                let switch_to = {
-                    let fut = flight.notify.notified();
-                    tokio::pin!(fut);
-                    fut.as_mut().enable();
-                    if let Some(outcome) = flight.take_outcome() {
-                        match outcome {
-                            Ok(hit) => {
-                                results[slot] = Some(hit);
-                                break;
-                            }
-                            Err(err) => return Err(IoError::Shared(err)),
-                        }
-                    }
-                    match self.cache.peek_state(&key) {
-                        Some(Ok(hit)) => {
-                            if let Some(Err(err)) = flight.take_outcome() {
-                                return Err(IoError::Shared(err));
-                            }
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Some(Err(live_flight)) => {
-                            if !Arc::ptr_eq(&flight, &live_flight) {
-                                if let Some(outcome) = flight.take_outcome() {
-                                    match outcome {
-                                        Ok(hit) => {
-                                            results[slot] = Some(hit);
-                                            break;
-                                        }
-                                        Err(err) => return Err(IoError::Shared(err)),
-                                    }
-                                }
-                                Some(live_flight)
-                            } else {
-                                let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
-                                    .then(crate::upstream_wait::track_upstream_wait);
-                                fut.await;
-                                None
-                            }
-                        }
-                        None => {
-                            if let Some(outcome) = flight.take_outcome() {
-                                match outcome {
-                                    Ok(hit) => {
-                                        results[slot] = Some(hit);
-                                        break;
-                                    }
-                                    Err(err) => return Err(IoError::Shared(err)),
-                                }
-                            }
-                            retry_slots.push((slot, key.tile_idx));
-                            break;
-                        }
-                    }
-                };
-                if let Some(new_flight) = switch_to {
-                    flight = new_flight;
-                }
+        for BlockWaiter { slot, key, flight } in waiters {
+            if let Some(hit) = wait_for_block(&self.cache, key, flight, &cog.uri, || {
+                retry_slots.push((slot, key.tile_idx));
+                std::future::ready(Ok(None))
+            })
+            .await?
+            {
+                results[slot] = Some(hit);
             }
         }
 

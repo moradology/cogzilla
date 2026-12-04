@@ -589,64 +589,43 @@ impl SingleflightBlockCache {
         }
     }
 
-    /// Clear all cached Ready blocks and detach active InFlight singleflight entries under
-    /// `publish_lock.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
-    /// tiles after invalidation while parked waiters are woken cleanly without deadlocking.
-    pub fn clear(&self) {
-        let mut removed_bytes = 0u64;
+    fn invalidate(&self, dataset_id: Option<u64>) {
         let mut detached_flights: Vec<Arc<InFlightBlock>> = Vec::new();
         {
             let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-            self.map.retain(|_, entry| match entry {
-                CacheEntry::InFlight(f) => {
-                    detached_flights.push(f.clone());
-                    false
+            if dataset_id.is_none() {
+                self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.budget.remove_where(&self.map, |key, entry| {
+                if dataset_id.is_some_and(|id| key.dataset_id != id) {
+                    return None;
                 }
-                CacheEntry::Ready { tile, .. } => {
-                    removed_bytes = removed_bytes.saturating_add(tile_bytes(tile) as u64);
-                    false
+                match entry {
+                    CacheEntry::InFlight(f) => {
+                        detached_flights.push(f.clone());
+                        Some(0)
+                    }
+                    CacheEntry::Ready { tile, .. } => Some(tile_bytes(tile) as u64),
                 }
             });
-            if removed_bytes > 0 {
-                self.budget.sub(removed_bytes);
-            }
         }
         for flight in detached_flights {
             flight.notify.notify_waiters();
         }
     }
 
+    /// Clear all cached Ready blocks and detach active InFlight singleflight entries under
+    /// `publish_lock.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
+    /// tiles after invalidation while parked waiters are woken cleanly without deadlocking.
+    pub fn clear(&self) {
+        self.invalidate(None);
+    }
+
     /// Evict all cached ready blocks and detach active in-flight singleflight entries belonging
     /// to `dataset_id` under `publish_lock.write()`, waking parked waiters on detached flights
     /// while leaving all other datasets untouched.
     pub fn evict_dataset(&self, dataset_id: u64) {
-        let mut removed_bytes = 0u64;
-        let mut detached_flights: Vec<Arc<InFlightBlock>> = Vec::new();
-        {
-            let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.map.retain(|key, entry| {
-                if key.dataset_id != dataset_id {
-                    return true;
-                }
-                match entry {
-                    CacheEntry::InFlight(f) => {
-                        detached_flights.push(f.clone());
-                        false
-                    }
-                    CacheEntry::Ready { tile, .. } => {
-                        removed_bytes = removed_bytes.saturating_add(tile_bytes(tile) as u64);
-                        false
-                    }
-                }
-            });
-            if removed_bytes > 0 {
-                self.budget.sub(removed_bytes);
-            }
-        }
-        for flight in detached_flights {
-            flight.notify.notify_waiters();
-        }
+        self.invalidate(Some(dataset_id));
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -876,29 +855,25 @@ impl RawBlockCache {
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.budget
+            .remove_where(&self.map, |_, entry| Some(entry.bytes.len() as u64));
     }
 
     /// Evict all cached raw compressed blocks belonging to `dataset_id`.
     pub fn evict_dataset(&self, dataset_id: u64) {
-        let mut removed = 0u64;
-        self.map.retain(|key, entry| {
-            if key.dataset_id != dataset_id {
-                return true;
-            }
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
+        self.budget.remove_where(&self.map, |key, entry| {
+            (key.dataset_id == dataset_id).then_some(entry.bytes.len() as u64)
         });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+    }
+
+    fn eviction_target(
+        &self,
+    ) -> crate::budget::StampedMapEvictTarget<'_, BlockKey, RawEntry> {
+        crate::budget::StampedMapEvictTarget::byte_bounded(
+            &self.map,
+            |e| &e.last_used,
+            |e| e.bytes.len() as u64,
+        )
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -910,11 +885,7 @@ impl EvictTarget for RawBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        let mut out = Vec::new();
-        self.map.for_each(|k, v| {
-            out.push((v.last_used.load(Ordering::Relaxed), *k));
-        });
-        out
+        self.eviction_target().candidates()
     }
 
     fn sample_candidates(
@@ -922,26 +893,16 @@ impl EvictTarget for RawBlockCache {
         start_shard: usize,
         shard_count: usize,
     ) -> Option<SampledCandidates<BlockKey>> {
-        let total = self.map.shard_count();
-        if total <= 1 {
-            return None;
-        }
-        let mut out = Vec::new();
-        self.map
-            .for_each_in_shards(start_shard, shard_count, |k, v| {
-                out.push((v.last_used.load(Ordering::Relaxed), *k));
-            });
-        Some((out, total))
+        self.eviction_target()
+            .sample_candidates(start_shard, shard_count)
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
-            .map(|(_, v)| v.bytes.len() as u64)
+        self.eviction_target().remove_if_cold(key, expected_stamp)
     }
 
     fn remove_now(&self, key: &BlockKey) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+        self.eviction_target().remove_now(key)
     }
 }
 
