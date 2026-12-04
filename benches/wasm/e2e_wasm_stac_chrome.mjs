@@ -22,6 +22,7 @@ import { extname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { searchStacCatalog } from '../../examples/wasm-demo/stac-demo/serve_stac_demo.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -43,9 +44,7 @@ function parseArgs(argv) {
     workDir: join(tmpdir(), `cogzilla-stac-e2e-${Date.now()}`),
     python: existsSync(resolve(REPO_ROOT, 'benches/.venv/bin/python'))
       ? resolve(REPO_ROOT, 'benches/.venv/bin/python')
-      : existsSync('/Users/nathan/code/cogzilla/benches/.venv/bin/python')
-        ? '/Users/nathan/code/cogzilla/benches/.venv/bin/python'
-        : 'python3',
+      : 'python3',
     chrome: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     timeoutMs: 60_000,
     keepWorkDir: false,
@@ -78,21 +77,6 @@ if (seedProc.status !== 0) {
   process.exit(1);
 }
 const catalog = JSON.parse(readFileSync(itemsPath, 'utf-8'));
-
-function bboxIntersects(a, b) {
-  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
-}
-function parseDatetimeFilter(dtStr) {
-  if (!dtStr) return [null, null];
-  const parts = String(dtStr).split('/');
-  if (parts.length === 1) {
-    const t = Date.parse(parts[0]);
-    return [Number.isFinite(t) ? t : null, Number.isFinite(t) ? t : null];
-  }
-  const s = parts[0] && parts[0] !== '..' ? Date.parse(parts[0]) : null;
-  const e = parts[1] && parts[1] !== '..' ? Date.parse(parts[1]) : null;
-  return [Number.isFinite(s) ? s : null, Number.isFinite(e) ? e : null];
-}
 
 const observed = {
   searchCalls: 0,
@@ -314,41 +298,19 @@ const server = createServer((req, res) => {
     req.on('end', () => {
       observed.searchCalls += 1;
       const spec = JSON.parse(body || '{}');
-      const cols = Array.isArray(spec.collections) ? spec.collections : null;
-      const bbox = Array.isArray(spec.bbox) && spec.bbox.length === 4 ? spec.bbox.map(Number) : null;
-      const [dtStart, dtEnd] = parseDatetimeFilter(spec.datetime);
-      const limit = Math.max(1, Math.min(100, Number(spec.limit) || 10));
-
-      const matched = catalog.features
-        .filter((item) => {
-          if (cols && !cols.includes(item.collection)) return false;
-          if (bbox && item.bbox && !bboxIntersects(item.bbox, bbox)) return false;
-          const t = Date.parse(item.properties?.datetime || '');
-          if (dtStart !== null && t < dtStart) return false;
-          if (dtEnd !== null && t > dtEnd) return false;
-          return true;
-        })
-        .sort((a, b) => Date.parse(b.properties?.datetime || 0) - Date.parse(a.properties?.datetime || 0))
-        .slice(0, limit);
+      const result = searchStacCatalog(catalog, spec);
 
       observed.searchQueries.push({
         datetime: spec.datetime || null,
-        bbox,
-        returnedIds: matched.map((m) => m.id),
+        bbox: Array.isArray(spec.bbox) && spec.bbox.length === 4 ? spec.bbox.map(Number) : null,
+        returnedIds: result.features.map((m) => m.id),
       });
 
       const delay = injectCatalogDelayMs;
       setTimeout(() => {
         if (res.writableEnded) return;
         res.writeHead(200, { 'Content-Type': 'application/geo+json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            type: 'FeatureCollection',
-            numberMatched: matched.length,
-            numberReturned: matched.length,
-            features: matched,
-          }),
-        );
+        res.end(JSON.stringify(result));
       }, delay);
     });
     return;
