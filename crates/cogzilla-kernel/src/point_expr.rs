@@ -416,10 +416,19 @@ impl Lowerer {
                 if let Some((sym, kind)) = plain {
                     return Ok((Node::Bin(sym, Box::new(l), Box::new(r)), kind));
                 }
+                if matches!(op, BinaryOp::BitAnd) {
+                    let mut args = vec![l, r];
+                    let kinds = [lk, rk, Kind::Double];
+                    if let Some(lowered) =
+                        lower_pilot_call(ResolvedCall::BitAnd, &mut args, &kinds, &mut self.extended)
+                    {
+                        return Ok(lowered);
+                    }
+                    unreachable!("BitAnd is declared in expr_ops::with_pilot_expr_ops!");
+                }
                 self.extended = true;
                 let (more, kind) = match op {
                     BinaryOp::FloorDiv => (More::FloorDiv(l, r), jk.max(Kind::Whole)),
-                    BinaryOp::BitAnd => (More::Bits(BitOp::And, l, r), jk),
                     BinaryOp::BitOr => (More::Bits(BitOp::Or, l, r), jk),
                     BinaryOp::Shl => (More::Shift(true, l, r), jk.max(Kind::Whole)),
                     BinaryOp::Shr => (More::Shift(false, l, r), jk.max(Kind::Whole)),
@@ -451,10 +460,19 @@ impl Lowerer {
             }
         }
 
+        if let Some((node, kind)) =
+            lower_pilot_call(resolved, &mut args, &kinds, &mut self.extended)
+        {
+            debug_assert_eq!(
+                kind == Kind::Bool,
+                resolved.returns_bool(&arg_bools[..raw_args.len().min(3)])
+            );
+            return Ok((node, kind));
+        }
+
         type UnaryFn = fn(f64) -> f64;
         let unary: Option<(UnaryFn, bool)> = match resolved {
             // Plain unary functions (every expression reader has always taken these).
-            ResolvedCall::Sqrt => Some((f64::sqrt, false)),
             ResolvedCall::Abs => Some((f64::abs, false)),
             ResolvedCall::Exp => Some((f64::exp, false)),
             ResolvedCall::Ln => Some((f64::ln, false)),
@@ -499,12 +517,10 @@ impl Lowerer {
                     let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
                     (More::Predicate(pred, arg), Kind::Bool)
                 }
-                ResolvedCall::Arctan2
-                | ResolvedCall::Fmod
+                ResolvedCall::Fmod
                 | ResolvedCall::Minimum
                 | ResolvedCall::Maximum => {
                     let function: fn(f64, f64) -> f64 = match resolved {
-                        ResolvedCall::Arctan2 => f64::atan2,
                         ResolvedCall::Fmod => |a, b| a % b,
                         ResolvedCall::Minimum => minimum,
                         _ => maximum,
@@ -523,8 +539,7 @@ impl Lowerer {
                     let x = args.remove(0);
                     (More::In(x, args.into_boxed_slice()), Kind::Bool)
                 }
-                ResolvedCall::BitAnd
-                | ResolvedCall::BitOr
+                ResolvedCall::BitOr
                 | ResolvedCall::BitXor
                 | ResolvedCall::Shl
                 | ResolvedCall::Shr
@@ -533,7 +548,6 @@ impl Lowerer {
                     let b = args.pop().unwrap_or(Node::Num(f64::NAN));
                     let a = args.pop().unwrap_or(Node::Num(f64::NAN));
                     match resolved {
-                        ResolvedCall::BitAnd => (More::Bits(BitOp::And, a, b), jk),
                         ResolvedCall::BitOr => (More::Bits(BitOp::Or, a, b), jk),
                         ResolvedCall::BitXor => (More::Bits(BitOp::Xor, a, b), jk),
                         ResolvedCall::Shl => (More::Shift(true, a, b), jk.max(Kind::Whole)),
@@ -556,6 +570,74 @@ impl Lowerer {
         Ok((node, kind))
     }
 }
+
+macro_rules! pilot_point_kind {
+    (AlwaysDouble, $kinds:ident) => {
+        Kind::Double
+    };
+    (JoinOperands, $kinds:ident) => {
+        $kinds[0].max($kinds[1])
+    };
+}
+
+macro_rules! pilot_point_node {
+    (UnaryFn($func:path), $args:ident) => {{
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::Call($func, Box::new(a))
+    }};
+    (BinaryFn($func:path), $args:ident) => {{
+        let b = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::More(Box::new(More::Call2($func, a, b)))
+    }};
+    (BitOp($bit_op:ident), $args:ident) => {{
+        let b = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::More(Box::new(More::Bits(BitOp::$bit_op, a, b)))
+    }};
+}
+
+macro_rules! define_pilot_point_lowering {
+    (
+        $(
+            $variant:ident {
+                name: $name:literal,
+                tile_aliases: [$($alias:literal),* $(,)?],
+                arity: $arity:ident,
+                result_kind: $result_kind:ident,
+                point_plain: $point_plain:literal,
+                point_binding: $point_kind:ident($($point_arg:tt)*),
+                vm_scalar: $vm_scalar:ident,
+                vm_row: $vm_row_kind:ident($($vm_row_arg:tt)*),
+                wire: $wire:literal,
+                wgsl_fn: $wgsl_fn:literal,
+                validity: $validity:ident,
+                parity_inputs: [$($cases:tt)*],
+            }
+        ),* $(,)?
+    ) => {
+        fn lower_pilot_call(
+            resolved: ResolvedCall,
+            args: &mut Vec<Node>,
+            kinds: &[Kind; 3],
+            extended: &mut bool,
+        ) -> Option<(Node, Kind)> {
+            match resolved {
+                $(
+                    ResolvedCall::$variant => {
+                        *extended |= !$point_plain;
+                        let node = pilot_point_node!($point_kind($($point_arg)*), args);
+                        let kind = pilot_point_kind!($result_kind, kinds);
+                        Some((node, kind))
+                    }
+                )*
+                _ => None,
+            }
+        }
+    };
+}
+
+crate::expr_ops::with_pilot_expr_ops!(define_pilot_point_lowering);
 
 #[cfg(test)]
 mod tests {

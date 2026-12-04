@@ -37,55 +37,6 @@ impl GpuBackend {
                 Op::PushConst(v) => GpuInstr::push_const(v),
                 Op::LoadBand(slot) => GpuInstr::load_band(slot as u32),
                 Op::ModPow2(c) => GpuInstr::op_f32(opcode, c),
-                Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Div
-                | Op::Pow
-                | Op::Neg
-                | Op::Log10
-                | Op::Ln
-                | Op::Log2
-                | Op::Db
-                | Op::Exp
-                | Op::Sqrt
-                | Op::Abs
-                | Op::Sin
-                | Op::Cos
-                | Op::Tan
-                | Op::Min
-                | Op::Max
-                | Op::Clip
-                | Op::Lt
-                | Op::Le
-                | Op::Gt
-                | Op::Ge
-                | Op::Eq
-                | Op::Ne
-                | Op::Where
-                | Op::Ceil
-                | Op::Floor
-                | Op::Round
-                | Op::Mod
-                | Op::BitAnd
-                | Op::BitOr
-                | Op::BitNot
-                | Op::Log1p
-                | Op::Expm1
-                | Op::Sign
-                | Op::Arcsin
-                | Op::Arccos
-                | Op::Arctan
-                | Op::Arctan2
-                | Op::Sinh
-                | Op::Cosh
-                | Op::Tanh
-                | Op::Trunc
-                | Op::BitXor
-                | Op::BitNotInt
-                | Op::Shl
-                | Op::Shr
-                | Op::Bit => GpuInstr::op(opcode),
                 Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
                 Op::IsFinite
                 | Op::IsNan
@@ -94,6 +45,7 @@ impl GpuBackend {
                 | Op::Std(_)
                 | Op::Var(_)
                 | Op::LoadStage(_) => return Err(GpuExprFallback::UnsupportedOp(op)),
+                _ => GpuInstr::op(opcode),
             };
             out.push(ins);
         }

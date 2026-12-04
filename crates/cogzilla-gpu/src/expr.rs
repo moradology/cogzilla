@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(GpuInstr::push_const(0.0).opcode, Op::PushConst(0.0).wire_opcode().unwrap());
         assert_eq!(GpuInstr::load_band(0).opcode, Op::LoadBand(0).wire_opcode().unwrap());
 
-        let wgsl = include_str!("shaders/common_expr_vm.wgsl");
+        let wgsl = crate::shaders::COMMON_EXPR_VM_WGSL.as_str();
         let mut wgsl_cases: Vec<(String, u32)> = Vec::new();
         for line in wgsl.lines() {
             let trimmed = line.trim();
@@ -201,6 +201,14 @@ mod tests {
                 wgsl_cases.push((comment, n));
             }
         }
+        wgsl_cases.sort_by_key(|(_, id)| *id);
+        for pair in wgsl_cases.windows(2) {
+            assert_ne!(
+                pair[0].1, pair[1].1,
+                "duplicate WGSL switch case ID {}u in assembled common_expr_vm.wgsl",
+                pair[0].1
+            );
+        }
         let expected: Vec<(String, u32)> = Op::GPU_WIRE_OPCODES
             .iter()
             .map(|&(name, id)| (name.to_string(), id))
@@ -211,10 +219,10 @@ mod tests {
             "common_expr_vm.wgsl switch case IDs drifted from Op::GPU_WIRE_OPCODES"
         );
         // Verify each case's ID and that its comment names the matching opcode (for ops >= 28
-        // where comments match Op variant names verbatim).
+        // where comments match Op variant names verbatim, plus all pilot ops).
         for ((wname, wid), (ename, eid)) in wgsl_cases.iter().zip(expected.iter()) {
             assert_eq!(wid, eid);
-            if *wid >= 28 {
+            if *wid >= 28 || matches!(*wid, 13 | 33 | 42) {
                 assert_eq!(wname, ename, "WGSL case {wid}u comment '{wname}' != expected '{ename}'");
             }
         }
@@ -262,6 +270,7 @@ mod tests {
             (Op::BitAnd, 33),
             (Op::BitOr, 34),
             (Op::BitNot, 35),
+            (Op::Arctan2, 42),
             (Op::BitXor, 47),
             (Op::Shl, 49),
             (Op::Shr, 50),

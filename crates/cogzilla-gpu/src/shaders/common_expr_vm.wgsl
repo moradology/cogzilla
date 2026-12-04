@@ -70,6 +70,43 @@ fn fmod_f32(x: f32, y: f32) -> f32 {
     return bitcast<f32>(sx | (ix >> rshift));
 }
 
+// Pilot shared expression op helpers invoked by generated switch cases from
+// `cogzilla_kernel::expr_ops::PILOT_WGSL_SWITCH_CASES`.
+fn eval_sqrt_f32(x: f32) -> f32 {
+    return select(nan_f32(), sqrt(x), x >= 0.0);
+}
+
+fn eval_bitand_f32(a: f32, b: f32) -> f32 {
+    if (!is_finite_f32(a) || !is_finite_f32(b)) {
+        return nan_f32();
+    } else if (a >= 0.0 && b >= 0.0 && a <= 4294967040.0 && b <= 4294967040.0) {
+        return f32(u32(a) & u32(b));
+    } else if (a >= -2147483648.0 && a <= 2147483520.0 && b >= -2147483648.0 && b <= 2147483520.0) {
+        return f32(i32(a) & i32(b));
+    } else {
+        return nan_f32();
+    }
+}
+
+// IEEE-754 signed-zero handling; Metal's atan2 ignores single-zero signs.
+fn eval_arctan2_f32(a: f32, b: f32) -> f32 {
+    if (is_nan_f32(a) || is_nan_f32(b)) {
+        return nan_f32();
+    } else if (a == 0.0) {
+        let neg_a = (bitcast<u32>(a) & 0x80000000u) != 0u;
+        let neg_b = (bitcast<u32>(b) & 0x80000000u) != 0u;
+        if (neg_b) {
+            return select(3.14159265358979323846, -3.14159265358979323846, neg_a);
+        } else {
+            return a;
+        }
+    } else if (b == 0.0) {
+        return select(1.5707963267948966, -1.5707963267948966, a < 0.0);
+    } else {
+        return atan2(a, b);
+    }
+}
+
 fn eval_expr_vm_range(
     bvals: ptr<function, array<f32, 8>>,
     pc_start: u32,
@@ -81,6 +118,7 @@ fn eval_expr_vm_range(
     for (var pc: u32 = pc_start; pc < pc_end; pc = pc + 1u) {
         let ins = instrs[pc];
         switch ins.opcode {
+// __COGZILLA_PILOT_EXPR_CASES__
             case 0u: { // PushConst
                 stack[sp] = ins.imm_f32;
                 sp += 1u;
@@ -177,10 +215,6 @@ fn eval_expr_vm_range(
             case 12u: { // Exp (explicit NaN guard: Metal fast-math exp(NaN) can return finite)
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(exp(x), nan_f32(), is_nan_f32(x));
-            }
-            case 13u: { // Sqrt
-                let x = stack[sp - 1u];
-                stack[sp - 1u] = select(nan_f32(), sqrt(x), x >= 0.0);
             }
             case 14u: { // Abs
                 let x = stack[sp - 1u];
@@ -301,20 +335,6 @@ fn eval_expr_vm_range(
                 let c = ins.imm_f32;
                 stack[sp - 1u] = a - c * floor(a / c);
             }
-            case 33u: { // BitAnd
-                sp -= 1u;
-                let a = stack[sp - 1u];
-                let b = stack[sp];
-                if (!is_finite_f32(a) || !is_finite_f32(b)) {
-                    stack[sp - 1u] = nan_f32();
-                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967040.0 && b <= 4294967040.0) {
-                    stack[sp - 1u] = f32(u32(a) & u32(b));
-                } else if (a >= -2147483648.0 && a <= 2147483520.0 && b >= -2147483648.0 && b <= 2147483520.0) {
-                    stack[sp - 1u] = f32(i32(a) & i32(b));
-                } else {
-                    stack[sp - 1u] = nan_f32();
-                }
-            }
             case 34u: { // BitOr
                 sp -= 1u;
                 let a = stack[sp - 1u];
@@ -382,26 +402,6 @@ fn eval_expr_vm_range(
             }
             case 41u: { // Arctan
                 stack[sp - 1u] = atan(stack[sp - 1u]);
-            }
-            case 42u: { // Arctan2 (IEEE-754 signed-zero handling; Metal's atan2 ignores single-zero signs)
-                sp -= 1u;
-                let a = stack[sp - 1u];
-                let b = stack[sp];
-                if (is_nan_f32(a) || is_nan_f32(b)) {
-                    stack[sp - 1u] = nan_f32();
-                } else if (a == 0.0) {
-                    let neg_a = (bitcast<u32>(a) & 0x80000000u) != 0u;
-                    let neg_b = (bitcast<u32>(b) & 0x80000000u) != 0u;
-                    if (neg_b) {
-                        stack[sp - 1u] = select(3.14159265358979323846, -3.14159265358979323846, neg_a);
-                    } else {
-                        stack[sp - 1u] = a;
-                    }
-                } else if (b == 0.0) {
-                    stack[sp - 1u] = select(1.5707963267948966, -1.5707963267948966, a < 0.0);
-                } else {
-                    stack[sp - 1u] = atan2(a, b);
-                }
             }
             case 43u: { // Sinh
                 stack[sp - 1u] = sinh(stack[sp - 1u]);
