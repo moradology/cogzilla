@@ -75,7 +75,8 @@ excluded = [
 
 [workspace.lints.clippy]
 # `too_many_arguments` and `type_complexity` are enforced workspace-wide;
-# keep targeted `#[allow]` attributes only on SIMD/pixel kernels and FFI entrypoints.
+# targeted `#[allow]` attributes remain on SIMD/pixel kernels, FFI entrypoints,
+# and legacy tiler orchestration functions tracked in #990.
 # Index-based tight loops remain allowed.
 needless_range_loop = "allow"
 

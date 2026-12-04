@@ -662,55 +662,6 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     Ok(matrix)
 }
 
-/// Request parameters for [`sample_zarr_points_json`].
-#[cfg(feature = "zarr")]
-#[derive(Clone, Copy, Debug)]
-pub struct ZarrPointsJsonRequest<'a> {
-    pub array_prefix: &'a str,
-    pub meta: &'a ArrayMeta,
-    pub x_axis: usize,
-    pub y_axis: usize,
-    pub geo: &'a ZarrGeo,
-    pub band_idx: Option<u64>,
-    pub coord_crs: Option<&'a CrsModel>,
-    pub resample: ResampleMode,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub expression: Option<&'a str>,
-    pub raw_coords: &'a [[f64; 2]],
-    pub max_batch_points: usize,
-    pub max_batch_blocks: usize,
-}
-
-/// Sample Zarr batch points and build the JSON response object.
-#[cfg(feature = "zarr")]
-pub async fn sample_zarr_points_json(
-    store: &dyn ZarrStore,
-    req: &ZarrPointsJsonRequest<'_>,
-    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
-) -> Result<serde_json::Value, TilerError> {
-    let single = [("b1".to_string(), req.band_idx)];
-    sample_zarr_points_bands_json(
-        store,
-        req.array_prefix,
-        req.meta,
-        req.x_axis,
-        req.y_axis,
-        req.geo,
-        &single,
-        req.raw_coords,
-        req.coord_crs,
-        req.resample,
-        req.unscale,
-        req.nodata,
-        req.expression,
-        req.max_batch_points,
-        req.max_batch_blocks,
-        map_zarr_err,
-    )
-    .await
-}
-
 /// Sample Zarr batch points across one or more `(band_name, band_idx)` slices and build the JSON response object.
 #[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
@@ -751,51 +702,6 @@ pub async fn sample_zarr_points_bands_json(
     .map_err(map_zarr_err)?;
     let mat = apply_batch_expression(mat, expression)?;
     Ok(build_points_response_json(raw_coords, &mat))
-}
-
-/// Request parameters for [`finish_zarr_profile_json`].
-#[cfg(feature = "zarr")]
-#[derive(Clone, Copy, Debug)]
-pub struct ZarrProfileJsonRequest<'a> {
-    pub array_prefix: &'a str,
-    pub meta: &'a ArrayMeta,
-    pub x_axis: usize,
-    pub y_axis: usize,
-    pub geo: &'a ZarrGeo,
-    pub band_idx: Option<u64>,
-    pub prof: &'a DiscretizedProfile,
-    pub resample: ResampleMode,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub expression: Option<&'a str>,
-    pub max_batch_blocks: usize,
-}
-
-/// Complete Zarr profile sampling and build the JSON response object.
-#[cfg(feature = "zarr")]
-pub async fn finish_zarr_profile_json(
-    store: &dyn ZarrStore,
-    req: &ZarrProfileJsonRequest<'_>,
-    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
-) -> Result<serde_json::Value, TilerError> {
-    let single = [("b1".to_string(), req.band_idx)];
-    finish_zarr_profile_bands_json(
-        store,
-        req.array_prefix,
-        req.meta,
-        req.x_axis,
-        req.y_axis,
-        req.geo,
-        &single,
-        req.prof,
-        req.resample,
-        req.unscale,
-        req.nodata,
-        req.expression,
-        req.max_batch_blocks,
-        map_zarr_err,
-    )
-    .await
 }
 
 /// Complete Zarr profile sampling across one or more `(band_name, band_idx)` slices and build the JSON response object.

@@ -711,7 +711,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     }
 
     /// Return the explicit file-level [`SpatialBoundEvidence`] used for spatial pruning.
-    pub fn file_bounds_evidence(&self) -> SpatialBoundEvidence {
+    #[cfg(test)]
+    pub(crate) fn file_bounds_evidence(&self) -> SpatialBoundEvidence {
         self.file_bounds
     }
 

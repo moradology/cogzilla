@@ -764,15 +764,6 @@ pub fn empty_mosaic_tile_error(
     TilerError::NoContent
 }
 
-/// Compute empty-mask statistics fallback for mosaic zonal statistics (`{"b1": ...}`).
-pub fn empty_mosaic_b1_stats(opts: &cogzilla_zonal::StatsOptions) -> (Value, Vec<String>) {
-    let mut empty = cogzilla_zonal::compute_f32_band_stats(&[], "b1", opts);
-    if let Some(o) = empty.as_object_mut() {
-        o.insert("area".into(), Value::Null);
-    }
-    (json!({"b1": empty}), Vec::new())
-}
-
 /// Build `/mosaic*/bounds` JSON response: the bounds and the CRS they are in, which is WGS84
 /// unless `bounds_crs` (a CRS and its EPSG code) asks for a reprojection.
 pub fn build_mosaic_bounds_json(

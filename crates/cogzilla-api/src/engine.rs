@@ -1132,7 +1132,8 @@ impl TileEngine {
 
     /// Look up this engine's cached MosaicJSON content hash for `uri` without scanning other
     /// engines' caches (#1631).
-    pub fn mosaicjson_source_hash(&self, uri: &str) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) fn mosaicjson_source_hash(&self, uri: &str) -> Option<u64> {
         self.mosaicjson_cache.get(uri).map(|e| e.content_hash)
     }
 
