@@ -1047,18 +1047,24 @@ fn compute_cf_validity(
         ZarrWindowData::F32(vals) => {
             // Quantize CF nodata sentinels to packed sample precision so e.g. `0.1_f32` or
             // `half::f16::from_f64(0.1)` matches `_FillValue: 0.1` / `missing_value: 0.1` (#1882).
-            let nd_f32s: Vec<f32> = match dtype {
-                SampleType::Float16 => nodata_values
-                    .iter()
-                    .filter(|v| !v.is_nan())
-                    .map(|&v| half::f16::from_f64(v).to_f32())
-                    .collect(),
-                _ => nodata_values
-                    .iter()
-                    .filter(|v| !v.is_nan())
-                    .map(|&v| v as f32)
-                    .collect(),
-            };
+            // Drop finite sentinels that overflow to ±Inf in the narrower packed dtype so they
+            // cannot spuriously mask stored ±Inf samples.
+            let nd_f32s: Vec<f32> = nodata_values
+                .iter()
+                .filter_map(|&v| {
+                    if v.is_nan() {
+                        return None;
+                    }
+                    let q = match dtype {
+                        SampleType::Float16 => half::f16::from_f64(v).to_f32(),
+                        _ => v as f32,
+                    };
+                    if v.is_finite() && !q.is_finite() {
+                        return None;
+                    }
+                    Some(q)
+                })
+                .collect();
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
                 *ok = !v.is_nan()
                     && !nd_f32s.contains(v)
@@ -1559,14 +1565,24 @@ mod tests {
             Some(&[false, true, true, true, false, true, true, true][..])
         );
 
-        // Inclusive valid_min = 0.1 accepts 0.1_f32 and rejects next_down()
-        let min_row = [0.1_f32, 0.1_f32.next_up(), 0.1_f32.next_down(), 0.2_f32];
-        let store = make_store(serde_json::json!({"valid_min": 0.1}), min_row);
+        // Inclusive valid_min = 0.7 (where 0.7_f32 < 0.7_f64) accepts 0.7_f32 and rejects next_down()
+        let min_row = [0.7_f32, 0.7_f32.next_up(), 0.7_f32.next_down(), 0.9_f32];
+        let store = make_store(serde_json::json!({"valid_min": 0.7}), min_row);
         let arr = ZarrArray::open(&store, "elev").await.unwrap();
         let cf = arr.read_cf_window(win.clone()).await.unwrap();
         assert_eq!(
             cf.validity(),
             Some(&[true, true, false, true, true, true, false, true][..])
+        );
+
+        // Finite sentinel overflowing f32 range (1e39) must not spuriously mask stored ±Inf
+        let inf_row = [f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 1.0_f32];
+        let store = make_store(serde_json::json!({"_FillValue": 1e39}), inf_row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, true, true, true, true, true, true, true][..])
         );
 
         // Bounds & sentinels are evaluated in packed f32 precision BEFORE scale_factor / add_offset
@@ -1683,10 +1699,65 @@ mod tests {
         // valid_max = 0.1 also accepts f16(0.1) and rejects immediately-above f16_01_above
         let store = make_store(serde_json::json!({"valid_max": 0.1}), row_01);
         let arr = ZarrArray::open(&store, "elev").await.unwrap();
-        let cf = arr.read_cf_window(win).await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
         assert_eq!(
             cf.validity(),
             Some(&[true, false, true, false, true, false, true, false][..])
         );
+
+        // Finite sentinel overflowing f16 range (65520.0) must not spuriously mask stored ±Inf
+        let inf_row = [
+            half::f16::INFINITY,
+            half::f16::NEG_INFINITY,
+            half::f16::from_f64(0.0),
+            f16_01,
+        ];
+        let store = make_store(serde_json::json!({"_FillValue": 65520.0}), inf_row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, true, true, true, true, true, true, true][..])
+        );
+
+        // Unwritten Float16 chunk with storage fill_value = 0.3 materializes at f16 precision,
+        // stays valid without CF _FillValue, and is masked when CF _FillValue = 0.3 is set
+        let make_unwritten_f16_store = |attrs: serde_json::Value| {
+            let mut store = MemoryStore::new();
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+            });
+            let elev = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 2],
+                "data_type": "float16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "fill_value": 0.3,
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            });
+            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
+            store
+        };
+        let hole_win = PixelWindow::new(0..2, 0..2).unwrap();
+        let expected_fill = f16_03.to_f32();
+        assert_eq!(f64::from(expected_fill), 0.300_048_828_125_f64);
+
+        let store = make_unwritten_f16_store(serde_json::json!({}));
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let raw = arr.read_window(hole_win.clone()).await.unwrap();
+        assert_eq!(raw.as_f32_slice(), Some(&[expected_fill; 4][..]));
+        let cf = arr.read_cf_window(hole_win.clone()).await.unwrap();
+        assert_eq!(cf.as_f32_slice(), Some(&[expected_fill; 4][..]));
+        assert_eq!(cf.validity(), Some(&[true, true, true, true][..]));
+
+        let store = make_unwritten_f16_store(serde_json::json!({"_FillValue": 0.3}));
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(hole_win).await.unwrap();
+        assert_eq!(cf.validity(), Some(&[false, false, false, false][..]));
     }
 }
