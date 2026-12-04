@@ -571,22 +571,8 @@ pub enum Op {
 macro_rules! gpu_wire_ops_with_pilots {
     (
         [ $( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)? ]
-        $(
-            $p_variant:ident {
-                name: $p_name:literal,
-                tile_aliases: [$($p_alias:literal),* $(,)?],
-                arity: $p_arity:ident,
-                result_kind: $p_result_kind:ident,
-                point_plain: $p_point_plain:literal,
-                point_binding: $p_point_kind:ident($($p_point_arg:tt)*),
-                vm_scalar: $p_vm_scalar:ident,
-                vm_row: $p_vm_row_kind:ident($($p_vm_row_arg:tt)*),
-                wire: $p_wire:literal,
-                wgsl_fn: $p_wgsl_fn:literal,
-                validity: $p_validity:ident,
-                parity_inputs: [$($p_cases:tt)*],
-            }
-        ),* $(,)?
+        $($p_variant:ident: $p_name:literal, [$($p_alias:literal),*], $p_arity:ident, $p_result_kind:ident, $p_point_plain:literal,
+            $p_point_kind:ident($($p_point_arg:tt)*), $p_vm_scalar:ident, $p_vm_row_kind:ident($($p_vm_row_arg:tt)*), $p_wire:literal, $p_wgsl_fn:literal;)*
     ) => {
         const GPU_WIRE_OPCODE_COUNT: usize =
             0usize $( + { let _ = $id; 1usize } )* $( + { let _ = $p_wire; 1usize } )*;
@@ -747,22 +733,8 @@ macro_rules! pilot_scalar_arm_body {
 macro_rules! dispatch_vm_scalar_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, { $($rest:tt)* } ]
-        $(
-            $variant:ident {
-                name: $name:literal,
-                tile_aliases: [$($alias:literal),* $(,)?],
-                arity: $arity:ident,
-                result_kind: $result_kind:ident,
-                point_plain: $point_plain:literal,
-                point_binding: $point_kind:ident($($point_arg:tt)*),
-                vm_scalar: $vm_scalar:ident,
-                vm_row: $vm_row_kind:ident($($vm_row_arg:tt)*),
-                wire: $wire:literal,
-                wgsl_fn: $wgsl_fn:literal,
-                validity: $validity:ident,
-                parity_inputs: [$($cases:tt)*],
-            }
-        ),* $(,)?
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
     ) => {
         match $op {
             $(
@@ -821,22 +793,8 @@ macro_rules! pilot_row_arm_body {
 macro_rules! dispatch_vm_row_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* } ]
-        $(
-            $variant:ident {
-                name: $name:literal,
-                tile_aliases: [$($alias:literal),* $(,)?],
-                arity: $arity:ident,
-                result_kind: $result_kind:ident,
-                point_plain: $point_plain:literal,
-                point_binding: $point_kind:ident($($point_arg:tt)*),
-                vm_scalar: $vm_scalar:ident,
-                vm_row: $vm_row_kind:ident($($vm_row_arg:tt)*),
-                wire: $wire:literal,
-                wgsl_fn: $wgsl_fn:literal,
-                validity: $validity:ident,
-                parity_inputs: [$($cases:tt)*],
-            }
-        ),* $(,)?
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
     ) => {
         match $op {
             $(
@@ -864,22 +822,8 @@ macro_rules! dispatch_vm_row {
 
 macro_rules! define_pilot_vm_lowering {
     (
-        $(
-            $variant:ident {
-                name: $name:literal,
-                tile_aliases: [$($alias:literal),* $(,)?],
-                arity: $arity:ident,
-                result_kind: $result_kind:ident,
-                point_plain: $point_plain:literal,
-                point_binding: $point_kind:ident($($point_arg:tt)*),
-                vm_scalar: $vm_scalar:ident,
-                vm_row: $vm_row_kind:ident($($vm_row_arg:tt)*),
-                wire: $wire:literal,
-                wgsl_fn: $wgsl_fn:literal,
-                validity: $validity:ident,
-                parity_inputs: [$($cases:tt)*],
-            }
-        ),* $(,)?
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
     ) => {
         const fn lower_pilot_vm_call(resolved: ResolvedCall) -> Option<Op> {
             match resolved {

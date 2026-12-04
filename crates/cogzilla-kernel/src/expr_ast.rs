@@ -294,22 +294,8 @@ macro_rules! pilot_result_kind_returns_bool {
 
 macro_rules! define_pilot_ast_bindings {
     (
-        $(
-            $variant:ident {
-                name: $name:literal,
-                tile_aliases: [$($alias:literal),* $(,)?],
-                arity: $arity:ident,
-                result_kind: $result_kind:ident,
-                point_plain: $point_plain:literal,
-                point_binding: $point_kind:ident($($point_arg:tt)*),
-                vm_scalar: $vm_scalar:ident,
-                vm_row: $vm_row_kind:ident($($vm_row_arg:tt)*),
-                wire: $wire:literal,
-                wgsl_fn: $wgsl_fn:literal,
-                validity: $validity:ident,
-                parity_inputs: [$($cases:tt)*],
-            }
-        ),* $(,)?
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
     ) => {
         fn resolve_pilot_call(dialect: ExprDialect, lower: &str) -> Option<(ResolvedCall, usize)> {
             match lower {
