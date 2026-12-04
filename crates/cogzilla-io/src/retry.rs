@@ -16,14 +16,66 @@ use bytes::Bytes;
 
 use crate::error::{
     IoError, IoMetrics, RangeResponse, RemoteValidator, io_error_from_reqwest,
-    parse_content_range_total, validate_content_range_start,
 };
 use crate::limiter::AimdLimiter;
+use crate::range_classify::{
+    PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
+    matches_revalidation,
+};
 
-/// Check if an HTTP status code is transient and safe to retry (`429`, `500`, `502`, `503`, `504`).
-#[inline]
-pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+pub use crate::range_classify::is_retryable_status;
+
+/// Extract owned `ETag` and `Last-Modified` header strings (trimmed, non-empty) from a response.
+pub(crate) fn extract_reqwest_validators(
+    resp: &reqwest::Response,
+) -> (Option<String>, Option<String>) {
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let last_modified = resp
+        .headers()
+        .get("last-modified")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (etag, last_modified)
+}
+
+/// Build a [`ResponseHead`] borrowing from `resp` and pre-extracted validators.
+/// Non-UTF-8 `Content-Type` / `Content-Range` headers are mapped to invalid sentinels so `206`
+/// classification fails closed with [`IoError::RangeNotSupported`].
+pub(crate) fn reqwest_response_head<'a>(
+    resp: &'a reqwest::Response,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+) -> ResponseHead<'a> {
+    let content_type = match resp.headers().get(reqwest::header::CONTENT_TYPE) {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => Some("multipart/byteranges"),
+        },
+        None => None,
+    };
+    let content_range = match resp.headers().get(reqwest::header::CONTENT_RANGE) {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => Some(""),
+        },
+        None => None,
+    };
+    ResponseHead {
+        status: resp.status().as_u16(),
+        content_length: resp.content_length(),
+        content_type,
+        content_range,
+        validators: ValidatorHeaders {
+            etag,
+            last_modified,
+        },
+    }
 }
 
 /// Check whether an HTTP error response indicates explicit upstream rate-limiting / backpressure
@@ -197,8 +249,23 @@ pub(crate) struct FetchSpec<'a> {
 /// Execute an HTTP GET (ranged or whole-object) through the single shared retry, AIMD concurrency
 /// limiter, `IoMetrics`, range-validation, and byte-cap pipeline.
 pub(crate) async fn execute_get_with_retry<F>(
+    build_req: F,
+    spec: FetchSpec<'_>,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+) -> Result<RangeResponse, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    execute_get_with_shape_and_retry(build_req, spec, None, limiter, metrics).await
+}
+
+/// Like [`execute_get_with_retry`], allowing callers such as suffix reads (`Range: bytes=-N`)
+/// to supply an explicit [`ReadShape`] when `spec.range` is `None`.
+pub(crate) async fn execute_get_with_shape_and_retry<F>(
     mut build_req: F,
     spec: FetchSpec<'_>,
+    shape_override: Option<ReadShape>,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
 ) -> Result<RangeResponse, IoError>
@@ -210,6 +277,18 @@ where
         spec.range
             .map(|(s, e)| e.saturating_sub(s).min(64 * 1024 * 1024) as usize)
     });
+    let eff_shape = shape_override.unwrap_or(match spec.range {
+        Some((start, _)) => ReadShape::From(start),
+        None => ReadShape::Whole,
+    });
+    let max_full_response_len = match eff_shape {
+        ReadShape::Whole => None,
+        ReadShape::From(start) => spec
+            .range
+            .map(|(_, end)| end.saturating_sub(start).min(64 * 1024 * 1024))
+            .or_else(|| spec.max_bytes.map(|m| m as u64)),
+        ReadShape::Suffix | ReadShape::UnsupportedRange => spec.max_bytes.map(|m| m as u64),
+    };
 
     let fetch_deadline = limiter.fetch_deadline();
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
@@ -245,95 +324,54 @@ where
         };
 
         let status = resp.status().as_u16();
-        if status == 412 && spec.validator.is_some() {
-            return Err(IoError::SourceChanged { url: redacted_url });
-        }
+        let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+        let read_spec = ReadSpec {
+            url_redacted: &redacted_url,
+            shape: eff_shape,
+            pin: PinPolicy::IfMatchWhenStrong(spec.validator),
+            max_full_response_len,
+        };
+        let head = reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
+        let decision = classify_read(&read_spec, &head)?;
 
-        if is_retryable_status(status) {
-            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            // Drop the unread error response *before* releasing the origin permit and sleeping
-            // so a stalled 429/503 body never holds a connection past permit release (#1666).
-            drop(resp);
-            if is_throttle_response(status, has_retry_after) {
-                permit.on_throttle();
-            } else {
-                drop(permit);
+        let content_range_total = match decision {
+            ReadDecision::Retryable => {
+                let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                // Drop the unread error response *before* releasing the origin permit and sleeping
+                // so a stalled 429/503 body never holds a connection past permit release (#1666).
+                drop(resp);
+                if is_throttle_response(status, has_retry_after) {
+                    permit.on_throttle();
+                } else {
+                    drop(permit);
+                }
+                if attempt < spec.max_retries
+                    && sleep_before_retry(
+                        retry_backoff_duration(attempt, retry_after),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: redacted_url,
+                });
             }
-            if attempt < spec.max_retries
-                && sleep_before_retry(
-                    retry_backoff_duration(attempt, retry_after),
-                    overall_deadline,
-                )
-                .await
-            {
-                continue;
+            ReadDecision::Unsatisfiable => {
+                return Err(IoError::HttpStatus {
+                    status: 416,
+                    url: redacted_url,
+                });
             }
-            return Err(IoError::HttpStatus {
-                status,
-                url: redacted_url,
-            });
-        }
-
-        let resp_etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let resp_lm = resp
-            .headers()
-            .get("last-modified")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        if (status == 200 || status == 206)
-            && let Some(v) = spec.validator
-        {
-            let empty_body = resp.content_length() == Some(0);
-            if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
-                v.check_headers(
-                    &redacted_url,
-                    resp_etag.as_deref(),
-                    resp_lm.as_deref(),
-                    v.strong_etag().is_some(),
-                )?;
-            }
-        }
-
-        if status == 200
-            && let Some((start, end)) = spec.range
-            && (start > 0
-                || resp
-                    .content_length()
-                    .is_some_and(|cl| cl > end.saturating_sub(start).min(64 * 1024 * 1024)))
-        {
-            return Err(IoError::RangeNotSupported { url: redacted_url });
-        }
-
-        if status == 206
-            && let Some((start, _)) = spec.range
-            && !validate_content_range_start(&resp, start)
-        {
-            return Err(IoError::RangeNotSupported { url: redacted_url });
-        }
-
-        if status != 200 && status != 206 {
-            return Err(IoError::HttpStatus {
-                status,
-                url: redacted_url,
-            });
-        }
-
-        let content_range_total = if status == 206 {
-            parse_content_range_total(&resp)
-        } else {
-            None
+            ReadDecision::Partial { total } => total,
+            ReadDecision::Full => None,
         };
 
         let body_future = async {
@@ -350,10 +388,9 @@ where
                 metrics
                     .remote_bytes_fetched
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
-                let total_size = if status == 206 {
-                    content_range_total
-                } else {
-                    Some(data.len() as u64)
+                let total_size = match decision {
+                    ReadDecision::Partial { .. } => content_range_total,
+                    _ => Some(data.len() as u64),
                 };
                 return Ok(RangeResponse {
                     bytes: data,
@@ -362,7 +399,10 @@ where
                     total_size,
                 });
             }
-            Ok(Err(IoError::ResponseTooLarge { .. })) if status == 200 && spec.range.is_some() => {
+            Ok(Err(IoError::ResponseTooLarge { .. }))
+                if matches!(decision, ReadDecision::Full)
+                    && !matches!(eff_shape, ReadShape::Whole) =>
+            {
                 return Err(IoError::RangeNotSupported { url: redacted_url });
             }
             Ok(Err(IoError::Http(e))) => {
@@ -614,25 +654,14 @@ where
             return Ok(true);
         }
         if status == 200 || status == 206 {
-            let resp_etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let resp_lm = resp
-                .headers()
-                .get("last-modified")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let unchanged = match (&validator.etag, &resp_etag) {
-                (Some(exp), Some(got)) => exp == got,
-                _ => match (&validator.last_modified, &resp_lm) {
-                    (Some(exp), Some(got)) => exp == got,
-                    _ => false,
+            let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+            let unchanged = matches_revalidation(
+                validator,
+                ValidatorHeaders {
+                    etag: resp_etag.as_deref(),
+                    last_modified: resp_lm.as_deref(),
                 },
-            };
+            );
             // Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) while
             // still holding the origin `AimdPermit` so a stalled body or cancelled caller never
             // overshoots the origin concurrency limit (#1666). Never drain a `200` (origin may
@@ -1620,5 +1649,132 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn shrunk_validated_object_416_with_changed_etag_returns_source_changed_1901() {
+        use super::{FetchSpec, execute_get_with_retry};
+        use crate::error::{IoError, IoMetrics, RemoteValidator};
+        use crate::limiter::AimdLimiter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                    ETag: \"v2\"\r\n\
+                    Content-Range: bytes */64\r\n\
+                    Content-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/shrunk.tif");
+        let limiter = AimdLimiter::new(4, 4);
+        let metrics = IoMetrics::default();
+        let pinned = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        // Pinned read receiving 416 with changed ETag must surface SourceChanged.
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url).header("Range", "bytes=4096-8191"), url.clone())),
+            FetchSpec {
+                range: Some((4096, 8192)),
+                max_bytes: Some(4096),
+                validator: Some(&pinned),
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, IoError::SourceChanged { .. }),
+            "expected SourceChanged on 416 with changed ETag, got {err:?}"
+        );
+
+        // Unpinned read receiving 416 still returns HttpStatus { status: 416 }.
+        let err_unpinned = execute_get_with_retry(
+            || Ok((client.get(&url).header("Range", "bytes=4096-8191"), url.clone())),
+            FetchSpec {
+                range: Some((4096, 8192)),
+                max_bytes: Some(4096),
+                validator: None,
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_unpinned, IoError::HttpStatus { status: 416, .. }),
+            "expected HttpStatus 416 on unpinned 416, got {err_unpinned:?}"
+        );
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_oversized_200_on_ranged_get_returns_range_not_supported_1901() {
+        use super::{FetchSpec, execute_get_with_retry};
+        use crate::error::{IoError, IoMetrics};
+        use crate::limiter::AimdLimiter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let payload = vec![b'A'; 64];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 {:x}\r\n",
+                payload.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.write_all(&payload).await;
+            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = sock.flush().await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/chunked.tif");
+        let limiter = AimdLimiter::new(4, 4);
+        let metrics = IoMetrics::default();
+
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url).header("Range", "bytes=0-15"), url.clone())),
+            FetchSpec {
+                range: Some((0, 16)),
+                max_bytes: Some(16),
+                validator: None,
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, IoError::RangeNotSupported { .. }),
+            "expected RangeNotSupported on chunked oversized 200, got {err:?}"
+        );
+
+        srv.await.unwrap();
     }
 }

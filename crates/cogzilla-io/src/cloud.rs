@@ -1473,7 +1473,9 @@ async fn fetch_gcs_inner_with_header(
     } = resolve_gcs_auth(client, cfg, token_cache).await;
 
     let redacted_url = crate::error::redact_http_url(&url);
-    crate::retry::execute_get_with_retry(
+    let shape_override = range_hdr_override
+        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
+    crate::retry::execute_get_with_shape_and_retry(
         || {
             let mut req = client.get(&url);
             if let Some(rh) = &range_hdr {
@@ -1516,11 +1518,21 @@ async fn fetch_gcs_inner_with_header(
             validator,
             max_retries: cfg.max_retries,
         },
+        shape_override,
         limiter,
         metrics,
     )
     .await
     .map_err(|err| attach_credential_diagnostic(err, fallback_error))
+}
+
+pub(crate) async fn fetch_gcs_object_capped_with_meta(
+    ctx: &GcsRequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_gcs_inner_with_header(ctx, bucket, key, None, None, Some(max_bytes), None).await
 }
 
 struct AzureSharedKeySignRequest<'a> {
@@ -1868,6 +1880,14 @@ async fn fetch_azure_inner(
     )
 }
 
+pub(crate) async fn fetch_azure_object_capped_with_meta(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_azure_inner_with_header(ctx, target, None, None, Some(max_bytes), None).await
+}
+
 async fn fetch_azure_inner_with_header(
     ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
@@ -1903,7 +1923,9 @@ async fn fetch_azure_inner_with_header(
     let (managed_bearer, fallback_error) =
         resolve_azure_managed_bearer(client, cfg, token_cache).await;
 
-    crate::retry::execute_get_with_retry(
+    let shape_override = range_hdr_override
+        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
+    crate::retry::execute_get_with_shape_and_retry(
         || {
             let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
             if let Some(rh) = &range_hdr {
@@ -1947,6 +1969,7 @@ async fn fetch_azure_inner_with_header(
             validator,
             max_retries: cfg.max_retries,
         },
+        shape_override,
         limiter,
         metrics,
     )
