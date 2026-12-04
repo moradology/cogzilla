@@ -417,14 +417,14 @@ impl Lowerer {
                     return Ok((Node::Bin(sym, Box::new(l), Box::new(r)), kind));
                 }
                 if matches!(op, BinaryOp::BitAnd) {
-                    let mut args = vec![l, r];
-                    let kinds = [lk, rk, Kind::Double];
-                    if let Some(lowered) =
-                        lower_pilot_call(ResolvedCall::BitAnd, &mut args, &kinds, &mut self.extended)
-                    {
-                        return Ok(lowered);
-                    }
-                    unreachable!("BitAnd is declared in expr_ops::with_pilot_expr_ops!");
+                    return Ok(lower_pilot_binary(
+                        ResolvedCall::BitAnd,
+                        l,
+                        lk,
+                        r,
+                        rk,
+                        &mut self.extended,
+                    ));
                 }
                 self.extended = true;
                 let (more, kind) = match op {
@@ -597,6 +597,26 @@ macro_rules! pilot_point_node {
     }};
 }
 
+macro_rules! pilot_point_binary_arm {
+    (UnaryFn($func:path), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {
+        unreachable!("unary pilot op cannot be lowered as binary")
+    };
+    (BinaryFn($func:path), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {{
+        *$extended |= !$point_plain;
+        (
+            Node::More(Box::new(More::Call2($func, $a, $b))),
+            pilot_point_kind!($result_kind, $kinds),
+        )
+    }};
+    (BitOp($bit_op:ident), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {{
+        *$extended |= !$point_plain;
+        (
+            Node::More(Box::new(More::Bits(BitOp::$bit_op, $a, $b))),
+            pilot_point_kind!($result_kind, $kinds),
+        )
+    }};
+}
+
 macro_rules! define_pilot_point_lowering {
     (
         $(
@@ -632,6 +652,31 @@ macro_rules! define_pilot_point_lowering {
                     }
                 )*
                 _ => None,
+            }
+        }
+
+        fn lower_pilot_binary(
+            resolved: ResolvedCall,
+            a: Node,
+            lk: Kind,
+            b: Node,
+            rk: Kind,
+            extended: &mut bool,
+        ) -> (Node, Kind) {
+            let kinds = [lk, rk, Kind::Double];
+            match resolved {
+                $(
+                    ResolvedCall::$variant => pilot_point_binary_arm!(
+                        $point_kind($($point_arg)*),
+                        $point_plain,
+                        $result_kind,
+                        a,
+                        b,
+                        kinds,
+                        extended
+                    ),
+                )*
+                _ => unreachable!("non-pilot op passed to lower_pilot_binary"),
             }
         }
     };

@@ -887,6 +887,13 @@ macro_rules! define_pilot_vm_lowering {
                 _ => None,
             }
         }
+
+        const fn pilot_stack_pop_delta(op: Op) -> Option<usize> {
+            match op {
+                $( Op::$variant => Some(crate::expr_ops::pilot_arity_count!($arity) - 1), )*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -1055,6 +1062,10 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
     let mut max_depth = 0usize;
     let mut depth = 0usize;
     for &op in ops {
+        if let Some(pop_delta) = pilot_stack_pop_delta(op) {
+            depth = depth.saturating_sub(pop_delta);
+            continue;
+        }
         match op {
             Op::PushConst(_) | Op::LoadBand(_) | Op::LoadStage(_) => {
                 depth += 1;
@@ -1066,13 +1077,11 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
             | Op::Div
             | Op::Mod
             | Op::Pow
-            | Op::BitAnd
             | Op::BitOr
             | Op::BitXor
             | Op::Shl
             | Op::Shr
             | Op::Bit
-            | Op::Arctan2
             | Op::Min
             | Op::Max
             | Op::Lt

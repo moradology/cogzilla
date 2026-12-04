@@ -250,22 +250,47 @@ fn gpu_expr_vm_pilot_ops_match_cpu_and_independent_oracles() {
         (prog, vals)
     };
 
-    for expr in [
-        "sqrt(b1)",
+    // Derive expressions for every declared pilot op (canonical name + TileF32 aliases),
+    // alongside independent literal-oracle expressions.
+    let mut exprs: Vec<String> = Vec::new();
+    for meta in cogzilla_kernel::expr_ops::PILOT_OPS {
+        let fmt_call = |name: &str| match meta.arity {
+            1 => format!("{name}(b1)"),
+            2 => format!("{name}(b1, b2)"),
+            a => panic!("unexpected arity {a} for {name}"),
+        };
+        exprs.push(fmt_call(meta.canonical_name));
+        for &alias in meta.tile_aliases {
+            exprs.push(fmt_call(alias));
+        }
+    }
+    for extra in [
         "sqrt(-1)",
-        "arctan2(b1, b2)",
-        "atan2(b1, b2)",
-        "bitand(b1, b2)",
         "~bitand(b1 > 0, b2 > 0)",
         "~bitand(b1, b2)",
         "~bitand(b1 > 0, b2)",
     ] {
+        exprs.push(extra.to_string());
+    }
+
+    for expr in &exprs {
+        let expr = expr.as_str();
         let (prog, gpu_vals) = eval_gpu(expr);
         for i in 0..n {
             let cpu = prog.eval_by_band(&[b1_vals[i], b2_vals[i]]);
             let g = gpu_vals[i];
             if cpu.is_nan() {
                 assert!(g.is_nan(), "`{expr}` px {i}: expected NaN, got {g}");
+            } else if cpu == 0.0 || cpu.is_infinite() {
+                assert_eq!(
+                    g.to_bits(),
+                    cpu.to_bits(),
+                    "`{expr}` px {i}: gpu={g} ({:#x}) vs cpu={cpu} ({:#x}) (b1={}, b2={})",
+                    g.to_bits(),
+                    cpu.to_bits(),
+                    b1_vals[i],
+                    b2_vals[i]
+                );
             } else {
                 let tol = 1e-5 * cpu.abs().max(1.0);
                 assert!(

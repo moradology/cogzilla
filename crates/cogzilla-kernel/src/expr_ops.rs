@@ -5,7 +5,7 @@
 //! result kind / boolean propagation, `point_expr` (`f64`) lowering and evaluation, `expr_vm`
 //! (`f32`) lowering, scalar/row dispatch (including explicit bindings to specialized SIMD/fast
 //! kernels), GPU wire opcode IDs, WGSL switch-case generation, and parity test inputs — derive
-//! from [`with_pilot_expr_ops!`].
+//! from `with_pilot_expr_ops!`.
 
 /// Result-kind propagation rule shared by `expr_ast`, `point_expr`, and `expr_vm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub struct PilotParityInput {
 }
 
 /// Compile-time metadata descriptor for a pilot shared operation, generated from
-/// [`with_pilot_expr_ops!`].
+/// `with_pilot_expr_ops!`.
 #[derive(Debug, Clone, Copy)]
 pub struct PilotOpMeta {
     pub variant: &'static str,
