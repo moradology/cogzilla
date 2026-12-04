@@ -70,8 +70,9 @@ pub(super) fn binary_ok_from_cached_tile(
 fn finish_head(mut resp: super::super::Resp, is_head: bool) -> super::super::Resp {
     use hyper::body::Body as _;
     if is_head {
-        if let Some(len) = resp.body().size_hint().exact()
+        if !matches!(resp.status(), StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT)
             && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+            && let Some(len) = resp.body().size_hint().exact()
         {
             resp.headers_mut()
                 .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -448,6 +449,19 @@ mod tests {
         let r_preset = finish_head(preset, true);
         assert_eq!(r_preset.headers().get(CONTENT_LENGTH).unwrap(), "999");
         assert!(r_preset.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // HEAD on 304 Not Modified and 204 No Content must not synthesize Content-Length: 0.
+        for status in [StatusCode::NOT_MODIFIED, StatusCode::NO_CONTENT] {
+            let mut empty = Response::new(RespBody::Full(Full::new(Bytes::new())));
+            *empty.status_mut() = status;
+            let r = finish_head(empty, true);
+            assert_eq!(r.status(), status);
+            assert!(
+                r.headers().get(CONTENT_LENGTH).is_none(),
+                "HEAD {status} must not attach Content-Length"
+            );
+            assert!(r.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -563,5 +577,10 @@ mod tests {
         let prev_304 = dispatch_zarr(&engine, Method::GET, &["preview.png"], &q, Some(&etag), Bytes::new()).await;
         assert_eq!(prev_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), before_304 + 1);
+
+        let prev_head_304 = dispatch_zarr(&engine, Method::HEAD, &["preview.png"], &q, Some(&etag), Bytes::new()).await;
+        assert_eq!(prev_head_304.status(), StatusCode::NOT_MODIFIED);
+        assert!(prev_head_304.headers().get(CONTENT_LENGTH).is_none());
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), before_304 + 2);
     }
 }
