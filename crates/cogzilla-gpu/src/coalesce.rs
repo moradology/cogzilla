@@ -5845,8 +5845,8 @@ mod tests {
         };
 
         let slab_a = make_unique_slab(100.0, 4);
-        let slab_b = make_unique_slab(500.0, 4); // same family & same size as A, distinct values!
-        let slab_c = make_unique_slab(200.0, 8); // different size (8x8 IndexedU8)
+        let slab_b = make_unique_slab(500.0, 4); // same family & same size (64B) as A, distinct values!
+        let slab_c = make_unique_slab(200.0, 9); // odd 9x9 IndexedU8 (108B staging != 64B, tests sort + non-4-multiple padding!)
         let slab_d = make_unique_slab(900.0, 4); // cancelled pre-encode
         let slab_e = make_unique_slab(300.0, 4); // frame 1 out-of-order batch
         let slab_f = make_unique_slab(700.0, 4); // reused-slot sentinel
@@ -5855,7 +5855,7 @@ mod tests {
         let serial = GpuCoalescer::new(&ctx, 1, 0);
         let ref_a = serial.submit(make_job_f32(Arc::clone(&slab_a), 4)).unwrap();
         let ref_b = serial.submit(make_job_f32(Arc::clone(&slab_b), 4)).unwrap();
-        let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 8)).unwrap();
+        let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 9)).unwrap();
         let ref_e = serial.submit(make_job_f32(Arc::clone(&slab_e), 4)).unwrap();
         let ref_f = serial.submit(make_job_f32(Arc::clone(&slab_f), 4)).unwrap();
         assert_ne!(ref_a, ref_b, "sibling same-family jobs must have distinct outputs");
@@ -5883,7 +5883,7 @@ mod tests {
                 enqueued_at: Instant::now(),
             },
             PendingRequest {
-                job: make_job_idx8(slab_c, 8),
+                job: make_job_idx8(slab_c, 9),
                 reply: Box::new(move |r| { let _ = tx_c.send(r); }),
                 cancelled: None,
                 enqueued_at: Instant::now(),
@@ -5899,6 +5899,15 @@ mod tests {
         let frame0 = state.free_frames.pop_front().unwrap();
         assert!(state.submit_batch(frame0, batch0), "batch0 must submit");
         state.in_flight_order.push_back(frame0);
+
+        {
+            let in_flight0 = state.frames[frame0].in_flight.as_ref().unwrap();
+            assert_eq!(in_flight0.prepared.len(), 3, "cancelled job D must not be encoded");
+            let mut byte_lens: Vec<usize> =
+                in_flight0.prepared.iter().map(|j| j.out_words * 4).collect();
+            byte_lens.sort();
+            assert_eq!(byte_lens, vec![64, 64, 108], "non-uniform staging sizes (64B vs 108B)");
+        }
 
         // Pre-encode cancelled job D must fail immediately with Cancelled (never corrupting A/B/C).
         let err_d = rx_d

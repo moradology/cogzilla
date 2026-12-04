@@ -92,6 +92,20 @@ async fn zarr_u64_and_i64_cf_valid_bounds_exact_above_2_pow_53() {
         &[neg_two_53 - 2, neg_two_53 - 1, neg_two_53],
         json!({ "valid_min": neg_two_53 - 1 }),
     );
+    // Case 5: u64::MAX - 1 vs u64::MAX (exercises `as_u64()` branch above `i64::MAX`!)
+    put_v3_1d_u64(
+        &mut store,
+        "u64_max_edge",
+        &[u64::MAX - 2, u64::MAX - 1, u64::MAX],
+        json!({ "valid_max": u64::MAX - 1 }),
+    );
+    // Case 6: Fractional float bounds on i64 (`valid_min = -1.5`, `valid_max = 1.5`)
+    put_v3_1d_i64(
+        &mut store,
+        "i64_frac_bounds",
+        &[-2, -1, 0, 1, 2],
+        json!({ "valid_min": -1.5, "valid_max": 1.5 }),
+    );
 
     let arr = ZarrArray::open(&store, "/u64_vmax_exact").await.unwrap();
     let win = arr
@@ -140,6 +154,30 @@ async fn zarr_u64_and_i64_cf_valid_bounds_exact_above_2_pow_53() {
         vec![false, true, true],
         "i64 valid_min=-(2^53+1) must reject -(2^53+2) and accept -(2^53+1)"
     );
+
+    let arr = ZarrArray::open(&store, "/u64_max_edge").await.unwrap();
+    let win = arr
+        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
+        .await
+        .unwrap();
+    let got: Vec<bool> = (0..3).map(|x| win.is_valid(x, 0).unwrap()).collect();
+    assert_eq!(
+        got,
+        vec![true, true, false],
+        "u64 valid_max=u64::MAX-1 must accept u64::MAX-1 and reject u64::MAX"
+    );
+
+    let arr = ZarrArray::open(&store, "/i64_frac_bounds").await.unwrap();
+    let win = arr
+        .read_cf_window(PixelWindow::new(0..5, 0..1).unwrap())
+        .await
+        .unwrap();
+    let got: Vec<bool> = (0..5).map(|x| win.is_valid(x, 0).unwrap()).collect();
+    assert_eq!(
+        got,
+        vec![false, true, true, true, false],
+        "fractional valid_min=-1.5 / valid_max=1.5 on i64 must accept [-1,0,1] and reject -2 and 2"
+    );
 }
 
 /// Encode a chunk's logical `(ct, cl, cy, cx)` array using Zarr v3 `transpose` order `[1, 2, 0, 3]`:
@@ -165,9 +203,9 @@ fn encode_transposed_chunk_1203(c_shape: [usize; 4], logical: &[i32]) -> Vec<u8>
 async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_chunk() {
     let mut store = MemoryStore::new();
     store.insert("zarr.json", br#"{"zarr_format":3,"node_type":"group"}"#.to_vec());
-    // Unequal axis lengths: (T=3, L=4, Y=7, X=9), chunk shape (2, 2, 3, 4) -> partial edge chunks on all 4 axes.
+    // Unequal axis lengths: (T=3, L=3, Y=7, X=9), chunk shape (2, 2, 3, 4) -> partial edge chunks on all 4 axes.
     const T: usize = 3;
-    const L: usize = 4;
+    const L: usize = 3;
     const Y: usize = 7;
     const X: usize = 9;
     const CT: usize = 2;

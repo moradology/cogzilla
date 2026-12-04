@@ -274,4 +274,57 @@ async fn geoparquet_first_valid_impl() {
             "{ext} tile 3/4/3 must include both front and rear scenes in X-Assets, got: {x_assets:?}"
         );
     }
+
+    // 4) 3-scene ordered-prefix counterexample:
+    //    - A covers the left half [-2, -2, 25, 44] with a nodata hole in its lower half
+    //    - B covers the SAME left half [-2, -2, 25, 44] with valid value 20.0 everywhere
+    //    - C covers the FULL tile [-2, -2, 48, 44] with valid value 30.0 everywhere
+    //    Skipping B because A already covered the left footprint returns [A, C] (100% filled!),
+    //    putting 30.0 in A's left-half hole where first-valid requires 20.0!
+    let left_bbox = [-2.0, -2.0, 25.0, 44.0];
+    let full_bbox = [-2.0, -2.0, 48.0, 44.0];
+    let mk_const = |b: [f64; 4], v: f32| {
+        common::GeoTiffBuilder::new(64, 64)
+            .geo_4326_bbox(b)
+            .nodata("-9999")
+            .pixels_f32(&vec![v; 64 * 64])
+            .build()
+    };
+    let u3_a = srv
+        .put("/three_a.tif", mk_quadrant_cog(left_bbox, 64, 64, true), "\"3a\"")
+        .await;
+    let u3_b = srv.put("/three_b.tif", mk_const(left_bbox, 20.0), "\"3b\"").await;
+    let u3_c = srv.put("/three_c.tif", mk_const(full_bbox, 30.0), "\"3c\"").await;
+    let (gp_3_bytes, _) = build_custom_stac_geoparquet(&[
+        (left_bbox, u3_a.as_str()),
+        (left_bbox, u3_b.as_str()),
+        (full_bbox, u3_c.as_str()),
+    ]);
+    let gp_3_url = srv.put("/gp_three.parquet", gp_3_bytes, "\"gp3\"").await;
+    let (st3, _) = Box::pin(post_json(
+        &engine,
+        "/mosaic/register",
+        &json!({
+            "name": "gp_three_ordered",
+            "geoparquet_url": gp_3_url,
+            "assets": ["visual"],
+        }),
+    ))
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+
+    let r_three = Box::pin(get(
+        &engine,
+        "/mosaic/gp_three_ordered/tiles/WebMercatorQuad/3/4/3.npy?resampling=nearest&pixel_selection=first",
+    ))
+    .await;
+    assert_eq!(r_three.status, StatusCode::OK);
+    let (d3, m3) = decode_npy_f32_2band(&r_three.body, 256, 256);
+    assert!(m3.iter().all(|&m| m > 0.0), "3-scene tile must be 100% valid");
+    let count_20 = d3.iter().filter(|&&v| v == 20.0).count();
+    let count_30 = d3.iter().filter(|&&v| v == 30.0).count();
+    assert!(
+        count_20 > 1000 && count_30 > 1000,
+        "scene B (20.0) must fill scene A's left-half holes before scene C (30.0); got count_20={count_20}, count_30={count_30}"
+    );
 }
