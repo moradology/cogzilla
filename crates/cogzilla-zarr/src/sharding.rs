@@ -356,25 +356,56 @@ impl ShardIndexCache {
         let mut parsed_idx = ShardIndex::parse(cfg, raw_index, shard_key)?;
         parsed_idx.validator = validator;
         let parsed = Arc::new(parsed_idx);
-        // Bounds-check every inner chunk range against the shard object size before caching (#386).
-        if let Some(total_size) = total_size_opt {
-            for (i, entry) in parsed.entries.iter().enumerate() {
-                if let Some((off, len)) = entry {
-                    let end = off.checked_add(*len).ok_or_else(|| ZarrError::Codec {
+        let index_bytes = raw_index.len() as u64;
+        // Bounds-check every inner chunk range against the shard object size and index region
+        // before caching (#386).
+        for (i, entry) in parsed.entries.iter().enumerate() {
+            let Some(&(off, len)) = entry.as_ref() else {
+                continue;
+            };
+            let end = off.checked_add(len).ok_or_else(|| ZarrError::Codec {
+                codec: "sharding_indexed".into(),
+                chunk_key: shard_key.into(),
+                detail: format!("shard index entry {i} byte range overflows u64"),
+            })?;
+            if let Some(total_size) = total_size_opt {
+                if end > total_size {
+                    return Err(ZarrError::Codec {
                         codec: "sharding_indexed".into(),
                         chunk_key: shard_key.into(),
-                        detail: format!("shard index entry {i} byte range overflows u64"),
-                    })?;
-                    if end > total_size {
+                        detail: format!(
+                            "shard index entry {i} range {off}..{end} exceeds shard size {total_size}"
+                        ),
+                    });
+                }
+                if len > 0 && cfg.index_location == IndexLocation::End {
+                    let index_start =
+                        total_size.checked_sub(index_bytes).ok_or_else(|| ZarrError::Codec {
+                            codec: "sharding_indexed".into(),
+                            chunk_key: shard_key.into(),
+                            detail: format!(
+                                "shard size {total_size} smaller than index size {index_bytes}"
+                            ),
+                        })?;
+                    if end > index_start {
                         return Err(ZarrError::Codec {
                             codec: "sharding_indexed".into(),
                             chunk_key: shard_key.into(),
                             detail: format!(
-                                "shard index entry {i} range {off}..{end} exceeds shard size {total_size}"
+                                "shard index entry {i} range {off}..{end} overlaps end shard index {index_start}..{total_size}"
                             ),
                         });
                     }
                 }
+            }
+            if len > 0 && cfg.index_location == IndexLocation::Start && off < index_bytes {
+                return Err(ZarrError::Codec {
+                    codec: "sharding_indexed".into(),
+                    chunk_key: shard_key.into(),
+                    detail: format!(
+                        "shard index entry {i} range {off}..{end} overlaps start shard index 0..{index_bytes}"
+                    ),
+                });
             }
         }
         if let Ok(mut guard) = self.indices.write() {
@@ -1486,6 +1517,87 @@ mod tests {
                 (shard_key.clone(), 32, 48),
                 (shard_key, 48, 64),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shard_index_rejects_entries_overlapping_index_for_start_and_end_locations() {
+        let build_meta = |index_location: &str| {
+            let meta_bytes = serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [1, 4],
+                "data_type": "float32",
+                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                "fill_value": "NaN",
+                "codecs": [{
+                    "name": "sharding_indexed",
+                    "configuration": {
+                        "chunk_shape": [1, 2],
+                        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                        "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                        "index_location": index_location
+                    }
+                }]
+            }))
+            .unwrap();
+            let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+            let cfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
+            (meta, cfg)
+        };
+
+        // 1. IndexLocation::End: 16 bytes payload + 32 bytes index = 48 bytes total.
+        // Entry 0 is valid [0..8), entry 1 is [12..20) which overlaps end index [16..48).
+        let (meta_end, cfg_end) = build_meta("end");
+        let mut shard_end = vec![0u8; 16];
+        shard_end.extend_from_slice(&0u64.to_le_bytes());
+        shard_end.extend_from_slice(&8u64.to_le_bytes());
+        shard_end.extend_from_slice(&12u64.to_le_bytes());
+        shard_end.extend_from_slice(&8u64.to_le_bytes());
+
+        let mut store_end = crate::MemoryStore::new();
+        store_end.insert("arr/c/0/0", shard_end);
+        let err_end = read_sharded_inner_chunk(
+            &store_end,
+            "arr",
+            &meta_end,
+            &cfg_end,
+            &ShardIndexCache::new(),
+            &[0, 1],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_end, ZarrError::Codec { ref detail, .. } if detail.contains("overlaps end shard index")),
+            "expected end-index overlap error, got {err_end:?}"
+        );
+
+        // 2. IndexLocation::Start: 32 bytes index [0..32) + 16 bytes payload [32..48).
+        // Entry 0 is [28..36) which overlaps start index [0..32), entry 1 is valid [40..48).
+        let (meta_start, cfg_start) = build_meta("start");
+        let mut shard_start = Vec::new();
+        shard_start.extend_from_slice(&28u64.to_le_bytes());
+        shard_start.extend_from_slice(&8u64.to_le_bytes());
+        shard_start.extend_from_slice(&40u64.to_le_bytes());
+        shard_start.extend_from_slice(&8u64.to_le_bytes());
+        shard_start.extend_from_slice(&[0u8; 16]);
+
+        let mut store_start = crate::MemoryStore::new();
+        store_start.insert("arr/c/0/0", shard_start);
+        let err_start = read_sharded_inner_chunk(
+            &store_start,
+            "arr",
+            &meta_start,
+            &cfg_start,
+            &ShardIndexCache::new(),
+            &[0, 0],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_start, ZarrError::Codec { ref detail, .. } if detail.contains("overlaps start shard index")),
+            "expected start-index overlap error, got {err_start:?}"
         );
     }
 
