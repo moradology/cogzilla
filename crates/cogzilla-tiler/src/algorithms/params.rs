@@ -65,6 +65,9 @@ fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
 
 /// The number a field holds, as pydantic's lax mode reads it, or what it says instead: the
 /// message and its error type.
+// NOTE: Pydantic-style wording and error type codes here are intentionally preserved for
+// TiTiler 2.4 / `titiler-pgstac` HTTP 400 parity (see `docs/titiler-divergences.md`,
+// `benches/pgstac_diff_oracle.py`, and `tests::titilers_words_for_what_it_refuses`).
 fn lax(kind: ParamKind, v: &Value) -> Result<Option<f64>, (String, &'static str)> {
     if matches!(kind, ParamKind::Bool) {
         return parse_bool_value(v).map(|b| Some(f64::from(u8::from(b))));

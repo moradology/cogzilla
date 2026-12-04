@@ -56,7 +56,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, PmTilesError> {
         cogzilla_codec::VarintError::Overflow => {
             PmTilesError::InvalidDirectory("varint overflow (> 64 bits) in PMTiles directory".into())
         }
-        other => PmTilesError::InvalidDirectory(format!("invalid varint in PMTiles directory: {other:?}")),
+        other => PmTilesError::InvalidDirectory(format!("invalid varint in PMTiles directory: {other}")),
     })
 }
 

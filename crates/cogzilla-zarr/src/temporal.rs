@@ -89,7 +89,7 @@ impl TemporalParams {
         if op.requires_threshold() && !self.threshold.is_some_and(f64::is_finite) {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op={} requires an explicit finite 'threshold' parameter",
+                    "temporal operation '{}' requires an explicit finite 'threshold' parameter",
                     op.as_str()
                 ),
             });
@@ -97,7 +97,7 @@ impl TemporalParams {
         if op == TemporalOp::TheilSen && num_slices > self.max_theil_sen_slices {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op=theil_sen is bounded to at most {} time slices, got {}",
+                    "temporal operation 'theil_sen' is bounded to at most {} time slices, got {}",
                     self.max_theil_sen_slices, num_slices
                 ),
             });
@@ -105,7 +105,7 @@ impl TemporalParams {
         if op.is_harmonic() && !self.harmonic_omega.is_some_and(|w| w.is_finite() && w > 0.0) {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op={} requires CF time metadata (and decode_times=true)",
+                    "temporal operation '{}' requires CF time metadata with time decoding enabled",
                     op.as_str()
                 ),
             });
@@ -122,14 +122,14 @@ pub fn harmonic_angular_freq(
 ) -> Result<f64, ZarrError> {
     let Some(cf) = cf_time else {
         return Err(ZarrError::InvalidSelection {
-            detail: "harmonic temporal_op requires CF time metadata with a 'units' attribute (and decode_times=true)".into(),
+            detail: "harmonic temporal operation requires CF time metadata with a 'units' attribute and time decoding enabled".into(),
         });
     };
     match unit {
         TrendUnit::Year => Ok(2.0 * std::f64::consts::PI),
         TrendUnit::Day => Ok(2.0 * std::f64::consts::PI / cf.calendar.days_per_year()),
         TrendUnit::Step => Err(ZarrError::InvalidSelection {
-            detail: "harmonic temporal_op requires trend_unit=year or trend_unit=day (not step)"
+            detail: "harmonic temporal operation requires a calendar trend unit ('year' or 'day', not 'step')"
                 .into(),
         }),
     }
@@ -181,7 +181,7 @@ pub fn resolve_trend_unit(
 ) -> Result<TrendUnit, ZarrError> {
     match (requested, cf_time) {
         (Some(TrendUnit::Year), None) | (Some(TrendUnit::Day), None) => Err(ZarrError::InvalidSelection {
-            detail: "trend_unit=year/day requires a CF time coordinate with a 'units' attribute (or pass trend_unit=step)".into(),
+            detail: "calendar trend unit ('year' or 'day') requires a CF time coordinate with a 'units' attribute (use 'step' for unitless axes)".into(),
         }),
         (Some(u), _) => Ok(u),
         (None, Some(_)) => Ok(TrendUnit::Year),
@@ -229,7 +229,7 @@ pub fn normalize_temporal_slices(
             .collect::<Vec<_>>()
     } else {
         let cf = cf_time.ok_or_else(|| ZarrError::InvalidSelection {
-            detail: "trend_unit=year/day requires CF time metadata".into(),
+            detail: "calendar trend unit ('year' or 'day') requires CF time metadata".into(),
         })?;
         let t_anchor = slices
             .iter()
