@@ -126,10 +126,10 @@ pub fn resolve_stack_slot(
     if cogs.len() > 1 {
         let slot = usize::from(stack_band_1based.saturating_sub(1));
         if stack_band_1based == 0 || slot >= cogs.len() {
-            return Err(TilerError::BadRequest(format!(
-                "band {stack_band_1based} out of range (dataset has {} bands)",
-                cogs.len()
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(stack_band_1based),
+                cogs.len(),
+            ));
         }
         let actual_band = slot_bands
             .and_then(|s| s.get(slot).copied())
@@ -141,9 +141,10 @@ pub fn resolve_stack_slot(
             .ok_or_else(|| TilerError::BadRequest("dataset COG has no IFDs".into()))?
             .samples_per_pixel;
         if actual_band == 0 || actual_band > max_b {
-            return Err(TilerError::BadRequest(format!(
-                "band {actual_band} out of range (dataset has {max_b} bands)"
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(actual_band),
+                usize::from(max_b),
+            ));
         }
         Ok((slot, actual_band))
     } else {
@@ -154,9 +155,10 @@ pub fn resolve_stack_slot(
             .ok_or_else(|| TilerError::BadRequest("dataset COG has no IFDs".into()))?
             .samples_per_pixel;
         if stack_band_1based == 0 || stack_band_1based > max_b {
-            return Err(TilerError::BadRequest(format!(
-                "band {stack_band_1based} out of range (dataset has {max_b} bands)"
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(stack_band_1based),
+                usize::from(max_b),
+            ));
         }
         Ok((0, stack_band_1based))
     }

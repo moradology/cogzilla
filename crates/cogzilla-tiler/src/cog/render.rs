@@ -166,18 +166,17 @@ impl<S: CogBlockStore> TilerContext<S> {
         for &b1 in bands_1based {
             let idx0 = b1.saturating_sub(1);
             if (require_nonzero && b1 == 0) || idx0 >= ifd.samples_per_pixel {
-                return Err(TilerError::BadRequest(if expr_err_fmt {
-                    format!(
+                return Err(if expr_err_fmt {
+                    TilerError::BadRequest(format!(
                         "expression band b{b1} out of range (dataset has {} bands)",
                         ifd.samples_per_pixel
-                    )
+                    ))
                 } else {
-                    format!(
-                        "band {} out of range (dataset has {} bands)",
-                        if require_nonzero { b1 } else { idx0 + 1 },
-                        ifd.samples_per_pixel
+                    TilerError::band_out_of_range(
+                        usize::from(if require_nonzero { b1 } else { idx0 + 1 }),
+                        usize::from(ifd.samples_per_pixel),
                     )
-                }));
+                });
             }
             b0.push(idx0);
         }

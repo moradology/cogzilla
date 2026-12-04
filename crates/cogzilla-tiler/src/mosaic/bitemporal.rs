@@ -282,10 +282,10 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             } else {
                 for &b in opts.bidx {
                     if b == 0 || b > full.samples_per_pixel {
-                        return Err(TilerError::BadRequest(format!(
-                            "band index b{b} out of range (dataset has {} bands)",
-                            full.samples_per_pixel
-                        )));
+                        return Err(TilerError::band_out_of_range(
+                            usize::from(b),
+                            usize::from(full.samples_per_pixel),
+                        ));
                     }
                 }
                 RenderStyle::MultiBand {
@@ -651,7 +651,7 @@ pub async fn prepare_temporal_tile_plan(
         )));
     }
     let tms_def = cogzilla_tms::lookup_tms(tms)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+        .ok_or_else(|| TilerError::unknown_tms(tms))?;
     let query_ts = match sc {
         Some(s) if (1..=4).contains(&s) => s * 256,
         _ => tile_size,

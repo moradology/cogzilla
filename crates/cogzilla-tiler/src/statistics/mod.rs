@@ -92,9 +92,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let count = cog.index.full_res().samples_per_pixel;
         for &b in bidx {
             if b == 0 || b > count {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b} out of range (dataset has {count} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b),
+                    usize::from(count),
+                ));
             }
         }
     }

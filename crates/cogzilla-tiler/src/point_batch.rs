@@ -466,9 +466,7 @@ fn select_cog_bands(
         let mut names = Vec::with_capacity(sel.len());
         for &b in sel {
             if b == 0 || (b as usize) > count {
-                return Err(TilerError::BadRequest(format!(
-                    "band index bidx={b} out of range (dataset has {count} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(usize::from(b), count));
             }
             bands.push((b - 1) as usize);
             names.push(format!("b{b}"));

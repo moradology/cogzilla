@@ -114,8 +114,8 @@ pub fn normalize_render_bbox(
     dst_crs: &CrsModel,
 ) -> Result<[f64; 4], TilerError> {
     if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: [{}, {}, {}, {}]",
+        return Err(TilerError::invalid_bbox(format!(
+            "[{}, {}, {}, {}]",
             bbox[0], bbox[1], bbox[2], bbox[3]
         )));
     }
@@ -123,8 +123,8 @@ pub fn normalize_render_bbox(
         bbox[2] += 360.0;
     }
     if bbox[0] >= bbox[2] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: [{}, {}, {}, {}]",
+        return Err(TilerError::invalid_bbox(format!(
+            "[{}, {}, {}, {}]",
             bbox[0], bbox[1], bbox[2], bbox[3]
         )));
     }

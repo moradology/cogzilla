@@ -166,10 +166,10 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     let n_bands = bands_1based.len();
     for &b in bands_1based {
         if b == 0 || b > ifd.samples_per_pixel {
-            return Err(TilerError::BadRequest(format!(
-                "bidx {b} out of range (dataset has {} bands)",
-                ifd.samples_per_pixel
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(b),
+                usize::from(ifd.samples_per_pixel),
+            ));
         }
     }
 

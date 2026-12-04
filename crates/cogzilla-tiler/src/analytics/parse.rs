@@ -93,9 +93,7 @@ pub fn select_matrix_bands(
     let nb = matrix.band_names.len();
     for &b in bidx {
         if b == 0 || (b as usize) > nb {
-            return Err(TilerError::BadRequest(format!(
-                "band {b} out of range (dataset has {nb} bands)"
-            )));
+            return Err(TilerError::band_out_of_range(usize::from(b), nb));
         }
     }
     let band_names: Vec<String> =
