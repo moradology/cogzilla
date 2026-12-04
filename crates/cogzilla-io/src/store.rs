@@ -5904,7 +5904,7 @@ impl CogStore {
                 | (1u64 << 63);
             let mut results = self
                 .range_coalescer
-                .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                .fetch_uri_ranges(key, source, None, &[(start, len as u32)], None)
                 .await;
             return results
                 .pop()
@@ -6008,7 +6008,7 @@ impl CogStore {
                     | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_ranges(key, source, validator.cloned(), &[(offset, len as u32)], None)
+                    .fetch_uri_ranges(key, source, validator.cloned(), &[(offset, len as u32)], None)
                     .await;
                 let res = results
                     .pop()
@@ -6052,15 +6052,10 @@ impl CogStore {
         let mut fetched_spans = Vec::with_capacity(spans.len());
         if spans.len() <= 1 {
             for span in spans {
-                let bytes = if let Some(val) = validator {
-                    source
-                        .fetch_range_with_meta(span.start, span.end, Some(val))
-                        .await?
-                        .bytes
-                } else {
-                    source.fetch_range(span.start, span.end).await?
-                };
-                fetched_spans.push((span, bytes));
+                let resp = source
+                    .fetch_range_with_meta(span.start, span.end, validator)
+                    .await?;
+                fetched_spans.push((span, resp));
             }
         } else {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
@@ -6073,14 +6068,10 @@ impl CogStore {
                     let _permit = sem_cloned.acquire_owned().await.map_err(|_| {
                         IoError::Fs(std::io::Error::other("range batch semaphore closed"))
                     })?;
-                    let bytes = if let Some(ref val) = val_cloned {
-                        src.fetch_range_with_meta(span.start, span.end, Some(val))
-                            .await?
-                            .bytes
-                    } else {
-                        src.fetch_range(span.start, span.end).await?
-                    };
-                    Ok::<_, IoError>((span, bytes))
+                    let resp = src
+                        .fetch_range_with_meta(span.start, span.end, val_cloned.as_ref())
+                        .await?;
+                    Ok::<_, IoError>((span, resp))
                 });
             }
             loop {
@@ -6099,23 +6090,8 @@ impl CogStore {
             }
         }
 
-        for (span, data) in fetched_spans {
-            for req in span.items {
-                let rel_start = (req.offset - span.start) as usize;
-                let rel_end = rel_start.saturating_add(req.len as usize);
-                if rel_end > data.len() {
-                    return Err(IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "truncated range response for {uri}: needed {}..{}, got {} bytes",
-                            req.offset,
-                            req.offset + req.len as u64,
-                            data.len()
-                        ),
-                    )));
-                }
-                out[req.slot] = data.slice(rel_start..rel_end);
-            }
+        for (span, resp) in fetched_spans {
+            crate::byte_store::slice_coalesced_span_items(uri, span, &resp, &mut out)?;
         }
 
         for (slot, offset, len) in oversized {

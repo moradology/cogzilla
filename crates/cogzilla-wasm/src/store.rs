@@ -300,6 +300,7 @@ mod imp {
         telemetry: Rc<RefCell<Telemetry>>,
         coalescer: WasmRangeCoalescer,
         cache_reload: bool,
+        ignore_prefix_reload: bool,
         reload_prefixes: Rc<RefCell<PrefixReloadState>>,
     }
 
@@ -342,8 +343,18 @@ mod imp {
                 telemetry: Rc::clone(&self.telemetry),
                 coalescer: self.coalescer.clone(),
                 cache_reload: true,
+                ignore_prefix_reload: false,
                 reload_prefixes: Rc::clone(&self.reload_prefixes),
             }
+        }
+
+        /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
+        /// selectors never issue `cache: "reload"` fetches.
+        pub fn without_prefix_reload(&self) -> Self {
+            let mut cloned = self.clone();
+            cloned.cache_reload = false;
+            cloned.ignore_prefix_reload = true;
+            cloned
         }
 
         /// Mark a store base URL prefix so the next fetch of each URL under that prefix
@@ -362,6 +373,9 @@ mod imp {
         }
 
         fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+            if self.ignore_prefix_reload {
+                return None;
+            }
             self.reload_prefixes.borrow().check_needs_reload(uri, reval_key)
         }
 
@@ -1021,6 +1035,7 @@ mod imp {
         telemetry: Arc<AtomicTelemetry>,
         coalescer_config: Arc<RwLock<CoalescerConfig>>,
         cache_reload: bool,
+        ignore_prefix_reload: bool,
         reload_uris: Arc<RwLock<Vec<String>>>,
         reload_prefixes: Arc<RwLock<PrefixReloadState>>,
     }
@@ -1033,6 +1048,7 @@ mod imp {
                 telemetry: Arc::new(AtomicTelemetry::default()),
                 coalescer_config: Arc::new(RwLock::new(CoalescerConfig::default())),
                 cache_reload: false,
+                ignore_prefix_reload: false,
                 reload_uris: Arc::new(RwLock::new(Vec::new())),
                 reload_prefixes: Arc::new(RwLock::new(PrefixReloadState::default())),
             }
@@ -1047,9 +1063,19 @@ mod imp {
                 telemetry: Arc::clone(&self.telemetry),
                 coalescer_config: Arc::clone(&self.coalescer_config),
                 cache_reload: true,
+                ignore_prefix_reload: false,
                 reload_uris: Arc::clone(&self.reload_uris),
                 reload_prefixes: Arc::clone(&self.reload_prefixes),
             }
+        }
+
+        /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
+        /// selectors never issue `cache: "reload"` fetches.
+        pub fn without_prefix_reload(&self) -> Self {
+            let mut cloned = self.clone();
+            cloned.cache_reload = false;
+            cloned.ignore_prefix_reload = true;
+            cloned
         }
 
         /// Mark a store base URL prefix so the next fetch of each URL under that prefix
@@ -1070,6 +1096,9 @@ mod imp {
         }
 
         fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+            if self.ignore_prefix_reload {
+                return None;
+            }
             self.reload_prefixes
                 .read()
                 .unwrap_or_else(|e| e.into_inner())

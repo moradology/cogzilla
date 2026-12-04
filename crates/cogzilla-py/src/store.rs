@@ -196,7 +196,7 @@ impl ByteStore for PyByteStore {
     }
 }
 
-/// Explicitly overrides [`CogBlockStore`] methods (including `with_nodata`) so
+/// Explicitly forwards [`CogBlockStore`] methods (including `with_nodata` and `with_rpc`) so
 /// [`PyByteStore::Native`] hits `CogStore`'s tuned native mmap / coalescer / disk-cache /
 /// singleflight-LRU / handle-preserving view paths.
 impl CogBlockStore for PyByteStore {
@@ -377,11 +377,21 @@ impl CogBlockStore for PyByteStore {
             }
         }
     }
-
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
         match self {
             Self::Native(s) => <CogStore as CogBlockStore>::with_nodata(s.as_ref(), cog, nodata),
             Self::Memory(m) => <MemoryByteStore as CogBlockStore>::with_nodata(m, cog, nodata),
+        }
+    }
+
+    fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiler::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        match self {
+            Self::Native(s) => <CogStore as CogBlockStore>::with_rpc(s.as_ref(), cog, rpc),
+            Self::Memory(m) => <MemoryByteStore as CogBlockStore>::with_rpc(m, cog, rpc),
         }
     }
 }

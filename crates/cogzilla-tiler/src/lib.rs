@@ -297,7 +297,8 @@ pub use cogzilla_zarr::FsStore;
 pub use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, SelectedVariable,
     ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
-    ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, read_coord_1d_values,
+    ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
+    read_coord_1d_values, resolve_sel_indices_values,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;

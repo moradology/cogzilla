@@ -15,7 +15,8 @@ use cogzilla_tiler::{
     CfTimeUnits, CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader,
     InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
     RenderPlan, RenderStyle, ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat,
-    ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    ZarrBandSelection, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, parse_sel_params,
+    read_coord_1d_values, resolve_sel_indices_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -1265,12 +1266,13 @@ impl WasmEngine {
         }
 
         let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
-        let mut resolved_sel = parsed_sel.explicit_sel;
+        let mut shorthand_pins: FxHashMap<String, u64> = FxHashMap::default();
         let mut resolved_fingerprint = Vec::new();
 
         if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {
-            // Expand WASM `dim=latest` / `dim=first` shorthands to coordinate values and
-            // delegate all selector parsing and dimension pinning to `ZarrOpenOpts`.
+            // Resolve WASM `dim=latest` / `dim=first` shorthands directly to 0-based slice
+            // indices (avoiding lossy whole-second CF timestamp string round-trips) while keeping
+            // the exact original coordinate value in the freshness fingerprint (#1995).
             //
             // For dynamic (`latest`) selectors:
             // 1. Probe through a fresh temporary `ZarrCaches` so updated consolidated metadata
@@ -1289,7 +1291,7 @@ impl WasmEngine {
             let probe_store = if is_dynamic {
                 self.ctx.store.with_cache_reload()
             } else {
-                self.ctx.store.clone()
+                self.ctx.store.without_prefix_reload()
             };
             let base_reader = ZarrReader::open(
                 &probe_store,
@@ -1336,7 +1338,7 @@ impl WasmEngine {
                         format!("failed to read coordinate values for dimension '{dim}': {e}"),
                     )
                 })?;
-                let (val_str, coord_len) = match &vals {
+                let (idx, coord_len, fingerprint_val) = match &vals {
                     CoordValues::Numeric(nums) => {
                         let idx = if is_latest {
                             resolve_latest_numeric_index(dim, nums)?
@@ -1347,16 +1349,7 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v),
-                            None => format!("{v}"),
-                        };
-                        (formatted, nums.len())
+                        (idx, nums.len(), format!("f64:{:016x}", nums[idx].to_bits()))
                     }
                     CoordValues::Int64(nums) => {
                         let idx = if is_latest {
@@ -1368,16 +1361,7 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v as f64),
-                            None => v.to_string(),
-                        };
-                        (formatted, nums.len())
+                        (idx, nums.len(), format!("i64:{}", nums[idx]))
                     }
                     CoordValues::Uint64(nums) => {
                         let idx = if is_latest {
@@ -1389,16 +1373,7 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        let v = nums[idx];
-                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{dim}': {e}"
-                            ))
-                        })? {
-                            Some(cf) => cf.decode_to_iso(v as f64),
-                            None => v.to_string(),
-                        };
-                        (formatted, nums.len())
+                        (idx, nums.len(), format!("u64:{}", nums[idx]))
                     }
                     CoordValues::String(strs) => {
                         let idx = if is_latest {
@@ -1410,13 +1385,33 @@ impl WasmEngine {
                         } else {
                             0
                         };
-                        (strs[idx].clone(), strs.len())
+                        (idx, strs.len(), format!("str:{}", strs[idx]))
                     }
                 };
                 if is_dynamic {
-                    resolved_fingerprint.push((dim.to_string(), coord_len, val_str.clone()));
+                    let units = coord_meta
+                        .attributes
+                        .get("units")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let calendar = coord_meta
+                        .attributes
+                        .get("calendar")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    resolved_fingerprint.push((
+                        dim.to_string(),
+                        coord_len,
+                        format!("{idx}|{fingerprint_val}|{units}|{calendar}"),
+                    ));
                 }
-                resolved_sel.push(format!("{dim}={val_str}"));
+                if let Some(prev_idx) = shorthand_pins.insert(dim.to_string(), idx as u64)
+                    && prev_idx != idx as u64
+                {
+                    return Err(WasmError::bad_request(format!(
+                        "conflicting shorthand selectors for dimension '{dim}'"
+                    )));
+                }
             }
         }
 
@@ -1450,24 +1445,180 @@ impl WasmEngine {
             self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
-        let open_opts = ZarrOpenOpts {
-            sel: resolved_sel,
-            require_pinned: true,
-            decode_times: true,
-            ..ZarrOpenOpts::default()
+        let open_store = if is_dynamic {
+            self.ctx.store.clone()
+        } else {
+            self.ctx.store.without_prefix_reload()
         };
-        let reader = ZarrReader::open(
-            &self.ctx.store,
-            &self.ctx.zarr_caches,
-            None,
-            Some(Arc::clone(&self.ctx.stats)),
-            &base_url,
-            var_opt,
-            None,
-            &open_opts,
-        )
-        .await
-        .map_err(WasmError::from)?;
+        let reader = if shorthand_pins.is_empty() {
+            let open_opts = ZarrOpenOpts {
+                sel: parsed_sel.explicit_sel,
+                require_pinned: true,
+                decode_times: true,
+                ..ZarrOpenOpts::default()
+            };
+            ZarrReader::open(
+                &open_store,
+                &self.ctx.zarr_caches,
+                None,
+                Some(Arc::clone(&self.ctx.stats)),
+                &base_url,
+                var_opt,
+                None,
+                &open_opts,
+            )
+            .await
+            .map_err(WasmError::from)?
+        } else {
+            let open_opts = ZarrOpenOpts {
+                require_pinned: false,
+                decode_times: true,
+                ..ZarrOpenOpts::default()
+            };
+            let reader = ZarrReader::open(
+                &open_store,
+                &self.ctx.zarr_caches,
+                None,
+                Some(Arc::clone(&self.ctx.stats)),
+                &base_url,
+                var_opt,
+                None,
+                &open_opts,
+            )
+            .await
+            .map_err(WasmError::from)?;
+            let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
+                Vec::new()
+            } else {
+                parse_sel_params(&parsed_sel.explicit_sel)
+                    .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?
+            };
+            let selectable: Vec<&str> = reader
+                .asset
+                .dims
+                .non_spatial
+                .iter()
+                .filter_map(|ns| ns.name.as_deref())
+                .collect();
+            for dim in shorthand_pins.keys() {
+                if !selectable.contains(&dim.as_str()) {
+                    return Err(WasmError::bad_request(format!(
+                        "unknown or spatial dimension {dim:?} in sel (selectable non-spatial dimensions: {selectable:?})"
+                    )));
+                }
+            }
+            for spec in &explicit_specs {
+                if !selectable.contains(&spec.dim.as_str()) {
+                    return Err(WasmError::bad_request(format!(
+                        "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {selectable:?})",
+                        spec.dim
+                    )));
+                }
+                if shorthand_pins.contains_key(&spec.dim) {
+                    return Err(WasmError::bad_request(format!(
+                        "dimension {:?} specified with both shorthand and explicit selector",
+                        spec.dim
+                    )));
+                }
+            }
+            let group = if explicit_specs.is_empty() {
+                None
+            } else {
+                Some(reader.hierarchy.group(None).map_err(|e| {
+                    WasmError::new(
+                        WasmError::classify_zarr(&e),
+                        format!("failed to open Zarr root group: {e}"),
+                    )
+                })?)
+            };
+            let rank = reader.asset.meta.shape.len();
+            let mut pinned = Vec::with_capacity(reader.asset.dims.non_spatial.len());
+            let mut missing = Vec::new();
+            for ns in &reader.asset.dims.non_spatial {
+                if let Some(&idx) = ns.name.as_deref().and_then(|d| shorthand_pins.get(d)) {
+                    if idx >= ns.len {
+                        return Err(WasmError::bad_request(format!(
+                            "resolved index {idx} out of bounds for dimension {:?} (len {})",
+                            ns.name.as_deref().unwrap_or(""),
+                            ns.len
+                        )));
+                    }
+                    pinned.push((ns.axis, idx));
+                } else if let Some(spec) = ns
+                    .name
+                    .as_deref()
+                    .and_then(|d| explicit_specs.iter().find(|s| s.dim == d))
+                {
+                    let grp = group.as_ref().expect("group loaded for explicit specs");
+                    let coord_meta = grp.array(&spec.dim).ok_or_else(|| {
+                        WasmError::bad_request(format!(
+                            "dimension '{}' has no 1D coordinate array",
+                            spec.dim
+                        ))
+                    })?;
+                    let vals = read_coord_1d_values(
+                        &reader.asset.store,
+                        &grp.child_prefix(&spec.dim),
+                        coord_meta,
+                    )
+                    .await
+                    .map_err(|e| {
+                        WasmError::new(
+                            WasmError::classify_zarr(&e),
+                            format!(
+                                "failed to read coordinate values for dimension '{}': {e}",
+                                spec.dim
+                            ),
+                        )
+                    })?;
+                    let cf = if !coord_meta.is_string() {
+                        CfTimeUnits::from_meta(coord_meta).map_err(|e| {
+                            WasmError::bad_request(format!(
+                                "invalid CF time units for coordinate '{}': {e}",
+                                spec.dim
+                            ))
+                        })?
+                    } else {
+                        None
+                    };
+                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())
+                        .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?;
+                    if idxs.len() != 1 {
+                        return Err(WasmError::bad_request(format!(
+                            "dimension {:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
+                            spec.dim,
+                            idxs.len()
+                        )));
+                    }
+                    pinned.push((ns.axis, idxs[0] as u64));
+                } else if rank == 3 || ns.len == 1 {
+                    pinned.push((ns.axis, 0));
+                } else {
+                    missing.push(
+                        ns.name
+                            .clone()
+                            .unwrap_or_else(|| format!("axis_{}", ns.axis)),
+                    );
+                }
+            }
+            if !missing.is_empty() {
+                return Err(WasmError::bad_request(format!(
+                    "{rank}D variable {:?} requires 'sel' pinning for all non-spatial dimensions; missing: {}",
+                    reader.asset.variable,
+                    missing.join(", ")
+                )));
+            }
+            let mut asset = (*reader.asset).clone();
+            asset.pinned = pinned.clone();
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+            Arc::new(ZarrReader {
+                asset: Arc::new(asset),
+                hierarchy: Arc::clone(&reader.hierarchy),
+                selection: ZarrBandSelection::Single(pinned),
+                gpu: reader.gpu.clone(),
+                stats: reader.stats.clone(),
+            })
+        };
 
         let (time_steps, selected_time_idx) = reader
             .asset

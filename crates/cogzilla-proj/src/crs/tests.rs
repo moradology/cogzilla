@@ -1260,6 +1260,18 @@ fn crs_model_from_crs_and_to_crs_roundtrip() {
         CrsModel::from_crs(&Crs::Epsg(4979)).unwrap(),
         CrsModel::Geographic
     );
+    assert_eq!(CrsModel::from_epsg(4979).unwrap(), CrsModel::Geographic);
+    assert_eq!(
+        CrsModel::from_user_str("+init=epsg:4979").unwrap(),
+        (CrsModel::Geographic, 4979)
+    );
+    assert_eq!(
+        CrsModel::from_wkt(
+            r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,3],ID["EPSG",4979]]"#
+        )
+        .unwrap(),
+        (CrsModel::Geographic, 4979)
+    );
 
     // Out-of-u16-range and unknown EPSG codes fail cleanly
     assert!(CrsModel::from_crs(&Crs::Epsg(100_000)).is_err());

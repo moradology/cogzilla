@@ -15,6 +15,7 @@
 //! - 100% cancel-safe: dropping a caller's future simply drops its `oneshot::Receiver`; other
 //!   callers in the same batch still receive their slices cleanly.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +24,9 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
-use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::backend::{
+    CogSource, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
+};
 use crate::cache::RawBlockCache;
 use crate::store::{GapStashContext, PhysicalBlockIndex, stash_gap_blocks_indexed};
 use cogzilla_tiff::CogIndex;
@@ -32,9 +35,18 @@ const DEFAULT_COALESCE_MS: u64 = 0;
 const FLUSH_ITEM_THRESHOLD: usize = 32;
 const FLUSH_BYTE_THRESHOLD: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RangeSliceMode {
+    /// Indexed TIFF blocks: every requested byte must be present or return `NeedMoreBytes`.
+    Exact,
+    /// Generic URI reads: EOF-aware slicing via `byte_store::slice_coalesced_span_item`.
+    EofAware,
+}
+
 struct PendingItem {
     offset: u64,
     len: u32,
+    mode: RangeSliceMode,
     tx: oneshot::Sender<Result<Bytes, Arc<IoError>>>,
 }
 
@@ -165,7 +177,8 @@ impl RemoteRangeCoalescer {
 
     /// Submit a set of `(offset, len)` remote byte ranges for `dataset_id`, coalescing with any
     /// concurrent requests arriving within `self.window`. Returns one `Result<Bytes, Arc<IoError>>`
-    /// per input range in the exact input order.
+    /// per input range in the exact input order, enforcing exact-length validation for indexed
+    /// TIFF blocks.
     pub(crate) async fn fetch_ranges(
         &self,
         dataset_id: u64,
@@ -173,6 +186,47 @@ impl RemoteRangeCoalescer {
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
+    ) -> Vec<Result<Bytes, Arc<IoError>>> {
+        self.fetch_ranges_with_mode(
+            dataset_id,
+            source,
+            validator,
+            ranges,
+            gap_stash,
+            RangeSliceMode::Exact,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::fetch_ranges`] for generic URI range reads that uses EOF-aware slicing
+    /// (`total_size`-clamped at EOF) instead of indexed-TIFF exact-length validation.
+    pub(crate) async fn fetch_uri_ranges(
+        &self,
+        dataset_id: u64,
+        source: CogSource,
+        validator: Option<RemoteValidator>,
+        ranges: &[(u64, u32)],
+        gap_stash: Option<GapStashTarget>,
+    ) -> Vec<Result<Bytes, Arc<IoError>>> {
+        self.fetch_ranges_with_mode(
+            dataset_id,
+            source,
+            validator,
+            ranges,
+            gap_stash,
+            RangeSliceMode::EofAware,
+        )
+        .await
+    }
+
+    async fn fetch_ranges_with_mode(
+        &self,
+        dataset_id: u64,
+        source: CogSource,
+        validator: Option<RemoteValidator>,
+        ranges: &[(u64, u32)],
+        gap_stash: Option<GapStashTarget>,
+        mode: RangeSliceMode,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
         if ranges.is_empty() {
             return Vec::new();
@@ -184,7 +238,12 @@ impl RemoteRangeCoalescer {
         for &(offset, len) in ranges {
             let (tx, rx) = oneshot::channel();
             receivers.push(rx);
-            new_items.push(PendingItem { offset, len, tx });
+            new_items.push(PendingItem {
+                offset,
+                len,
+                mode,
+                tx,
+            });
             added_bytes = added_bytes.saturating_add(len as u64);
         }
 
@@ -300,50 +359,75 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
             len: item.len,
         })
         .collect();
-    let mut senders: Vec<Option<RangeResultSender>> =
-        items.into_iter().map(|it| Some(it.tx)).collect();
+    let mut senders: Vec<Option<(RangeSliceMode, RangeResultSender)>> =
+        items.into_iter().map(|it| Some((it.mode, it.tx))).collect();
 
     let spans = coalesce_ranges(reqs, gap_threshold, max_span_bytes);
 
     let deliver_span = |span: crate::backend::CoalescedSpan,
-                        res: Result<Bytes, IoError>,
-                        mut span_senders: Vec<(TileByteReq, RangeResultSender)>,
+                        res: Result<RangeResponse, IoError>,
+                        mut span_senders: Vec<(TileByteReq, RangeSliceMode, RangeResultSender)>,
                         gap_stashes: &[GapStashTarget]| {
         match res {
-            Ok(data) => {
+            Ok(resp) => {
+                let data = &resp.bytes;
                 if !gap_stashes.is_empty() && span.items.len() >= 2 {
                     for gs in gap_stashes {
-                        stash_gap_blocks(gs, &span, &data);
+                        stash_gap_blocks(gs, &span, data);
                     }
                 }
-                for (item, tx) in span_senders.drain(..) {
+                for (item, mode, tx) in span_senders.drain(..) {
                     if tx.is_closed() {
                         continue;
                     }
-                    let rel_start = (item.offset - span.start) as usize;
-                    let rel_end = rel_start + item.len as usize;
-                    if rel_end <= data.len() {
-                        // Tight copy when the coalesced span is much larger than the block so
-                        // callers caching `Bytes` never pin a multi-MiB span buffer in RAM.
-                        let slice = if data.len() > (item.len as usize).saturating_mul(2) {
-                            Bytes::copy_from_slice(&data[rel_start..rel_end])
-                        } else {
-                            data.slice(rel_start..rel_end)
-                        };
-                        let _ = tx.send(Ok(slice));
-                    } else {
-                        let _ = tx.send(Err(Arc::new(IoError::Tiff(
-                            cogzilla_tiff::TiffError::NeedMoreBytes {
-                                required: item.offset.saturating_add(item.len as u64),
-                                available: span.start.saturating_add(data.len() as u64),
-                            },
-                        ))));
+                    match mode {
+                        RangeSliceMode::Exact => {
+                            let rel_start = (item.offset - span.start) as usize;
+                            let rel_end = rel_start + item.len as usize;
+                            if rel_end <= data.len() {
+                                // Tight copy when the coalesced span is much larger than the block so
+                                // callers caching `Bytes` never pin a multi-MiB span buffer in RAM.
+                                let slice = if data.len() > (item.len as usize).saturating_mul(2) {
+                                    Bytes::copy_from_slice(&data[rel_start..rel_end])
+                                } else {
+                                    data.slice(rel_start..rel_end)
+                                };
+                                let _ = tx.send(Ok(slice));
+                            } else {
+                                let _ = tx.send(Err(Arc::new(IoError::Tiff(
+                                    cogzilla_tiff::TiffError::NeedMoreBytes {
+                                        required: item.offset.saturating_add(item.len as u64),
+                                        available: span.start.saturating_add(data.len() as u64),
+                                    },
+                                ))));
+                            }
+                        }
+                        RangeSliceMode::EofAware => {
+                            let uri = source_display_uri(&source);
+                            match crate::byte_store::slice_coalesced_span_item(
+                                &uri, span.start, span.end, item, &resp,
+                            ) {
+                                Ok(slice) => {
+                                    let slice = if !slice.is_empty()
+                                        && data.len() > slice.len().saturating_mul(2)
+                                    {
+                                        Bytes::copy_from_slice(&slice)
+                                    } else {
+                                        slice
+                                    };
+                                    let _ = tx.send(Ok(slice));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(Arc::new(e)));
+                                }
+                            }
+                        }
                     }
                 }
             }
             Err(e) => {
                 let shared = Arc::new(e);
-                for (_, tx) in span_senders.drain(..) {
+                for (_, _, tx) in span_senders.drain(..) {
                     let _ = tx.send(Err(shared.clone()));
                 }
             }
@@ -352,12 +436,12 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
 
     let take_span_senders =
         |span: &crate::backend::CoalescedSpan,
-         senders: &mut [Option<RangeResultSender>]|
-         -> Vec<(TileByteReq, RangeResultSender)> {
+         senders: &mut [Option<(RangeSliceMode, RangeResultSender)>]|
+         -> Vec<(TileByteReq, RangeSliceMode, RangeResultSender)> {
             let mut out = Vec::with_capacity(span.items.len());
             for item in &span.items {
-                if let Some(tx) = senders[item.slot].take() {
-                    out.push((*item, tx));
+                if let Some((mode, tx)) = senders[item.slot].take() {
+                    out.push((*item, mode, tx));
                 }
             }
             out
@@ -406,6 +490,18 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
     }
 }
 
+fn source_display_uri(source: &CogSource) -> Cow<'_, str> {
+    match source {
+        CogSource::LocalFile { .. } => Cow::Borrowed("local-file"),
+        CogSource::RemoteHttp { url, .. } => Cow::Borrowed(url.as_str()),
+        CogSource::RemoteS3 { bucket, key, .. } => Cow::Owned(format!("s3://{bucket}/{key}")),
+        CogSource::RemoteGcs { bucket, key, .. } => Cow::Owned(format!("gs://{bucket}/{key}")),
+        CogSource::RemoteAzure { target, .. } => {
+            Cow::Owned(format!("az://{}/{}", target.container, target.blob))
+        }
+    }
+}
+
 /// Fetch a coalesced byte span while watching all caller `oneshot::Sender`s.
 /// If every caller waiting on this span cancels mid-flight, drops the upstream
 /// `fetch_range_with_meta` future immediately so the HTTP Range GET is aborted.
@@ -414,20 +510,20 @@ async fn fetch_span_cancellable(
     start: u64,
     end: u64,
     validator: Option<&RemoteValidator>,
-    span_senders: &mut [(TileByteReq, RangeResultSender)],
-) -> Option<Result<Bytes, IoError>> {
-    if span_senders.iter().all(|(_, tx)| tx.is_closed()) {
+    span_senders: &mut [(TileByteReq, RangeSliceMode, RangeResultSender)],
+) -> Option<Result<RangeResponse, IoError>> {
+    if span_senders.iter().all(|(_, _, tx)| tx.is_closed()) {
         return None;
     }
     let all_closed = async {
-        for (_, tx) in span_senders.iter_mut() {
+        for (_, _, tx) in span_senders.iter_mut() {
             tx.closed().await;
         }
     };
     tokio::select! {
         biased;
         res = source.fetch_range_with_meta(start, end, validator) => {
-            Some(res.map(|r| r.bytes))
+            Some(res)
         }
         () = all_closed => None,
     }
@@ -534,6 +630,19 @@ mod tests {
         assert_eq!(r2[0].as_ref().unwrap().as_ref(), &payload[700..1100]);
         assert_eq!(gets.load(Ordering::SeqCst), 1, "two concurrent adjacent ranges must coalesce into 1 GET");
         assert_eq!(coalescer.pending_len(), 0, "idle dataset slot must be pruned after batch");
+
+        // #1997: URI reads clamp at EOF using RangeResponse.total_size; indexed TIFF blocks still require exact length.
+        let eof_uri = coalescer
+            .fetch_uri_ranges(43, src.clone(), None, &[(65_500, 100)], None)
+            .await;
+        assert_eq!(eof_uri[0].as_ref().unwrap().as_ref(), &payload[65_500..]);
+        let eof_tiff = coalescer
+            .fetch_ranges(44, src.clone(), None, &[(65_500, 100)], None)
+            .await;
+        assert!(matches!(
+            eof_tiff[0].as_ref().unwrap_err().as_ref(),
+            IoError::Tiff(cogzilla_tiff::TiffError::NeedMoreBytes { .. })
+        ));
         srv.abort();
     }
 
