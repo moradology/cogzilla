@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn open_fold_transitions_to_done_on_full_first_coverage_and_promotes_dtype_associatively() {
-        let fold = Fold::<f32>::new(Selection::First, 1, 4, true);
+        let fold = Fold::<f32>::try_new(Selection::First, 1, 4, true, None).expect("valid fold");
         let mut s1_rule = DtypeRule::of(SampleType::Uint16);
         s1_rule.insert(SampleType::Int16);
         let open = OpenFold::new(fold, SampleType::Uint16, s1_rule);
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn per_scene_expression_staging_mean_of_square_equals_ten() {
         // Canonical PerScene staging: b1*b1 on scenes [2, 4] -> [4, 16] -> Mean = 10.0.
-        let fold = Fold::<f32>::new(Selection::Mean, 1, 1, false);
+        let fold = Fold::<f32>::try_new(Selection::Mean, 1, 1, false, None).expect("valid fold");
         let f32_rule = DtypeRule::of(SampleType::Float32);
         let mut open = OpenFold::new(fold, SampleType::Float32, f32_rule);
         for v in [2.0f32, 4.0f32] {
