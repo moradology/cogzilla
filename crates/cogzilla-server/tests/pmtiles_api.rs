@@ -325,12 +325,17 @@ async fn pmtiles_mvt_serving_compression_tilejson_and_error_status_table() {
         ("GET", "/pmtiles/info".to_string(), StatusCode::BAD_REQUEST),
         ("GET", format!("/pmtiles/info?url={nt_url}&terrain_encoding=bogus"), StatusCode::BAD_REQUEST),
         ("GET", format!("/pmtiles/tiles/1/0/0.png?url={nt_url}&algorithm=hillshade"), StatusCode::BAD_REQUEST),
-        ("GET", format!("/pmtiles/point/-45,45?url={nt_url}"), StatusCode::BAD_REQUEST),
+        ("GET", format!("/pmtiles/point/-45,45?url={nt_url}"), StatusCode::OK),
         ("POST", format!("/pmtiles/info?url={nt_url}"), StatusCode::METHOD_NOT_ALLOWED),
         ("GET", format!("/pmtiles/WorldCRS84Quad/tilejson.json?url={nt_url}"), StatusCode::BAD_REQUEST),
     ] {
         assert_eq!(send(&engine, method, &uri, &[], None).await.status, status, "{method} {uri}");
     }
+    let pt = get_ok_json(&engine, &format!("/pmtiles/point/-45,45?url={nt_url}")).await;
+    assert_eq!(pt["values"], json!([10.0, 20.0, 30.0]));
+    assert_eq!(pt["band_names"], json!(["b1", "b2", "b3"]));
+    assert_eq!(pt["band_descriptions"], json!(["b1", "b2", "b3"]));
+    assert_eq!(pt["zoom"], json!(1));
 }
 
 #[tokio::test]

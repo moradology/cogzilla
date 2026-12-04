@@ -3,7 +3,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
+use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
@@ -306,16 +306,31 @@ async fn handle_point(
     else {
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };
-    let sample = sample_pmtiles_point_elevation(
+    let sample = sample_pmtiles_point(
         io, pmtiles, url, px, py, norm_lon, lat, pp.z, pp.terrain_encoding, pq.nodata,
     )
     .await?;
-    let val_json = if sample.elevation.is_finite() { json!(sample.elevation) } else { Value::Null };
+    let (values_json, band_names, band_descriptions): (Vec<Value>, Vec<String>, Vec<String>) =
+        match sample.values {
+            PmTilesPointValues::Elevation(elev) => (
+                vec![if elev.is_finite() { json!(elev) } else { Value::Null }],
+                vec!["b1".to_owned()],
+                vec!["elevation_m".to_owned()],
+            ),
+            PmTilesPointValues::Raster(vals) => {
+                let names: Vec<String> = (1..=vals.len()).map(|i| format!("b{i}")).collect();
+                let values = vals
+                    .into_iter()
+                    .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+                    .collect();
+                (values, names.clone(), names)
+            }
+        };
     let mut pt = json!({
         "coordinates": [px, py],
-        "values": [val_json],
-        "band_names": ["b1"],
-        "band_descriptions": ["elevation_m"],
+        "values": values_json,
+        "band_names": band_names,
+        "band_descriptions": band_descriptions,
         "zoom": sample.zoom,
     });
     apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
@@ -1257,5 +1272,144 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handle_point_rgb_rgba_mvt_and_filters_issue_1875() {
+        // 1. Exact #1875 repro: 3-channel RGB PNG with [100, 150, 200] at 1/1/0, no terrain encoding.
+        let mut rgb_px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rgb_px.extend_from_slice(&[100, 150, 200, 255]);
+        }
+        let rgb_png = encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        let mut rgb_builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "ordinary-rgb"
+        }));
+        rgb_builder.add_tile(1, 1, 0, rgb_png).unwrap();
+        let rgb_file = TempPmTiles::write("routes_point_rgb_1875", &rgb_builder.build().unwrap());
+        let rgb_url = rgb_file.url();
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Plain RGB point query -> 200 OK with [100, 150, 200]
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/45,30?url={rgb_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt["coordinates"], json!([45.0, 30.0]));
+        assert_eq!(pt["values"], json!([100.0, 150.0, 200.0]));
+        assert_eq!(pt["band_names"], json!(["b1", "b2", "b3"]));
+        assert_eq!(pt["band_descriptions"], json!(["b1", "b2", "b3"]));
+        assert_eq!(pt["zoom"], json!(1));
+
+        // bidx filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&bidx=3&bidx=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_bidx: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_bidx["values"], json!([200.0, 100.0]));
+        assert_eq!(pt_bidx["band_names"], json!(["b3", "b1"]));
+        assert_eq!(pt_bidx["band_descriptions"], json!(["b3", "b1"]));
+
+        // expression filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&expression=(b1%2Bb2%2Bb3)/3"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_expr: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_expr["values"], json!([150.0]));
+        assert_eq!(pt_expr["band_names"], json!(["b1"]));
+        assert_eq!(pt_expr["band_descriptions"], json!(["(b1+b2+b3)/3"]));
+
+        // nodata filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&nodata=150"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_nd: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_nd["values"], json!([100.0, null, 200.0]));
+
+        // Control: terrain_encoding=terrarium still returns elevation in meters
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&terrain_encoding=terrarium"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_terr: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_terr["band_names"], json!(["b1"]));
+        assert_eq!(pt_terr["band_descriptions"], json!(["elevation_m"]));
+        let elev = pt_terr["values"][0].as_f64().expect("finite elevation");
+        assert!((elev - (-7017.21875)).abs() < 1e-3, "expected ~-7017.21875, got {elev}");
+
+        // Point outside single-tile archive bounds -> 404 Not Found
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,45?url={rgb_url}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Interior sparse hole (1/0/0 absent inside bounds spanning 1/1/0 and 1/0/1) -> 204 No Content
+        let mut sparse_builder = PmTilesBuilder::new(TileType::Png);
+        let sparse_png = encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        sparse_builder.add_tile(1, 1, 0, sparse_png.clone()).unwrap();
+        sparse_builder.add_tile(1, 0, 1, sparse_png).unwrap();
+        let sparse_file = TempPmTiles::write("routes_point_rgb_sparse_1875", &sparse_builder.build().unwrap());
+        let sparse_url = sparse_file.url();
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,45?url={sparse_url}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // 2. RGBA PNG with opaque left half and transparent right half
+        let mut rgba_px = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 255]);
+                } else {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 0]);
+                }
+            }
+        }
+        let rgba_png = encode_rgba_output(4, 4, &rgba_px, OutputFormat::Png, true).to_vec();
+        let mut rgba_builder = PmTilesBuilder::new(TileType::Png);
+        rgba_builder.add_tile(0, 0, 0, rgba_png).unwrap();
+        let rgba_file = TempPmTiles::write("routes_point_rgba_1875", &rgba_builder.build().unwrap());
+        let rgba_url = rgba_file.url();
+
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,0?url={rgba_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_opaque: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_opaque["values"], json!([10.0, 20.0, 30.0]));
+        assert_eq!(pt_opaque["band_names"], json!(["b1", "b2", "b3"]));
+
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/90,0?url={rgba_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_trans: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_trans["values"], json!([null, null, null]));
+        assert_eq!(pt_trans["band_names"], json!(["b1", "b2", "b3"]));
+
+        // 3. MVT vector archive -> 400 Bad Request
+        let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt);
+        mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        let mvt_file = TempPmTiles::write("routes_point_mvt_1875", &mvt_builder.build().unwrap());
+        let mvt_url = mvt_file.url();
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/0,0?url={mvt_url}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
