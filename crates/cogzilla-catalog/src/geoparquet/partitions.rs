@@ -700,6 +700,16 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
     let mut partitions = Vec::with_capacity(data_entries.len());
     for entry in data_entries {
+        if let Some(status) = entry.get("status") {
+            let is_deleted = match status {
+                Value::Number(n) => n.as_i64() == Some(2),
+                Value::String(s) => s.eq_ignore_ascii_case("DELETED"),
+                _ => false,
+            };
+            if is_deleted {
+                continue;
+            }
+        }
         let df = entry.get("data_file").unwrap_or(&entry);
         let Some(raw_path) = df
             .get("file_path")
@@ -1532,7 +1542,12 @@ mod tests {
         store.insert(
             "https://cdn.example/warehouse/stac/m0.json",
             serde_json::to_vec(&json!({
-                "entries": [{"data_file": {"file_path": "data/from_manifest.parquet", "record_count": 7}}]
+                "entries": [
+                    {"status": 0, "data_file": {"file_path": "data/from_manifest.parquet", "record_count": 7}},
+                    {"status": 1, "data_file": {"file_path": "data/added.parquet", "record_count": 3}},
+                    {"status": 2, "data_file": {"file_path": "data/deleted_num.parquet", "record_count": 9}},
+                    {"status": "DELETED", "data_file": {"file_path": "data/deleted_str.parquet", "record_count": 4}}
+                ]
             }))
             .unwrap(),
         );
@@ -1550,12 +1565,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ml_parts.len(), 1);
+        assert_eq!(ml_parts.len(), 2);
         assert_eq!(
             ml_parts[0].uri,
             "https://cdn.example/warehouse/stac/data/from_manifest.parquet"
         );
         assert_eq!(ml_parts[0].num_rows, Some(7));
+        assert_eq!(
+            ml_parts[1].uri,
+            "https://cdn.example/warehouse/stac/data/added.parquet"
+        );
+        assert_eq!(ml_parts[1].num_rows, Some(3));
 
         // 3) Avro manifest-list rejected with clear BadRequest
         let avro_meta = json!({

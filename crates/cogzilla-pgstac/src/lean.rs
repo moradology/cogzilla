@@ -396,8 +396,15 @@ impl Plan {
         if let Some((start, end)) = runs.next()
             && first_limit > 0
         {
-            // The first query stands alone, with no transaction around it, and asks for a
-            // page with hrefs: most walks end here.
+            // Run page 1, continuation cursors, and deferred href loading inside a single
+            // REPEATABLE READ READ ONLY transaction so concurrent deletes cannot shift
+            // OFFSET or drop rows between queries.
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await?;
             let (page, offset, with_hrefs) = (FIRST_PAGE.min(first_limit), 0i64, true);
             let params: [(&(dyn ToSql + Sync), Type); 7] = [
                 (&geometry_text, Type::TEXT),
@@ -409,7 +416,7 @@ impl Plan {
                 (&with_hrefs, Type::BOOL),
             ];
             let asked = Instant::now();
-            let rows = client.query_typed(&self.sql, &params).await?;
+            let rows = tx.query_typed(&self.sql, &params).await?;
             walk.in_queries += asked.elapsed();
             walk.queries += 1;
             step = walk.take(&rows)?;
@@ -417,7 +424,6 @@ impl Plan {
             if matches!(step, Step::On) && (more_in_run || runs.more()) {
                 // The rest is read as pgSTAC reads it, through cursors: a page at a time,
                 // nothing run twice, and no more held in memory than a page.
-                let tx = client.transaction().await?;
                 let query = (geometry_text.as_str(), asset_keys.as_slice());
                 if more_in_run {
                     let rest = first_limit - page;
@@ -431,23 +437,26 @@ impl Plan {
                     };
                     step = self.read(&tx, &mut walk, query, run, 0, remaining).await?;
                 }
-                tx.commit().await?;
             }
+            if !matches!(step, Step::Aside(_))
+                && !(opens_empty && walk.scanned >= first_limit)
+                && !walk.owed.is_empty()
+            {
+                let asked = Instant::now();
+                let found = owed_hrefs(&tx, &mut walk.kept, &walk.owed, assets).await?;
+                walk.in_queries += asked.elapsed();
+                walk.queries += 1;
+                if !found {
+                    step = Step::Aside(Aside::Asset);
+                }
+            }
+            tx.commit().await?;
         }
         if let Step::Aside(why) = step {
             return Ok(Outcome::Aside(why));
         }
         if opens_empty && walk.scanned >= first_limit {
             return Ok(Outcome::Aside(Aside::Limit));
-        }
-        if !walk.owed.is_empty() {
-            let asked = Instant::now();
-            let found = owed_hrefs(client, &mut walk.kept, &walk.owed, assets).await?;
-            walk.in_queries += asked.elapsed();
-            walk.queries += 1;
-            if !found {
-                return Ok(Outcome::Aside(Aside::Asset));
-            }
         }
         tracing::debug!(
             queries = walk.queries,
@@ -648,7 +657,7 @@ fn set_hrefs(
 /// Read the hrefs of the items in `owed`, each from the table its row came from: one
 /// statement, a primary-key lookup per table. `false` when an item is gone or lacks an asset.
 async fn owed_hrefs(
-    client: &tokio_postgres::Client,
+    tx: &tokio_postgres::Transaction<'_>,
     kept: &mut [MosaicItem],
     owed: &[(usize, String)],
     assets: &[String],
@@ -679,7 +688,7 @@ async fn owed_hrefs(
         ));
         params.push((ids, Type::TEXT_ARRAY));
     }
-    let rows = client.query_typed(&sql, &params).await?;
+    let rows = tx.query_typed(&sql, &params).await?;
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
     let mut filled = 0;
     for row in &rows {
