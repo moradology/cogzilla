@@ -1153,3 +1153,252 @@ test('#1889: new consumer does not join aborted flight while old rejection is st
   assert.equal(r3.status, 206);
   assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [20, 20, 20, 20]);
 });
+
+test('#1886: cold-cache delayed A cannot roll back B; concurrent same-version B flights both cache', async () => {
+  const url = 'https://cdn.example/cold.tif';
+  let version = 'A';
+  let originCalls = 0;
+  let releaseDelayedA = null;
+  let releaseConcurrentB = null;
+
+  const makeRangeResp = (rangeHeader, ver) => {
+    const r = parseExplicitRange(rangeHeader);
+    const fill = ver === 'A' ? 10 : 20;
+    return new Response(new Uint8Array(r.end - r.start + 1).fill(fill), {
+      status: 206,
+      headers: {
+        'Content-Range': `bytes ${r.start}-${r.end}/100`,
+        ETag: `"${ver}"`,
+        'Cache-Control': 'max-age=300',
+      },
+    });
+  };
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: (_reqUrl, init) => {
+      originCalls += 1;
+      const range = new Headers(init?.headers).get('range');
+      if (originCalls === 1) {
+        const snap = version;
+        return new Promise((resolve) => {
+          releaseDelayedA = () => resolve(makeRangeResp(range, snap));
+        });
+      }
+      if (originCalls === 3) {
+        const snap = version;
+        return new Promise((resolve) => {
+          releaseConcurrentB = () => resolve(makeRangeResp(range, snap));
+        });
+      }
+      return Promise.resolve(makeRangeResp(range, version));
+    },
+  });
+
+  // Cold cache: start delayed A (bytes=0-3), then switch to B and start B1 + concurrent B2
+  const pDelayedA = pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  version = 'B';
+  const pB1 = pool.fetch(url, { headers: { Range: 'bytes=4-7' } });
+  const pB2 = pool.fetch(url, { headers: { Range: 'bytes=8-11' } });
+
+  const rB1 = await pB1;
+  assert.equal(rB1.headers.get('etag'), '"B"');
+
+  // Resolve concurrent B2 (dispatched at gen=0 before B1 learned validator) -> must cache cleanly
+  releaseConcurrentB();
+  await pB2;
+
+  // Resolve delayed A -> must NOT overwrite _urlVersion or publish A bytes
+  releaseDelayedA();
+  await pDelayedA;
+
+  // Both B spans must hit cache (0 additional origin calls)
+  const callsAfter = originCalls;
+  const c1 = await pool.fetch(url, { headers: { Range: 'bytes=4-7' } });
+  const c2 = await pool.fetch(url, { headers: { Range: 'bytes=8-11' } });
+  assert.equal(c1.headers.get('etag'), '"B"');
+  assert.equal(c2.headers.get('etag'), '"B"');
+  assert.equal(originCalls, callsAfter);
+
+  // Re-requesting bytes=0-3 must fetch B from origin (not stale A)
+  const rFreshB = await pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(rFreshB.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await rFreshB.arrayBuffer())), [20, 20, 20, 20]);
+  assert.equal(originCalls, callsAfter + 1);
+});
+
+test('#1886: tight LRU eviction preserves _urlVersion and empty 200 validator transition invalidates stale spans', async () => {
+  const url = 'https://cdn.example/tiny-lru.tif';
+  let originCalls = 0;
+  let releaseDelayedA = null;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    maxCacheBytes: 1,
+    baseFetch: (_reqUrl, init) => {
+      originCalls += 1;
+      const range = new Headers(init?.headers).get('range');
+      if (originCalls === 1) {
+        return new Promise((resolve) => {
+          releaseDelayedA = () =>
+            resolve(
+              new Response(new Uint8Array([10]), {
+                status: 206,
+                headers: { 'Content-Range': 'bytes 0-0/10', ETag: '"A"' },
+              }),
+            );
+        });
+      }
+      if (originCalls === 2 || originCalls === 3) {
+        const r = parseExplicitRange(range);
+        return Promise.resolve(
+          new Response(new Uint8Array([20]), {
+            status: 206,
+            headers: { 'Content-Range': `bytes ${r.start}-${r.end}/10`, ETag: '"B"' },
+          }),
+        );
+      }
+      if (originCalls === 4) {
+        return Promise.resolve(
+          new Response(new Uint8Array([20]), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-0/10', ETag: '"B"' },
+          }),
+        );
+      }
+      // 5th call: empty 200 with ETag "C" must invalidate cached B span
+      return Promise.resolve(
+        new Response(new Uint8Array(0), {
+          status: 200,
+          headers: { ETag: '"C"' },
+        }),
+      );
+    },
+  });
+
+  // 1. Start delayed A (bytes=0-0)
+  const pDelayedA = pool.fetch(url, { headers: { Range: 'bytes=0-0' } });
+
+  // 2. Fetch B bytes=1-1, then B bytes=2-2 (evicts bytes=1-1 under 1-byte cap)
+  await pool.fetch(url, { headers: { Range: 'bytes=1-1' } });
+  await pool.fetch(url, { headers: { Range: 'bytes=2-2' } });
+  assert.equal(pool._urlVersion.get(url), 'etag:"B"');
+
+  // 3. Resolve delayed A -> must NOT roll back _urlVersion or publish A
+  releaseDelayedA();
+  await pDelayedA;
+  assert.equal(pool._urlVersion.get(url), 'etag:"B"');
+
+  // 4. Re-request bytes=0-0 -> fetches B from origin
+  const rB = await pool.fetch(url, { headers: { Range: 'bytes=0-0' } });
+  assert.equal(rB.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await rB.arrayBuffer())), [20]);
+  assert.equal(originCalls, 4);
+
+  // 5. Empty 200 with new validator "C" must invalidate cached B span
+  await pool.fetch(url);
+  assert.equal(pool.stats().usedBytes, 0);
+  assert.equal(pool._urlVersion.has(url), false);
+});
+
+test('#1889: aborted flight whose body resolves before continuation does not publish to cache', async () => {
+  const url = 'https://cdn.example/abort-race.tif';
+  let originCalls = 0;
+  let resolveBody = null;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => {
+      originCalls += 1;
+      if (originCalls === 1) {
+        return {
+          status: 206,
+          headers: new Headers({ 'Content-Range': 'bytes 0-3/100', ETag: '"stale"' }),
+          arrayBuffer: () =>
+            new Promise((resolve) => {
+              resolveBody = () => resolve(new Uint8Array([1, 2, 3, 4]).buffer);
+            }),
+        };
+      }
+      return new Response(new Uint8Array([9, 9, 9, 9]), {
+        status: 206,
+        headers: { 'Content-Range': 'bytes 0-3/100', ETag: '"fresh"' },
+      });
+    },
+  });
+
+  const ac = new AbortController();
+  const p1 = pool.fetch(url, { headers: { Range: 'bytes=0-3' }, signal: ac.signal });
+  await Promise.resolve();
+  assert.ok(resolveBody, 'body read must be in progress');
+
+  // Resolve body promise, then abort consumer before the async continuation runs
+  resolveBody();
+  ac.abort();
+  await assert.rejects(p1, { name: 'AbortError' });
+
+  // Flush microtasks so the aborted flight's continuation settles
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pool.stats().usedBytes, 0, 'aborted flight must not publish bytes to cache');
+
+  // Subsequent request must hit origin and receive fresh bytes
+  const r2 = await pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(r2.headers.get('etag'), '"fresh"');
+  assert.deepEqual(Array.from(new Uint8Array(await r2.arrayBuffer())), [9, 9, 9, 9]);
+  assert.equal(originCalls, 2);
+});
+
+test('#1889: aborted preflight leader immediately unblocks replacement before old transport settles', async () => {
+  const url = 'https://s3.example/preflight-abort.tif';
+  let originCalls = 0;
+  let releaseOldAbort = null;
+
+  const pool = new SharedFetchPool({
+    baseFetch: (_reqUrl, init) => {
+      originCalls += 1;
+      if (originCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            releaseOldAbort = () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([7, 7, 7, 7]), {
+          status: 206,
+          headers: { 'Content-Range': 'bytes 0-3/100', ETag: '"v2"' },
+        }),
+      );
+    },
+  });
+
+  const ac = new AbortController();
+  const p1 = pool.fetch(url, {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+    signal: ac.signal,
+  });
+  assert.equal(originCalls, 1);
+
+  // Abort leader while its transport defers rejecting
+  ac.abort();
+  assert.ok(releaseOldAbort, 'leader transport must have observed abort');
+
+  // Replacement request must dispatch immediately without waiting on old transport
+  const p2 = pool.fetch(url, {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
+  const r2 = await p2;
+  assert.equal(originCalls, 2);
+  assert.equal(r2.status, 206);
+  assert.equal(r2.headers.get('etag'), '"v2"');
+  assert.equal(pool.stats().preflightGateWaits, 0);
+
+  // Now settle the old aborted transport
+  releaseOldAbort();
+  await assert.rejects(p1, { name: 'AbortError' });
+});
