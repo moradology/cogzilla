@@ -155,18 +155,7 @@ where
 
     if let Some(zones_url) = st.pq.zones_url.as_deref() {
         return crate::http::statistics::execute_zones_statistics(
-            engine,
-            &crate::http::statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: st.pq.id_field.as_deref(),
-                columns: st.pq.columns.as_deref(),
-                return_geometry: st.pq.return_geometry,
-                explicit_coord_crs: st.pq.coord_crs.as_ref(),
-                dataset_wgs84_bounds: ds_bounds,
-                bbox_param: st.pq.bbox_param,
-                bbox_crs: st.pq.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &st.pq, zones_url, st.pq.coord_crs.as_ref(), ds_bounds, ndjson,
             move |mask, poly_bbox| { let c = Arc::clone(&compute_stac_merged_stats); async move { Ok((c(mask, poly_bbox).await?, Vec::new())) } },
         ).await;
     }

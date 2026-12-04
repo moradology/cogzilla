@@ -25,7 +25,7 @@ use crate::http::ogc::build_style_for_output;
 use crate::http::parsing::resolve_input_bbox;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac_helpers::{StacBboxRenderSpec, expand_stac_asset_bidx, render_stac_bbox_opt_with_ortho};
+use crate::http::stac_helpers::expand_stac_asset_bidx;
 
 pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
@@ -190,17 +190,7 @@ async fn resolve_stac_contour_cogs(
     }
     let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine,
-        &items,
-        &plan,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata: pq.nodata,
-            require_pinned: true,
-        },
+        engine, &items, &plan, &pq.stac_zarr_open_opts(pq.nodata, true),
     ).await?;
     let pre_assets = resolved.as_polymorphic();
     let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
@@ -283,23 +273,23 @@ async fn render_stac_scalar_grid(
         return Ok(out);
     }
     let style = cogzilla_tiler::RenderStyle::from(&bands);
-    let raw = render_stac_bbox_opt_with_ortho(
-        engine,
+    let raw = cogzilla_tiler::stac::tile_helpers::render_stac_bbox_opt_with_ortho(
+        &engine.tiler,
         &stac.cogs,
-        &StacBboxRenderSpec {
-            slot_bands: stac.slot_bands.as_deref(),
+        stac.slot_bands.as_deref(),
+        &cogzilla_tiler::bbox::BboxRenderRequest {
             bbox,
             dst_crs: crs,
             native_preview: false,
-            out_w: w,
-            out_h: h,
+            width: w,
+            height: h,
             poly_mask: None,
-            bands: &style,
+            style: &style,
             resample,
-            fmt: OutputFormat::RawF32,
-            nodata: stac.pq.nodata,
+            format: OutputFormat::RawF32,
+            nodata_override: stac.pq.nodata,
             custom_lut: None,
-            cf: None,
+            color_formula: None,
             return_mask: true,
             unscale: stac.pq.unscale,
             ortho,

@@ -470,13 +470,13 @@ async fn handle_tile(
 
         // 1. Zero-decode pass-through fast path (re-evaluated per archive on retry so format
         //    changes such as PNG -> JPEG on a .png request fall back to decoded re-encoding).
-        if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
+        let rendered = if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
             let ct = archive
                 .header
                 .tile_type
                 .content_type()
                 .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
-            let rendered = engine
+            engine
                 .tile_cache
                 .get_or_render(cache_key, || {
                     let arch = Arc::clone(&archive);
@@ -486,137 +486,114 @@ async fn handle_tile(
                         Ok((bytes, ct))
                     }
                 })
-                .await;
-            if let Err(ref e) = rendered
-                && attempt == 0
-                && is_source_changed(e)
-            {
-                pmtiles
-                    .archive_cache
-                    .remove_if_same(engine.store.store_id(), url.trim(), &archive);
-                continue;
-            }
-            return finish_cached_tile(
-                engine,
-                rendered,
-                &PmTileCacheMeta {
-                    validator: &archive.validator,
-                    tms_id,
-                    z,
-                    x,
-                    y,
-                    scale_opt,
-                    if_none_match,
+                .await
+        } else {
+            // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
+            let _ = tile_type_image_hint(archive.header.tile_type)?;
+            let terrain_encoding = match pp.terrain_encoding {
+                Some(enc) => Some(enc),
+                None => match archive.metadata(pmtiles).await {
+                    Ok(m) => m.terrain_encoding,
+                    Err(ref e) if attempt == 0 && is_source_changed(e) => {
+                        pmtiles
+                            .archive_cache
+                            .remove_if_same(engine.store.store_id(), url.trim(), &archive);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 },
-                pq,
-            );
-        }
+            };
+            if let Some(ref alg_name) = pq.algorithm
+                && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
+                && def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
+                && terrain_encoding.is_none()
+            {
+                return Err(TilerError::BadRequest(format!(
+                    "algorithm '{alg_name}' requires terrain PMTiles encoding ('terrarium' or 'terrainrgb' in archive metadata or ?terrain_encoding=)"
+                )));
+            }
 
-        // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
-        let _ = tile_type_image_hint(archive.header.tile_type)?;
-        let terrain_encoding = match pp.terrain_encoding {
-            Some(enc) => Some(enc),
-            None => match archive.metadata(pmtiles).await {
-                Ok(m) => m.terrain_encoding,
-                Err(ref e) if attempt == 0 && is_source_changed(e) => {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(engine.store.store_id(), url.trim(), &archive);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            },
-        };
-        if let Some(ref alg_name) = pq.algorithm
-            && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
-            && def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
-            && terrain_encoding.is_none()
-        {
-            return Err(TilerError::BadRequest(format!(
-                "algorithm '{alg_name}' requires terrain PMTiles encoding ('terrarium' or 'terrainrgb' in archive metadata or ?terrain_encoding=)"
-            )));
-        }
+            let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let (base_fmt, content_type) =
+                parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
+            let use_terrain_decode = terrain_encoding.is_some()
+                && (pq.algorithm.is_some()
+                    || !pq.rescale.is_empty()
+                    || pq.colormap_explicit
+                    || pq.custom_colormap_json.is_some()
+                    || pq.expr_raw.is_some()
+                    || matches!(base_fmt, OutputFormat::RawF32 | OutputFormat::Npy)
+                    || content_type == GEOTIFF_CONTENT_TYPE);
 
-        let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-        let (base_fmt, content_type) =
-            parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
-        let use_terrain_decode = terrain_encoding.is_some()
-            && (pq.algorithm.is_some()
-                || !pq.rescale.is_empty()
-                || pq.colormap_explicit
-                || pq.custom_colormap_json.is_some()
-                || pq.expr_raw.is_some()
-                || matches!(base_fmt, OutputFormat::RawF32 | OutputFormat::Npy)
-                || content_type == GEOTIFF_CONTENT_TYPE);
+            let render_params = PmTilesRenderParams {
+                z, x, y, scale_opt,
+                has_explicit_ts: has_explicit_tilesize(pq),
+                requested_tile_size: pq.tile_size,
+                max_ts: crate::config::Config::global().max_tilesize,
+                buffer: pq.buffer,
+                resample: pq.resample,
+                nodata: pq.nodata,
+                return_mask: pq.return_mask,
+                algorithm: pq.algorithm.as_deref(),
+                expr_raw: pq.expr_raw.as_deref(),
+                terrain_encoding,
+                use_terrain_decode,
+                color_formula: color_formula.as_ref(),
+                custom_cmap: custom_cmap.as_ref(),
+            };
 
-        let render_params = PmTilesRenderParams {
-            z, x, y, scale_opt,
-            has_explicit_ts: has_explicit_tilesize(pq),
-            requested_tile_size: pq.tile_size,
-            max_ts: crate::config::Config::global().max_tilesize,
-            buffer: pq.buffer,
-            resample: pq.resample,
-            nodata: pq.nodata,
-            return_mask: pq.return_mask,
-            algorithm: pq.algorithm.as_deref(),
-            expr_raw: pq.expr_raw.as_deref(),
-            terrain_encoding,
-            use_terrain_decode,
-            color_formula: color_formula.as_ref(),
-            custom_cmap: custom_cmap.as_ref(),
-        };
-
-        let rendered = engine
-            .tile_cache
-            .get_or_render(cache_key, || {
-                let arch = Arc::clone(&archive);
-                let params = &render_params;
-                async move {
-                    let out = render_pmtiles_decoded(
-                        pmtiles,
-                        engine.gpu.as_deref(),
-                        &engine.stats,
-                        engine.tiler.cpu_render_semaphore(),
-                        &arch,
-                        params,
-                        |data_bands, sample_type| {
-                            let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
-                            let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
-                            if !matches!(
-                                eff_fmt,
-                                OutputFormat::RawF32
-                                    | OutputFormat::RawF64
-                                    | OutputFormat::Npy
-                                    | OutputFormat::NpyF64
-                            ) {
-                                match style {
-                                    cogzilla_tiler::RenderStyle::MultiBand { .. } => {
-                                        return Err(TilerError::BadRequest(
-                                            "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
-                                                .into(),
-                                        ));
+            engine
+                .tile_cache
+                .get_or_render(cache_key, || {
+                    let arch = Arc::clone(&archive);
+                    let params = &render_params;
+                    async move {
+                        let out = render_pmtiles_decoded(
+                            pmtiles,
+                            engine.gpu.as_deref(),
+                            &engine.stats,
+                            engine.tiler.cpu_render_semaphore(),
+                            &arch,
+                            params,
+                            |data_bands, sample_type| {
+                                let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
+                                let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
+                                if !matches!(
+                                    eff_fmt,
+                                    OutputFormat::RawF32
+                                        | OutputFormat::RawF64
+                                        | OutputFormat::Npy
+                                        | OutputFormat::NpyF64
+                                ) {
+                                    match style {
+                                        cogzilla_tiler::RenderStyle::MultiBand { .. } => {
+                                            return Err(TilerError::BadRequest(
+                                                "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        cogzilla_tiler::RenderStyle::ExprMulti { .. } => {
+                                            return Err(TilerError::BadRequest(
+                                                "multi-expression output (2 or 4..=15 expressions) is only supported for numeric .tif, .npy, or .f32 output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        _ => {}
                                     }
-                                    cogzilla_tiler::RenderStyle::ExprMulti { .. } => {
-                                        return Err(TilerError::BadRequest(
-                                            "multi-expression output (2 or 4..=15 expressions) is only supported for numeric .tif, .npy, or .f32 output"
-                                                .into(),
-                                        ));
-                                    }
-                                    _ => {}
                                 }
-                            }
-                            let bands = crate::http::band_request::build_band_request_from_style(&style)?;
-                            Ok((bands, eff_fmt))
-                        },
-                    )
-                    .await?;
-                    let final_bytes = finalize_pmtiles_output(
-                        out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
-                    );
-                    Ok((final_bytes, content_type))
-                }
-            })
-            .await;
+                                let bands = crate::http::band_request::build_band_request_from_style(&style)?;
+                                Ok((bands, eff_fmt))
+                            },
+                        )
+                        .await?;
+                        let final_bytes = finalize_pmtiles_output(
+                            out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
+                        );
+                        Ok((final_bytes, content_type))
+                    }
+                })
+                .await
+        };
 
         if let Err(ref e) = rendered
             && attempt == 0

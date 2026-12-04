@@ -114,17 +114,7 @@ async fn sample_multi_epoch_stac_matrix(
     let max_blocks = crate::config::Config::global().max_batch_blocks;
     let plan = crate::stac::plan_multi_epoch_stac(items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine,
-        items,
-        &plan,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata: pq.nodata,
-            require_pinned: false,
-        },
+        engine, items, &plan, &pq.stac_zarr_open_opts(pq.nodata, false),
     ).await?;
     let cogs = match resolved {
         crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
@@ -234,17 +224,7 @@ pub(super) async fn handle_stac_profile(
             ProfileSampling::NativeGrid => {
                 let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
                 let resolved = crate::stac::open_multi_epoch_assets(
-                    engine,
-                    &items,
-                    &plan,
-                    &crate::stac::StacZarrOpenOpts {
-                        top_variable: pq.zarr_variable.as_deref(),
-                        top_group: pq.zarr_group.as_deref(),
-                        top_sel: &pq.zarr_sel,
-                        decode_times: pq.zarr_decode_times,
-                        nodata: pq.nodata,
-                        require_pinned: false,
-                    },
+                    engine, &items, &plan, &pq.stac_zarr_open_opts(pq.nodata, false),
                 ).await?;
                 let ref_cog = match &resolved {
                     crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),

@@ -115,18 +115,7 @@ pub(super) async fn handle_statistics(
             bands: Arc::clone(&bands),
         };
         return super::super::statistics::execute_zones_statistics(
-            engine,
-            &super::super::statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: q.common.id_field.as_deref(),
-                columns: q.common.columns.as_deref(),
-                return_geometry: q.common.return_geometry,
-                explicit_coord_crs: coord_crs_model.as_ref(),
-                dataset_wgs84_bounds: Some(ds_bounds),
-                bbox_param: q.common.bbox_param,
-                bbox_crs: q.common.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &q.common, zones_url, coord_crs_model.as_ref(), Some(ds_bounds), ndjson,
             move |mask, _| {
                 let r = runner.clone();
                 async move { Ok((r.run(mask).await?, Vec::new())) }

@@ -1,15 +1,10 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::stac::tile_helpers`].
 
-use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_tiler::RenderStyle;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::EngineError;
 use crate::http::format::{StacAssetLike, item_stack_names};
 use crate::http::ogc::{compile_stats_parts, reads_type};
 use crate::http::parsing::parse_wxh_ext;
 use crate::http::query::ParsedQuery;
-use crate::stats::PolygonMask;
-use std::sync::Arc;
 use cogzilla_tiler::stac::tile_helpers;
 
 
@@ -106,55 +101,6 @@ pub(super) fn stac_stats_band_math<A: StacAssetLike>(
     )?;
     let compiled = compile_stats_parts(expanded.as_ref().unwrap_or(pq), described, Some(reads_type(&cogs)))?;
     Ok((cogs, slot_bands, Some(compiled)))
-}
-
-pub(super) struct StacBboxRenderSpec<'a> {
-    pub(super) slot_bands: Option<&'a [u16]>,
-    pub(super) bbox: [f64; 4],
-    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
-    pub(super) native_preview: bool,
-    pub(super) out_w: u32,
-    pub(super) out_h: u32,
-    pub(super) poly_mask: Option<&'a PolygonMask>,
-    pub(super) bands: &'a RenderStyle,
-    pub(super) resample: ResampleMode,
-    pub(super) fmt: OutputFormat,
-    pub(super) nodata: Option<f64>,
-    pub(super) custom_lut: Option<&'a CustomColormap>,
-    pub(super) cf: Option<&'a ColorFormula>,
-    pub(super) return_mask: bool,
-    pub(super) unscale: bool,
-    pub(super) ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
-}
-
-pub(super) async fn render_stac_bbox_opt_with_ortho(
-    engine: &TileEngine,
-    cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
-    spec: &StacBboxRenderSpec<'_>,
-) -> Result<Bytes, EngineError> {
-    tile_helpers::render_stac_bbox_opt_with_ortho(
-        &engine.tiler,
-        cogs,
-        spec.slot_bands,
-        &cogzilla_tiler::bbox::BboxRenderRequest {
-            bbox: spec.bbox,
-            dst_crs: spec.dst_crs,
-            native_preview: spec.native_preview,
-            width: spec.out_w,
-            height: spec.out_h,
-            poly_mask: spec.poly_mask,
-            style: spec.bands,
-            resample: spec.resample,
-            format: spec.fmt,
-            nodata_override: spec.nodata,
-            custom_lut: spec.custom_lut,
-            color_formula: spec.cf,
-            return_mask: spec.return_mask,
-            unscale: spec.unscale,
-            ortho: spec.ortho,
-        },
-    )
-    .await
 }
 
 pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::deps::proj::CrsModel, u16)> {
