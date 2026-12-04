@@ -126,7 +126,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                     }
                     raw_nb_opt = Some(nb);
                     let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
-                    let mut nf = Fold::<f64>::try_new(method, nb, 1, false, win_qe)
+                    let mut nf = Fold::<f64>::try_new(method, nb, 1, win_qe)
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
@@ -137,7 +137,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
             if raw_nb_opt == Some(nb) {
                 any_hit = true;
                 used_assets.push(format!("t{}:{u}", w_idx + 1));
-                f.add(sel_vals.into_iter());
+                f.add(sel_vals.into_iter(), false);
                 if f.is_done() {
                     break;
                 }
@@ -327,7 +327,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
         let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
         let mut out_rows = Vec::with_capacity(n_pts);
         for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
-            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, false, win_qe)
+            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, win_qe)
                 .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
             if let Some(nd) = nodata {
                 fold = fold.absent_as(nd);
@@ -338,7 +338,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 {
                     let row = &mat.rows[local_i];
                     if row.len() == raw_nb {
-                        fold.add(row.iter().copied());
+                        fold.add(row.iter().copied(), false);
                         if fold.is_done() {
                             break;
                         }

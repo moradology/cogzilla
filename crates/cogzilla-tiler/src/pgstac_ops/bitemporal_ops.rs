@@ -211,7 +211,6 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                             method,
                             scene_nb,
                             total_px,
-                            scene_integer,
                             method.accepts_quality_expr().then_some(p.quality_expr).flatten(),
                         )
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?
@@ -229,7 +228,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     method.name()
                 )));
             }
-            fold_ref.add_le_bytes(&scene_bytes);
+            fold_ref.add_le_bytes(&scene_bytes, scene_integer);
             used_assets.push(format!("t{}:{item_label}", w_idx + 1));
             if fold_ref.is_done() {
                 break;
@@ -386,7 +385,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     }
                     raw_nb_opt = Some(nb);
                     let win_qe = quality_expr.filter(|_| win.selection.accepts_quality_expr());
-                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, win_qe)
+                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, win_qe)
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
@@ -397,7 +396,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             if raw_nb_opt == Some(nb) {
                 any_hit = true;
                 used_assets.push(format!("t{}:{item_label}", w_idx + 1));
-                f.add(scene_vals.into_iter());
+                f.add(scene_vals.into_iter(), false);
                 if f.is_done() {
                     break;
                 }

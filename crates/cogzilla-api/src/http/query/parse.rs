@@ -302,14 +302,7 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
             "multidirectional" => set_bool(&mut pq.multidirectional, v, &mut bad),
             "normalize" => set_bool(&mut pq.dem_normalize, v, &mut bad),
             "cast_shadows" => set_bool(&mut pq.cast_shadows, v, &mut bad),
-            "format" | "f" => {
-                let fmt = percent_decode(v).trim().to_ascii_lowercase();
-                pq.format_param = Some(match fmt.as_str() {
-                    "geotiff" => "tif".to_string(),
-                    "raw_f32" => "f32".to_string(),
-                    _ => fmt,
-                });
-            }
+            "format" | "f" => pq.format_param = Some(super::types::decode_format_alias(v)),
             "bbox" => match parse_bbox4(&percent_decode(v)) {
                 Some((b, None)) => pq.bbox_param = Some(b),
                 _ => bad("expected bbox=minx,miny,maxx,maxy"),
@@ -399,17 +392,23 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
             },
             "bidx" | "indexes" => {
                 for part in percent_decode(v).split(',') {
+                    let wide = part
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from));
                     match parse_u16_like(part) {
                         Some(0) => bad("band indices are 1-based (>= 1)"),
-                        Some(b) => pq.bidx.push(b),
-                        None if zarr.is_some()
-                            && part
-                                .trim()
-                                .parse::<u64>()
-                                .ok()
-                                .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
-                                .is_some_and(|b| b >= 1) => {}
-                        None => bad("expected band numbers"),
+                        Some(b) => {
+                            pq.bidx.push(b);
+                            if let Some(zp) = zarr.as_deref_mut() {
+                                zp.bidx.push(u64::from(b));
+                            }
+                        }
+                        None => match (zarr.as_deref_mut(), wide) {
+                            (Some(zp), Some(b)) if b >= 1 => zp.bidx.push(b),
+                            _ => bad("expected band numbers"),
+                        },
                     }
                 }
             }

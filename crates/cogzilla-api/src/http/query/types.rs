@@ -337,10 +337,15 @@ impl ParsedQuery {
 }
 
 pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
-    match v.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" | "t" | "y" => Some(true),
-        "false" | "0" | "no" | "off" | "f" | "n" => Some(false),
-        _ => None,
+    crate::api::parsing::parse_bool_token(v)
+}
+
+pub(in crate::http) fn decode_format_alias(raw: &str) -> String {
+    let fmt = percent_decode(raw).trim().to_ascii_lowercase();
+    match fmt.as_str() {
+        "geotiff" => "tif".to_string(),
+        "raw_f32" => "f32".to_string(),
+        _ => fmt,
     }
 }
 

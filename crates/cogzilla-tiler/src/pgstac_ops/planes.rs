@@ -713,7 +713,7 @@ impl PlanesTile {
                 (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                     .clamp(1, MOSAIC_SCENES_AHEAD)
             };
-            let mut open = match open_fold.take() {
+            let open = match open_fold.take() {
                 Some(open) => open,
                 None => {
                     let bands = item.bands.len();
@@ -730,7 +730,6 @@ impl PlanesTile {
                         bands,
                         score_bands,
                         pixels,
-                        item.integer,
                         true,
                     )?;
                     OpenFold::new(
@@ -750,9 +749,6 @@ impl PlanesTile {
                     "the items under the tile do not have the same number of bands".into(),
                 ));
             }
-            if !item.integer {
-                open.set_non_integer();
-            }
             let left = match self.selection {
                 Selection::Count => 1,
                 method if method.by_last_band() => open.bands() - 1,
@@ -763,9 +759,10 @@ impl PlanesTile {
                     item.bands.iter().flatten().copied(),
                     sb,
                     item.dtype_rule,
+                    item.integer,
                 )
             } else {
-                open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule)
+                open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule, item.integer)
             };
             match step {
                 FoldStep::Done(closed) => {

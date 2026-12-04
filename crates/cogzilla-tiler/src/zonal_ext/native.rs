@@ -536,14 +536,8 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         cogzilla_raster::WorkingMemoryLease::inert()
     };
 
-    let integer = !unscale && !matches!(
-        ifd.sample_type,
-        cogzilla_raster::SampleType::Float16
-            | cogzilla_raster::SampleType::Float32
-            | cogzilla_raster::SampleType::Float64
-    );
     let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
-    let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, integer, quality_expr)
+    let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
         .map_err(catalog_err_to_tiler)?
         .absent_as(absent);
     let mut taken = 0usize;
@@ -561,14 +555,13 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         if sel_bands.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel) {
             continue;
         }
-        if matches!(
-            asset_ifd.sample_type,
-            cogzilla_raster::SampleType::Float16
-                | cogzilla_raster::SampleType::Float32
-                | cogzilla_raster::SampleType::Float64
-        ) {
-            fold.set_non_integer();
-        }
+        let scene_integer = !unscale
+            && !matches!(
+                asset_ifd.sample_type,
+                cogzilla_raster::SampleType::Float16
+                    | cogzilla_raster::SampleType::Float32
+                    | cogzilla_raster::SampleType::Float64
+            );
         taken += 1;
         Fold::<f32>::check_held_limit(method, taken, nb, win.n_px, max_fold_bytes, "max_size or band count")
             .map_err(catalog_err_to_tiler)?;
@@ -616,7 +609,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 dst_plane,
             );
         }
-        fold.add(scene_buf.iter().copied());
+        fold.add(scene_buf.iter().copied(), scene_integer);
         used_assets.push(url.clone());
         if fold.is_done() {
             break;

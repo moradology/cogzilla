@@ -497,7 +497,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
                     let integer =
                         expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
-                    let mut open = match open_fold.take() {
+                    let open = match open_fold.take() {
                         Some(open) => open,
                         None => {
                             Fold::<f32>::check_working_limit(
@@ -514,7 +514,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     nb,
                                     raw_nb,
                                     n_px,
-                                    integer,
                                     self.query.quality_expr.as_deref(),
                                 )
                             } else {
@@ -522,7 +521,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     method,
                                     nb,
                                     n_px,
-                                    integer,
                                     self.query.quality_expr.as_deref(),
                                 )
                             }
@@ -542,9 +540,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         open_fold = Some(open);
                         continue;
                     }
-                    if !integer {
-                        open.set_non_integer();
-                    }
                     taken += 1;
                     Fold::<f32>::check_held_limit(
                         method,
@@ -560,9 +555,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             flat_slice.iter().copied(),
                             flat_raw.as_slice(),
                             scene_rule,
+                            integer,
                         )
                     } else {
-                        open.push_scene(flat_slice.iter().copied(), scene_rule)
+                        open.push_scene(flat_slice.iter().copied(), scene_rule, integer)
                     };
                     match step {
                         FoldStep::Done(closed) => {

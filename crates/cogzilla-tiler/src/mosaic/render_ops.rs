@@ -350,24 +350,14 @@ where
             Fold::<T>::check_working_limit(method, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
                 .map_err(catalog_err_to_tiler)?;
             fold.insert(
-                Fold::<T>::try_new_with_score_bands(
-                    method,
-                    nb,
-                    score_nb,
-                    n_px,
-                    integer,
-                    quality_expr,
-                )
-                .map_err(catalog_err_to_tiler)?
-                .absent_as(absent),
+                Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
+                    .map_err(catalog_err_to_tiler)?
+                    .absent_as(absent),
             )
         }
     };
     if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
         return Ok(false);
-    }
-    if !integer {
-        f.set_non_integer();
     }
     *taken += 1;
     Fold::<T>::check_held_limit(
@@ -382,9 +372,9 @@ where
     let vals = (0..raw.len() / T::BYTES).map(|i| T::read_le(raw, i));
     if let Some((sr, _)) = score_pair {
         let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| T::read_le(sr, i)).collect();
-        f.add_with_score_planes(vals, &score_vals);
+        f.add_with_score_planes(vals, &score_vals, integer);
     } else {
-        f.add(vals);
+        f.add(vals, integer);
     }
     Ok(true)
 }
