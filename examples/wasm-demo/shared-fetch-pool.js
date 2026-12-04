@@ -203,6 +203,21 @@ const CORS_SAFELISTED_GET_HEADERS = new Set([
 ]);
 
 /**
+ * Return `true` when `value` is a CORS-safelisted simple range header value per the
+ * Fetch Standard (`https://fetch.spec.whatwg.org/#cors-safelisted-request-header`):
+ * `"bytes=" 1*DIGIT "-" *DIGIT` (case-sensitive, no whitespace, length <= 128, and
+ * `end >= start` when `end` is present). Suffix ranges (`bytes=-N`) and multi-range
+ * values (`bytes=0-3,5-8`) are not safelisted and still trigger a CORS preflight.
+ */
+export function isSimpleRangeHeaderValue(value) {
+  if (typeof value !== 'string' || value.length > 128) return false;
+  const m = /^bytes=(\d+)-(\d*)$/.exec(value);
+  if (!m) return false;
+  if (m[2].length > 0 && BigInt(m[2]) < BigInt(m[1])) return false;
+  return true;
+}
+
+/**
  * Compute a CORS preflight cache key `(url, sorted-non-safelisted-header-names)` for a GET
  * request, or `null` when the request is same-origin or requires no CORS preflight.
  */
@@ -218,11 +233,11 @@ export function computePreflightKey(url, headers) {
   }
   const names = [];
   if (headers) {
-    for (const rawName of headers.keys()) {
+    for (const [rawName, rawValue] of headers.entries()) {
       const name = rawName.toLowerCase();
-      if (!CORS_SAFELISTED_GET_HEADERS.has(name)) {
-        names.push(name);
-      }
+      if (CORS_SAFELISTED_GET_HEADERS.has(name)) continue;
+      if (name === 'range' && isSimpleRangeHeaderValue(rawValue)) continue;
+      names.push(name);
     }
   }
   if (names.length === 0) return null;
@@ -290,6 +305,7 @@ export class SharedFetchPool {
     // bytes back into `_cache` after a fresher reload completes.
     this._globalGeneration = 0;
     this._urlGeneration = new Map();
+    this._urlInvalidationGen = new Map();
     this._usedBytes = 0;
 
     // Active in-flight shared fetches: flightKey -> { consumers, controller }
@@ -354,12 +370,21 @@ export class SharedFetchPool {
     return `${this._globalGeneration}:${this._urlGeneration.get(url) || 0}`;
   }
 
-  _bumpUrlGeneration(url) {
+  _getExplicitInvalidationGen(url) {
+    return `${this._globalGeneration}:${this._urlInvalidationGen.get(url) || 0}`;
+  }
+
+  _bumpUrlGeneration(url, { explicit = false } = {}) {
     const next = (this._urlGeneration.get(url) || 0) + 1;
     this._urlGeneration.set(url, next);
+    if (explicit) {
+      const nextExplicit = (this._urlInvalidationGen.get(url) || 0) + 1;
+      this._urlInvalidationGen.set(url, nextExplicit);
+    }
     if (this._urlGeneration.size > 4096 && this._inFlight.size === 0) {
       this._globalGeneration += 1;
       this._urlGeneration.clear();
+      this._urlInvalidationGen.clear();
     }
     return this._getUrlGeneration(url);
   }
@@ -413,7 +438,7 @@ export class SharedFetchPool {
    * subsequent requests. Returns the number of cached entries removed.
    */
   invalidateUrl(url) {
-    this._bumpUrlGeneration(url);
+    this._bumpUrlGeneration(url, { explicit: true });
     const removed = this._invalidateUrl(url, { countAsVersion: false });
     this._urlVersion.delete(url);
     return removed;
@@ -438,14 +463,14 @@ export class SharedFetchPool {
       if (matchesUrlPrefix(url, prefix)) {
         this._urlVersion.delete(url);
         if (!bumped.has(url)) {
-          this._bumpUrlGeneration(url);
+          this._bumpUrlGeneration(url, { explicit: true });
           bumped.add(url);
         }
       }
     }
     for (const flight of this._inFlight.values()) {
       if (flight.url && !bumped.has(flight.url) && matchesUrlPrefix(flight.url, prefix)) {
-        this._bumpUrlGeneration(flight.url);
+        this._bumpUrlGeneration(flight.url, { explicit: true });
         bumped.add(flight.url);
       }
     }
@@ -532,19 +557,29 @@ export class SharedFetchPool {
   }
 
   _storeCache(url, rangeHeader, payload) {
-    if (this.maxCacheBytes <= 0 || payload.bytes.byteLength === 0) return;
     if (payload.validator) {
       const prevVer = this._urlVersion.get(url);
-      if (prevVer && prevVer !== payload.validator) {
-        this._invalidateUrl(url);
+      if (prevVer !== payload.validator) {
+        if (prevVer) {
+          this._invalidateUrl(url);
+          this._urlVersion.delete(url);
+        }
+        this._bumpUrlGeneration(url);
       }
-      this._urlVersion.set(url, payload.validator);
     }
+    if (this.maxCacheBytes <= 0 || payload.bytes.byteLength === 0) return;
     const key = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const prev = this._cache.get(key);
     if (prev) {
       this._usedBytes -= prev.bytes.byteLength;
       this._cache.delete(key);
+      const prevSet = this._urlSpans.get(url);
+      if (prevSet) {
+        prevSet.delete(key);
+        if (prevSet.size === 0) {
+          this._urlSpans.delete(url);
+        }
+      }
     }
     if (!this._evictToFit(payload.bytes.byteLength)) return;
 
@@ -556,6 +591,9 @@ export class SharedFetchPool {
       this._urlSpans.set(url, set);
     }
     set.add(key);
+    if (payload.validator) {
+      this._urlVersion.set(url, payload.validator);
+    }
   }
 
   _buildResponse(rec) {
@@ -734,11 +772,18 @@ export class SharedFetchPool {
       }
     }
 
+    if (bypassCache) {
+      this._invalidateUrl(url, { countAsVersion: false });
+    }
     const dispatchGen = bypassCache
-      ? this._bumpUrlGeneration(url)
+      ? this._bumpUrlGeneration(url, { explicit: true })
       : this._getUrlGeneration(url);
+    const dispatchExplicitGen = this._getExplicitInvalidationGen(url);
     const flightKey = makeFlightKey(dispatchGen);
     let flight = this._inFlight.get(flightKey);
+    if (flight?.aborted) {
+      flight = undefined;
+    }
     let isFollower = false;
 
     if (!flight) {
@@ -782,6 +827,7 @@ export class SharedFetchPool {
       if (cacheMode && cacheMode !== 'default') {
         forwardInit.cache = cacheMode;
       }
+      const entry = { url, consumers, controller, promise: null, aborted: false, releaseGate };
       const spanRec =
         !bypassCache && explicitRange
           ? {
@@ -843,6 +889,10 @@ export class SharedFetchPool {
             effectiveHedgeMs > 0
               ? await this._fetchWithHedge(url, forwardInit, effectiveHedgeMs)
               : await this.baseFetch(url, forwardInit);
+          if (entry.aborted) {
+            releaseGate('aborted');
+            throw makeAbortError();
+          }
           // Headers received -> browser has completed & cached the OPTIONS preflight.
           releaseGate('warmed');
           let buf;
@@ -978,25 +1028,32 @@ export class SharedFetchPool {
             expiresAt,
             capped200,
           };
-          if (this._getUrlGeneration(url) === dispatchGen) {
-            if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
-              this.invalidateUrl(url);
-            } else if (
-              !capped200 &&
-              (resp.status === 200 || resp.status === 206) &&
-              cacheMode !== 'no-store'
-            ) {
-              if (bypassCache) {
-                this._bumpUrlGeneration(url);
+          if (!entry.aborted) {
+            const sameGen = this._getUrlGeneration(url) === dispatchGen;
+            const sameValidatorNoExplicitInvalidation =
+              !sameGen &&
+              this._getExplicitInvalidationGen(url) === dispatchExplicitGen &&
+              Boolean(record.validator && this._urlVersion.get(url) === record.validator);
+            if (sameGen || sameValidatorNoExplicitInvalidation) {
+              if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
+                this.invalidateUrl(url);
+              } else if (
+                !capped200 &&
+                (resp.status === 200 || resp.status === 206) &&
+                cacheMode !== 'no-store'
+              ) {
+                if (bypassCache) {
+                  this._bumpUrlGeneration(url, { explicit: true });
+                }
+                this._storeCache(url, rangeHeader, record);
+              } else if (
+                resp.status === 412 ||
+                (record.validator &&
+                  this._urlVersion.has(url) &&
+                  this._urlVersion.get(url) !== record.validator)
+              ) {
+                this.invalidateUrl(url);
               }
-              this._storeCache(url, rangeHeader, record);
-            } else if (
-              resp.status === 412 ||
-              (record.validator &&
-                this._urlVersion.has(url) &&
-                this._urlVersion.get(url) !== record.validator)
-            ) {
-              this.invalidateUrl(url);
             }
           }
           return record;
@@ -1005,7 +1062,7 @@ export class SharedFetchPool {
           throw err;
         } finally {
           releaseGate('failed');
-          if (this._inFlight.get(flightKey) === flight) {
+          if (this._inFlight.get(flightKey) === entry) {
             this._inFlight.delete(flightKey);
           }
           if (spanRec) {
@@ -1018,7 +1075,8 @@ export class SharedFetchPool {
         }
       })();
 
-      flight = { url, consumers, controller, promise };
+      entry.promise = promise;
+      flight = entry;
       this._inFlight.set(flightKey, flight);
       if (spanRec) {
         spanRec.flight = flight;
@@ -1044,6 +1102,11 @@ export class SharedFetchPool {
         consumer.settled = true;
         flight.consumers.delete(consumer);
         if (flight.consumers.size === 0) {
+          flight.aborted = true;
+          if (this._inFlight.get(flightKey) === flight) {
+            this._inFlight.delete(flightKey);
+          }
+          flight.releaseGate?.('aborted');
           this._stats.abortedOriginFetches += 1;
           flight.controller.abort();
         } else {
@@ -1081,6 +1144,7 @@ export class SharedFetchPool {
     if (!set || set.size === 0) return null;
     for (const s of set) {
       if (
+        !s.flight?.aborted &&
         s.dispatchGen === gen &&
         s.ifMatch === ifMatch &&
         s.ifUnmodifiedSince === ifUnmodifiedSince &&
@@ -1148,6 +1212,8 @@ export class SharedFetchPool {
         consumer.settled = true;
         flight.consumers.delete(consumer);
         if (flight.consumers.size === 0) {
+          flight.aborted = true;
+          flight.releaseGate?.('aborted');
           this._stats.abortedOriginFetches += 1;
           flight.controller.abort();
         } else {
@@ -1198,6 +1264,7 @@ export class SharedFetchPool {
   clearCache() {
     this._globalGeneration += 1;
     this._urlGeneration.clear();
+    this._urlInvalidationGen.clear();
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();

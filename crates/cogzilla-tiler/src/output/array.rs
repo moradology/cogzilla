@@ -292,18 +292,7 @@ pub fn shown_array_bytes(
             None => paint.rgba(&selected, pixels),
         }
     };
-    let shown = if grey { 1 } else { 3 };
-    let out_planes = shown + usize::from(mask);
-    let hdr = encode_npy_header("|u1", &[out_planes, height, width]);
-    let mut out = Vec::with_capacity(hdr.len() + out_planes * pixels);
-    out.extend_from_slice(&hdr);
-    for band in 0..shown {
-        out.extend(rgba.chunks_exact(4).map(|px| px[band]));
-    }
-    if mask {
-        out.extend(rgba.chunks_exact(4).map(|px| if px[3] == 0 { 0 } else { 255 }));
-    }
-    Some(Bytes::from(out))
+    Some(crate::encode::rgba_to_npy_u8(&rgba, width, height, grey, mask))
 }
 
 /// Apply [`ArrayAsked`] over already-opened `assets`.

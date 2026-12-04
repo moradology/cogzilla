@@ -26,6 +26,43 @@ pub(super) enum BboxRenderOutput {
     Stats(serde_json::Value),
 }
 
+fn visual_style<'a>(
+    bands: &'a RenderStyle,
+    cogs: &[Arc<OpenedCog>],
+    format: OutputFormat,
+    has_custom_lut: bool,
+) -> std::borrow::Cow<'a, RenderStyle> {
+    if let RenderStyle::SingleBand {
+        band_1based,
+        rescale,
+        colormap,
+    } = bands
+    {
+        let source_cog = if cogs.len() == 1 {
+            Some(&cogs[0])
+        } else {
+            cogs.get(band_1based.saturating_sub(1) as usize)
+        };
+        let eff_rescale = source_cog.map_or(*rescale, |c| {
+            crate::output::select::apply_miniswhite_visual_rescale(
+                c,
+                *rescale,
+                *colormap,
+                format,
+                has_custom_lut,
+            )
+        });
+        if eff_rescale != *rescale {
+            return std::borrow::Cow::Owned(RenderStyle::SingleBand {
+                band_1based: *band_1based,
+                rescale: eff_rescale,
+                colormap: *colormap,
+            });
+        }
+    }
+    std::borrow::Cow::Borrowed(bands)
+}
+
 fn encode_f32_float_sink(
     raw: Bytes,
     bands: usize,
@@ -269,7 +306,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     } else {
         None
     };
-    let ground_meters_scale: Option<(f64, f64)> = if native_preview {
+    let (ground_meters_scale, is_geographic_crs): (Option<(f64, f64)>, bool) = if native_preview {
         if (crs.is_geographic() || matches!(crs, cogzilla_proj::CrsModel::Epsg3857))
             && primary.index.is_georeferenced
         {
@@ -282,27 +319,43 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             );
             let mid_lat = 0.5 * (wb[1] + wb[3]);
             if crs.is_geographic() {
-                Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_lat))
+                (
+                    Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_lat)),
+                    true,
+                )
             } else {
                 let c = mid_lat.to_radians().cos().max(1e-6);
-                Some((c, c))
+                (Some((c, c)), false)
             }
         } else {
-            None
+            (None, false)
         }
     } else if dst_crs.is_geographic() {
-        Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3])))
+        (
+            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3]))),
+            true,
+        )
     } else if matches!(dst_crs, cogzilla_proj::CrsModel::Epsg3857) {
         let c = cogzilla_proj::mercator_cos_lat(0.5 * (bbox[1] + bbox[3]));
-        Some((c, c))
+        (Some((c, c)), false)
     } else {
-        None
+        (None, false)
     };
 
     let gpu_ctx = engine.gpu.as_ref().filter(|_| !widen_kernel).map(|g| {
         let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
         (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
     });
+    let bulk_gpu_async_inputs = (w * h > 512 * 512 && fused_stats.is_none()).then(|| {
+        gpu_ctx.as_ref().map(|g| {
+            (
+                g.clone(),
+                planar_bands.clone(),
+                band_scale_offsets.clone(),
+                asset_decode_masks.clone(),
+            )
+        })
+    }).flatten();
 
     let render_cpu = move |coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
@@ -339,6 +392,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             dlx,
             dly,
             ground_meters_scale,
+            is_geographic_crs,
             coord_map: &coord_map,
             cog_tiles: &cog_tiles,
         });
@@ -426,38 +480,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             ));
         }
 
-        let visual_bands: std::borrow::Cow<'_, RenderStyle> = match bands {
-            RenderStyle::SingleBand {
-                band_1based,
-                rescale,
-                colormap,
-            } => {
-                let source_cog = if cogs.len() == 1 {
-                    Some(&cogs[0])
-                } else {
-                    cogs.get(band_1based.saturating_sub(1) as usize)
-                };
-                let eff_rescale = source_cog.map_or(*rescale, |c| {
-                    crate::output::select::apply_miniswhite_visual_rescale(
-                        c,
-                        *rescale,
-                        *colormap,
-                        format,
-                        custom_lut.is_some(),
-                    )
-                });
-                if eff_rescale != *rescale {
-                    std::borrow::Cow::Owned(RenderStyle::SingleBand {
-                        band_1based: *band_1based,
-                        rescale: eff_rescale,
-                        colormap: *colormap,
-                    })
-                } else {
-                    std::borrow::Cow::Borrowed(bands)
-                }
-            }
-            _ => std::borrow::Cow::Borrowed(bands),
-        };
+        let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
 
         if continuous_alpha.is_none()
             && matches!(
@@ -510,6 +533,266 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let lut_owned = custom_lut.cloned();
         let cf_owned = color_formula.cloned();
         let stats_owned = fused_stats.map(|(o, d)| (o.clone(), d.to_string()));
+        if let Some((
+            (gpu, stats, primary_id, asset_ids),
+            planar_bands_async,
+            band_scale_offsets_async,
+            asset_decode_masks_p1,
+        )) = bulk_gpu_async_inputs
+        {
+            let visual_bands_owned =
+                visual_style(&bands_owned, cogs, format, lut_owned.is_some()).into_owned();
+            let is_float_format = matches!(
+                format,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
+            let is_rgba_out = matches!(
+                format,
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Jpeg { .. }
+                    | OutputFormat::RawRgba
+            );
+            let planar_bands_p1 = planar_bands_async.clone();
+            let band_scale_offsets_p1 = band_scale_offsets_async.clone();
+            let gpu_p1 = Arc::clone(&gpu);
+            let bands_p1 = bands_owned.clone();
+            let visual_p1 = visual_bands_owned.clone();
+            let lut_p1 = lut_owned.clone();
+            let cf_p1 = cf_owned.clone();
+
+            struct BulkGpuAwaitState {
+                prepared: crate::gpu::PreparedGpuBboxJob,
+                is_float: bool,
+                coord_map: BboxCoordMap,
+                cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+                continuous_alpha: Option<Vec<f32>>,
+            }
+            enum BulkGpuPhase1 {
+                AwaitGpu(Box<BulkGpuAwaitState>),
+                Done(Result<BboxRenderOutput, TilerError>),
+            }
+
+            let phase1 = engine
+                .run_heavy_cpu(move || {
+                    let apply_source_unscale = unscale
+                        && (bands_p1.needs_source_unscale(format)
+                            || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
+                    let continuous_alpha;
+                    let prepared_opt = {
+                        let sampler = BboxSampler::new(BboxSamplerParams {
+                            w,
+                            h,
+                            ifd_width,
+                            ifd_height,
+                            ifd_tile_width,
+                            ifd_tile_height,
+                            tx0,
+                            ty0,
+                            grid_w,
+                            grid_h,
+                            num_cogs,
+                            is_single_planar,
+                            planar_bands: &planar_bands_p1,
+                            band_scale_offsets: &band_scale_offsets_p1,
+                            apply_source_unscale,
+                            nodata_override,
+                            resample,
+                            footprint_sx,
+                            footprint_sy,
+                            widen_kernel,
+                            native_dem_dxy,
+                            dlx,
+                            dly,
+                            ground_meters_scale,
+                            is_geographic_crs,
+                            coord_map: &coord_map,
+                            cog_tiles: &cog_tiles,
+                        });
+                        continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
+                        if is_float_format {
+                            let gpu_format = match format {
+                                OutputFormat::RawF64 => OutputFormat::RawF32,
+                                OutputFormat::NpyF64 => OutputFormat::Npy,
+                                other => other,
+                            };
+                            let dispatcher = GpuBboxDispatcher {
+                                gpu: &gpu_p1,
+                                sampler: &sampler,
+                                coords: coord_map.as_gpu_source(w, h),
+                                primary_id,
+                                asset_ids: &asset_ids,
+                                asset_decode_masks: &asset_decode_masks_p1,
+                                ifd_idx,
+                                decode_mask,
+                                format: gpu_format,
+                                return_mask,
+                                custom_lut: lut_p1.as_ref(),
+                                color_formula: cf_p1.as_ref(),
+                            };
+                            dispatcher.try_prepare_f32(&bands_p1)
+                        } else if is_rgba_out && continuous_alpha.is_none() {
+                            let dispatcher = GpuBboxDispatcher {
+                                gpu: &gpu_p1,
+                                sampler: &sampler,
+                                coords: coord_map.as_gpu_source(w, h),
+                                primary_id,
+                                asset_ids: &asset_ids,
+                                asset_decode_masks: &asset_decode_masks_p1,
+                                ifd_idx,
+                                decode_mask,
+                                format,
+                                return_mask,
+                                custom_lut: lut_p1.as_ref(),
+                                color_formula: cf_p1.as_ref(),
+                            };
+                            dispatcher.try_prepare_rgba(&visual_p1)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(prepared) = prepared_opt {
+                        BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
+                            prepared,
+                            is_float: is_float_format,
+                            coord_map,
+                            cog_tiles,
+                            continuous_alpha,
+                        }))
+                    } else {
+                        BulkGpuPhase1::Done(render_cpu(
+                            coord_map,
+                            cog_tiles,
+                            &bands_p1,
+                            lut_p1.as_ref(),
+                            cf_p1.as_ref(),
+                            None,
+                        ))
+                    }
+                })
+                .await;
+
+            match phase1 {
+                BulkGpuPhase1::Done(res) => return res,
+                BulkGpuPhase1::AwaitGpu(state) => {
+                    let BulkGpuAwaitState {
+                        prepared,
+                        is_float,
+                        coord_map,
+                        cog_tiles,
+                        continuous_alpha,
+                    } = *state;
+                    // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
+                    let direct_npy_mask = (is_float
+                        && format == OutputFormat::Npy
+                        && continuous_alpha.is_none())
+                    .then_some(return_mask);
+                    let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
+                    // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
+                    let working_mem_p3 = Arc::clone(&engine.working_mem);
+                    return engine
+                        .run_heavy_cpu(move || {
+                            if let Some(completed) = completed {
+                                stats
+                                    .gpu_dispatches
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let bytes = if completed.is_pre_encoded_npy() {
+                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
+                                } else if is_float {
+                                    let raw =
+                                        gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
+                                    encode_f32_float_sink(
+                                        raw,
+                                        bands_owned.output_bands(),
+                                        h,
+                                        w,
+                                        format,
+                                        continuous_alpha.as_deref(),
+                                        return_mask,
+                                    )?
+                                } else {
+                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
+                                };
+                                return Ok(BboxRenderOutput::Bytes(
+                                    bytes,
+                                    crate::plan::RenderPath::Gpu,
+                                ));
+                            }
+                            let apply_source_unscale = unscale
+                                && (bands_owned.needs_source_unscale(format)
+                                    || lut_owned
+                                        .as_ref()
+                                        .is_some_and(CustomColormap::uses_direct_lookup));
+                            let sampler = BboxSampler::new(BboxSamplerParams {
+                                w,
+                                h,
+                                ifd_width,
+                                ifd_height,
+                                ifd_tile_width,
+                                ifd_tile_height,
+                                tx0,
+                                ty0,
+                                grid_w,
+                                grid_h,
+                                num_cogs,
+                                is_single_planar,
+                                planar_bands: &planar_bands_async,
+                                band_scale_offsets: &band_scale_offsets_async,
+                                apply_source_unscale,
+                                nodata_override,
+                                resample,
+                                footprint_sx,
+                                footprint_sy,
+                                widen_kernel,
+                                native_dem_dxy,
+                                dlx,
+                                dly,
+                                ground_meters_scale,
+                                is_geographic_crs,
+                                coord_map: &coord_map,
+                                cog_tiles: &cog_tiles,
+                            });
+                            if is_float {
+                                let raw = render_cpu_raw_f32(
+                                    &sampler,
+                                    &bands_owned,
+                                    lut_owned.as_ref(),
+                                );
+                                Ok(BboxRenderOutput::Bytes(
+                                    encode_f32_float_sink(
+                                        raw,
+                                        bands_owned.output_bands(),
+                                        h,
+                                        w,
+                                        format,
+                                        continuous_alpha.as_deref(),
+                                        return_mask,
+                                    )?,
+                                    crate::plan::RenderPath::FusedCpu,
+                                ))
+                            } else {
+                                Ok(BboxRenderOutput::Bytes(
+                                    render_cpu_rgba(
+                                        &sampler,
+                                        &visual_bands_owned,
+                                        format,
+                                        return_mask,
+                                        lut_owned.as_ref(),
+                                        cf_owned.as_ref(),
+                                        continuous_alpha.as_deref(),
+                                    ),
+                                    crate::plan::RenderPath::FusedCpu,
+                                ))
+                            }
+                        })
+                        .await;
+                }
+            }
+        }
+
         engine
             .run_heavy_cpu(move || {
                 render_cpu(
@@ -1172,5 +1455,201 @@ mod tests {
             panic!("expected Bytes");
         };
         assert_eq!(bytes_to_f32s(&b3).len(), 16);
+    }
+
+    #[tokio::test]
+    async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_stays_projected_1823() {
+        let store = MemoryByteStore::new();
+        let src_w = 64usize;
+        let src_h = 64usize;
+        let src_bbox = [9.6, 59.6, 10.4, 60.4];
+        let dx_deg = (src_bbox[2] - src_bbox[0]) / src_w as f64;
+        let dy_deg = (src_bbox[3] - src_bbox[1]) / src_h as f64;
+        let cos60 = 60.0_f64.to_radians().cos();
+
+        // East-facing 26.565° plane at 60°N: z = 0.5 * (lon - 10.0) * 111320 * cos(60°)
+        let mut east_plane = vec![0.0f32; src_w * src_h];
+        // North-facing 26.565° plane at 60°N: z = 0.5 * (lat - 60.0) * 111320
+        let mut north_plane = vec![0.0f32; src_w * src_h];
+        for row in 0..src_h {
+            let lat = src_bbox[3] - (row as f64 + 0.5) * dy_deg;
+            for col in 0..src_w {
+                let lon = src_bbox[0] + (col as f64 + 0.5) * dx_deg;
+                east_plane[row * src_w + col] = (0.5 * (lon - 10.0) * 111_320.0 * cos60) as f32;
+                north_plane[row * src_w + col] = (0.5 * (lat - 60.0) * 111_320.0) as f32;
+            }
+        }
+        let uri_east = "mem://dem_east_60n_1823.tif";
+        let uri_north = "mem://dem_north_60n_1823.tif";
+        store.insert(
+            uri_east,
+            make_f32_cog_bytes(src_w as u32, src_h as u32, src_bbox, 4326, &east_plane),
+        );
+        store.insert(
+            uri_north,
+            make_f32_cog_bytes(src_w as u32, src_h as u32, src_bbox, 4326, &north_plane),
+        );
+
+        // Projected EPSG:3857 plane at 60°N (y ≈ 8_399_738 m): z = 0.5 * (x - x0)
+        // Web Mercator gdaldem parity: Slope uses raw projection meters -> atan(0.5) = 26.565°
+        let bbox_3857 = [1_110_000.0, 8_396_000.0, 1_116_400.0, 8_402_400.0];
+        let dx_3857 = (bbox_3857[2] - bbox_3857[0]) / src_w as f64;
+        let mut plane_3857 = vec![0.0f32; src_w * src_h];
+        for row in 0..src_h {
+            for col in 0..src_w {
+                let x = bbox_3857[0] + (col as f64 + 0.5) * dx_3857;
+                plane_3857[row * src_w + col] = (0.5 * (x - bbox_3857[0])) as f32;
+            }
+        }
+        let uri_3857 = "mem://dem_3857_60n_1823.tif";
+        store.insert(
+            uri_3857,
+            make_f32_cog_bytes(src_w as u32, src_h as u32, bbox_3857, 3857, &plane_3857),
+        );
+
+        let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+        let cog_east = ctx.open_cog(uri_east).await.unwrap();
+        let cog_north = ctx.open_cog(uri_north).await.unwrap();
+        let cog_3857 = ctx.open_cog(uri_3857).await.unwrap();
+        let ortho = OrthoOptions::default();
+
+        let slope_style = RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
+            rescale: (0.0, 90.0),
+            colormap: ColormapName::Grayscale,
+            math: None,
+        };
+        let req_bbox = [9.7, 59.7, 10.3, 60.3];
+        let out_w = 32u32;
+        let out_h = 32u32;
+        let expected_slope = 0.5_f32.atan().to_degrees(); // 26.565°
+
+        // 1. East-facing geographic plane at 60°N -> ~26.565° (not 89.99°)
+        let req_east = BboxRenderRequest {
+            bbox: req_bbox,
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: out_w,
+            height: out_h,
+            poly_mask: None,
+            style: &slope_style,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawF32,
+            nodata_override: None,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: false,
+            unscale: false,
+            ortho: &ortho,
+        };
+        let bytes_east = crate::bbox::core::render_same_grid_bbox_with_ortho(
+            &ctx,
+            &[Arc::clone(&cog_east)],
+            &req_east,
+        )
+        .await
+        .unwrap();
+        let vals_east = bytes_to_f32s(&bytes_east);
+        let mid_east = vals_east[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
+        assert!(
+            (mid_east - expected_slope).abs() < 0.25,
+            "east-facing EPSG:4326 slope at 60N: expected ~{expected_slope:.3}°, got {mid_east:.4}°"
+        );
+
+        // 2. Native preview on geographic COG at 60°N -> also ~26.565°
+        let req_native = BboxRenderRequest {
+            bbox: src_bbox,
+            native_preview: true,
+            ..req_east
+        };
+        let bytes_native = crate::bbox::core::render_same_grid_bbox_with_ortho(
+            &ctx,
+            &[Arc::clone(&cog_east)],
+            &req_native,
+        )
+        .await
+        .unwrap();
+        let vals_native = bytes_to_f32s(&bytes_native);
+        let mid_native = vals_native[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
+        assert!(
+            (mid_native - expected_slope).abs() < 0.25,
+            "native_preview EPSG:4326 slope at 60N: expected ~{expected_slope:.3}°, got {mid_native:.4}°"
+        );
+
+        // 3. North-facing geographic plane at 60°N -> ~26.565° (proves separate X cos(lat) and Y scaling)
+        let bytes_north = crate::bbox::core::render_same_grid_bbox_with_ortho(
+            &ctx,
+            &[cog_north],
+            &req_east,
+        )
+        .await
+        .unwrap();
+        let vals_north = bytes_to_f32s(&bytes_north);
+        let mid_north = vals_north[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
+        assert!(
+            (mid_north - expected_slope).abs() < 0.25,
+            "north-facing EPSG:4326 slope at 60N: expected ~{expected_slope:.3}°, got {mid_north:.4}°"
+        );
+
+        // 4. Hillshade on geographic EPSG:4326 at 60°N -> intermediate non-saturated value
+        // (Hillshade uses per-pixel elevation difference to match TiTiler's pixel-space gradient)
+        let hs_alg = DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        };
+        let hs_style = RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: hs_alg,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+            math: None,
+        };
+        let req_hs = BboxRenderRequest {
+            style: &hs_style,
+            ..req_east
+        };
+        let bytes_hs = crate::bbox::core::render_same_grid_bbox_with_ortho(
+            &ctx,
+            &[cog_east],
+            &req_hs,
+        )
+        .await
+        .unwrap();
+        let vals_hs = bytes_to_f32s(&bytes_hs);
+        let mid_hs = vals_hs[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
+        let dz_per_px = (0.5 * ((req_bbox[2] - req_bbox[0]) / out_w as f64) * 111_320.0 * cos60) as f32;
+        let expected_hs = cogzilla_kernel::eval_dem_stencil(
+            cogzilla_kernel::DemStencil3x3::cross(0.0, -dz_per_px, 0.0, dz_per_px, 0.0),
+            1.0,
+            1.0,
+            hs_alg,
+        );
+        assert!(
+            mid_hs > 20.0 && mid_hs < 240.0 && (mid_hs - expected_hs).abs() < 2.0,
+            "EPSG:4326 hillshade at 60N: expected ~{expected_hs:.2}, got {mid_hs:.2}"
+        );
+
+        // 5. Web Mercator EPSG:3857 parity: Slope stays in raw projection meters (26.565°, not 45°)
+        let req_3857 = BboxRenderRequest {
+            bbox: [1_111_000.0, 8_397_000.0, 1_115_400.0, 8_401_400.0],
+            dst_crs: &CrsModel::Epsg3857,
+            native_preview: false,
+            ..req_east
+        };
+        let bytes_3857 = crate::bbox::core::render_same_grid_bbox_with_ortho(
+            &ctx,
+            &[cog_3857],
+            &req_3857,
+        )
+        .await
+        .unwrap();
+        let vals_3857 = bytes_to_f32s(&bytes_3857);
+        let mid_3857 = vals_3857[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
+        assert!(
+            (mid_3857 - expected_slope).abs() < 0.25,
+            "EPSG:3857 projection-meter parity slope at 60N: expected ~{expected_slope:.3}°, got {mid_3857:.4}°"
+        );
     }
 }

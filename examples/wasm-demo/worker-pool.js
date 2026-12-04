@@ -100,12 +100,33 @@ class WorkerClient {
         }
         return;
       }
-      const { id, ok, result, error } = msg;
+      if (msg && msg.type === 'progress') {
+        const entry = this.pending.get(msg.id);
+        if (entry && typeof entry.onProgress === 'function') {
+          try {
+            entry.onProgress({ stage: msg.stage, fraction: msg.fraction });
+          } catch {
+            // Never let user progress callback break worker messaging
+          }
+        }
+        return;
+      }
+      const { id, ok, result, error, code, name } = msg;
       const entry = this.pending.get(id);
       if (!entry) return;
       this.pending.delete(id);
       if (ok) entry.resolve(result);
-      else entry.reject(new Error(error || 'Worker error'));
+      else {
+        let err;
+        if (name === 'AbortError') {
+          err = new DOMException(error || 'Aborted', 'AbortError');
+        } else {
+          err = new Error(error || 'Worker error');
+          if (code) err.code = code;
+          if (name) err.name = name;
+        }
+        entry.reject(err);
+      }
     };
     worker.onerror = (event) => {
       if (this._terminated) return;
@@ -175,13 +196,13 @@ class WorkerClient {
     return this.callWithId(payload, transfer).promise;
   }
 
-  callWithId(payload, transfer = []) {
+  callWithId(payload, transfer = [], onProgress = null) {
     if (this._terminated) {
       return { id: 0, promise: Promise.reject(new Error('Worker terminated')) };
     }
     const id = this.nextId++;
     const promise = new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onProgress });
       try {
         this.worker.postMessage({ ...payload, id }, transfer);
       } catch (err) {
@@ -232,6 +253,26 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   motionMaxDeadlineMs: 160,
 });
 
+const FETCH_POOL_COUNTER_KEYS = [
+  'cacheHitsExact',
+  'cacheHitsSubrange',
+  'inFlightDedupHits',
+  'inFlightSubrangeHits',
+  'originDispatches',
+  'prunedBeforeDispatch',
+  'abortedOriginFetches',
+  'sharedFetchesPreserved',
+  'preflightGateWaits',
+  'evictions',
+  'versionInvalidations',
+  'bytesServedFromCache',
+  'bytesSavedByDedup',
+  'hedgesFired',
+  'hedgeWins',
+  'streamedEarlyWakeups',
+  'abortedPrefixesSalvaged',
+];
+
 export class CogzillaWorkerPool {
   constructor({
     clients,
@@ -271,6 +312,7 @@ export class CogzillaWorkerPool {
     this._compiledOptions = new Set(); // active poolHandle objects
     this._readyPromise = Promise.resolve();
     this._compilePending = new WeakMap(); // poolHandle -> Map<client, Promise>
+    this._fetchStatsBaseline = this._snapshotFetchPoolCounters();
   }
 
   get size() {
@@ -1328,6 +1370,85 @@ export class CogzillaWorkerPool {
   }
 
   /**
+   * Export a selected area of a local or remote COG (plain crop preserving native dtype,
+   * derived expression/DEM/SAR product, or multi-scene mosaic) as a Cloud Optimized GeoTIFF
+   * in a Web Worker, with progress and AbortSignal cancellation (`#1872`).
+   *
+   * @param {string} url
+   * @param {object} [request]
+   * @param {{ signal?: AbortSignal, onProgress?: (p: { stage: string, fraction: number }) => void }} [opts]
+   * @returns {Promise<{ bytes: Uint8Array, blob: Blob }>}
+   */
+  async exportCog(url, request = {}, { signal, onProgress } = {}) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const client = this._firstReadyClient();
+    const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
+    const { id: reqId, promise: p } = client.callWithId(
+      { op: 'export_cog', url, requestJson },
+      [],
+      onProgress || null,
+    );
+    const buf = !signal
+      ? await p
+      : await new Promise((resolve, reject) => {
+          const onAbort = () => {
+            client.cancelRender(reqId);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          p.then(
+            (res) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+    const bytes = new Uint8Array(buf);
+    const blob = typeof Blob !== 'undefined'
+      ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+      : null;
+    return { bytes, blob };
+  }
+
+  /**
+   * Encode an already-computed in-browser raster (`TypedArray` / `ArrayBuffer` in CHW band order)
+   * into a lossless, tiled Cloud Optimized GeoTIFF in a Web Worker (`#1872`).
+   *
+   * @param {ArrayBufferView | ArrayBuffer} data
+   * @param {object} spec
+   * @param {{ mask?: Uint8Array | ArrayBuffer | null }} [opts]
+   * @returns {Promise<{ bytes: Uint8Array, blob: Blob }>}
+   */
+  async encodeCog(data, spec, { mask = null } = {}) {
+    const client = this._firstReadyClient();
+    // Always copy into an ordinary ArrayBuffer so SharedArrayBuffer-backed TypedArrays
+    // can be transferred safely via postMessage.
+    const rawBuf = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer
+      : new Uint8Array(data).slice().buffer;
+    const maskBuf = mask == null
+      ? null
+      : ArrayBuffer.isView(mask)
+        ? new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength).slice().buffer
+        : new Uint8Array(mask).slice().buffer;
+    const transfer = maskBuf ? [rawBuf, maskBuf] : [rawBuf];
+    const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
+    const outBuf = await client.call(
+      { op: 'encode_cog', data: rawBuf, mask: maskBuf, specJson },
+      transfer,
+    );
+    const bytes = new Uint8Array(outBuf);
+    const blob = typeof Blob !== 'undefined'
+      ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+      : null;
+    return { bytes, blob };
+  }
+
+  /**
    * Recycle any idle worker (including worker 0 when `size > 1`) whose WASM linear memory
    * exceeds `maxWorkerBytes` (`#1409`), reclaiming linear memory that WASM32 cannot shrink
    * in-place. Marks each candidate `draining` before probing `cache_stats` so concurrent renders
@@ -1397,15 +1518,55 @@ export class CogzillaWorkerPool {
     return recycled;
   }
 
+  _snapshotFetchPoolCounters() {
+    if (!this._fetchPool || typeof this._fetchPool.stats !== 'function') return null;
+    const raw = this._fetchPool.stats();
+    const snap = {};
+    for (const key of FETCH_POOL_COUNTER_KEYS) {
+      snap[key] = raw[key] || 0;
+    }
+    return snap;
+  }
+
+  _readFetchPoolStats() {
+    if (!this._fetchPool || typeof this._fetchPool.stats !== 'function') return null;
+    const raw = this._fetchPool.stats();
+    const base = this._fetchStatsBaseline;
+    const delta = {};
+    for (const key of FETCH_POOL_COUNTER_KEYS) {
+      delta[key] = Math.max(0, (raw[key] || 0) - (base?.[key] || 0));
+    }
+    const cacheHits = delta.cacheHitsExact + delta.cacheHitsSubrange + delta.inFlightDedupHits;
+    const bytesSaved = delta.bytesServedFromCache + delta.bytesSavedByDedup;
+    return {
+      ...delta,
+      cacheHits,
+      bytesSaved,
+      cachedSpans: raw.cachedSpans || 0,
+      usedBytes: raw.usedBytes || 0,
+      inFlight: raw.inFlight || 0,
+    };
+  }
+
+  /**
+   * Aggregate telemetry across ready workers and (when enabled) the main-thread `SharedFetchPool`.
+   *
+   * When `sharedFetch` is active, each worker's Rust store counts every response delivered through
+   * its `fetch()` bridge as a worker-level miss and adds the payload to `remote_bytes_fetched`,
+   * even when the main-thread broker satisfied the request from its compressed-span cache or via
+   * in-flight deduplication (`#1890`). Top-level `remote_bytes_fetched`, `cache_hits`, and
+   * `cache_misses` reconcile both layers so they reflect true origin wire bytes and combined
+   * cache hits, while `worker_*` and `shared_fetch` expose each layer independently.
+   */
   async cacheStats() {
     const readyClients = this.clients.filter((c) => c.ready);
     const all = await Promise.all(readyClients.map((c) => c.call({ op: 'cache_stats' })));
-    return all.reduce(
+    const workers = all.reduce(
       (acc, s) => {
-        acc.tiles_rendered += s.tiles_rendered;
-        acc.cache_hits += s.cache_hits;
-        acc.cache_misses += s.cache_misses;
-        acc.remote_bytes_fetched += s.remote_bytes_fetched;
+        acc.tiles_rendered += s.tiles_rendered || 0;
+        acc.cache_hits += s.cache_hits || 0;
+        acc.cache_misses += s.cache_misses || 0;
+        acc.remote_bytes_fetched += s.remote_bytes_fetched || 0;
         acc.memory_bytes += s.memory_bytes || 0;
         return acc;
       },
@@ -1417,6 +1578,35 @@ export class CogzillaWorkerPool {
         memory_bytes: 0,
       },
     );
+
+    const sharedFetch = this._readFetchPoolStats();
+    if (!sharedFetch) {
+      return {
+        tiles_rendered: workers.tiles_rendered,
+        cache_hits: workers.cache_hits,
+        cache_misses: workers.cache_misses,
+        remote_bytes_fetched: workers.remote_bytes_fetched,
+        memory_bytes: workers.memory_bytes,
+        worker_cache_hits: workers.cache_hits,
+        worker_cache_misses: workers.cache_misses,
+        worker_bytes_received: workers.remote_bytes_fetched,
+        shared_fetch: null,
+      };
+    }
+
+    const brokerHits = sharedFetch.cacheHits;
+    const brokerBytesSaved = sharedFetch.bytesSaved;
+    return {
+      tiles_rendered: workers.tiles_rendered,
+      cache_hits: workers.cache_hits + brokerHits,
+      cache_misses: Math.max(0, workers.cache_misses - brokerHits),
+      remote_bytes_fetched: Math.max(0, workers.remote_bytes_fetched - brokerBytesSaved),
+      memory_bytes: workers.memory_bytes,
+      worker_cache_hits: workers.cache_hits,
+      worker_cache_misses: workers.cache_misses,
+      worker_bytes_received: workers.remote_bytes_fetched,
+      shared_fetch: sharedFetch,
+    };
   }
 
   async clearCaches() {
@@ -1431,6 +1621,7 @@ export class CogzillaWorkerPool {
     this._stateEpoch += 1;
     this._clearEpoch += 1;
     this._fetchPool?.clearCache();
+    this._fetchStatsBaseline = this._snapshotFetchPoolCounters();
     // Dispatch worker `clear_caches` messages synchronously BEFORE any `await` so
     // subsequent `compileOptions`/`registerLocalFile` calls cannot race ahead of the clear.
     const workerClears = this.clients
@@ -1507,6 +1698,65 @@ export async function createCogzillaEngine(opts = {}) {
         ? u8.buffer
         : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
     },
+    exportCog: async (url, request = {}, { signal, onProgress } = {}) => {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
+      let u8;
+      if (typeof mod.export_cog_cancelable === 'function') {
+        const reqId = (Math.floor(Math.random() * 0x7ffffffe) + 1) >>> 0;
+        const p = mod.export_cog_cancelable(
+          reqId,
+          url,
+          requestJson,
+          onProgress ? (stage, fraction) => onProgress({ stage, fraction }) : undefined,
+        );
+        if (!signal) {
+          u8 = await p;
+        } else {
+          u8 = await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              if (typeof mod.cancel_render === 'function') mod.cancel_render(reqId);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            p.then(
+              (res) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(res);
+              },
+              (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+              },
+            );
+          });
+        }
+      } else {
+        u8 = await mod.export_cog(url, requestJson);
+      }
+      const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
+      const blob = typeof Blob !== 'undefined'
+        ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+        : null;
+      return { bytes, blob };
+    },
+    encodeCog: async (data, spec, { mask = null } = {}) => {
+      const dataU8 = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+      const maskU8 = mask == null
+        ? undefined
+        : ArrayBuffer.isView(mask)
+          ? new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength)
+          : new Uint8Array(mask);
+      const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
+      const u8 = mod.encode_cog(dataU8, maskU8, specJson);
+      const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
+      const blob = typeof Blob !== 'undefined'
+        ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
+        : null;
+      return { bytes, blob };
+    },
     cacheStats: async () => {
       const s = mod.cache_stats();
       try {
@@ -1516,6 +1766,10 @@ export async function createCogzillaEngine(opts = {}) {
           cache_misses: s.cache_misses,
           remote_bytes_fetched: s.remote_bytes_fetched,
           memory_bytes: 0,
+          worker_cache_hits: s.cache_hits,
+          worker_cache_misses: s.cache_misses,
+          worker_bytes_received: s.remote_bytes_fetched,
+          shared_fetch: null,
         };
       } finally {
         if (typeof s.free === 'function') s.free();

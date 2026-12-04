@@ -169,60 +169,12 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     }
 }
 
-pub(super) fn polygon_window_dims(
-    ifd: &cogzilla_tiff::IfdMeta,
-    crs: &cogzilla_proj::CrsModel,
-    bbox: [f64; 4],
-) -> (u32, u32, bool) {
-    let [w, s, e, n] = bbox;
-    let mx = 0.5 * (w + e);
-    let my = 0.5 * (s + n);
-    let pts = [
-        (w, s),
-        (e, s),
-        (w, n),
-        (e, n),
-        (mx, s),
-        (mx, n),
-        (w, my),
-        (e, my),
-    ];
-    let mut cmin = f64::INFINITY;
-    let mut cmax = f64::NEG_INFINITY;
-    let mut rmin = f64::INFINITY;
-    let mut rmax = f64::NEG_INFINITY;
-    let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
-    for (lon, lat) in pts {
-        let (sx, sy) = crs.from_lonlat_deg(lon, lat);
-        let sx = lon_domain.wrap_lon_into_domain(sx);
-        if sx.is_finite() && sy.is_finite() {
-            let (col, row) = ifd.crs_to_pixel.forward(sx, sy);
-            if col.is_finite() && row.is_finite() {
-                cmin = cmin.min(col);
-                cmax = cmax.max(col);
-                rmin = rmin.min(row);
-                rmax = rmax.max(row);
-            }
-        }
-    }
-    if !cmin.is_finite() {
-        return (ifd.width, ifd.height, true);
-    }
-    let c0 = cmin.floor().clamp(0.0, ifd.width as f64);
-    let c1 = cmax.ceil().clamp(0.0, ifd.width as f64);
-    let r0 = rmin.floor().clamp(0.0, ifd.height as f64);
-    let r1 = rmax.ceil().clamp(0.0, ifd.height as f64);
-    let intersects = c1 > c0 && r1 > r0;
-    (((c1 - c0).max(1.0)) as u32, ((r1 - r0).max(1.0)) as u32, intersects)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
     use cogzilla_kernel::{ExprProgram, ResampleMode};
-    use cogzilla_proj::CrsModel;
     use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
     };
@@ -231,7 +183,7 @@ mod tests {
     use crate::cog::TilerContext;
     use crate::statistics::compute_statistics_with_options;
 
-    use super::{ResampledStatsParams, compute_resampled_statistics, polygon_window_dims};
+    use super::{ResampledStatsParams, compute_resampled_statistics};
 
     async fn open_cog_bytes(
         uri: &str,
@@ -1228,104 +1180,5 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "expected error for out-of-range band index");
-    }
-
-    #[tokio::test]
-    async fn polygon_window_dims_geographic_cases() {
-        // 100x50 EPSG:4326 raster covering [0, 0, 100, 50] (1 deg/pixel).
-        let vals = vec![1u8; 100 * 50];
-        let (_, cog) = open_u8_cog(
-            "mem://poly_win_geo.tif",
-            100,
-            50,
-            1,
-            &vals,
-            None,
-            &[],
-            GeoTiffPhotometric::MinIsBlack,
-        )
-        .await;
-        let ifd = cog.index.full_res();
-        let crs = CrsModel::Geographic;
-
-        // Full raster bbox
-        assert_eq!(polygon_window_dims(ifd, &crs, [0.0, 0.0, 100.0, 50.0]), (100, 50, true));
-        // Interior bbox
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.0, 5.0, 30.0, 25.0]), (20, 20, true));
-        // Partial overlap clipped to raster bounds
-        assert_eq!(polygon_window_dims(ifd, &crs, [-20.0, -10.0, 10.0, 10.0]), (10, 10, true));
-        // Sub-pixel interior bbox clamps to at least 1x1
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.2, 5.2, 10.8, 5.8]), (1, 1, true));
-        // Completely disjoint on all four sides and diagonally
-        assert_eq!(polygon_window_dims(ifd, &crs, [-20.0, 0.0, -5.0, 10.0]), (1, 10, false));
-        assert_eq!(polygon_window_dims(ifd, &crs, [110.0, 0.0, 120.0, 10.0]), (1, 10, false));
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.0, 60.0, 20.0, 70.0]), (10, 1, false));
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.0, -20.0, 20.0, -5.0]), (10, 1, false));
-        assert_eq!(polygon_window_dims(ifd, &crs, [-20.0, -20.0, -5.0, -5.0]), (1, 1, false));
-        // Degenerate point bboxes: fractional pixel intersects (1, 1, true); exact grid line has c0==c1
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.5, 5.5, 10.5, 5.5]), (1, 1, true));
-        assert_eq!(polygon_window_dims(ifd, &crs, [10.0, 5.0, 10.0, 5.0]), (1, 1, false));
-        // Non-finite bbox falls back to full IFD dimensions
-        assert_eq!(
-            polygon_window_dims(ifd, &crs, [f64::NAN, f64::NAN, f64::NAN, f64::NAN]),
-            (100, 50, true)
-        );
-    }
-
-    #[tokio::test]
-    async fn polygon_window_dims_projected_web_mercator_and_antimeridian() {
-        // EPSG:3857 raster (100x100) covering [0, 0, 111319.4908, 111325.1429] (~[0..1 deg] lon/lat)
-        let spec_3857 = GeoTiffSpec {
-            width: 100,
-            height: 100,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [0.0, 0.0, 111_319.490_793_273_58, 111_325.142_866_384_86],
-            epsg: 3857,
-        };
-        let bytes_3857 =
-            write_geotiff(&spec_3857, |buf| buf.extend_from_slice(&vec![1u8; 100 * 100])).to_vec();
-        let (ctx_3857, cog_3857) = open_cog_bytes("mem://poly_win_3857.tif", bytes_3857).await;
-        let crs_3857 = ctx_3857.get_or_build_crs(&cog_3857).unwrap();
-        let ifd_3857 = cog_3857.index.full_res();
-
-        let (w, h, intersects) =
-            polygon_window_dims(ifd_3857, &crs_3857, [0.25, 0.25, 0.75, 0.75]);
-        assert!(intersects);
-        assert!((48..=52).contains(&w), "expected ~50 cols, got {w}");
-        assert!((48..=52).contains(&h), "expected ~50 rows, got {h}");
-
-        let (_, _, disjoint) =
-            polygon_window_dims(ifd_3857, &crs_3857, [10.0, 10.0, 11.0, 11.0]);
-        assert!(!disjoint);
-
-        // Antimeridian 0..360 longitude domain raster: [170, -10, 190, 10], 20x20 (1 deg/px).
-        let spec_360 = GeoTiffSpec {
-            width: 20,
-            height: 20,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [170.0, -10.0, 190.0, 10.0],
-            epsg: 4326,
-        };
-        let bytes_360 =
-            write_geotiff(&spec_360, |buf| buf.extend_from_slice(&vec![1u8; 20 * 20])).to_vec();
-        let (_, cog_360) = open_cog_bytes("mem://poly_win_360.tif", bytes_360).await;
-        let ifd_360 = cog_360.index.full_res();
-        // Querying [-175, -5, -170, 5] wraps to [185, -5, 190, 5] inside [170, 190].
-        assert_eq!(
-            polygon_window_dims(ifd_360, &CrsModel::Geographic, [-175.0, -5.0, -170.0, 5.0]),
-            (5, 10, true)
-        );
     }
 }

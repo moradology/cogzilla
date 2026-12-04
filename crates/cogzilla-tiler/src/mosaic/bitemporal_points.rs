@@ -13,8 +13,8 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, query_catalog_window_with_assets,
-    query_catalog_windows_with_assets, validate_temporal_assets,
+    TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
+    query_catalog_windows_with_assets_wgs84, validate_temporal_assets, validate_window_quality_expr,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -46,11 +46,13 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
     let eps = 1e-6;
-    let window_urls = query_catalog_windows_with_assets(
+    let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
         windows,
         [mx - eps, my - eps, mx + eps, my + eps],
+        Some([lon, lat, lon, lat]),
         None,
         assets,
     )
@@ -123,7 +125,8 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                         ));
                     }
                     raw_nb_opt = Some(nb);
-                    let mut nf = Fold::<f64>::try_new(method, nb, 1, false, quality_expr)
+                    let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
+                    let mut nf = Fold::<f64>::try_new(method, nb, 1, win_qe)
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
@@ -134,7 +137,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
             if raw_nb_opt == Some(nb) {
                 any_hit = true;
                 used_assets.push(format!("t{}:{u}", w_idx + 1));
-                f.add(sel_vals.into_iter());
+                f.add(sel_vals.into_iter(), false);
                 if f.is_done() {
                     break;
                 }
@@ -218,6 +221,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 ) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
     type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);
@@ -235,10 +239,11 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 
         for (pt_i, &(lon, lat)) in lonlat_pts.iter().enumerate() {
             let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-            let urls = query_catalog_window_with_assets(
+            let urls = query_catalog_window_with_assets_wgs84(
                 catalog,
                 win,
                 [mx - eps, my - eps, mx + eps, my + eps],
+                Some([lon, lat, lon, lat]),
                 None,
                 assets,
             )
@@ -319,9 +324,10 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             scene_local_pos.insert(url.clone(), m);
         }
 
+        let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
         let mut out_rows = Vec::with_capacity(n_pts);
         for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
-            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, false, quality_expr)
+            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, win_qe)
                 .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
             if let Some(nd) = nodata {
                 fold = fold.absent_as(nd);
@@ -332,7 +338,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 {
                     let row = &mat.rows[local_i];
                     if row.len() == raw_nb {
-                        fold.add(row.iter().copied());
+                        fold.add(row.iter().copied(), false);
                         if fold.is_done() {
                             break;
                         }
@@ -425,8 +431,18 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
             let mut my_min = f64::INFINITY;
             let mut mx_max = f64::NEG_INFINITY;
             let mut my_max = f64::NEG_INFINITY;
+            let mut lon_min = f64::INFINITY;
+            let mut lat_min = f64::INFINITY;
+            let mut lon_max = f64::NEG_INFINITY;
+            let mut lat_max = f64::NEG_INFINITY;
             for part in norm_parts {
                 for &(lon, lat) in part {
+                    if lon.is_finite() && lat.is_finite() {
+                        lon_min = lon_min.min(lon);
+                        lat_min = lat_min.min(lat);
+                        lon_max = lon_max.max(lon);
+                        lat_max = lat_max.max(lat);
+                    }
                     let (mx, my) = lonlat_deg_to_mercator(lon, lat);
                     if mx.is_finite() && my.is_finite() {
                         mx_min = mx_min.min(mx);
@@ -437,10 +453,13 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
                 }
             }
             let candidates = if mx_min.is_finite() {
-                query_catalog_window_with_assets(
+                let wgs = (lon_min.is_finite() && lat_min.is_finite())
+                    .then_some([lon_min, lat_min, lon_max, lat_max]);
+                query_catalog_window_with_assets_wgs84(
                     catalog,
                     first_window,
                     [mx_min, my_min, mx_max, my_max],
+                    wgs,
                     None,
                     assets,
                 )
@@ -1083,5 +1102,75 @@ mod tests {
         .expect("geodesic discretization succeeds");
         assert_eq!(prof_geo.lonlat_pts.len(), 10);
         assert!(step_geo.is_some_and(|s| s > 0.0));
+    }
+
+    #[tokio::test]
+    async fn quality_high_without_quality_expr_errors_even_on_empty_windows() {
+        let store = MemoryByteStore::new();
+        let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+        let empty_cat = TemporalPointCatalog::new(vec![]);
+        let windows = vec![
+            TemporalWindow {
+                datetime: "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z".into(),
+                range: cogzilla_catalog::datetime::DatetimeRange::parse(
+                    "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z",
+                )
+                .unwrap(),
+                selection: Selection::QualityHigh,
+            },
+            TemporalWindow {
+                datetime: "2024-06-01T00:00:00Z/2024-06-30T00:00:00Z".into(),
+                range: cogzilla_catalog::datetime::DatetimeRange::parse(
+                    "2024-06-01T00:00:00Z/2024-06-30T00:00:00Z",
+                )
+                .unwrap(),
+                selection: Selection::First,
+            },
+        ];
+
+        let err_pt = query_temporal_mosaic_point_native(
+            &ctx,
+            &empty_cat,
+            &windows,
+            &[],
+            "t2_b1 - t1_b1",
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            &[],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
+        assert!(matches!(err_pt, TilerError::BadRequest(_)), "expected BadRequest, got {err_pt:?}");
+
+        let err_mat = sample_temporal_mosaic_matrix_native(
+            &ctx,
+            &empty_cat,
+            &windows,
+            &[],
+            "t2_b1 - t1_b1",
+            &[(0.0, 0.0)],
+            &[],
+            ResampleMode::Nearest,
+            false,
+            None,
+            None,
+            64,
+            None,
+        )
+        .await
+        .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
+        assert!(matches!(err_mat, TilerError::BadRequest(_)), "expected BadRequest, got {err_mat:?}");
+
+        // Whitespace-only quality_expr must also be rejected for quality_high.
+        let err_ws = validate_window_quality_expr(
+            [Selection::QualityHigh, Selection::First],
+            Some("   "),
+        )
+        .expect_err("whitespace-only quality_expr must fail");
+        assert!(matches!(err_ws, TilerError::BadRequest(_)));
     }
 }

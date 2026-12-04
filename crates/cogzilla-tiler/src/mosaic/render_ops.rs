@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 
-use crate::array_type::wider_type;
+use crate::array_type::{DtypeRule, wider_type};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
@@ -31,6 +31,66 @@ use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 /// per-scene planes in order to compute exact per-pixel medians.
 pub const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
+/// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
+/// per-band numeric rescales, colormap, custom LUT, and color formula.
+pub fn paint_selected(
+    mut selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    rescales: &[(f32, f32)],
+    colormap: cogzilla_kernel::ColormapName,
+    custom: Option<&CustomColormap>,
+    formula: Option<&ColorFormula>,
+) -> Vec<u8> {
+    use crate::style::paint::{self, Paint};
+
+    let three = selected.bands >= 3;
+    let paint = match (Paint::of(bands), bands) {
+        (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
+        (Some(p @ Paint::Gray { .. }), _) if !three => p,
+        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => {
+            Paint::Rgb { min: *rescale_min, max: *rescale_max }
+        }
+        (_, RenderStyle::MultiBand { .. }) if three && !rescales.is_empty() => {
+            let r0 = rescales[0];
+            let r1 = rescales.get(1).copied().unwrap_or(r0);
+            let r2 = rescales.get(2).copied().unwrap_or(r0);
+            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+        }
+        (_, RenderStyle::MultiBand { .. }) if !three && !rescales.is_empty() => {
+            let (min, max) = rescales[0];
+            Paint::Gray { min, max, colormap }
+        }
+        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
+        _ => Paint::Gray { min: 0.0, max: 255.0, colormap },
+    };
+    if three {
+        selected.bands = 3;
+        let mut rgba = paint.rgba(&selected, pixels);
+        if let Some(f) = formula {
+            f.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
+        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(min, max);
+        let mut rgba = vec![0u8; pixels * 4];
+        for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
+            if v.is_finite() {
+                px.copy_from_slice(&custom.lookup(*v, min, inv));
+            }
+        }
+        if let Some(f) = formula {
+            f.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    match formula {
+        Some(f) => paint.rgba_through(&selected, pixels, &paint::formula_levels(f)),
+        None => paint.rgba(&selected, pixels),
+    }
+}
+
 pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -> usize {
     if pixel_selection == Selection::Count {
         return 1;
@@ -43,22 +103,24 @@ pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -
     }
 }
 
-pub fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, sample_type: SampleType) -> bool {
-    !unscale
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
-        )
-        && !matches!(
-            sample_type,
-            SampleType::Float16
-                | SampleType::Float32
-                | SampleType::Float64
-                | SampleType::CInt16
-                | SampleType::CInt32
-                | SampleType::CFloat32
-                | SampleType::CFloat64
-        )
+pub use crate::plan::dims::reads_whole_numbers;
+
+fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
+    match style {
+        RenderStyle::SingleBand { band_1based: 1, .. } => data_bands == 1,
+        RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            ..
+        } => data_bands == 3,
+        RenderStyle::MultiBand { bands_1based } => {
+            bands_1based.len() == usize::from(data_bands)
+                && bands_1based
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &b)| usize::from(b) == i + 1)
+        }
+        _ => false,
+    }
 }
 
 pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
@@ -93,20 +155,16 @@ pub async fn prescan_widest_sample_type<S: CogBlockStore>(
     uris: Vec<String>,
     initial: Option<SampleType>,
 ) -> Option<SampleType> {
-    let mut widest = initial;
+    let mut rule = initial.map_or(DtypeRule::empty(), DtypeRule::of);
     let mut stream = futures_util::stream::iter(uris)
         .map(|href| async move { tiler.open_cog(&href).await })
         .buffer_unordered(8);
     while let Some(res) = stream.next().await {
         if let Ok(cog) = res {
-            let st = cog.index.full_res().sample_type;
-            widest = Some(match widest {
-                Some(prev) => wider_type(prev, st),
-                None => st,
-            });
+            rule.insert(cog.index.full_res().sample_type);
         }
     }
-    widest
+    rule.resolve()
 }
 
 pub async fn open_scene_cogs<S: CogBlockStore>(
@@ -236,14 +294,89 @@ pub(crate) fn classify_scene_render_result(
     }
 }
 
-pub(crate) struct RawSceneFoldParams<'a> {
+pub(crate) struct RawSceneFoldParams<'a, T = f32> {
     pub(crate) raw: &'a [u8],
+    pub(crate) score_raw: Option<&'a [u8]>,
     pub(crate) n_px: usize,
     pub(crate) method: Selection,
     pub(crate) integer: bool,
-    pub(crate) absent: f32,
+    pub(crate) absent: T,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) limit_hint: &'a str,
+}
+
+fn push_raw_scene_to_fold<T>(
+    fold: &mut Option<Fold<T>>,
+    taken: &mut usize,
+    nb: usize,
+    p: &RawSceneFoldParams<'_, T>,
+) -> Result<bool, TilerError>
+where
+    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel,
+{
+    let RawSceneFoldParams {
+        raw,
+        score_raw,
+        n_px,
+        method,
+        integer,
+        absent,
+        quality_expr,
+        limit_hint,
+    } = *p;
+    let stride_bytes = n_px * T::BYTES;
+    let score_pair = match score_raw {
+        Some(sr) if method.accepts_quality_expr() => {
+            if !sr.len().is_multiple_of(stride_bytes) {
+                return Ok(false);
+            }
+            let snb = sr.len() / stride_bytes;
+            if snb == 0 {
+                return Ok(false);
+            }
+            Some((sr, snb))
+        }
+        _ => None,
+    };
+    let score_nb = score_pair.map_or(nb, |(_, snb)| snb);
+    let f = match fold {
+        Some(f) => f,
+        None => {
+            if method.by_last_band() && nb < 2 {
+                return Err(TilerError::BadRequest(
+                    "pixel_selection by the last band needs at least two bands".into(),
+                ));
+            }
+            Fold::<T>::check_working_limit(method, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+                .map_err(catalog_err_to_tiler)?;
+            fold.insert(
+                Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
+                    .map_err(catalog_err_to_tiler)?
+                    .absent_as(absent),
+            )
+        }
+    };
+    if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
+        return Ok(false);
+    }
+    *taken += 1;
+    Fold::<T>::check_held_limit(
+        method,
+        *taken,
+        nb,
+        n_px,
+        MAX_MEDIAN_BUFFER_BYTES,
+        limit_hint,
+    )
+    .map_err(catalog_err_to_tiler)?;
+    let vals = (0..raw.len() / T::BYTES).map(|i| T::read_le(raw, i));
+    if let Some((sr, _)) = score_pair {
+        let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| T::read_le(sr, i)).collect();
+        f.add_with_score_planes(vals, &score_vals, integer);
+    } else {
+        f.add(vals, integer);
+    }
+    Ok(true)
 }
 
 /// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
@@ -252,142 +385,33 @@ pub(crate) struct RawSceneFoldParams<'a> {
 pub(crate) fn push_raw_f32_scene_to_fold(
     fold: &mut Option<Fold>,
     taken: &mut usize,
-    p: &RawSceneFoldParams<'_>,
+    p: &RawSceneFoldParams<'_, f32>,
 ) -> Result<bool, TilerError> {
-    let RawSceneFoldParams {
-        raw,
-        n_px,
-        method,
-        integer,
-        absent,
-        quality_expr,
-        limit_hint,
-    } = *p;
-    if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+    if p.n_px == 0 || !p.raw.len().is_multiple_of(p.n_px * 4) {
         return Ok(false);
     }
-    let nb = raw.len() / (n_px * 4);
+    let nb = p.raw.len() / (p.n_px * 4);
     if nb == 0 {
         return Ok(false);
     }
-    let f = match fold {
-        Some(f) => f,
-        None => {
-            if method.by_last_band() && nb < 2 {
-                return Err(TilerError::BadRequest(
-                    "pixel_selection by the last band needs at least two bands".into(),
-                ));
-            }
-            Fold::<f32>::check_working_limit(
-                method,
-                nb,
-                n_px,
-                MAX_MEDIAN_BUFFER_BYTES,
-                limit_hint,
-            )
-            .map_err(catalog_err_to_tiler)?;
-            fold.insert(
-                Fold::try_new(method, nb, n_px, integer, quality_expr)
-                    .map_err(catalog_err_to_tiler)?
-                    .absent_as(absent),
-            )
-        }
-    };
-    if f.bands() != nb {
-        return Ok(false);
-    }
-    if !integer {
-        f.set_non_integer();
-    }
-    *taken += 1;
-    Fold::<f32>::check_held_limit(
-        method,
-        *taken,
-        nb,
-        n_px,
-        MAX_MEDIAN_BUFFER_BYTES,
-        limit_hint,
-    )
-    .map_err(catalog_err_to_tiler)?;
-    f.add_le_bytes(raw);
-    Ok(true)
+    push_raw_scene_to_fold(fold, taken, nb, p)
 }
 
-pub(crate) struct RawSceneFoldF64Params<'a> {
-    pub(crate) raw: &'a [u8],
-    pub(crate) expected_nb: usize,
-    pub(crate) n_px: usize,
-    pub(crate) method: Selection,
-    pub(crate) integer: bool,
-    pub(crate) absent: f64,
-    pub(crate) quality_expr: Option<&'a str>,
-    pub(crate) limit_hint: &'a str,
-}
-
-/// Validate, lazily initialize, check memory budgets, and fold one raw `f64` (or fallback `f32`)
-/// CHW scene into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// Validate, lazily initialize, check memory budgets, and fold one raw `f64` CHW scene
+/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
 /// did not match.
 pub(crate) fn push_raw_f64_scene_to_fold(
     fold: &mut Option<Fold<f64>>,
     taken: &mut usize,
-    p: &RawSceneFoldF64Params<'_>,
+    expected_nb: usize,
+    p: &RawSceneFoldParams<'_, f64>,
 ) -> Result<bool, TilerError> {
-    let RawSceneFoldF64Params {
-        raw,
-        expected_nb,
-        n_px,
-        method,
-        integer,
-        absent,
-        quality_expr,
-        limit_hint,
-    } = *p;
-    if n_px == 0 {
+    if p.n_px == 0 {
         return Ok(false);
     }
     let nb = expected_nb.max(1);
-    crate::buffer::ChwShape::new(nb, 1, n_px).validate_byte_len(8, raw.len())?;
-    let f = match fold {
-        Some(f) => f,
-        None => {
-            if method.by_last_band() && nb < 2 {
-                return Err(TilerError::BadRequest(
-                    "pixel_selection by the last band needs at least two bands".into(),
-                ));
-            }
-            Fold::<f64>::check_working_limit(
-                method,
-                nb,
-                n_px,
-                MAX_MEDIAN_BUFFER_BYTES,
-                limit_hint,
-            )
-            .map_err(catalog_err_to_tiler)?;
-            fold.insert(
-                Fold::<f64>::try_new(method, nb, n_px, integer, quality_expr)
-                    .map_err(catalog_err_to_tiler)?
-                    .absent_as(absent),
-            )
-        }
-    };
-    if f.bands() != nb {
-        return Ok(false);
-    }
-    if !integer {
-        f.set_non_integer();
-    }
-    *taken += 1;
-    Fold::<f64>::check_held_limit(
-        method,
-        *taken,
-        nb,
-        n_px,
-        MAX_MEDIAN_BUFFER_BYTES,
-        limit_hint,
-    )
-    .map_err(catalog_err_to_tiler)?;
-    f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
-    Ok(true)
+    crate::buffer::ChwShape::new(nb, 1, p.n_px).validate_byte_len(8, p.raw.len())?;
+    push_raw_scene_to_fold(fold, taken, nb, p)
 }
 
 /// Parameters for [`render_scene_crs_bbox`].
@@ -559,7 +583,7 @@ where
         method != Selection::Count && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let mut fold: Option<Fold> = None;
     let mut fold_f64: Option<Fold<f64>> = None;
-    let mut widest_sample_type: Option<SampleType> = None;
+    let mut dtype_rule = DtypeRule::empty();
     let mut taken = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
@@ -570,7 +594,8 @@ where
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
         step: Result<SceneRenderStep, TilerError>,
-        sample_type: SampleType,
+        score_raw: Option<Bytes>,
+        dtype_rule: DtypeRule,
         integer: bool,
         absent: f64,
     }
@@ -604,6 +629,10 @@ where
                 });
             };
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+            let scene_dtype_rule: DtypeRule = cogs
+                .iter()
+                .map(|c| c.index.full_res().sample_type)
+                .collect();
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
             if method.by_last_band()
@@ -624,6 +653,11 @@ where
                 apply_unscale(&mut scene_bands, &cogs);
             }
             let resample = resolve_resample(&cogs[0]);
+            let fmt = if wide_f64 {
+                OutputFormat::RawF64
+            } else {
+                OutputFormat::RawF32
+            };
             let step = classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
@@ -636,11 +670,7 @@ where
                         poly_mask: None,
                         bands: &scene_bands,
                         resample,
-                        fmt: if wide_f64 {
-                            OutputFormat::RawF64
-                        } else {
-                            OutputFormat::RawF32
-                        },
+                        fmt,
                         nodata: None,
                         custom_lut: None,
                         cf: None,
@@ -653,11 +683,50 @@ where
                 Some(&mut local_failed),
                 &mut local_err,
             );
-            let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
+            let score_raw = if matches!(step, Ok(SceneRenderStep::Rendered(_)))
+                && opts.has_expr
+                && method.accepts_quality_expr()
+                && data_bands >= 1
+                && !style_is_full_identity_bands(&scene_bands, data_bands)
+            {
+                let raw_style = RenderStyle::MultiBand {
+                    bands_1based: (1..=data_bands).collect(),
+                };
+                match render_scene_crs_bbox(
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox: bbox_3857,
+                        dst_crs: &CrsModel::Epsg3857,
+                        out_w: out_dim,
+                        out_h: out_dim,
+                        poly_mask: None,
+                        bands: &raw_style,
+                        resample,
+                        fmt,
+                        nodata: None,
+                        custom_lut: None,
+                        cf: None,
+                        return_mask: opts.return_mask || scenes.len() > 1,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await
+                {
+                    Ok(bytes) => Some(bytes),
+                    Err(TilerError::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
+                && scene_dtype_rule.is_all_integer();
+            let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = opts
                 .nodata
-                .or(cogs[0].index.nodata_f64)
-                .or_else(|| cogs[0].index.nodata.map(f64::from))
+                .or(absent_cog.index.nodata_f64)
+                .or_else(|| absent_cog.index.nodata.map(f64::from))
                 .unwrap_or(0.0);
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
@@ -666,7 +735,8 @@ where
                 opened: Some(Box::new(OpenedSceneOutcome {
                     lut_info,
                     step,
-                    sample_type,
+                    score_raw,
+                    dtype_rule: scene_dtype_rule,
                     integer,
                     absent,
                 })),
@@ -704,14 +774,12 @@ where
         let OpenedSceneOutcome {
             lut_info: (first_cog, scene_bands),
             step,
-            sample_type,
+            score_raw,
+            dtype_rule: scene_dtype_rule,
             integer,
             absent,
         } = *opened;
-        widest_sample_type = Some(match widest_sample_type {
-            Some(prev) => crate::array_type::wider_type(prev, sample_type),
-            None => sample_type,
-        });
+        dtype_rule = dtype_rule.merge(scene_dtype_rule);
         if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
             first_lut = resolve_lut(&first_cog, &scene_bands)?;
         }
@@ -726,9 +794,10 @@ where
                     push_raw_f64_scene_to_fold(
                         &mut fold_f64,
                         &mut taken,
-                        &RawSceneFoldF64Params {
+                        default_raw_band_count(&scene_bands, Selection::First),
+                        &RawSceneFoldParams {
                             raw: &raw,
-                            expected_nb: default_raw_band_count(&scene_bands, Selection::First),
+                            score_raw: score_raw.as_deref(),
                             n_px,
                             method,
                             integer,
@@ -743,6 +812,7 @@ where
                         &mut taken,
                         &RawSceneFoldParams {
                             raw: &raw,
+                            score_raw: score_raw.as_deref(),
                             n_px,
                             method,
                             integer,
@@ -759,6 +829,8 @@ where
             SceneRenderStep::Skipped => {}
         }
     }
+
+    let widest_sample_type = dtype_rule.resolve();
 
     if !any_ok
         && let Some(err) = last_err
@@ -911,11 +983,166 @@ where
     })
 }
 
+/// Rendered mosaic tile bytes together with exact pre-encoding pixel coverage.
+#[derive(Debug, Clone)]
+pub struct MosaicStyledTile {
+    pub bytes: Bytes,
+    /// `true` iff at least one output pixel had no valid data across all folded scenes
+    /// (evaluated before output encoding / `return_mask=false` strips alpha or mask planes).
+    ///
+    /// Populated for [`Selection::First`]; always `false` for non-`First` selections,
+    /// which do not use two-phase coverage-pruning fallback.
+    pub has_unfilled_pixels: bool,
+}
+
+/// Inspects an encoded tile produced with `return_mask == true` (for example from the fused
+/// single-scene XYZ fast path) to determine whether any pixel remains unfilled/nodata.
+pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: usize) -> bool {
+    if n_px == 0 || bytes.is_empty() {
+        return false;
+    }
+    match fmt {
+        OutputFormat::RawRgba => bytes.chunks_exact(4).any(|px| px[3] == 0),
+        OutputFormat::Png => cogzilla_codec::decode_png_rgba(bytes)
+            .is_ok_and(|(_, _, rgba)| rgba.chunks_exact(4).any(|px| px[3] == 0)),
+        OutputFormat::RawF32 => {
+            if bytes.len() < n_px * 4 || !bytes.len().is_multiple_of(n_px * 4) {
+                return false;
+            }
+            let nb = bytes.len() / (n_px * 4);
+            (0..n_px).any(|i| {
+                (0..nb).all(|b| {
+                    let off = (b * n_px + i) * 4;
+                    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                        .is_nan()
+                })
+            })
+        }
+        OutputFormat::RawF64 => {
+            if bytes.len() < n_px * 8 || !bytes.len().is_multiple_of(n_px * 8) {
+                return false;
+            }
+            let nb = bytes.len() / (n_px * 8);
+            (0..n_px).any(|i| {
+                (0..nb).all(|b| {
+                    let off = (b * n_px + i) * 8;
+                    f64::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                        bytes[off + 4],
+                        bytes[off + 5],
+                        bytes[off + 6],
+                        bytes[off + 7],
+                    ])
+                    .is_nan()
+                })
+            })
+        }
+        OutputFormat::Npy | OutputFormat::NpyF64 => {
+            if bytes.len() <= 10 || &bytes[0..6] != b"\x93NUMPY" {
+                return false;
+            }
+            let (hdr_len, hdr_start): (usize, usize) = if bytes[6] == 1 {
+                (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
+            } else if bytes.len() >= 12 {
+                (
+                    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+                    12,
+                )
+            } else {
+                return false;
+            };
+            let data_start = hdr_start.saturating_add(hdr_len);
+            if data_start >= bytes.len() {
+                return false;
+            }
+            let Ok(hdr) = std::str::from_utf8(&bytes[hdr_start..data_start]) else {
+                return false;
+            };
+            enum MaskKind {
+                F64,
+                F32,
+                U(usize),
+                I8,
+                I16,
+                I32,
+                I64,
+            }
+            let mask_kind = if hdr.contains("f8") {
+                MaskKind::F64
+            } else if hdr.contains("f4") {
+                MaskKind::F32
+            } else if hdr.contains("u8") {
+                MaskKind::U(8)
+            } else if hdr.contains("u4") {
+                MaskKind::U(4)
+            } else if hdr.contains("u2") {
+                MaskKind::U(2)
+            } else if hdr.contains("u1") {
+                MaskKind::U(1)
+            } else if hdr.contains("i8") {
+                MaskKind::I64
+            } else if hdr.contains("i4") {
+                MaskKind::I32
+            } else if hdr.contains("i2") {
+                MaskKind::I16
+            } else if hdr.contains("i1") {
+                MaskKind::I8
+            } else {
+                return true;
+            };
+            let elem_bytes = match mask_kind {
+                MaskKind::F64 | MaskKind::I64 => 8,
+                MaskKind::F32 | MaskKind::I32 => 4,
+                MaskKind::I16 => 2,
+                MaskKind::I8 => 1,
+                MaskKind::U(n) => n,
+            };
+            let data = &bytes[data_start..];
+            let plane_bytes = n_px.saturating_mul(elem_bytes);
+            if plane_bytes == 0 || data.len() < plane_bytes || !data.len().is_multiple_of(plane_bytes)
+            {
+                return false;
+            }
+            let mask_plane = &data[data.len() - plane_bytes..];
+            match mask_kind {
+                MaskKind::F64 => mask_plane.chunks_exact(8).any(|c| {
+                    let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    !v.is_finite() || v <= 0.0
+                }),
+                MaskKind::F32 => mask_plane.chunks_exact(4).any(|c| {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    !v.is_finite() || v <= 0.0
+                }),
+                MaskKind::U(n) => mask_plane
+                    .chunks_exact(n)
+                    .any(|c| c.iter().all(|&b| b == 0)),
+                MaskKind::I8 => mask_plane.iter().any(|&b| (b as i8) <= 0),
+                MaskKind::I16 => mask_plane
+                    .chunks_exact(2)
+                    .any(|c| i16::from_le_bytes([c[0], c[1]]) <= 0),
+                MaskKind::I32 => mask_plane
+                    .chunks_exact(4)
+                    .any(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) <= 0),
+                MaskKind::I64 => mask_plane
+                    .chunks_exact(8)
+                    .any(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) <= 0),
+            }
+        }
+        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
+        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
+        // falls back to the unpruned scene list rather than silently dropping rear scenes.
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
-    mut treq: MosaicTileSpec,
+    treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     first_has_colormap: bool,
     first_on_one_grid: bool,
@@ -925,8 +1152,41 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
     paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<Bytes, TilerError> {
+    render_mosaic_scenes_styled_with_coverage(
+        tiler,
+        scenes,
+        treq,
+        opts,
+        first_has_colormap,
+        first_on_one_grid,
+        false,
+        failed_out,
+        apply_unscale,
+        resolve_lut,
+        resolve_resample,
+        paint_fn,
+    )
+    .await
+    .map(|out| out.bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    scenes: &[Vec<String>],
+    mut treq: MosaicTileSpec,
+    opts: &MosaicTileRenderOpts<'_>,
+    first_has_colormap: bool,
+    first_on_one_grid: bool,
+    probe_unfilled: bool,
+    failed_out: &mut Vec<String>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+) -> Result<MosaicStyledTile, TilerError> {
     if opts.pixel_selection != Selection::First {
-        return render_mosaic_scenes_pixel_selection(
+        let bytes = render_mosaic_scenes_pixel_selection(
             tiler,
             scenes,
             treq,
@@ -939,7 +1199,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 paint_fn,
             },
         )
-        .await;
+        .await?;
+        return Ok(MosaicStyledTile {
+            bytes,
+            has_unfilled_pixels: false,
+        });
     }
     let fast_check = crate::plan::XyzFastPathCheck {
         style: &treq.style,
@@ -974,6 +1238,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // Only force per-scene masking when multiple scenes are being composited or when
+        // probing a coverage-pruned front scene for unfilled holes. For a single scene with
+        // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
+        // behind `alpha == 0` / nodata to match `/cog/tiles`.
+        let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let mut acc_f64: Option<(usize, Vec<f64>)> = None;
             let mut out_kind: Option<SampleType> = None;
@@ -1023,7 +1292,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask || scenes.len() > 1,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1068,6 +1337,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             {
                 return Err(err);
             }
+            let has_unfilled_pixels = n_px > 0 && filled < n_px;
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, acc) =
                 acc_f64.unwrap_or_else(|| (default_nb, vec![f64::NAN; default_nb * n_px]));
@@ -1077,21 +1347,27 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 } else {
                     out_kind.unwrap_or(SampleType::Float64)
                 };
-                return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                    &acc,
-                    nb,
-                    out_dim as usize,
-                    out_dim as usize,
-                    kind,
-                    None,
-                    opts.return_mask,
-                ));
+                return Ok(MosaicStyledTile {
+                    bytes: cogzilla_kernel::encode_npy_typed_f64(
+                        &acc,
+                        nb,
+                        out_dim as usize,
+                        out_dim as usize,
+                        kind,
+                        None,
+                        opts.return_mask,
+                    ),
+                    has_unfilled_pixels,
+                });
             }
             let mut out = BytesMut::with_capacity(acc.len() * 8);
             for v in acc {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            return Ok(out.freeze());
+            return Ok(MosaicStyledTile {
+                bytes: out.freeze(),
+                has_unfilled_pixels,
+            });
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let mut acc_f32: Option<(usize, Vec<f32>)> = None;
@@ -1136,7 +1412,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask || scenes.len() > 1,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1182,6 +1458,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             {
                 return Err(err);
             }
+            let has_unfilled_pixels = n_px > 0 && filled < n_px;
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, acc) =
                 acc_f32.unwrap_or_else(|| (default_nb, vec![f32::NAN; default_nb * n_px]));
@@ -1191,15 +1468,21 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             }
             let raw = out.freeze();
             if matches!(treq.format, OutputFormat::Npy) {
-                return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                    raw,
-                    nb,
-                    out_dim,
-                    out_dim,
-                    opts.return_mask,
-                ));
+                return Ok(MosaicStyledTile {
+                    bytes: cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                        raw,
+                        nb,
+                        out_dim,
+                        out_dim,
+                        opts.return_mask,
+                    ),
+                    has_unfilled_pixels,
+                });
             }
-            return Ok(raw);
+            return Ok(MosaicStyledTile {
+                bytes: raw,
+                has_unfilled_pixels,
+            });
         }
         let mut comp = vec![0u8; n_px * 4];
         let mut filled = 0usize;
@@ -1223,6 +1506,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 continue;
             };
             let mut scene_bands = treq.style.clone();
+            scene_bands.drop_terrain_nodata_height();
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -1244,7 +1528,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: opts.return_mask || scenes.len() > 1,
+                        return_mask: per_scene_mask,
                         unscale: opts.unscale,
                     },
                 )
@@ -1271,14 +1555,18 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         {
             return Err(err);
         }
-        return Ok(encode_mosaic_rgba_output(
-            &treq.style,
-            out_dim as usize,
-            out_dim as usize,
-            &comp,
-            treq.format,
-            opts.return_mask,
-        ));
+        let has_unfilled_pixels = n_px > 0 && filled < n_px;
+        return Ok(MosaicStyledTile {
+            bytes: encode_mosaic_rgba_output(
+                &treq.style,
+                out_dim as usize,
+                out_dim as usize,
+                &comp,
+                treq.format,
+                opts.return_mask,
+            ),
+            has_unfilled_pixels,
+        });
     }
 
     if (opts.color_formula.is_some() || !opts.return_mask)
@@ -1299,6 +1587,8 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         };
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || raw.chunks_exact(4).any(|px| px[3] == 0);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = opts.color_formula {
             let mut buf = raw.to_vec();
@@ -1307,7 +1597,10 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         } else {
             encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)
         };
-        Ok(data)
+        Ok(MosaicStyledTile {
+            bytes: data,
+            has_unfilled_pixels,
+        })
     } else {
         let dispatch = TileDispatch {
             tile: treq.tile,
@@ -1319,7 +1612,13 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         };
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
-        Ok(raw)
+        let n_px = (treq.tile_size as usize) * (treq.tile_size as usize);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || masked_output_has_unfilled_pixels(treq.format, &raw, n_px);
+        Ok(MosaicStyledTile {
+            bytes: raw,
+            has_unfilled_pixels,
+        })
     }
 }
 
@@ -1885,9 +2184,10 @@ mod tests {
                 push_raw_f64_scene_to_fold(
                     &mut fold,
                     &mut taken,
-                    &RawSceneFoldF64Params {
+                    1,
+                    &RawSceneFoldParams {
                         raw,
-                        expected_nb: 1,
+                        score_raw: None,
                         n_px: 4,
                         method: Selection::Highest,
                         integer: false,
@@ -2031,5 +2331,446 @@ mod tests {
             err.is_fatal(),
             "expected fatal Forbidden error to surface over earlier 404, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with_expr() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::{ColormapName, ExprProgram};
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        let bbox_3857 = [w, s, e, n];
+        let tile_size = 8u32;
+        let px = (tile_size * tile_size) as usize;
+
+        let make_cog = |b1: f64, b2: f64| -> Vec<u8> {
+            let mut vals = Vec::with_capacity(2 * px);
+            vals.extend(std::iter::repeat_n(b1, px));
+            vals.extend(std::iter::repeat_n(b2, px));
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                2,
+                SampleType::Float32,
+                None,
+                GeoTiffGridSpec {
+                    width: tile_size,
+                    height: tile_size,
+                    bbox: bbox_3857,
+                    epsg: 3857,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://render_ops_qe_a.tif", make_cog(20.0, 90.0));
+        store.insert("mem://render_ops_qe_b.tif", make_cog(80.0, 10.0));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![
+            vec!["mem://render_ops_qe_a.tif".to_string()],
+            vec!["mem://render_ops_qe_b.tif".to_string()],
+        ];
+        let prog = ExprProgram::compile("b1").unwrap();
+
+        for (style, quality_expr, method, expected) in [
+            (
+                RenderStyle::ExprVm {
+                    prog: prog.clone(),
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                20.0f32,
+            ),
+            (
+                RenderStyle::ExprVm {
+                    prog: prog.clone(),
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityLow,
+                80.0f32,
+            ),
+            // Lowered `expression=b1&quality_expr=b2` -> SingleBand(1) must still score raw b2!
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                20.0f32,
+            ),
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityLow,
+                80.0f32,
+            ),
+            // Lowered `expression=b2&quality_expr=b1` -> SingleBand(2) must score raw b1 (Scene B: 80 > 20 -> b2=10)!
+            (
+                RenderStyle::SingleBand {
+                    band_1based: 2,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b1",
+                Selection::QualityHigh,
+                10.0f32,
+            ),
+        ] {
+            let mut failed = Vec::new();
+            let raw = render_mosaic_scenes_pixel_selection(
+                &tiler,
+                &scenes,
+                MosaicTileSpec {
+                    tile,
+                    tile_size,
+                    style,
+                    resample: ResampleMode::Nearest,
+                    format: OutputFormat::RawF32,
+                    unscale: false,
+                },
+                &MosaicTileRenderOpts {
+                    pixel_selection: method,
+                    nodata: None,
+                    buffer: 0.0,
+                    unscale: false,
+                    return_mask: true,
+                    bidx_empty: false,
+                    has_expr: true,
+                    has_algorithm: false,
+                    has_custom_colormap: false,
+                    colormap_explicit: false,
+                    color_formula: None,
+                    quality_expr: Some(quality_expr),
+                },
+                &mut failed,
+                MosaicPixelSelectionCallbacks {
+                    apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                    resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                    resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
+                    paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                        Ok(Vec::new())
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(raw.len(), px * 4);
+            let vals: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert!(
+                vals.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "quality_expr={quality_expr} method={method:?}: expected {expected}, got {:?}",
+                &vals[..4]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::ColormapName;
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        let bbox_3857 = [w, s, e, n];
+        let tile_size = 8u32;
+        let px = (tile_size * tile_size) as usize;
+
+        let make_4band = |bands: [f64; 4]| -> Vec<u8> {
+            let mut vals = Vec::with_capacity(4 * px);
+            for b in bands {
+                vals.extend(std::iter::repeat_n(b, px));
+            }
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                4,
+                SampleType::Float32,
+                None,
+                GeoTiffGridSpec {
+                    width: tile_size,
+                    height: tile_size,
+                    bbox: bbox_3857,
+                    epsg: 3857,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        // bidx=2&quality_expr=b1&pixel_selection=quality_high (no expression -> has_expr=false)
+        // Scene 1: (10, 200, 50, 90), Scene 2: (20, 100, 150, 10) -> scene 1 (200) must win!
+        let store = MemoryByteStore::new();
+        store.insert("mem://render_ops_bidx_s1.tif", make_4band([10.0, 200.0, 50.0, 90.0]));
+        store.insert("mem://render_ops_bidx_s2.tif", make_4band([20.0, 100.0, 150.0, 10.0]));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![
+            vec!["mem://render_ops_bidx_s1.tif".to_string()],
+            vec!["mem://render_ops_bidx_s2.tif".to_string()],
+        ];
+
+        let mut failed = Vec::new();
+        let raw = render_mosaic_scenes_pixel_selection(
+            &tiler,
+            &scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size,
+                style: RenderStyle::SingleBand {
+                    band_1based: 2,
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+                unscale: false,
+            },
+            &MosaicTileRenderOpts {
+                pixel_selection: Selection::QualityHigh,
+                nodata: None,
+                buffer: 0.0,
+                unscale: false,
+                return_mask: true,
+                bidx_empty: false,
+                has_expr: false,
+                has_algorithm: false,
+                has_custom_colormap: false,
+                colormap_explicit: false,
+                color_formula: None,
+                quality_expr: Some("b1"),
+            },
+            &mut failed,
+            MosaicPixelSelectionCallbacks {
+                apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
+                paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                    Ok(Vec::new())
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw.len(), px * 4);
+        let vals: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert!(
+            vals.iter().all(|&v| (v - 200.0).abs() < 1e-4),
+            "bidx=2&quality_expr=b1 without expression: expected scene 1 (200.0), got {:?}",
+            &vals[..4]
+        );
+    }
+
+    #[tokio::test]
+    async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::{ColormapName, ExprProgram};
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        let bbox_3857 = [w, s, e, n];
+        let tile_size = 8u32;
+        let px = (tile_size * tile_size) as usize;
+
+        let make_cog = |b1: f64, b2: f64, nodata: Option<f64>| -> Vec<u8> {
+            let mut vals = Vec::with_capacity(2 * px);
+            vals.extend(std::iter::repeat_n(b1, px));
+            vals.extend(std::iter::repeat_n(b2, px));
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                2,
+                SampleType::Float32,
+                nodata,
+                GeoTiffGridSpec {
+                    width: tile_size,
+                    height: tile_size,
+                    bbox: bbox_3857,
+                    epsg: 3857,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        let store = MemoryByteStore::new();
+        // Case 1: expression=(b1-b2)/(b1+b2)&quality_expr=b1&pixel_selection=quality_low
+        // Scene 1: (0, 0) -> 0/0=NaN, raw b1=0; Scene 2: (3, 1) -> 0.5, raw b1=3 -> Scene 2 (0.5) must win!
+        store.insert("mem://render_ops_nan_div_s1.tif", make_cog(0.0, 0.0, None));
+        store.insert("mem://render_ops_nan_div_s2.tif", make_cog(3.0, 1.0, None));
+        // Case 2: expression=b1&quality_expr=b2&pixel_selection=quality_high with nodata in b1
+        // Scene 1: (-9999, 90) with nodata=-9999 -> b1=NaN, raw b2=90; Scene 2: (80, 10) -> b1=80, raw b2=10 -> Scene 2 (80) must win!
+        store.insert("mem://render_ops_nan_nd_s1.tif", make_cog(-9999.0, 90.0, Some(-9999.0)));
+        store.insert("mem://render_ops_nan_nd_s2.tif", make_cog(80.0, 10.0, Some(-9999.0)));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        let div_prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
+        let b1_prog = ExprProgram::compile("b1").unwrap();
+
+        for (scenes, style, quality_expr, method, expected) in [
+            (
+                vec![
+                    vec!["mem://render_ops_nan_div_s1.tif".to_string()],
+                    vec!["mem://render_ops_nan_div_s2.tif".to_string()],
+                ],
+                RenderStyle::ExprVm {
+                    prog: div_prog,
+                    rescale: (-1.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b1",
+                Selection::QualityLow,
+                0.5f32,
+            ),
+            (
+                vec![
+                    vec!["mem://render_ops_nan_nd_s1.tif".to_string()],
+                    vec!["mem://render_ops_nan_nd_s2.tif".to_string()],
+                ],
+                RenderStyle::ExprVm {
+                    prog: b1_prog,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                80.0f32,
+            ),
+        ] {
+            let mut failed = Vec::new();
+            let raw = render_mosaic_scenes_pixel_selection(
+                &tiler,
+                &scenes,
+                MosaicTileSpec {
+                    tile,
+                    tile_size,
+                    style,
+                    resample: ResampleMode::Nearest,
+                    format: OutputFormat::RawF32,
+                    unscale: false,
+                },
+                &MosaicTileRenderOpts {
+                    pixel_selection: method,
+                    nodata: None,
+                    buffer: 0.0,
+                    unscale: false,
+                    return_mask: true,
+                    bidx_empty: false,
+                    has_expr: true,
+                    has_algorithm: false,
+                    has_custom_colormap: false,
+                    colormap_explicit: false,
+                    color_formula: None,
+                    quality_expr: Some(quality_expr),
+                },
+                &mut failed,
+                MosaicPixelSelectionCallbacks {
+                    apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                    resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                    resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
+                    paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                        Ok(Vec::new())
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let vals: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert!(
+                vals.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "quality_expr={quality_expr} method={method:?}: expected {expected}, got {:?}",
+                &vals[..4]
+            );
+        }
+    }
+
+    #[test]
+    fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
+        // 1-band MultiBand with numeric rescale (0..10) -> mid value 5 maps near 128 gray.
+        let sel1 = Selected { bands: 1, values: vec![0.0, 5.0, 10.0, f32::NAN] };
+        let style1 = RenderStyle::MultiBand { bands_1based: vec![1] };
+        let rgba = paint_selected(
+            sel1.clone(),
+            4,
+            &style1,
+            &[(0.0, 10.0)],
+            cogzilla_kernel::ColormapName::Grayscale,
+            None,
+            None,
+        );
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert!((rgba[4] as i16 - 128).abs() <= 1 && rgba[7] == 255);
+        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+
+        // 3-band MultiBand with per-band rescales.
+        let sel3 = Selected { bands: 3, values: vec![5.0, 10.0, 20.0] };
+        let style3 = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3] };
+        let rgba3 = paint_selected(
+            sel3,
+            1,
+            &style3,
+            &[(0.0, 10.0), (0.0, 10.0), (0.0, 20.0)],
+            cogzilla_kernel::ColormapName::Grayscale,
+            None,
+            None,
+        );
+        assert!((rgba3[0] as i16 - 128).abs() <= 1);
+        assert_eq!((rgba3[1], rgba3[2], rgba3[3]), (255, 255, 255));
+
+        // Custom colormap lookup on 1-band Gray.
+        let custom = CustomColormap::parse_opt(r#"{"0":[10,20,30,255],"10":[40,50,60,255]}"#, false, false)
+            .unwrap()
+            .unwrap();
+        let rgba_lut = paint_selected(
+            sel1,
+            4,
+            &style1,
+            &[],
+            cogzilla_kernel::ColormapName::Grayscale,
+            Some(&custom),
+            None,
+        );
+        assert_eq!(&rgba_lut[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&rgba_lut[8..12], &[40, 50, 60, 255]);
+        assert_eq!(&rgba_lut[12..16], &[0, 0, 0, 0]);
     }
 }

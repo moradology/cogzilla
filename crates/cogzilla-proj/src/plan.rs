@@ -788,6 +788,7 @@ impl<const N: usize> CoordPlan<N> {
         let branch_lon0: Option<f64> = match crs.unshifted() {
             CrsModel::Sinusoidal(p) => Some(p.lon0),
             CrsModel::EqualEarth(p) => Some(p.lon0),
+            CrsModel::Mollweide(p) => Some(p.lon0),
             CrsModel::Albers(p) => Some(p.lon0),
             CrsModel::LambertConformalConic(p) => Some(p.lon0),
             CrsModel::CylindricalEqualArea(p) => Some(p.lon0),

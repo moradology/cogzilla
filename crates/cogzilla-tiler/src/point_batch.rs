@@ -21,10 +21,10 @@ use crate::error::TilerError;
 /// 2-D Morton Z-order space-filling key interleaving `(x, y)` 16-bit/32-bit coordinates so
 /// adjacent sparse blocks sort tightly for coalesced HTTP/S3 range requests and CPU cache reuse.
 #[inline(always)]
-pub fn morton2d(x: u32, y: u32) -> u64 {
+pub const fn morton2d(x: u32, y: u32) -> u64 {
     #[inline(always)]
-    fn part1by1(n: u32) -> u64 {
-        let mut x = u64::from(n);
+    const fn part1by1(n: u32) -> u64 {
+        let mut x = n as u64;
         x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
         x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF;
         x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
@@ -466,9 +466,7 @@ fn select_cog_bands(
         let mut names = Vec::with_capacity(sel.len());
         for &b in sel {
             if b == 0 || (b as usize) > count {
-                return Err(TilerError::BadRequest(format!(
-                    "band index bidx={b} out of range (dataset has {count} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(usize::from(b), count));
             }
             bands.push((b - 1) as usize);
             names.push(format!("b{b}"));

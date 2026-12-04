@@ -147,6 +147,94 @@ pub(crate) fn create_buffer_checked(
     with_error_scopes(device, || device.create_buffer(desc))
 }
 
+/// Build `(output, staging)` buffer descriptors for `words` 32-bit words.
+pub(crate) fn output_pair_descriptors<'a>(
+    words: usize,
+    labels: (&'a str, &'a str),
+) -> (wgpu::BufferDescriptor<'a>, wgpu::BufferDescriptor<'a>) {
+    let size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
+    (
+        wgpu::BufferDescriptor {
+            label: Some(labels.0),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        },
+        wgpu::BufferDescriptor {
+            label: Some(labels.1),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    )
+}
+
+/// Create a matched `(output, staging)` buffer pair with separate checked allocations,
+/// returning both handles only after both allocations succeed.
+pub(crate) fn create_output_pair_checked(
+    device: &wgpu::Device,
+    words: usize,
+    labels: (&str, &str),
+) -> Result<(wgpu::Buffer, wgpu::Buffer), GpuError> {
+    let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
+    let out_buf = create_buffer_checked(device, &out_desc)?;
+    let staging_buf = create_buffer_checked(device, &staging_desc)?;
+    Ok((out_buf, staging_buf))
+}
+
+/// Number of consecutive completions without oversized demand before reclaiming oversized
+/// transient GPU buffers (avoids `vkAllocateMemory`/`vkFreeMemory` thrashing during active bursts).
+pub(crate) const IDLE_SHRINK_COMPLETIONS: u32 = 64;
+
+/// 64-completion hysteresis tracker for oversized transient GPU buffers.
+///
+/// Counts consecutive completions where buffers remain above their steady-state retention cap
+/// without oversized demand; resets immediately on any oversized use or once buffers are back
+/// within cap. Returns `true` on the `IDLE_SHRINK_COMPLETIONS`-th consecutive idle completion
+/// (and resets its counter) so the caller can reallocate down to steady-state caps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleShrinkTracker {
+    idle_completions: u32,
+}
+
+impl IdleShrinkTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            idle_completions: 0,
+        }
+    }
+
+    /// Record one completion. Returns `true` iff oversized buffers should be reclaimed now.
+    pub(crate) fn record_completion(&mut self, is_oversized: bool, used_oversized: bool) -> bool {
+        if !is_oversized || used_oversized {
+            self.idle_completions = 0;
+            return false;
+        }
+        self.idle_completions = self.idle_completions.saturating_add(1);
+        if self.idle_completions >= IDLE_SHRINK_COMPLETIONS {
+            self.idle_completions = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn idle_completions(&self) -> u32 {
+        self.idle_completions
+    }
+}
+
+/// RAII unmap guard declared BEFORE `get_mapped_range()` so Rust drops `BufferView` first and
+/// unconditionally unmaps the staging buffer even if a readback callback panics/unwinds (#1666).
+pub(crate) struct UnmapGuard<'a>(pub(crate) &'a wgpu::Buffer);
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
 /// Best-effort unmap of a staging buffer on error/timeout recovery paths without triggering
 /// uncaptured `wgpu` validation errors if the buffer was already unmapped or destroyed.
 pub(crate) fn safe_unmap(device: &wgpu::Device, buf: &wgpu::Buffer) {
@@ -531,12 +619,6 @@ impl GpuCompletionPoller {
         }
         // RAII unmap guard declared BEFORE `mapped` so Rust drops `BufferView` first and then
         // unconditionally unmaps `staging_buf` even if `f(&mapped)` panics/unwinds (#1666).
-        struct UnmapGuard<'a>(&'a wgpu::Buffer);
-        impl Drop for UnmapGuard<'_> {
-            fn drop(&mut self) {
-                self.0.unmap();
-            }
-        }
         let _unmap = UnmapGuard(staging_buf);
         let out = {
             let slice = staging_buf.slice(..byte_len);
@@ -595,18 +677,6 @@ impl Drop for GpuCompletionPoller {
             let _ = handle.join();
         }
     }
-}
-
-/// Synchronously map `staging_buf[..byte_len]` for reading via `poller`, invoke `f` on the
-/// mapped bytes, and unmap the buffer before returning (retiring and replacing `staging_buf`
-/// on timeout or map failure).
-pub(crate) fn readback_staging_sync<R>(
-    poller: &GpuCompletionPoller,
-    staging_buf: &mut wgpu::Buffer,
-    byte_len: u64,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Result<R, GpuError> {
-    poller.readback_staging(staging_buf, byte_len, f)
 }
 
 /// Unpack 4-byte-padded `IndexedU8` GPU output rows into tightly packed `dst_w * dst_h` bytes
@@ -738,5 +808,96 @@ mod tests {
         )
         .expect_err("unhealthy device must fail even with ready callback");
         assert!(matches!(err, MapWaitError::DeviceLost(_)), "got {err:?}");
+    }
+
+    fn staging_buffer_with_bytes(ctx: &crate::context::GpuContext, data: &[u8]) -> wgpu::Buffer {
+        let len = data.len() as u64;
+        let src = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unmap-guard-test-src"),
+            size: len,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unmap-guard-test-staging"),
+            size: len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue.write_buffer(&src, 0, data);
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unmap-guard-test-copy"),
+            });
+        encoder.copy_buffer_to_buffer(&src, 0, &staging_buf, 0, len);
+        ctx.queue.submit([encoder.finish()]);
+        staging_buf
+    }
+
+    #[test]
+    fn readback_staging_unmaps_buffer_on_callback_panic_1666() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_unmaps_buffer_on_callback_panic_1666",
+        ) else {
+            return;
+        };
+        let poller = ctx.poller();
+        let expected = vec![0xA5u8; 64];
+        let mut staging_buf = staging_buffer_with_bytes(&ctx, &expected);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = poller.readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                assert_eq!(mapped, expected.as_slice());
+                panic!("intentional readback callback panic (#1666)");
+            });
+        }));
+        assert!(panicked.is_err(), "callback panic must unwind out of readback_staging");
+
+        // If UnmapGuard failed to drop BufferView first and unmap `staging_buf` during unwind,
+        // this immediate re-map on the same buffer would fail or poison the device.
+        let reread = poller
+            .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                mapped.to_vec()
+            })
+            .expect("staging_buf must be cleanly unmapped after callback panic");
+        assert_eq!(reread, expected);
+        ctx.check_healthy()
+            .expect("UnmapGuard unwind must not trigger any wgpu validation error");
+    }
+
+    #[test]
+    fn readback_staging_normal_and_early_error_unmap_without_double_unmap_1666() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_normal_and_early_error_unmap_without_double_unmap_1666",
+        ) else {
+            return;
+        };
+        let poller = ctx.poller();
+        let expected = vec![0x5Au8; 64];
+        let mut staging_buf = staging_buffer_with_bytes(&ctx, &expected);
+
+        // Early error return from the user closure must still unmap cleanly once.
+        let early: Result<Vec<u8>, &'static str> = poller
+            .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                if mapped.first() == Some(&0x5A) {
+                    return Err("early-return");
+                }
+                Ok(mapped.to_vec())
+            })
+            .expect("readback_staging itself must succeed");
+        assert_eq!(early, Err("early-return"));
+
+        // Two consecutive normal readbacks verify single unmap per call with no double-unmap.
+        for _ in 0..2 {
+            let reread = poller
+                .readback_staging(&mut staging_buf, expected.len() as u64, |mapped| {
+                    mapped.to_vec()
+                })
+                .expect("repeated readback must succeed cleanly");
+            assert_eq!(reread, expected);
+        }
+        ctx.check_healthy()
+            .expect("repeated readbacks must not trigger any wgpu validation error");
     }
 }

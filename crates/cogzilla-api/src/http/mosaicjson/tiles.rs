@@ -16,7 +16,7 @@ use crate::http::mosaic_composite::{
     MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
     compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite,
 };
-use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq, render_mosaic_scenes_styled, scene_data_bands_and_dtype, validate_mosaic_tile_params};
+use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq, render_mosaic_scenes_styled_with_coverage, scene_data_bands_and_dtype, validate_mosaic_tile_params};
 use crate::http::ogc::{TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
@@ -262,6 +262,9 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 if auto_fmt {
                     treq.format = OutputFormat::RawRgba;
                 } else if wants_u16_png(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st) {
+                    // Keep RawF32 here (rather than `u16_png_render_format`, which only inspects
+                    // the first COG) so multi-scene fallback tracks per-pixel coverage via NaN
+                    // without synthesizing an NPY mask from a single scene.
                     treq.format = OutputFormat::RawF32;
                 }
                 let (fmt, out_dim) = (treq.format, (ts as f32 + 2.0 * pq.buffer).round() as u32);
@@ -269,9 +272,15 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
                 let mut cur_scenes = scenes;
                 let mut flat_used = flat_used;
+                let mut tried_unpruned = matches!(
+                    mosaic,
+                    cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic::MosaicJson(_)
+                );
                 let (b, failed) = loop {
                     let mut failed = Vec::new();
-                    let b = if first_on_one_grid
+                    let probe_unfilled = !tried_unpruned
+                        && pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First;
+                    let (b, has_unfilled_pixels) = if first_on_one_grid
                         && (!first_has_colormap || pq.colormap_explicit)
                         && pq.custom_colormap_json.is_none()
                         && pq.buffer == 0.0
@@ -294,26 +303,44 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         if let Some(report) = Box::pin(reader.try_render_fast_scenes(&cur_scenes, &geobox, &plan)).await? {
                             debug_assert_ne!(report.output.path, RenderPath::Generic);
                             failed = report.failed_assets;
-                            report.output.bytes
+                            // `try_render_fast_scenes` only runs when `return_mask == true`.
+                            // If terrain `nodata_height` was baked into clear pixels by the
+                            // single-scene fast path, conservatively treat the tile as having
+                            // unfilled pixels so rear elevation scenes are not hidden.
+                            let unfilled = treq.style.terrain_nodata_fill().is_some()
+                                || cogzilla_tiler::mosaic::render_ops::masked_output_has_unfilled_pixels(
+                                    fmt,
+                                    &report.output.bytes,
+                                    (out_dim as usize) * (out_dim as usize),
+                                );
+                            (report.output.bytes, unfilled)
                         } else {
-                            Box::pin(render_mosaic_scenes_styled(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?
+                            let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed)).await?;
+                            (rendered.bytes, rendered.has_unfilled_pixels)
                         }
                     } else {
-                        Box::pin(render_mosaic_scenes_styled(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?
+                        let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed)).await?;
+                        (rendered.bytes, rendered.has_unfilled_pixels)
                     };
                     // Two-phase coverage-pruning fallback for `Selection::First`:
                     // Catalog footprint pruning avoids reading rear Parquet row groups when front
                     // scenes fill 100% of pixels, but front scenes may contain nodata/cloud holes.
-                    // If any pixel remains unfilled, re-query without coverage pruning and re-render
-                    // only when additional rear scenes exist.
-                    if pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
-                        && rendered_has_unfilled_pixels(fmt, &b, (out_dim as usize) * (out_dim as usize), pq.return_mask)
-                    {
+                    // If any pixel remains unfilled (tracked before `return_mask=false` strips
+                    // alpha/mask), re-query without coverage pruning and re-render when
+                    // additional rear scenes exist.
+                    if probe_unfilled && has_unfilled_pixels {
+                        tried_unpruned = true;
                         let (_, unpruned_scenes) = Box::pin(query_scenes_3857(&mosaic, buf_bbox, pq, None)).await?;
                         if unpruned_scenes.len() > cur_scenes.len() {
                             flat_used = flatten_grouped_hrefs(&unpruned_scenes);
                             let _ = Box::pin(ensure_sources_fresh_for_cache(engine, &flat_used, pq.dem_url.as_deref())).await;
                             cur_scenes = unpruned_scenes;
+                            continue;
+                        }
+                        // No rear scenes exist. If the single-scene probe forced `return_mask=true`
+                        // on a `return_mask=false` request, re-render once unmasked so raw RGB/band
+                        // values behind `alpha == 0` / nodata are preserved (parity with `/cog/tiles`).
+                        if cur_scenes.len() == 1 && !pq.return_mask {
                             continue;
                         }
                     }
@@ -374,18 +401,7 @@ where
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
         return crate::http::statistics::execute_zones_statistics(
-            engine,
-            &crate::http::statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: pq.id_field.as_deref(),
-                columns: pq.columns.as_deref(),
-                return_geometry: pq.return_geometry,
-                explicit_coord_crs: pq.coord_crs.as_ref(),
-                dataset_wgs84_bounds: mosaic.bounds_wgs84(),
-                bbox_param: pq.bbox_param,
-                bbox_crs: pq.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &pq, zones_url, pq.coord_crs.as_ref(), mosaic.bounds_wgs84(), ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         ).await;
     }
@@ -397,80 +413,6 @@ where
         return Ok(resp);
     }
     dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
-}
-
-/// Returns `true` if a rendered mosaic tile still has at least one unfilled/nodata/transparent pixel.
-fn rendered_has_unfilled_pixels(
-    fmt: OutputFormat,
-    bytes: &[u8],
-    n_px: usize,
-    return_mask: bool,
-) -> bool {
-    if n_px == 0 || bytes.is_empty() {
-        return false;
-    }
-    match fmt {
-        OutputFormat::RawRgba => bytes.chunks_exact(4).any(|px| px[3] == 0),
-        OutputFormat::Png => {
-            if let Ok((_, _, rgba)) = cogzilla_tiler::deps::codec::decode_png_rgba(bytes) {
-                rgba.chunks_exact(4).any(|px| px[3] == 0)
-            } else {
-                false
-            }
-        }
-        OutputFormat::RawF32 => {
-            if return_mask && bytes.len() >= n_px * 4 && bytes.len().is_multiple_of(n_px * 4) {
-                let mask_off = bytes.len() - n_px * 4;
-                bytes[mask_off..].chunks_exact(4).any(|c| {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    !v.is_finite() || v <= 0.0
-                })
-            } else {
-                bytes.chunks_exact(4).any(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
-            }
-        }
-        OutputFormat::RawF64 => {
-            if return_mask && bytes.len() >= n_px * 8 && bytes.len().is_multiple_of(n_px * 8) {
-                let mask_off = bytes.len() - n_px * 8;
-                bytes[mask_off..].chunks_exact(8).any(|c| {
-                    let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                    !v.is_finite() || v <= 0.0
-                })
-            } else {
-                bytes.chunks_exact(8).any(|c| {
-                    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).is_nan()
-                })
-            }
-        }
-        OutputFormat::Npy | OutputFormat::NpyF64 => {
-            if bytes.len() <= 10 || &bytes[0..6] != b"\x93NUMPY" {
-                return false;
-            }
-            let (hdr_len, hdr_start): (usize, usize) = if bytes[6] == 1 {
-                (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
-            } else if bytes.len() >= 12 {
-                (u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize, 12)
-            } else {
-                return false;
-            };
-            let data_start = hdr_start.saturating_add(hdr_len);
-            if data_start >= bytes.len() {
-                return false;
-            }
-            let data = &bytes[data_start..];
-            let is_f64 = matches!(fmt, OutputFormat::NpyF64)
-                || std::str::from_utf8(&bytes[hdr_start..data_start]).is_ok_and(|h| h.contains("<f8"));
-            if is_f64 {
-                rendered_has_unfilled_pixels(OutputFormat::RawF64, data, n_px, return_mask)
-            } else {
-                rendered_has_unfilled_pixels(OutputFormat::RawF32, data, n_px, return_mask)
-            }
-        }
-        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
-        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
-        // falls back to the unpruned scene list rather than silently dropping rear scenes.
-        _ => true,
-    }
 }
 
 #[cfg(test)]

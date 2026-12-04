@@ -37,6 +37,7 @@ pub(super) struct BboxSampler<'a> {
     pub dlx: f64,
     pub dly: f64,
     pub ground_meters_scale: Option<(f64, f64)>,
+    pub is_geographic_crs: bool,
     pub coord_map: &'a BboxCoordMap,
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
     wide_cell: OnceCell<Option<WidenedSampler>>,
@@ -69,6 +70,7 @@ pub(super) struct BboxSamplerParams<'a> {
     pub dlx: f64,
     pub dly: f64,
     pub ground_meters_scale: Option<(f64, f64)>,
+    pub is_geographic_crs: bool,
     pub coord_map: &'a BboxCoordMap,
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
 }
@@ -101,6 +103,7 @@ impl<'a> BboxSampler<'a> {
             dlx: p.dlx,
             dly: p.dly,
             ground_meters_scale: p.ground_meters_scale,
+            is_geographic_crs: p.is_geographic_crs,
             coord_map: p.coord_map,
             cog_tiles: p.cog_tiles,
             wide_cell: OnceCell::new(),
@@ -354,18 +357,16 @@ impl<'a> BboxSampler<'a> {
     }
 
     pub(super) fn dem_dxy(&self, alg: DemAlgorithm) -> (f32, f32) {
-        let (dx, dy) = self
-            .native_dem_dxy
-            .unwrap_or((self.dlx.abs().max(1e-9) as f32, self.dly.abs().max(1e-9) as f32));
-        if alg.uses_ground_meters()
+        let (dx, dy) = match self.native_dem_dxy {
+            Some((nx, ny)) => (nx as f64, ny as f64),
+            None => (self.dlx.abs().max(1e-9), self.dly.abs().max(1e-9)),
+        };
+        if (self.is_geographic_crs || alg.uses_ground_meters())
             && let Some((mx, my)) = self.ground_meters_scale
         {
-            return (
-                (dx as f64 * mx).max(1e-6) as f32,
-                (dy as f64 * my).max(1e-6) as f32,
-            );
+            return ((dx * mx).max(1e-6) as f32, (dy * my).max(1e-6) as f32);
         }
-        (dx, dy)
+        (dx as f32, dy as f32)
     }
 
     pub(super) fn sample_continuous_alpha(&self, alpha_band_info: Option<(u16, f32)>) -> Option<Vec<f32>> {
@@ -915,6 +916,7 @@ mod tests {
             dlx: 1.0,
             dly: 1.0,
             ground_meters_scale: None,
+            is_geographic_crs: false,
             coord_map,
             cog_tiles,
         }
@@ -1219,6 +1221,27 @@ mod tests {
             }),
             (30.0, 40.0)
         );
+
+        // Geographic CRS ALWAYS scales by ground_meters_scale (even for Slope / Hillshade)
+        let mut p_geo = default_params(2, 2, 2, 2, &cmap, &tiles);
+        p_geo.dlx = 0.01;
+        p_geo.dly = 0.01;
+        p_geo.ground_meters_scale = Some((55_800.0, 111_412.0));
+        p_geo.is_geographic_crs = true;
+        let sampler_geo = BboxSampler::new(p_geo);
+        let (dx_g, dy_g) = sampler_geo.dem_dxy(DemAlgorithm::Slope { z_factor: 1.0 });
+        assert!((dx_g - 558.0).abs() < 1e-3);
+        assert!((dy_g - 1114.12).abs() < 1e-2);
+
+        // native_dem_dxy on a geographic CRS also applies ground_meters_scale
+        let mut p_geo_nat = default_params(2, 2, 2, 2, &cmap, &tiles);
+        p_geo_nat.native_dem_dxy = Some((0.01, 0.01));
+        p_geo_nat.ground_meters_scale = Some((55_800.0, 111_412.0));
+        p_geo_nat.is_geographic_crs = true;
+        let sampler_geo_nat = BboxSampler::new(p_geo_nat);
+        let (dx_gn, dy_gn) = sampler_geo_nat.dem_dxy(DemAlgorithm::Slope { z_factor: 1.0 });
+        assert!((dx_gn - 558.0).abs() < 1e-3);
+        assert!((dy_gn - 1114.12).abs() < 1e-2);
 
         // dem_math_refs: None -> None; Some(b1 + b2) with b1_phys = 3*2+1 = 7, b2 = 4 => 11.0
         assert!(sampler.dem_math_refs(None).is_none());

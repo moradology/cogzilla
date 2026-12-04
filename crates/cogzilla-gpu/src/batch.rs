@@ -5,7 +5,13 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
-use crate::wgpu_util::create_buffer_checked;
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_output_pair_checked, output_pair_descriptors, unpack_indexed_u8,
+    with_error_scopes,
+};
+
+const MAX_RETAINED_COORD_CAP: usize = 256 * 64;
+const MAX_RETAINED_OUT_WORDS: usize = 64 * 256 * 64;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -20,7 +26,7 @@ struct BatchParams {
     scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     scale_y: f32,
 }
 
@@ -67,6 +73,7 @@ pub struct GpuTileBatcher {
     out_words_cap: usize,
     u_scratch: Vec<f32>,
     v_scratch: Vec<f32>,
+    shrink_tracker: IdleShrinkTracker,
 }
 
 impl std::fmt::Debug for GpuTileBatcher {
@@ -139,11 +146,11 @@ impl GpuTileBatcher {
             mapped_at_creation: false,
         });
 
-        let init_coord_cap = 256 * 64;
+        let init_coord_cap = MAX_RETAINED_COORD_CAP;
         let u_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-u", init_coord_cap);
         let v_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-v", init_coord_cap);
 
-        let init_words = 64 * 256 * 64; // 64 tiles of 256x256 IndexedU8 = 4 MiB
+        let init_words = MAX_RETAINED_OUT_WORDS; // 64 tiles of 256x256 IndexedU8 = 4 MiB
         let (out_buf, staging_buf) = Self::alloc_out_pair(&device, init_words);
 
         Self {
@@ -165,6 +172,7 @@ impl GpuTileBatcher {
             out_words_cap: init_words,
             u_scratch: Vec::with_capacity(init_coord_cap),
             v_scratch: Vec::with_capacity(init_coord_cap),
+            shrink_tracker: IdleShrinkTracker::new(),
         }
     }
 
@@ -177,21 +185,14 @@ impl GpuTileBatcher {
         })
     }
 
+    const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-batch-out", "cogzilla-batch-staging");
+
     fn alloc_out_pair(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let byte_size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-batch-out"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-batch-staging"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        (out_buf, staging_buf)
+        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
+        (
+            device.create_buffer(&out_desc),
+            device.create_buffer(&staging_desc),
+        )
     }
 
     fn ensure_capacities(
@@ -202,50 +203,21 @@ impl GpuTileBatcher {
     ) -> Result<(), GpuError> {
         if u_elems > self.u_cap {
             let next_cap = u_elems.next_power_of_two();
-            self.u_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-u"),
-                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.u_buf = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", next_cap)
+            })?;
             self.u_cap = next_cap;
         }
         if v_elems > self.v_cap {
             let next_cap = v_elems.next_power_of_two();
-            self.v_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-v"),
-                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.v_buf = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", next_cap)
+            })?;
             self.v_cap = next_cap;
         }
         if out_words > self.out_words_cap {
-            let byte_size = (out_words.max(1) * std::mem::size_of::<u32>()) as u64;
-            let out_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-out"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )?;
-            let staging_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-batch-staging"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            let (out_buf, staging_buf) =
+                create_output_pair_checked(&self.device, out_words, Self::OUT_LABELS)?;
             self.out_buf = out_buf;
             self.staging_buf = staging_buf;
             self.out_words_cap = out_words;
@@ -294,6 +266,28 @@ impl GpuTileBatcher {
             }
         }
 
+        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
+            (1.0, 1.0)
+        } else {
+            let (mut sx, mut sy) = (1.0f32, 1.0f32);
+            for t in tiles {
+                let (dx, dy) = crate::coalesce::separable_coord_scale(t.u_coords, t.v_coords);
+                let tx = crate::coalesce::snap_widened_scale(dx);
+                let ty = crate::coalesce::snap_widened_scale(dy);
+                if tx > crate::coalesce::MAX_GPU_WIDENED_SCALE
+                    || ty > crate::coalesce::MAX_GPU_WIDENED_SCALE
+                {
+                    return Err(GpuError::Unsupported(format!(
+                        "widened downsampling scale ({tx}x{ty}) exceeds GPU shader limit ({}x)",
+                        crate::coalesce::MAX_GPU_WIDENED_SCALE
+                    )));
+                }
+                sx = sx.max(tx);
+                sy = sy.max(ty);
+            }
+            (sx, sy)
+        };
+
         let words_per_row = match output {
             GpuPixelOutput::Rgba8 => tile_w,
             GpuPixelOutput::IndexedU8 => tile_w.div_ceil(4),
@@ -312,18 +306,7 @@ impl GpuTileBatcher {
             self.v_scratch.extend_from_slice(t.v_coords);
         }
 
-        let (inv_range_255, inv_range_254) =
-            crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
-        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
-            (1.0, 1.0)
-        } else {
-            let (dx, dy) =
-                crate::coalesce::separable_coord_scale(tiles[0].u_coords, tiles[0].v_coords);
-            (
-                crate::coalesce::snap_widened_scale(dx),
-                crate::coalesce::snap_widened_scale(dy),
-            )
-        };
+        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         let params = BatchParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -335,7 +318,7 @@ impl GpuTileBatcher {
             scale_x,
             rescale_min,
             inv_range_255,
-            inv_range_254,
+            _pad0: 0,
             scale_y,
         };
 
@@ -395,30 +378,62 @@ impl GpuTileBatcher {
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        crate::wgpu_util::readback_staging_sync(
-            &self.poller,
+        let res = self.poller.readback_staging(
             &mut self.staging_buf,
             out_bytes,
             |mapped| match output {
                 GpuPixelOutput::Rgba8 => mapped.to_vec(),
                 GpuPixelOutput::IndexedU8 => {
-                    if tile_w.is_multiple_of(4) {
-                        mapped.to_vec()
-                    } else {
-                        let row_bytes = words_per_row * 4;
-                        let tile_stride = row_bytes * tile_h;
-                        let mut out = Vec::with_capacity(batch_size * tile_w * tile_h);
-                        for t in 0..batch_size {
-                            for py in 0..tile_h {
-                                let start = t * tile_stride + py * row_bytes;
-                                out.extend_from_slice(&mapped[start..start + tile_w]);
-                            }
-                        }
-                        out
-                    }
+                    unpack_indexed_u8(mapped, tile_w, batch_size * tile_h, words_per_row)
                 }
             },
-        )
+        );
+        if res.is_ok() {
+            let used_oversized = u_total > MAX_RETAINED_COORD_CAP
+                || v_total > MAX_RETAINED_COORD_CAP
+                || total_words > MAX_RETAINED_OUT_WORDS;
+            self.maybe_shrink_oversized(used_oversized);
+        }
+        res
+    }
+
+    fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        let is_oversized = self.u_cap > MAX_RETAINED_COORD_CAP
+            || self.v_cap > MAX_RETAINED_COORD_CAP
+            || self.out_words_cap > MAX_RETAINED_OUT_WORDS;
+        if !self
+            .shrink_tracker
+            .record_completion(is_oversized, used_oversized)
+        {
+            return;
+        }
+        if self.u_cap > MAX_RETAINED_COORD_CAP
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", MAX_RETAINED_COORD_CAP)
+            })
+        {
+            self.u_buf = buf;
+            self.u_cap = MAX_RETAINED_COORD_CAP;
+        }
+        if self.v_cap > MAX_RETAINED_COORD_CAP
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", MAX_RETAINED_COORD_CAP)
+            })
+        {
+            self.v_buf = buf;
+            self.v_cap = MAX_RETAINED_COORD_CAP;
+        }
+        if self.out_words_cap > MAX_RETAINED_OUT_WORDS
+            && let Ok((o, s)) = create_output_pair_checked(
+                &self.device,
+                MAX_RETAINED_OUT_WORDS,
+                Self::OUT_LABELS,
+            )
+        {
+            self.out_buf = o;
+            self.staging_buf = s;
+            self.out_words_cap = MAX_RETAINED_OUT_WORDS;
+        }
     }
 }
 
@@ -562,7 +577,7 @@ mod tests {
             scale_x: 2.5,
             rescale_min: -40.25,
             inv_range_255: 255.0 / 100.0,
-            inv_range_254: 254.0 / 100.0,
+            _pad0: 0,
             scale_y: 1.75,
         };
         let bytes = bytemuck::bytes_of(&params);
@@ -576,7 +591,7 @@ mod tests {
         assert_eq!(&bytes[28..32], &2.5f32.to_bits().to_le_bytes());
         assert_eq!(&bytes[32..36], &(-40.25f32).to_bits().to_le_bytes());
         assert_eq!(&bytes[36..40], &(255.0f32 / 100.0).to_bits().to_le_bytes());
-        assert_eq!(&bytes[40..44], &(254.0f32 / 100.0).to_bits().to_le_bytes());
+        assert_eq!(&bytes[40..44], &0u32.to_le_bytes());
         assert_eq!(&bytes[44..48], &1.75f32.to_bits().to_le_bytes());
     }
 
@@ -910,5 +925,69 @@ mod tests {
         assert_eq!(&out[4..8], &[0, 255, 42, 255]);
         assert_eq!(&out[8..12], &[128, 127, 42, 255]);
         assert_eq!(&out[12..16], &[255, 0, 42, 255]);
+    }
+
+    #[test]
+    fn render_batch_declines_widened_scale_above_max_limit() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "render_batch_declines_widened_scale_above_max_limit",
+        ) else {
+            return;
+        };
+        let mut batcher = GpuTileBatcher::new(&ctx);
+        let slab = GpuSlab::upload(&ctx.device, &[1.0f32; 64 * 64], 64, 64, 64).unwrap();
+        let lut = [0xff00_00ffu32; 256];
+        let u_ok = [0.0f32, 2.0, 4.0, 6.0];
+        let v_ok = [0.0f32, 2.0, 4.0, 6.0];
+        let u_over = [0.0f32, 8.0, 16.0, 24.0];
+        let v_over = [0.0f32, 8.0, 16.0, 24.0];
+        // Second tile exceeds 4.0x: batch must decline instead of silently clamping on GPU.
+        let tiles = [
+            TileCoordSlice {
+                u_coords: &u_ok,
+                v_coords: &v_ok,
+            },
+            TileCoordSlice {
+                u_coords: &u_over,
+                v_coords: &v_over,
+            },
+        ];
+        for mode in [
+            GpuColormapMode::Bilinear,
+            GpuColormapMode::Cubic,
+            GpuColormapMode::Lanczos3,
+        ] {
+            let err = batcher
+                .render_batch(
+                    &slab,
+                    &tiles,
+                    BatchRenderOptions {
+                        mode,
+                        rescale_min: 0.0,
+                        rescale_max: 2.0,
+                        lut_rgba_u32: &lut,
+                        output: GpuPixelOutput::Rgba8,
+                    },
+                )
+                .expect_err("batch with >4x widened scale must decline GPU dispatch");
+            assert!(
+                matches!(err, GpuError::Unsupported(_)),
+                "expected GpuError::Unsupported for {mode:?}, got {err:?}"
+            );
+        }
+
+        // Nearest at 8x must still succeed.
+        let ok = batcher.render_batch(
+            &slab,
+            &tiles,
+            BatchRenderOptions {
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 2.0,
+                lut_rgba_u32: &lut,
+                output: GpuPixelOutput::Rgba8,
+            },
+        );
+        assert!(ok.is_ok(), "Nearest batch at 8x must succeed: {ok:?}");
     }
 }

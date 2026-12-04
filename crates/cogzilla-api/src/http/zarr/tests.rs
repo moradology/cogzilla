@@ -178,12 +178,17 @@ fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     let with_mask = encode_zarr_npy(&plane, 2, 2, true);
     assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
     let vals = read_npy_f32(&with_mask);
-    assert_eq!(&vals[0..4], &[12.5, 0.0, -3.25, 0.0]);
+    assert_eq!(vals[0], 12.5);
+    assert!(vals[1].is_nan());
+    assert_eq!(&vals[2..4], &[-3.25, 0.0]);
     assert_eq!(&vals[4..8], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
 
     let no_mask = encode_zarr_npy(&plane, 2, 2, false);
     assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
-    assert_eq!(read_npy_f32(&no_mask), vec![12.5, 0.0, -3.25, 0.0]);
+    let no_mask_vals = read_npy_f32(&no_mask);
+    assert_eq!(no_mask_vals[0], 12.5);
+    assert!(no_mask_vals[1].is_nan());
+    assert_eq!(&no_mask_vals[2..4], &[-3.25, 0.0]);
 }
 
 #[test]
@@ -455,12 +460,12 @@ fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
     }
 
     // 6. sel=a=1,b=2 comma-splitting parity with STAC without breaking ranges or multi-value lists.
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").zp.sel, vec!["a=1", "b=2"]);
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").common.zarr_sel, vec!["a=1", "b=2"]);
     assert_eq!(
-        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").zp.sel,
+        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").common.zarr_sel,
         vec!["time=2024-01-01..2024-01-05"]
     );
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").zp.sel, vec!["band=1,2"]);
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").common.zarr_sel, vec!["band=1,2"]);
 }
 
 #[tokio::test]

@@ -1,6 +1,5 @@
 
 use cogzilla_tiler::deps::proj::TileCoord;
-use cogzilla_tiler::RenderPlan;
 use crate::http::{RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -10,17 +9,16 @@ use crate::http::responses::pgstac_cacheable;
 use crate::http::request_helpers::read_limited_body;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
+#[cfg(feature = "pgstac")]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::array_resolve::finalize_image_output;
-use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
+use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
 use crate::http::query::QueryErrorKind;
-use crate::http::request_helpers::{plain_resp, resolve_custom_lut, web_mercator_buffered_3857_bbox};
+use crate::http::request_helpers::plain_resp;
 use crate::http::responses::{attach_tile_geo_headers, json_error_resp, to_http_response, to_http_response_cached};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
 use crate::stats::{get_algorithm_json, list_algorithms_json};
@@ -319,75 +317,11 @@ async fn handle_registered_tile(
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, true);
         }
-        let auto_fmt = ext.is_none() && pq.format_param.is_none();
-        if auto_fmt {
-            treq.format = OutputFormat::RawRgba;
-        } else if wants_u16_png(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st) {
-            treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
-        }
-        let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
-        let cf = pq.parse_color_formula()?;
-        let tms_def = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
-            .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
-        let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside WebMercatorQuad matrix"));
-        let (geobox, buffer_px, out_dim, out_bbox) = if pq.buffer.fract() == 0.0 {
-            let gb = cogzilla_tiler::deps::tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
-            let buf_px = pq.buffer as u32;
-            let (dim, bbox) = if buf_px == 0 {
-                (treq.tile_size, gb.bounds())
-            } else {
-                let p = gb.pad_pixels(buf_px)?;
-                (p.width, p.bounds())
-            };
-            (gb, buf_px, dim, bbox)
-        } else {
-            let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
-            let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
-            (cogzilla_tiler::deps::tms::GeoBox::from_bbox(bbox_3857, cogzilla_tiler::deps::proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
-        };
-        let out_fmt = treq.format;
-        let mut plan = RenderPlan {
-            style: treq.style,
-            format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(out_fmt) },
-            resample: treq.resample,
-            unscale: pq.unscale,
-            nodata_override: pq.nodata,
-            return_mask: pq.return_mask,
-            buffer_px,
-            custom_colormap: custom_lut,
-            color_formula: cf,
-            ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
-        };
-        if auto_fmt
-            && cogs.len() == 1
-            && let Some(out) = cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
-                .try_auto_jpeg_passthrough(&geobox, &plan)
-                .await?
-        {
-            return Ok((out.bytes, out.content_type, auto_etag));
-        }
-        if auto_fmt {
-            plan.format = TilerOutputFormat::Raster(out_fmt);
-        }
-        let raw_data = if cogs.len() == 1 {
-            use cogzilla_tiler::DatasetReader;
-            cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
-                .render(&geobox, &plan)
-                .await?
-                .bytes
-        } else {
-            let _ = crate::engine::cogs_share_base_grid;
-            use cogzilla_tiler::DatasetReader;
-            cogzilla_tiler::MultiCogReader::new(Arc::clone(&engine.tiler), cogs)
-                .render(&geobox, &plan)
-                .await?
-                .bytes
-        };
-        let (data, out_ct) = finalize_image_output(
-            raw_data, ct, out_fmt, auto_fmt, out_dim, out_dim, out_bbox, 3857,
-            pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options(),
-        );
-        Ok((data, out_ct, auto_etag))
+        super::cog::render_cog_raster_tile_tail(
+            engine, pq, &cogs, &mut treq, ct, "WebMercatorQuad", z, x, y, ext, st,
+            pq.ortho_options(), pq.geotiff_write_options(), auto_etag,
+        )
+        .await
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
@@ -673,34 +607,40 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
         ));
     }
-    let all_ps = [Some(pq.pixel_selection), pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
-    if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !supports_ps {
+    if pq.keys.iter().any(|k| k == "quality_expr") && !supports_ps {
+        return Some(json_error_resp(
+            StatusCode::BAD_REQUEST,
+            "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+        ));
+    }
+    if supports_ps {
+        if pq.has_temporal_windows() {
+            match pq.temporal_windows() {
+                Ok(windows) => {
+                    if let Err(msg) = super::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, windows.len()) {
+                        return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+                    }
+                }
+                Err(e) => return Some(crate::http::responses::error_to_http_response(&e)),
+            }
+        } else if pq.quality_expr.is_none() && pq.pixel_selection.requires_quality_expr() {
             return Some(json_error_resp(
                 StatusCode::BAD_REQUEST,
-                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+                &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
             ));
-        }
-        if !all_ps.into_iter().flatten().any(Selection::accepts_quality_expr) {
+        } else if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr"))
+            && !pq.pixel_selection.accepts_quality_expr()
+        {
             return Some(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!("quality_expr requires pixel_selection=quality_high or quality_low (got {})", pq.pixel_selection.name()),
             ));
         }
-    } else if supports_ps && all_ps.into_iter().flatten().any(Selection::requires_quality_expr) {
-        return Some(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
-        ));
     }
 
     if route_applies_algorithm(segs) {
         if let Some(input) = &pq.algorithm_params_unread {
-            let body = serde_json::json!({"detail": [{
-                "type": "value_error", "loc": ["query", "algorithm_params"],
-                "msg": "Value error, invalid JSON content", "input": input,
-            }]});
-            return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body.to_string()), "application/json"));
+            return Some(crate::http::query::invalid_algorithm_params_422(input));
         }
         if let Some(msg) = pq.algorithm_error.as_deref() {
             return Some(json_error_resp(StatusCode::BAD_REQUEST, msg));
@@ -790,7 +730,7 @@ where
 }
 
 pub(super) async fn handle_request_inner<B>(
-    engine: Arc<TileEngine>,
+    engine: &Arc<TileEngine>,
     req: Request<B>,
     is_head: bool,
 ) -> Result<Resp, Infallible>
@@ -803,7 +743,7 @@ where
     let path = uri.path();
     let raw_query_orig = uri.query().unwrap_or("");
 
-    if let Some(resp) = handle_control_plane(&engine, &method, &uri, req.headers(), path, raw_query_orig).await {
+    if let Some(resp) = handle_control_plane(engine, &method, &uri, req.headers(), path, raw_query_orig).await {
         return Ok(resp);
     }
 
@@ -852,7 +792,7 @@ where
     let query::FamilyRequestParams { common: pq, family: req_family } =
         query::parse_family_request(segs.first().copied(), raw_query);
     let req_ctx = RequestCtx {
-        engine: &engine, path, raw_query, host,
+        engine, path, raw_query, host,
         forwarded_prefix, if_none_match,
     };
 
@@ -863,7 +803,7 @@ where
         match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
             PgStacItemOutcome::Done(mut resp) => {
                 if host_and_prefix.is_some() {
-                    append_host_vary(resp.headers_mut(), &engine);
+                    append_host_vary(resp.headers_mut(), engine);
                 }
                 return Ok(resp);
             }
@@ -900,7 +840,7 @@ where
     };
     let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
     if host_and_prefix.is_some() {
-        append_host_vary(resp.headers_mut(), &engine);
+        append_host_vary(resp.headers_mut(), engine);
     }
     Ok(resp)
 }
@@ -1010,5 +950,46 @@ mod tests {
         ));
         let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, true).unwrap();
         assert_eq!(resp_other.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn registered_tile_geotiff_propagates_nodata_tag() {
+        use cogzilla_tiler::deps::raster::SampleType;
+        use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+        use http_body_util::{BodyExt, Full};
+
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_dispatch_registered_nodata_{}.tif",
+            std::process::id()
+        ));
+        let tif = write_geotiff_typed_f64(
+            &[10.0, 20.0, 30.0, 40.0],
+            1,
+            SampleType::Int64,
+            GeoTiffGridSpec::uncompressed(2, 2, [-10.0, -10.0, 10.0, 10.0], 4326, false),
+        );
+        std::fs::write(&path, tif.as_ref()).unwrap();
+
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        engine.store.register_local("demo_nodata", &path).unwrap();
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/tiles/demo_nodata/0/0/0.tif?nodata=9007199254740993&return_mask=false")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = crate::http::router::handle_request(Arc::clone(&engine), req)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(hyper::header::CONTENT_TYPE).unwrap(),
+            crate::http::format::GEOTIFF_CONTENT_TYPE
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let idx = cogzilla_tiler::deps::tiff::parse_cog(&bytes).expect("parse registered tile geotiff");
+        assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
     }
 }

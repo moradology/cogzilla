@@ -49,6 +49,20 @@
 //!   [`TemporalCubeGpu`] offload), all guarded by pre-fetch [`ZarrCaps`] and
 //!   [`MAX_DECODED_CHUNK_BYTES`] safety caps.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Open a Zarr v2/v3 array, pin dimensions, and read 2-D windows | [`ZarrArray`], [`ZarrArray::open`], [`ZarrArray::select_index`], [`ZarrArray::select_coord`], [`ZarrArray::read_window`], [`ZarrArray::read_cf_window`], [`ZarrWindow`], [`ZarrWindowData`] |
+//! | Inspect store hierarchies, groups, and multiscale pyramids | [`ZarrHierarchy`], [`GroupView`], [`GroupMeta`], [`ArrayMeta`], [`ZarrNode`], [`MultiscalePyramid`] |
+//! | Plug in local, in-memory, Kerchunk, or Icechunk stores | [`ZarrStore`], [`MemoryStore`], [`FsStore`], [`KerchunkStore`], [`IcechunkStore`], [`VirtualZarrStore`] |
+//! | Decode Zarr v2/v3 chunks, filters, and v3 sharded inner chunks | [`decode_chunk_bytes`], [`decode_string_chunk`], [`CodecSpec`], [`ShardingConfig`], [`ShardIndexCache`], [`SUPPORTED_CODECS`] |
+//! | Resolve CF/GeoZarr CRS and regular, rectilinear, or curvilinear grids | [`ZarrCrs`], [`resolve_crs`], [`ZarrGeo`], [`ZarrGrid`], [`resolve_geo`], [`RectilinearGrid`], [`CurvilinearGrid2D`] |
+//! | Select variables, arrange spatial axes, and parse `sel` / CF time | [`select_variable`], [`arrange_dims`], [`parse_sel_params`], [`resolve_sel_indices`], [`SelDimSpec`], [`CfTimeUnits`], [`CfCalendar`] |
+//! | Read spatial chunk windows for `BandSource` with safety caps | [`read_chunk_window`], [`ChunkWindowRequest`], [`ZarrWindowBlocks`], [`PixelWindow`], [`ZarrCaps`] |
+//! | Run streaming temporal reductions and timeseries slab reads | [`read_temporal_window_with_caps`], [`read_timeseries_tz_slab`], [`stream_timeseries_chunks`], [`TemporalWindowRequest`], [`TemporalOp`], [`TemporalParams`], [`TemporalCubeGpu`] |
+//! | Classify Zarr metadata, codec, and store errors | [`ZarrError`], [`ZarrErrorKind`] |
+//!
 //! # Example
 //!
 //! Open an in-memory Zarr v3 array via [`ZarrArray::open`], pin a non-spatial slice with
@@ -142,7 +156,7 @@ pub use geo::{
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
-pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
+pub use multiscales::{MultiscaleLevel, MultiscalePyramid, MultiscaleTransform};
 pub use reader::{
     ChunkWindow, ChunkWindowRequest, DEFAULT_MAX_CHUNKS_PER_REQUEST,
     DEFAULT_MAX_CURVILINEAR_COORD_BYTES, DEFAULT_MAX_DECODED_WINDOW_BYTES,
@@ -300,6 +314,8 @@ pub enum ZarrError {
         computed: usize,
         cap: usize,
     },
+    #[error("{0}")]
+    Work(#[from] cogzilla_raster::WorkError),
 }
 
 impl ZarrError {
@@ -313,7 +329,9 @@ impl ZarrError {
             Self::OutOfBounds { .. } | Self::SelOutOfRange { .. } => ZarrErrorKind::OutOfBounds,
             Self::Forbidden(_) | Self::UpstreamRefused { .. } => ZarrErrorKind::Forbidden,
             Self::UpstreamTimeout { .. } => ZarrErrorKind::Timeout,
-            Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } => ZarrErrorKind::LimitExceeded,
+            Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } | Self::Work(_) => {
+                ZarrErrorKind::LimitExceeded
+            }
             Self::UnsupportedVersion(_)
             | Self::UnsupportedSampleType(_)
             | Self::UnsupportedRank(_)
@@ -1433,11 +1451,11 @@ impl ArrayMeta {
     ///   `.zarray`'s `fill_value`).
     /// - **Zarr v3**: CF `_FillValue` attribute, then the first CF `missing_value` attribute.
     ///   The mandatory `zarr.json` storage `fill_value` (which `zarr-python` defaults to `0` for
-    ///   integers) is **not** treated as nodata for written samples unless declared via a CF
-    ///   attribute; it is only used to materialize unwritten/absent chunks (as fill values for
-    ///   1-D coordinates, or as absent/masked blocks during 2-D raster window reads). Non-finite
-    ///   float samples (`NaN`) are still naturally masked as invalid during rendering, statistics,
-    ///   and point sampling regardless of this return value.
+    ///   integers) is **not** treated as nodata unless declared via a CF attribute; it supplies
+    ///   valid fill samples for unwritten/absent chunks (and missing inner chunks in a shard)
+    ///   unless masked by CF `_FillValue`/`missing_value`, `valid_range`, a request nodata
+    ///   override, or `NaN`. Non-finite float samples (`NaN`) are still naturally masked as
+    ///   invalid during rendering, statistics, and point sampling regardless of this return value.
     ///
     /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
     /// sentinel values are bit-reinterpreted to the unsigned type of the same width.

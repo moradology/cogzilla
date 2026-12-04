@@ -40,7 +40,7 @@ pub(super) async fn handle_info(
     let (sel_var, group) = (reader.asset.selected_variable(), reader.group()?);
     let (mut info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
         &reader.asset.store, q.zp.group.as_deref(), &sel_var, &group, &reader.asset.geo,
-        &q.zp.sel, q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
+        &q.common.zarr_sel, q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
     )
     .await?;
     if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {

@@ -89,7 +89,7 @@ impl TemporalParams {
         if op.requires_threshold() && !self.threshold.is_some_and(f64::is_finite) {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op={} requires an explicit finite 'threshold' parameter",
+                    "temporal operation '{}' requires an explicit finite 'threshold' parameter",
                     op.as_str()
                 ),
             });
@@ -97,7 +97,7 @@ impl TemporalParams {
         if op == TemporalOp::TheilSen && num_slices > self.max_theil_sen_slices {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op=theil_sen is bounded to at most {} time slices, got {}",
+                    "temporal operation 'theil_sen' is bounded to at most {} time slices, got {}",
                     self.max_theil_sen_slices, num_slices
                 ),
             });
@@ -105,7 +105,7 @@ impl TemporalParams {
         if op.is_harmonic() && !self.harmonic_omega.is_some_and(|w| w.is_finite() && w > 0.0) {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op={} requires CF time metadata (and decode_times=true)",
+                    "temporal operation '{}' requires CF time metadata with time decoding enabled",
                     op.as_str()
                 ),
             });
@@ -122,14 +122,14 @@ pub fn harmonic_angular_freq(
 ) -> Result<f64, ZarrError> {
     let Some(cf) = cf_time else {
         return Err(ZarrError::InvalidSelection {
-            detail: "harmonic temporal_op requires CF time metadata with a 'units' attribute (and decode_times=true)".into(),
+            detail: "harmonic temporal operation requires CF time metadata with a 'units' attribute and time decoding enabled".into(),
         });
     };
     match unit {
         TrendUnit::Year => Ok(2.0 * std::f64::consts::PI),
         TrendUnit::Day => Ok(2.0 * std::f64::consts::PI / cf.calendar.days_per_year()),
         TrendUnit::Step => Err(ZarrError::InvalidSelection {
-            detail: "harmonic temporal_op requires trend_unit=year or trend_unit=day (not step)"
+            detail: "harmonic temporal operation requires a calendar trend unit ('year' or 'day', not 'step')"
                 .into(),
         }),
     }
@@ -181,7 +181,7 @@ pub fn resolve_trend_unit(
 ) -> Result<TrendUnit, ZarrError> {
     match (requested, cf_time) {
         (Some(TrendUnit::Year), None) | (Some(TrendUnit::Day), None) => Err(ZarrError::InvalidSelection {
-            detail: "trend_unit=year/day requires a CF time coordinate with a 'units' attribute (or pass trend_unit=step)".into(),
+            detail: "calendar trend unit ('year' or 'day') requires a CF time coordinate with a 'units' attribute (use 'step' for unitless axes)".into(),
         }),
         (Some(u), _) => Ok(u),
         (None, Some(_)) => Ok(TrendUnit::Year),
@@ -229,7 +229,7 @@ pub fn normalize_temporal_slices(
             .collect::<Vec<_>>()
     } else {
         let cf = cf_time.ok_or_else(|| ZarrError::InvalidSelection {
-            detail: "trend_unit=year/day requires CF time metadata".into(),
+            detail: "calendar trend unit ('year' or 'day') requires CF time metadata".into(),
         })?;
         let t_anchor = slices
             .iter()
@@ -734,12 +734,15 @@ impl TileTemporalAccumulator {
 
 /// Decode one sample from native-endian Zarr bytes as `f64`, turning any matching nodata into `NaN`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_sample_f64(
     bytes: &[u8],
     elem_idx: usize,
     dtype: SampleType,
     nodata: &[f64],
     nd_f16: &[f32],
+    exact_int64_nodata: Option<&crate::reader::ExactInt64NodataList>,
+    complex_nodata: &[(f64, f64)],
     scale_offset: Option<(f64, f64)>,
     valid_range: crate::reader::ValidRangeFilter,
 ) -> f64 {
@@ -817,11 +820,13 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Int64 => {
             let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata
-                .iter()
-                .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw))
-                || valid_range.rejects_i64(raw)
-            {
+            let is_nd = match exact_int64_nodata {
+                Some(crate::reader::ExactInt64NodataList::I64(list)) => list.contains(&raw),
+                _ => nodata
+                    .iter()
+                    .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw)),
+            };
+            if is_nd || valid_range.rejects_i64(raw) {
                 f64::NAN
             } else {
                 raw as f64
@@ -829,11 +834,13 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Uint64 => {
             let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata
-                .iter()
-                .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw))
-                || valid_range.rejects_u64(raw)
-            {
+            let is_nd = match exact_int64_nodata {
+                Some(crate::reader::ExactInt64NodataList::U64(list)) => list.contains(&raw),
+                _ => nodata
+                    .iter()
+                    .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw)),
+            };
+            if is_nd || valid_range.rejects_u64(raw) {
                 f64::NAN
             } else {
                 raw as f64
@@ -851,7 +858,11 @@ pub(crate) fn decode_sample_f64(
             let off = elem_idx * 4;
             let re = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
             let im = f64::from(i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]]));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata.iter().any(|&(nr, ni)| {
+                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
+                })
+            {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -861,7 +872,11 @@ pub(crate) fn decode_sample_f64(
             let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
             let re = f64::from(i32::from_ne_bytes(re_b));
             let im = f64::from(i32::from_ne_bytes(im_b));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata
+                    .iter()
+                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
+            {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -874,6 +889,9 @@ pub(crate) fn decode_sample_f64(
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata.iter().any(|&(nr, ni)| {
+                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
+                })
             {
                 f64::NAN
             } else {
@@ -887,6 +905,9 @@ pub(crate) fn decode_sample_f64(
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata
+                    .iter()
+                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
             {
                 f64::NAN
             } else {

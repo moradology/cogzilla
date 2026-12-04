@@ -171,6 +171,26 @@ impl ByteBudget {
         }
     }
 
+    /// Remove entries from `map` where `removed_units(k, v)` returns `Some(units)` and
+    /// subtract the accumulated total from the budget once.
+    pub(crate) fn remove_where<K: Eq + std::hash::Hash, E>(
+        &self,
+        map: &SyncMap<K, E>,
+        mut removed_units: impl FnMut(&K, &E) -> Option<u64>,
+    ) {
+        let mut removed = 0u64;
+        map.retain(|k, entry| match removed_units(k, entry) {
+            Some(units) => {
+                removed = removed.saturating_add(units);
+                false
+            }
+            None => true,
+        });
+        if removed > 0 {
+            self.sub(removed);
+        }
+    }
+
     /// Run the single-evictor loop with two-pass cold-first eviction until
     /// usage `<= max_bytes` or no evictable entries remain. Re-reads `self.max` on every check
     /// so an in-progress evictor honors concurrent [`Self::set_max_bytes`] shrinks.
@@ -451,8 +471,14 @@ impl<K: Eq + Hash + Clone> FlightLockRegistry<K> {
         Self { map: SyncMap::new() }
     }
 
-    /// Enroll `key` with an RAII [`FlightLockGuard`] *before* awaiting the per-key mutex.
-    pub async fn lock(&self, key: K) -> FlightLockGuard<'_, K> {
+    /// Synchronously enroll `key` in the registry and return an unacquired [`FlightLockGuard`]
+    /// (with participant count already incremented). Call [`FlightLockGuard::acquire`] to await
+    /// the per-key mutex.
+    ///
+    /// Splitting enrollment from `.await` lets callers bind `clear_epoch` capture and flight
+    /// enrollment atomically under a synchronous `publish_lock.read()` guard before dropping the
+    /// read guard and awaiting the per-key mutex.
+    pub fn enroll(&self, key: K) -> FlightLockGuard<'_, K> {
         let slot = self.map.acquire_or_insert(
             key.clone(),
             |existing| {
@@ -464,21 +490,19 @@ impl<K: Eq + Hash + Clone> FlightLockRegistry<K> {
                 (Arc::clone(&s), s)
             },
         );
-        #[cfg_attr(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            allow(unused_mut)
-        )]
-        let mut guard = FlightLockGuard {
+        FlightLockGuard {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             mutex_guard: None,
             registry: self,
             key,
             slot,
-        };
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            guard.mutex_guard = Some(Arc::clone(&guard.slot.mutex).lock_owned().await);
         }
+    }
+
+    /// Enroll `key` with an RAII [`FlightLockGuard`] *before* awaiting the per-key mutex.
+    pub async fn lock(&self, key: K) -> FlightLockGuard<'_, K> {
+        let mut guard = self.enroll(key);
+        guard.acquire().await;
         guard
     }
 
@@ -515,6 +539,23 @@ impl<K: Eq + Hash + Clone + std::fmt::Debug> std::fmt::Debug for FlightLockGuard
         f.debug_struct("FlightLockGuard")
             .field("key", &self.key)
             .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone> FlightLockGuard<'_, K> {
+    /// Acquire the per-key async mutex for this enrolled guard (idempotent if already acquired).
+    pub async fn acquire(&mut self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if self.mutex_guard.is_none() {
+            let mutex = &self.slot.mutex;
+            self.mutex_guard = Some(match Arc::clone(mutex).try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    Arc::clone(mutex).lock_owned().await
+                }
+            });
+        }
     }
 }
 
@@ -576,7 +617,7 @@ impl<V> SingleflightLruCache<V> {
         }
     }
 
-    /// Current clear epoch, incremented atomically on every [`Self::clear`].
+    /// Current clear epoch, incremented atomically on every [`Self::clear`] or [`Self::clear_with`].
     #[inline(always)]
     pub fn clear_epoch(&self) -> u64 {
         self.clear_epoch.load(Ordering::Acquire)
@@ -627,8 +668,14 @@ impl<V> SingleflightLruCache<V> {
         }
     }
 
-    async fn lock_key(&self, key: Arc<str>) -> FlightLockGuard<'_, Arc<str>> {
-        self.inflight.lock(key).await
+    fn enroll_with_epoch(&self, key: Arc<str>) -> (u64, FlightLockGuard<'_, Arc<str>>) {
+        let _publish_guard = self
+            .publish_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let guard = self.inflight.enroll(key);
+        (epoch, guard)
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
@@ -644,21 +691,12 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let arc_key: Arc<str> = Arc::from(key);
-        let _guard = self.lock_key(Arc::clone(&arc_key)).await;
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let res = fetch().await;
-        if let Ok(ref val) = res {
-            let bytes = size_of(&arc_key, val);
-            self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);
-        }
-        res
+        self.get_or_try_fetch_opt(key, size_of, || async move { fetch().await.map(Some) })
+            .await
+            .map(|opt| match opt {
+                Some(v) => v,
+                None => unreachable!("get_or_try_fetch always wraps Ok values in Some"),
+            })
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
@@ -674,16 +712,44 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<V>, E>>,
     {
-        if let Some(hit) = self.get(key) {
+        self.get_or_try_refresh(key, size_of, |_| true, |_| fetch())
+            .await
+    }
+
+    /// Like [`Self::get_or_try_fetch_opt`], but a cached value that `is_fresh` rejects is handed to
+    /// `refresh`, which may return it again (e.g. after the origin answered `304 Not Modified`).
+    pub async fn get_or_try_refresh<E, F, Fut>(
+        &self,
+        key: &str,
+        size_of: impl FnOnce(&Arc<str>, &V) -> u64,
+        is_fresh: impl Fn(&V) -> bool,
+        refresh: F,
+    ) -> Result<Option<V>, E>
+    where
+        V: Clone,
+        F: FnOnce(Option<V>) -> Fut,
+        Fut: Future<Output = Result<Option<V>, E>>,
+    {
+        if let Some(hit) = self.get(key).filter(&is_fresh) {
             return Ok(Some(hit));
         }
+        // Bind `start_epoch` capture and flight-slot enrollment atomically under
+        // `publish_lock.read()`, then drop the read guard BEFORE awaiting the per-key mutex.
+        // Re-enroll if `clear()` detached our slot while we were queued so post-clear followers
+        // coalesce in the new epoch.
         let arc_key: Arc<str> = Arc::from(key);
-        let _guard = self.lock_key(Arc::clone(&arc_key)).await;
-        if let Some(hit) = self.get(key) {
-            return Ok(Some(hit));
-        }
-        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let res = fetch().await;
+        let (start_epoch, _guard, stale) = loop {
+            let (epoch, mut guard) = self.enroll_with_epoch(Arc::clone(&arc_key));
+            guard.acquire().await;
+            let cached = self.get(key);
+            if cached.as_ref().is_some_and(&is_fresh) {
+                return Ok(cached);
+            }
+            if self.clear_epoch() == epoch {
+                break (epoch, guard, cached);
+            }
+        };
+        let res = refresh(stale).await;
         if let Ok(Some(ref val)) = res {
             let bytes = size_of(&arc_key, val);
             self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);
@@ -703,35 +769,27 @@ impl<V> SingleflightLruCache<V> {
     }
 
     pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
-        let mut removed = 0u64;
-        self.map.retain(|k, entry| {
-            if keep(k) {
-                true
-            } else {
-                removed = removed.saturating_add(entry.bytes);
-                false
-            }
+        self.budget.remove_where(&self.map, |k, entry| {
+            (!keep(k)).then_some(entry.bytes)
         });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
     }
 
-    pub fn clear(&self) {
+    /// Clear the cache, bumping `clear_epoch` and invoking `detach` while holding
+    /// `publish_lock.write()` so external flight registries (such as `StripedFlights` on native
+    /// targets) are detached atomically with the epoch advance and map wipe.
+    pub fn clear_with(&self, detach: impl FnOnce()) {
         let _publish_guard = self
             .publish_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        detach();
         self.inflight.clear();
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.retain_keys(|_| false);
+    }
+
+    pub fn clear(&self) {
+        self.clear_with(|| {});
     }
 
     #[inline(always)]
@@ -771,12 +829,99 @@ impl<V> SingleflightLruCache<V> {
     }
 }
 
+/// Reusable [`EvictTarget`] adapter over a [`SyncMap<K, E>`] whose entries carry an [`AtomicU64`]
+/// recency stamp, supporting both count-bounded (`count_bounded`) and byte/weight-bounded
+/// (`byte_bounded`) caches with rotating shard sampling.
+pub struct StampedMapEvictTarget<'a, K, E> {
+    map: &'a SyncMap<K, E>,
+    stamp: fn(&E) -> &AtomicU64,
+    units: Option<fn(&E) -> u64>,
+}
+
+impl<'a, K, E> StampedMapEvictTarget<'a, K, E> {
+    /// Count-bounded eviction target (`current_usage() == Some(map.len() as u64)`, 1 unit per entry).
+    #[inline]
+    pub fn count_bounded(map: &'a SyncMap<K, E>, stamp: fn(&E) -> &AtomicU64) -> Self {
+        Self {
+            map,
+            stamp,
+            units: None,
+        }
+    }
+
+    /// Byte- or weight-bounded eviction target (`current_usage() == None`, `units(entry)` freed per entry).
+    #[inline]
+    pub fn byte_bounded(
+        map: &'a SyncMap<K, E>,
+        stamp: fn(&E) -> &AtomicU64,
+        units: fn(&E) -> u64,
+    ) -> Self {
+        Self {
+            map,
+            stamp,
+            units: Some(units),
+        }
+    }
+}
+
+impl<K: Eq + Hash, E> std::fmt::Debug for StampedMapEvictTarget<'_, K, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StampedMapEvictTarget")
+            .field("len", &self.map.len())
+            .field("count_bounded", &self.units.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone, E> EvictTarget for StampedMapEvictTarget<'_, K, E> {
+    type Key = K;
+
+    fn current_usage(&self) -> Option<u64> {
+        self.units.is_none().then(|| self.map.len() as u64)
+    }
+
+    fn candidates(&self) -> Vec<(u64, K)> {
+        let stamp = self.stamp;
+        self.map
+            .collect_candidates(|k, v| (stamp(v).load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<K>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        let stamp = self.stamp;
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (stamp(v).load(Ordering::Relaxed), k.clone())
+                }),
+        )
+    }
+
+    fn remove_if_cold(&self, key: &K, expected_stamp: u64) -> Option<u64> {
+        let stamp = self.stamp;
+        self.map
+            .remove_if(key, |_, v| stamp(v).load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| self.units.map_or(1, |u| u(&v)))
+    }
+
+    fn remove_now(&self, key: &K) -> Option<u64> {
+        self.map
+            .remove(key)
+            .map(|(_, v)| self.units.map_or(1, |u| u(&v)))
+    }
+}
+
 impl<V> EvictTarget for SingleflightLruCache<V> {
     type Key = Arc<str>;
 
     fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes).candidates()
     }
 
     fn sample_candidates(
@@ -784,27 +929,316 @@ impl<V> EvictTarget for SingleflightLruCache<V> {
         start_shard: usize,
         shard_count: usize,
     ) -> Option<SampledCandidates<Arc<str>>> {
-        if self.map.shard_count() <= 1 {
-            return None;
-        }
-        Some(
-            self.map
-                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
-                    (v.last_used.load(Ordering::Relaxed), Arc::clone(k))
-                }),
-        )
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
+            .sample_candidates(start_shard, shard_count)
     }
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes)
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
+            .remove_if_cold(key, expected_stamp)
     }
 
     fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes)
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
+            .remove_now(key)
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const STRIPED_FLIGHT_STRIPES: usize = 64;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct StripedFlight<Out> {
+    tx: tokio::sync::watch::Sender<Option<Out>>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type FlightStripe<Out> =
+    std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc<StripedFlight<Out>>>>;
+
+/// Result of claiming a key in [`StripedFlights`]: a ready-cache hit (from `probe`), an active
+/// [`StripedFlightOwner`] responsible for fetching and calling [`StripedFlightOwner::finish`],
+/// or a `watch::Receiver` following an existing leader.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub enum FlightClaim<'a, H, Out> {
+    Hit(H),
+    Owner(StripedFlightOwner<'a, Out>),
+    Follower(tokio::sync::watch::Receiver<Option<Out>>),
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<H: std::fmt::Debug, Out> std::fmt::Debug for FlightClaim<'_, H, Out> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hit(h) => f.debug_tuple("Hit").field(h).finish(),
+            Self::Owner(o) => f.debug_tuple("Owner").field(o).finish(),
+            Self::Follower(_) => f.debug_tuple("Follower").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Result of [`StripedFlights::claim_one_unprobed`]: either a newly registered owner or a
+/// follower subscribed to an active in-flight fetch.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub enum UnprobedFlightClaim<'a, Out> {
+    Owner(StripedFlightOwner<'a, Out>),
+    Follower(tokio::sync::watch::Receiver<Option<Out>>),
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> std::fmt::Debug for UnprobedFlightClaim<'_, Out> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owner(o) => f.debug_tuple("Owner").field(o).finish(),
+            Self::Follower(_) => f.debug_tuple("Follower").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Active flight owner returned by [`StripedFlights::claim_one_unprobed`] or
+/// [`StripedFlights::claim_many`].
+///
+/// Automatically detaches itself from its stripe on [`Drop`] if [`Self::finish`] was not called.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub struct StripedFlightOwner<'a, Out> {
+    stripe: &'a FlightStripe<Out>,
+    inflight: &'a AtomicUsize,
+    key: Arc<str>,
+    flight: Arc<StripedFlight<Out>>,
+    start_epoch: u64,
+    finished: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> std::fmt::Debug for StripedFlightOwner<'_, Out> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StripedFlightOwner")
+            .field("key", &self.key)
+            .field("start_epoch", &self.start_epoch)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> StripedFlightOwner<'_, Out> {
+    #[inline(always)]
+    pub fn key(&self) -> &Arc<str> {
+        &self.key
+    }
+
+    #[inline(always)]
+    pub fn start_epoch(&self) -> u64 {
+        self.start_epoch
+    }
+
+    fn remove_from_stripe(&self) {
+        let mut guard = self
+            .stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cur) = guard.get(&self.key)
+            && Arc::ptr_eq(cur, &self.flight)
+            && guard.remove(&self.key).is_some()
+        {
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Insert `(key, value)` into `cache` while holding `cache`'s `publish_lock.read()` and this
+    /// flight's stripe lock, ONLY if `cache.clear_epoch() == self.start_epoch` AND this owner is
+    /// still the active flight (`Arc::ptr_eq`) in its stripe.
+    ///
+    /// Lock order: `cache.publish_lock.read() -> stripe.lock() -> ready map`, matching
+    /// [`SingleflightLruCache::clear_with`] (`publish_lock.write() -> stripe.lock() -> ready map`).
+    /// Returns `true` if the entry was published.
+    pub fn put_if_current<V>(
+        &self,
+        cache: &SingleflightLruCache<V>,
+        key: Arc<str>,
+        value: V,
+        bytes: u64,
+    ) -> bool {
+        let _publish_guard = cache
+            .publish_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.clear_epoch.load(Ordering::Acquire) != self.start_epoch {
+            return false;
+        }
+        let guard = self
+            .stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_active = guard
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
+        if is_active {
+            cache.put(key, value, bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Detach this flight from its stripe (if still active) and broadcast `Some(out)` to all
+    /// followers (even if detached by a concurrent [`StripedFlights::clear_all`]).
+    pub fn finish(mut self, out: Out) {
+        self.remove_from_stripe();
+        let _ = self.flight.tx.send(Some(out));
+        self.finished = true;
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> Drop for StripedFlightOwner<'_, Out> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.remove_from_stripe();
+        }
+    }
+}
+
+/// 64-stripe `tokio::sync::watch` singleflight coalescer for single-key (`claim_one_unprobed`)
+/// and per-group batched (`claim_many`) async fetches.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub struct StripedFlights<Out> {
+    stripes: Box<[FlightStripe<Out>]>,
+    inflight: AtomicUsize,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> Default for StripedFlights<Out> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> std::fmt::Debug for StripedFlights<Out> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StripedFlights")
+            .field("stripes", &self.stripes.len())
+            .field("inflight", &self.inflight.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<Out> StripedFlights<Out> {
+    pub fn new() -> Self {
+        Self {
+            stripes: (0..STRIPED_FLIGHT_STRIPES)
+                .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn stripe_for(&self, group: &str) -> &FlightStripe<Out> {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        group.hash(&mut hasher);
+        let idx = (hasher.finish() as usize) % self.stripes.len();
+        &self.stripes[idx]
+    }
+
+    #[inline(always)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn enroll_in_stripe<'a>(
+        &'a self,
+        stripe: &'a FlightStripe<Out>,
+        guard: &mut std::collections::HashMap<Arc<str>, Arc<StripedFlight<Out>>>,
+        key: &Arc<str>,
+        start_epoch: u64,
+    ) -> UnprobedFlightClaim<'a, Out> {
+        if let Some(existing) = guard.get(key) {
+            UnprobedFlightClaim::Follower(existing.tx.subscribe())
+        } else {
+            let (tx, _rx) = tokio::sync::watch::channel(None);
+            let flight = Arc::new(StripedFlight { tx });
+            guard.insert(Arc::clone(key), Arc::clone(&flight));
+            self.inflight.fetch_add(1, Ordering::Relaxed);
+            UnprobedFlightClaim::Owner(StripedFlightOwner {
+                stripe,
+                inflight: &self.inflight,
+                key: Arc::clone(key),
+                flight,
+                start_epoch,
+                finished: false,
+            })
+        }
+    }
+
+    /// Atomically classify a single key under its stripe lock as a follower of an existing
+    /// in-flight fetch or a newly owned miss, capturing `epoch_fn()` inside the stripe lock.
+    pub fn claim_one_unprobed(
+        &self,
+        key: &Arc<str>,
+        epoch_fn: impl FnOnce() -> u64,
+    ) -> UnprobedFlightClaim<'_, Out> {
+        let stripe = self.stripe_for(key);
+        let mut guard = stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start_epoch = epoch_fn();
+        self.enroll_in_stripe(stripe, &mut guard, key, start_epoch)
+    }
+
+    /// Atomically classify an ordered batch of keys belonging to `group` under a single stripe
+    /// lock so concurrent overlapping multi-range misses coalesce cleanly without fragmenting
+    /// across leaders, capturing `epoch_fn()` inside the stripe lock and mapping each claim
+    /// directly into `Vec<R>` in a single allocation.
+    pub fn claim_many<'a, H, R>(
+        &'a self,
+        group: &str,
+        keys: &[Arc<str>],
+        epoch_fn: impl FnOnce() -> u64,
+        mut probe: impl FnMut(&Arc<str>) -> Option<H>,
+        mut map_claim: impl FnMut(FlightClaim<'a, H, Out>) -> R,
+    ) -> Vec<R> {
+        let stripe = self.stripe_for(group);
+        // Declare `claims` BEFORE locking `stripe` so if `probe` or `map_claim` panics mid-batch,
+        // `guard` drops before `claims` unwinds and `StripedFlightOwner::drop` can re-acquire the
+        // stripe mutex without self-deadlocking.
+        let mut claims = Vec::with_capacity(keys.len());
+        let mut guard = stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start_epoch = epoch_fn();
+        for key in keys {
+            let claim = if let Some(hit) = probe(key) {
+                FlightClaim::Hit(hit)
+            } else {
+                match self.enroll_in_stripe(stripe, &mut guard, key, start_epoch) {
+                    UnprobedFlightClaim::Owner(o) => FlightClaim::Owner(o),
+                    UnprobedFlightClaim::Follower(rx) => FlightClaim::Follower(rx),
+                }
+            };
+            claims.push(map_claim(claim));
+        }
+        claims
+    }
+
+    /// Detach all active flights across all 64 stripes. Intended to be called inside
+    /// [`SingleflightLruCache::clear_with`].
+    pub fn clear_all(&self) {
+        for stripe in self.stripes.iter() {
+            let mut guard = stripe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let detached = guard.len();
+            guard.clear();
+            if detached > 0 {
+                self.inflight.fetch_sub(detached, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -2030,5 +2464,510 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(reg.len(), 0);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn singleflight_lru_queued_follower_after_clear_cannot_publish_into_new_epoch() {
+        use std::task::{Context, Poll, Waker};
+
+        // Deterministically exercise both pre-clear leader fencing and queued-follower re-enrollment:
+        // 1. Leader L1 (epoch 0) parks inside fetch().await.
+        // 2. Follower F1 (epoch 0) misses cache and parks on L1's FlightLockRegistry mutex.
+        // 3. `clear()` advances epoch to 1 and detaches L1/F1's FlightSlot.
+        // 4. L1 finishes with "stale_l1": because L1 started in epoch 0, its stale value MUST NOT
+        //    populate the post-clear cache.
+        // 5. F1 wakes on the detached mutex, sees `clear_epoch() != 0`, re-enrolls in epoch 1,
+        //    runs its fetch ("fresh_f1"), and publishes into epoch 1.
+        let cache: SingleflightLruCache<String> = SingleflightLruCache::new(1024);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let g1 = gate.clone();
+        let mut leader1 = Box::pin(cache.get_or_try_fetch(
+            "k1",
+            |_, v| v.len() as u64,
+            move || async move {
+                g1.notified().await;
+                Ok::<_, ()>("stale_l1".to_string())
+            },
+        ));
+        let mut follower1 = Box::pin(cache.get_or_try_fetch(
+            "k1",
+            |_, v| v.len() as u64,
+            || async { Ok::<_, ()>("fresh_f1".to_string()) },
+        ));
+
+        assert!(matches!(leader1.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(follower1.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(cache.inflight_len(), 1);
+
+        // Clear detaches L1/F1's slot and bumps epoch 0 -> 1.
+        cache.clear();
+        assert_eq!(cache.clear_epoch(), 1);
+        assert_eq!(cache.inflight_len(), 0);
+
+        // Release L1: it returns "stale_l1" to its caller, but MUST NOT populate epoch 1.
+        gate.notify_one();
+        let l1_val = leader1.await.unwrap();
+        assert_eq!(l1_val, "stale_l1");
+        assert_eq!(
+            cache.get("k1"),
+            None,
+            "pre-clear leader must not populate post-clear cache"
+        );
+
+        // F1 wakes, sees epoch changed, re-enrolls in epoch 1, fetches and caches "fresh_f1".
+        let f1_val = follower1.await.unwrap();
+        assert_eq!(f1_val, "fresh_f1");
+        assert_eq!(
+            cache.get("k1").as_deref(),
+            Some("fresh_f1"),
+            "post-clear re-enrolled follower must publish into the new epoch"
+        );
+
+        // Same check for `get_or_try_fetch_opt` when a post-clear replacement leader publishes
+        // "fresh_v2" before F2 wakes: F2 must hit "fresh_v2" without invoking its own fetch.
+        let g2 = gate.clone();
+        let f2_fetch_calls = Arc::new(AtomicUsize::new(0));
+        let f2_calls_inner = Arc::clone(&f2_fetch_calls);
+        let mut leader2 = Box::pin(cache.get_or_try_fetch_opt(
+            "k2",
+            |_, v| v.len() as u64,
+            move || async move {
+                g2.notified().await;
+                Ok::<_, ()>(Some("stale_l2".to_string()))
+            },
+        ));
+        let mut follower2 = Box::pin(cache.get_or_try_fetch_opt(
+            "k2",
+            |_, v| v.len() as u64,
+            move || async move {
+                f2_calls_inner.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ()>(Some("should_not_run".to_string()))
+            },
+        ));
+        assert!(matches!(leader2.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(follower2.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Clear detaches L2/F2's slot, then post-clear replacement leader publishes fresh_v2.
+        cache.clear();
+        let fresh = cache
+            .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async {
+                Ok::<_, ()>(Some("fresh_v2".to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(fresh.as_deref(), Some("fresh_v2"));
+
+        // Release L2: it returns stale_l2 to its caller, MUST NOT overwrite fresh_v2, and wakes F2.
+        gate.notify_one();
+        assert_eq!(leader2.await.unwrap().as_deref(), Some("stale_l2"));
+        assert_eq!(cache.get("k2").as_deref(), Some("fresh_v2"));
+
+        // F2 wakes, observes cached fresh_v2 without refetching, and returns fresh_v2.
+        let f2_val = follower2.await.unwrap();
+        assert_eq!(f2_val.as_deref(), Some("fresh_v2"));
+        assert_eq!(
+            f2_fetch_calls.load(Ordering::Relaxed),
+            0,
+            "queued follower must hit post-clear cached value instead of refetching"
+        );
+        assert_eq!(cache.get("k2").as_deref(), Some("fresh_v2"));
+        assert_eq!(cache.inflight_len(), 0);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn singleflight_lru_post_clear_queued_followers_coalesce_in_new_epoch() {
+        // 20 concurrent callers (1 leader + 19 queued followers) hit the same key before `clear()`.
+        // After `clear()` detaches their epoch-0 slot and the leader finishes, all 19 queued
+        // followers must re-enroll into epoch 1 and coalesce onto ONE post-clear fetch:
+        // total fetches == 2 (not 20!) and the post-clear value IS cached.
+        const TOTAL_CALLERS: usize = 20;
+
+        // 1. `get_or_try_fetch`
+        {
+            let cache = Arc::new(SingleflightLruCache::<String>::new(1024));
+            let fetch_count = Arc::new(AtomicUsize::new(0));
+            let leader_entered = Arc::new(tokio::sync::Notify::new());
+            let release_leader = Arc::new(tokio::sync::Notify::new());
+
+            let c0 = Arc::clone(&cache);
+            let fc0 = Arc::clone(&fetch_count);
+            let entered0 = Arc::clone(&leader_entered);
+            let release0 = Arc::clone(&release_leader);
+            let leader = tokio::spawn(async move {
+                c0.get_or_try_fetch(
+                    "hot",
+                    |_, v| v.len() as u64,
+                    move || async move {
+                        let n = fc0.fetch_add(1, Ordering::SeqCst);
+                        entered0.notify_one();
+                        release0.notified().await;
+                        Ok::<_, ()>(format!("val_{n}"))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            leader_entered.notified().await;
+            assert_eq!(cache.inflight_len(), 1);
+
+            // Spawn 19 followers that all queue on the epoch-0 flight lock.
+            let mut followers = Vec::with_capacity(TOTAL_CALLERS - 1);
+            for _ in 1..TOTAL_CALLERS {
+                let c = Arc::clone(&cache);
+                let fc = Arc::clone(&fetch_count);
+                followers.push(tokio::spawn(async move {
+                    c.get_or_try_fetch(
+                        "hot",
+                        |_, v| v.len() as u64,
+                        move || async move {
+                            let n = fc.fetch_add(1, Ordering::SeqCst);
+                            // Yield briefly so peers re-enrolling in epoch 1 queue behind us.
+                            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                            Ok::<_, ()>(format!("val_{n}"))
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+
+            // Wait until all 19 followers have enrolled and parked on the epoch-0 mutex.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+            // Clear bumps epoch 0 -> 1 and detaches the epoch-0 flight slot.
+            cache.clear();
+            assert_eq!(cache.clear_epoch(), 1);
+
+            // Release the pre-clear leader; its stale "val_0" must not be cached, and the 19
+            // followers must re-enroll and coalesce into a single epoch-1 fetch ("val_1").
+            release_leader.notify_one();
+            assert_eq!(leader.await.unwrap(), "val_0");
+            for h in followers {
+                assert_eq!(h.await.unwrap(), "val_1");
+            }
+            assert_eq!(
+                fetch_count.load(Ordering::SeqCst),
+                2,
+                "19 post-clear queued followers must coalesce into 1 new-epoch fetch (2 total)"
+            );
+            assert_eq!(cache.get("hot").as_deref(), Some("val_1"));
+            assert_eq!(cache.inflight_len(), 0);
+        }
+
+        // 2. `get_or_try_fetch_opt`
+        {
+            let cache = Arc::new(SingleflightLruCache::<String>::new(1024));
+            let fetch_count = Arc::new(AtomicUsize::new(0));
+            let leader_entered = Arc::new(tokio::sync::Notify::new());
+            let release_leader = Arc::new(tokio::sync::Notify::new());
+
+            let c0 = Arc::clone(&cache);
+            let fc0 = Arc::clone(&fetch_count);
+            let entered0 = Arc::clone(&leader_entered);
+            let release0 = Arc::clone(&release_leader);
+            let leader = tokio::spawn(async move {
+                c0.get_or_try_fetch_opt(
+                    "hot_opt",
+                    |_, v| v.len() as u64,
+                    move || async move {
+                        let n = fc0.fetch_add(1, Ordering::SeqCst);
+                        entered0.notify_one();
+                        release0.notified().await;
+                        Ok::<_, ()>(Some(format!("opt_{n}")))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            leader_entered.notified().await;
+            let mut followers = Vec::with_capacity(TOTAL_CALLERS - 1);
+            for _ in 1..TOTAL_CALLERS {
+                let c = Arc::clone(&cache);
+                let fc = Arc::clone(&fetch_count);
+                followers.push(tokio::spawn(async move {
+                    c.get_or_try_fetch_opt(
+                        "hot_opt",
+                        |_, v| v.len() as u64,
+                        move || async move {
+                            let n = fc.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                            Ok::<_, ()>(Some(format!("opt_{n}")))
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+            cache.clear();
+            release_leader.notify_one();
+            assert_eq!(leader.await.unwrap().as_deref(), Some("opt_0"));
+            for h in followers {
+                assert_eq!(h.await.unwrap().as_deref(), Some("opt_1"));
+            }
+            assert_eq!(
+                fetch_count.load(Ordering::SeqCst),
+                2,
+                "19 post-clear queued followers in get_or_try_fetch_opt must coalesce into 1 new-epoch fetch (2 total)"
+            );
+            assert_eq!(cache.get("hot_opt").as_deref(), Some("opt_1"));
+            assert_eq!(cache.inflight_len(), 0);
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn striped_flights_claim_publish_detach_and_broadcast() {
+        let cache: SingleflightLruCache<String> = SingleflightLruCache::new(1024);
+        let flights: StripedFlights<String> = StripedFlights::new();
+        let k1: Arc<str> = Arc::from("obj#0");
+        let k2: Arc<str> = Arc::from("obj#1");
+
+        // claim_many classifies hits, owners, and followers under one stripe lock.
+        cache.put(Arc::clone(&k1), "cached_0".to_string(), 8);
+        let epoch0 = cache.clear_epoch();
+        let mut claims = flights.claim_many(
+            "obj",
+            &[Arc::clone(&k1), Arc::clone(&k2)],
+            || cache.clear_epoch(),
+            |k| cache.get(k),
+            |c| c,
+        );
+        assert_eq!(claims.len(), 2);
+        let owner_k2 = match claims.pop().unwrap() {
+            FlightClaim::Owner(o) => o,
+            other => panic!("expected Owner for k2, got {other:?}"),
+        };
+        assert_eq!(owner_k2.start_epoch(), epoch0);
+        match claims.pop().unwrap() {
+            FlightClaim::Hit(v) => assert_eq!(v, "cached_0"),
+            other => panic!("expected Hit for k1, got {other:?}"),
+        }
+        assert_eq!(flights.inflight_len(), 1);
+
+        // Second caller on k2 in the same group becomes a Follower.
+        let mut claims2 = flights.claim_many(
+            "obj",
+            std::slice::from_ref(&k2),
+            || cache.clear_epoch(),
+            |k| cache.get(k),
+            |c| c,
+        );
+        let mut rx = match claims2.pop().unwrap() {
+            FlightClaim::Follower(rx) => rx,
+            other => panic!("expected Follower for k2, got {other:?}"),
+        };
+
+        // Also test `claim_one_unprobed` with its own key (owner + follower + drop cleanup).
+        let single_key: Arc<str> = Arc::from("single_obj");
+        let single_owner = match flights.claim_one_unprobed(&single_key, || cache.clear_epoch()) {
+            UnprobedFlightClaim::Owner(o) => o,
+            other => panic!("expected Owner for single_key, got {other:?}"),
+        };
+        assert_eq!(flights.inflight_len(), 2);
+        let _single_rx = match flights.claim_one_unprobed(&single_key, || cache.clear_epoch()) {
+            UnprobedFlightClaim::Follower(rx) => rx,
+            other => panic!("expected Follower for single_key, got {other:?}"),
+        };
+        drop(single_owner);
+        assert_eq!(flights.inflight_len(), 1);
+
+        // clear_with detaches flights atomically with epoch advance.
+        cache.clear_with(|| flights.clear_all());
+        assert_eq!(flights.inflight_len(), 0);
+        assert_eq!(cache.clear_epoch(), epoch0 + 1);
+
+        // Detached owner_k2 cannot publish into ready cache, but finish() still wakes followers.
+        assert!(!owner_k2.put_if_current(&cache, Arc::clone(&k2), "stale".to_string(), 5));
+        assert_eq!(cache.get("obj#1"), None);
+
+        owner_k2.finish("done_detached".to_string());
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().as_deref(), Some("done_detached"));
+        assert_eq!(flights.inflight_len(), 0);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn striped_flights_claim_many_probe_panic_unwinds_without_deadlock() {
+        let flights: StripedFlights<String> = StripedFlights::new();
+        let k1: Arc<str> = Arc::from("grp#0");
+        let k2: Arc<str> = Arc::from("grp#1");
+
+        // 1st key enrolls an owner; 2nd key's probe panics. Must unwind cleanly without
+        // self-deadlocking in `StripedFlightOwner::drop`, and prune the 1st enrolled owner.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut calls = 0usize;
+            let _claims: Vec<FlightClaim<'_, (), String>> = flights.claim_many(
+                "grp",
+                &[Arc::clone(&k1), Arc::clone(&k2)],
+                || 0,
+                |_| {
+                    calls += 1;
+                    if calls == 2 {
+                        panic!("simulated probe panic on 2nd key");
+                    }
+                    None
+                },
+                |c| c,
+            );
+        }));
+        assert!(res.is_err(), "expected probe panic to propagate");
+        assert_eq!(
+            flights.inflight_len(),
+            0,
+            "already-enrolled owner must be cleaned up on unwind without deadlocking"
+        );
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn singleflight_lru_enrollment_during_clear_with_cannot_overwrite_post_clear_v2() {
+        // Deterministically exercise the enrollment-during-`clear_with` race:
+        // 1. Thread 1 enters `clear_with` (holds `publish_lock.write()`, bumps epoch 0 -> 1,
+        //    then pauses inside `detach()` BEFORE `self.inflight.clear()`).
+        // 2. While `clear_with` is paused inside `detach()`, Task A calls `get_or_try_fetch("k")`
+        //    which must block on `publish_lock.read()` instead of enrolling with epoch 1 and
+        //    getting wiped by `self.inflight.clear()`.
+        // 3. `clear_with` completes; Task A enrolls cleanly as the sole leader in epoch 1 (or if
+        //    Task B races with Task A, they serialize properly behind the SAME flight slot).
+        let cache = Arc::new(SingleflightLruCache::<String>::new(1024));
+        let in_detach = Arc::new(Barrier::new(2));
+        let release_detach = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let c_clear = Arc::clone(&cache);
+        let b_clear = Arc::clone(&in_detach);
+        let rel_clear = Arc::clone(&release_detach);
+        let clear_thread = thread::spawn(move || {
+            c_clear.clear_with(|| {
+                b_clear.wait();
+                let (lock, cv) = &*rel_clear;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+            });
+        });
+
+        // Wait until `clear_with` has bumped `clear_epoch` to 1 and is paused inside `detach()`.
+        in_detach.wait();
+        assert_eq!(cache.clear_epoch(), 1);
+
+        // Start Task A on a separate thread while `clear_with` is paused inside `detach()`.
+        // Because `enroll_with_epoch` takes `publish_lock.read()`, Task A cannot enroll until
+        // `clear_with` finishes `self.inflight.clear()` and releases `publish_lock.write()`.
+        let c_a = Arc::clone(&cache);
+        let a_started_fetch = Arc::new(tokio::sync::Notify::new());
+        let a_release_fetch = Arc::new(tokio::sync::Notify::new());
+        let a_started_inner = Arc::clone(&a_started_fetch);
+        let a_release_inner = Arc::clone(&a_release_fetch);
+        let handle_a = tokio::spawn(async move {
+            c_a.get_or_try_fetch(
+                "k",
+                |_, v| v.len() as u64,
+                move || async move {
+                    a_started_inner.notify_one();
+                    a_release_inner.notified().await;
+                    Ok::<_, ()>("v1_from_a".to_string())
+                },
+            )
+            .await
+            .unwrap()
+        });
+
+        // Give Task A a moment to hit `publish_lock.read()` while `clear_with` is still paused.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(
+            cache.inflight_len(),
+            0,
+            "Task A must not enroll into inflight while clear_with holds publish_lock.write()"
+        );
+
+        // Release `clear_with` so it finishes `self.inflight.clear()` and drops `publish_lock.write()`.
+        {
+            let (lock, cv) = &*release_detach;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        clear_thread.join().unwrap();
+
+        // Task A now enrolls cleanly after `clear_with` and enters its fetch.
+        a_started_fetch.notified().await;
+        assert_eq!(cache.inflight_len(), 1);
+
+        // Task B arrives for the same key: because Task A's slot was NOT wiped by `clear_with`,
+        // Task B MUST coalesce onto Task A's slot (not run a duplicate fetch!).
+        let b_fetch_calls = Arc::new(AtomicUsize::new(0));
+        let b_calls_inner = Arc::clone(&b_fetch_calls);
+        let c_b = Arc::clone(&cache);
+        let handle_b = tokio::spawn(async move {
+            c_b.get_or_try_fetch(
+                "k",
+                |_, v| v.len() as u64,
+                move || async move {
+                    b_calls_inner.fetch_add(1, Ordering::Relaxed);
+                    Ok::<_, ()>("v2_from_b".to_string())
+                },
+            )
+            .await
+            .unwrap()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a_release_fetch.notify_one();
+
+        let va = handle_a.await.unwrap();
+        let vb = handle_b.await.unwrap();
+        assert_eq!(va, "v1_from_a");
+        assert_eq!(vb, "v1_from_a");
+        assert_eq!(
+            b_fetch_calls.load(Ordering::Relaxed),
+            0,
+            "Task B must coalesce onto Task A's post-clear slot instead of running concurrently"
+        );
+        assert_eq!(cache.get("k").as_deref(), Some("v1_from_a"));
+        assert_eq!(cache.inflight_len(), 0);
+    }
+
+    #[test]
+    fn stamped_map_evict_target_count_bounded_evicts_coldest() {
+        let map: SyncMap<u64, TestEntry> = SyncMap::new();
+        let budget = ByteBudget::new(3);
+        for k in 0..3u64 {
+            let s = budget.touch();
+            map.insert(
+                k,
+                TestEntry {
+                    bytes: 1,
+                    last_used: AtomicU64::new(s),
+                },
+            );
+        }
+        // Touch key 0 so key 1 is coldest.
+        map.with_value(&0, |e| budget.touch_hit(&e.last_used));
+        let s = budget.touch();
+        map.insert(
+            3,
+            TestEntry {
+                bytes: 1,
+                last_used: AtomicU64::new(s),
+            },
+        );
+        let target = StampedMapEvictTarget::count_bounded(&map, |e| &e.last_used);
+        budget.evict_to_budget(&target);
+        assert!(map.len() <= 3);
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&0));
+        assert!(map.contains_key(&3));
     }
 }

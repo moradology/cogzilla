@@ -51,18 +51,7 @@ where
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
         return statistics::execute_zones_statistics(
-            engine,
-            &statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: pq.id_field.as_deref(),
-                columns: pq.columns.as_deref(),
-                return_geometry: pq.return_geometry,
-                explicit_coord_crs: pq.coord_crs.as_ref(),
-                dataset_wgs84_bounds: cat_bounds,
-                bbox_param: pq.bbox_param,
-                bbox_crs: pq.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &pq, zones_url, pq.coord_crs.as_ref(), cat_bounds, ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         ).await;
     }

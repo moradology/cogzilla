@@ -10,8 +10,15 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
-use crate::wgpu_util::{create_buffer_checked, retire_staging_buffer};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_bind_group_buffers, create_buffer_checked, create_compute_pipeline,
+};
 use crate::stats::{CDF_BINS, MAX_WG};
+
+const MAX_RETAINED_ELEMS: usize = 512 * 512;
+const MAX_RETAINED_RAW_BANDS_ELEMS: usize = 512 * 512 * 4;
+const MAX_RETAINED_INSTRS: usize = 256;
+const MAX_RETAINED_SLOTS: usize = 4;
 
 /// Shared coverage mask, per-row area weights, and histogram/percentile options for
 /// [`GpuWeightedStatsReducer::reduce_weighted_bands`] and
@@ -193,6 +200,8 @@ pub struct GpuWeightedStatsReducer {
     slots: Vec<WeightedBandSlot>,
     staging_buf: wgpu::Buffer,
     staging_cap_bands: usize,
+    shrink_tracker: IdleShrinkTracker,
+    used_oversized_this_job: bool,
 }
 
 impl std::fmt::Debug for GpuWeightedStatsReducer {
@@ -238,16 +247,7 @@ impl GpuWeightedStatsReducer {
             push_constant_ranges: &[],
         });
 
-        let mk = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let mk = |entry: &str| create_compute_pipeline(&device, entry, &layout, &shader, entry);
 
         let pipe_pass1 = mk("wstats_reduce_pass1");
         let pipe_finalize1 = mk("wstats_finalize_pass1");
@@ -348,6 +348,8 @@ impl GpuWeightedStatsReducer {
             slots,
             staging_buf,
             staging_cap_bands: 4,
+            shrink_tracker: IdleShrinkTracker::new(),
+            used_oversized_this_job: false,
         }
     }
 
@@ -373,11 +375,6 @@ impl GpuWeightedStatsReducer {
             *cap = new_cap;
         }
         Ok(())
-    }
-
-    fn wait_map_async(&self, slice: &wgpu::BufferSlice<'_>) -> Result<(), GpuError> {
-        self.poller
-            .wait_map_async_with_timeout(slice, self.poller.timeout())
     }
 
     /// Reduce one or more aligned band buffers sharing the same coverage mask `covs` and
@@ -474,6 +471,12 @@ impl GpuWeightedStatsReducer {
             max_elems,
         } = p;
         let num_wg = ((len as u32).div_ceil(256)).clamp(1, MAX_WG);
+        if n_slots > MAX_RETAINED_SLOTS
+            || len > MAX_RETAINED_ELEMS
+            || row_areas.len() > MAX_RETAINED_ELEMS
+        {
+            self.used_oversized_this_job = true;
+        }
         while self.slots.len() < n_slots {
             self.slots.push(WeightedBandSlot::new(
                 &self.device,
@@ -550,44 +553,21 @@ impl GpuWeightedStatsReducer {
             .iter()
             .take(n_slots)
             .map(|slot| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("wstats-bg"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: slot.src_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.cov_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.row_area_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: slot.partials_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: slot.resolved_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: slot.hist_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: slot.var_buf.as_entire_binding(),
-                        },
+                create_bind_group_buffers(
+                    &self.device,
+                    "wstats-bg",
+                    &self.bgl,
+                    [
+                        &self.params_buf,
+                        &slot.src_buf,
+                        &self.cov_buf,
+                        &self.row_area_buf,
+                        &slot.partials_buf,
+                        &slot.resolved_buf,
+                        &slot.hist_buf,
+                        &slot.var_buf,
                     ],
-                })
+                )
             })
             .collect();
         Ok((num_wg, stats_bgs))
@@ -665,33 +645,114 @@ impl GpuWeightedStatsReducer {
 
         let _sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
-        let map_res = {
-            let slice = self.staging_buf.slice(0..total_readback);
-            self.wait_map_async(&slice)
-        };
-        if let Err(e) = map_res {
-            retire_staging_buffer(&self.device, &mut self.staging_buf, &self.health);
-            return Err(e);
-        }
-
-        let slice = self.staging_buf.slice(0..total_readback);
-        let mapped = slice.get_mapped_range();
         let stride_bytes = per_band_bytes as usize;
-        let mut results = Vec::with_capacity(n_slots);
-        for bi in 0..n_slots {
-            let off = bi * stride_bytes;
-            results.push(decode_weighted_readback(
-                &mapped[off..off + stride_bytes],
-                num_wg as usize,
-                n_bins,
-                hist_range,
-                percentiles,
-            ));
+        let res = self.poller.readback_staging(
+            &mut self.staging_buf,
+            total_readback,
+            |mapped| {
+                let mut results = Vec::with_capacity(n_slots);
+                for bi in 0..n_slots {
+                    let off = bi * stride_bytes;
+                    results.push(decode_weighted_readback(
+                        &mapped[off..off + stride_bytes],
+                        num_wg as usize,
+                        n_bins,
+                        hist_range,
+                        percentiles,
+                    ));
+                }
+                results
+            },
+        );
+        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
+        if res.is_ok() {
+            self.maybe_shrink_oversized(used_oversized);
         }
-        drop(mapped);
-        self.staging_buf.unmap();
+        res
+    }
 
-        Ok(results)
+    fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        let is_oversized = self.cov_cap_elems > MAX_RETAINED_ELEMS
+            || self.row_area_cap_elems > MAX_RETAINED_ELEMS
+            || self.raw_bands_cap_elems > MAX_RETAINED_RAW_BANDS_ELEMS
+            || self.instrs_cap > MAX_RETAINED_INSTRS
+            || self.staging_cap_bands > MAX_RETAINED_SLOTS
+            || self.slots.len() > MAX_RETAINED_SLOTS
+            || self.slots.iter().any(|s| s.src_cap_elems > MAX_RETAINED_ELEMS);
+        if !self
+            .shrink_tracker
+            .record_completion(is_oversized, used_oversized)
+        {
+            return;
+        }
+        let shrink_f32 = |buf: &mut wgpu::Buffer, cap: &mut usize, target: usize, label: &str| {
+            if *cap > target
+                && let Ok(fresh) = create_buffer_checked(
+                    &self.device,
+                    &wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size: (target * 4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                )
+            {
+                *buf = fresh;
+                *cap = target;
+            }
+        };
+        shrink_f32(&mut self.cov_buf, &mut self.cov_cap_elems, MAX_RETAINED_ELEMS, "wstats-cov");
+        shrink_f32(
+            &mut self.row_area_buf,
+            &mut self.row_area_cap_elems,
+            MAX_RETAINED_ELEMS,
+            "wstats-row-areas",
+        );
+        shrink_f32(
+            &mut self.raw_bands_buf,
+            &mut self.raw_bands_cap_elems,
+            MAX_RETAINED_RAW_BANDS_ELEMS,
+            "wstats-raw-bands",
+        );
+        if self.instrs_cap > MAX_RETAINED_INSTRS
+            && let Ok(fresh) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("wstats-expr-instrs"),
+                    size: (MAX_RETAINED_INSTRS * std::mem::size_of::<GpuInstr>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.instrs_buf = fresh;
+            self.instrs_cap = MAX_RETAINED_INSTRS;
+        }
+        if self.slots.len() > MAX_RETAINED_SLOTS {
+            self.slots.truncate(MAX_RETAINED_SLOTS);
+        }
+        for slot in &mut self.slots {
+            shrink_f32(
+                &mut slot.src_buf,
+                &mut slot.src_cap_elems,
+                MAX_RETAINED_ELEMS,
+                "wstats-src",
+            );
+        }
+        if self.staging_cap_bands > MAX_RETAINED_SLOTS
+            && let Ok(fresh) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("wstats-staging"),
+                    size: READBACK_BYTES * (MAX_RETAINED_SLOTS as u64),
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.staging_buf = fresh;
+            self.staging_cap_bands = MAX_RETAINED_SLOTS;
+        }
     }
 
     /// 1-pass fused GPU expression VM + exact weighted zonal statistics across `E` expressions
@@ -777,6 +838,9 @@ impl GpuWeightedStatsReducer {
             hist_range,
             max_elems,
         })?;
+        if total_raw_elems > MAX_RETAINED_RAW_BANDS_ELEMS || total_instrs > MAX_RETAINED_INSTRS {
+            self.used_oversized_this_job = true;
+        }
         if total_raw_elems > self.raw_bands_cap_elems {
             self.raw_bands_buf = create_buffer_checked(
                 &self.device,
@@ -839,32 +903,18 @@ impl GpuWeightedStatsReducer {
             };
             self.queue
                 .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
-            expr_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("wstats-expr-bg"),
-                layout: &self.expr_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: slot.expr_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.raw_bands_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.cov_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.instrs_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: slot.src_buf.as_entire_binding(),
-                    },
+            expr_bgs.push(create_bind_group_buffers(
+                &self.device,
+                "wstats-expr-bg",
+                &self.expr_bgl,
+                [
+                    &slot.expr_params_buf,
+                    &self.raw_bands_buf,
+                    &self.cov_buf,
+                    &self.instrs_buf,
+                    &slot.src_buf,
                 ],
-            }));
+            ));
         }
 
         self.execute_weighted_slots(ExecuteWeightedSlotsParams {
@@ -1730,5 +1780,50 @@ mod tests {
                 r.area_valid_m2
             );
         }
+    }
+
+    #[test]
+    fn readback_staging_unmaps_on_decode_panic_so_subsequent_reduce_succeeds() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "readback_staging_unmaps_on_decode_panic_so_subsequent_reduce_succeeds",
+        ) else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let vals = [10.0f32, 20.0, 30.0, 40.0];
+        let cov = [1.0f32; 4];
+        let row_areas = [1.0f32; 2];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &row_areas,
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[50.0],
+        };
+
+        // 1. Baseline reduction works.
+        let before = red.reduce_weighted_bands(&[&vals], req).unwrap();
+        assert_eq!(before[0].valid_pixels, 4);
+        assert!((before[0].mean - 25.0).abs() < 1e-5);
+
+        // 2. Simulate a panic inside the readback decode closure; UnmapGuard inside
+        //    `readback_staging` must unmap `staging_buf` during unwind.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = red
+                .poller
+                .readback_staging(&mut red.staging_buf, 64, |_mapped| -> () {
+                    panic!("simulated decode panic");
+                });
+        }));
+        assert!(panicked.is_err(), "closure must have panicked");
+
+        // 3. Subsequent reduction reuses `red.staging_buf` cleanly (would fail/panic if left mapped).
+        let after = red.reduce_weighted_bands(&[&vals], req).unwrap();
+        assert_eq!(after[0].valid_pixels, 4);
+        assert!((after[0].mean - 25.0).abs() < 1e-5);
     }
 }

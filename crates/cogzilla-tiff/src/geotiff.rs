@@ -559,6 +559,23 @@ enum GeoTiffPlacement {
     Affine([f64; 6]),
 }
 
+impl GeoTiffPlacement {
+    /// Convert a 6-parameter affine `[a, b, c, d, e, f]` into `ScaleTiepoint` when strictly
+    /// north-up axis-aligned (`b == 0 && d == 0 && a > 0 && e < 0`), or `Affine` otherwise.
+    #[inline]
+    fn from_affine(affine: [f64; 6]) -> Self {
+        let [a, b, c, d, e, f] = affine;
+        if b == 0.0 && d == 0.0 && a > 0.0 && e < 0.0 {
+            Self::ScaleTiepoint {
+                pixel_size: [a, -e],
+                corner: [c, f],
+            }
+        } else {
+            Self::Affine(affine)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RasterIfdParams<'a> {
     is_bigtiff: bool,
@@ -1036,16 +1053,12 @@ pub fn try_write_geotiff_affine_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    let [a, b, c, d, e, f] = affine;
-    let placement = if b == 0.0 && d == 0.0 && a > 0.0 && e < 0.0 {
-        GeoTiffPlacement::ScaleTiepoint {
-            pixel_size: [a, -e],
-            corner: [c, f],
-        }
-    } else {
-        GeoTiffPlacement::Affine(affine)
-    };
-    try_write_geotiff_placed_with_options(spec, placement, options, write_pixels)
+    try_write_geotiff_placed_with_options(
+        spec,
+        GeoTiffPlacement::from_affine(affine),
+        options,
+        write_pixels,
+    )
 }
 
 /// Write a GeoTIFF described by `spec` and `options`, taking pixel bytes from `write_pixels`
@@ -2656,8 +2669,8 @@ pub fn retype_f32_geotiff_with_options(
         .projected_cs_type
         .or(index.geo_keys.geographic_type)
         .unwrap_or(4326);
-    let pixel_size = [ifd.pixel_to_crs.a.abs(), ifd.pixel_to_crs.e.abs()];
-    let corner = [ifd.pixel_to_crs.c, ifd.pixel_to_crs.f];
+    let t = ifd.pixel_to_crs;
+    let placement = GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]);
     let pixels = (width as usize).checked_mul(height as usize)?;
     let out_bytes = out_bands_us
         .checked_mul(pixels)?
@@ -2758,7 +2771,7 @@ pub fn retype_f32_geotiff_with_options(
         let effective = downgrade_unsupported_compression(options);
         return try_write_geotiff_placed_with_options_and_mask(
             &spec,
-            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+            placement,
             effective,
             overview_validity,
             internal_mask,
@@ -2858,7 +2871,7 @@ pub fn retype_f32_geotiff_with_options(
     let effective = downgrade_unsupported_compression(options);
     try_write_geotiff_placed_with_options_and_mask(
         &spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        placement,
         effective,
         overview_validity,
         internal_mask,
@@ -3060,6 +3073,75 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     prepare: impl Fn(f64) -> f64,
     grid: GeoTiffGridSpec,
 ) -> Bytes {
+    write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        None,
+    )
+}
+
+/// Fallible variant of [`write_geotiff_typed_f32_chw_with_options`] that georeferences the output
+/// with an explicit 6-parameter affine `[a, b, c, d, e, f]` (`ModelPixelScaleTag` +
+/// `ModelTiepointTag` when strictly north-up, `ModelTransformationTag` for rotated, sheared, or
+/// south-up grids), preserving internal 1-bit transparency mask IFDs and overview downsampling.
+///
+/// Returns an error instead of panicking on invalid [`GeoTiffWriteOptions`] (e.g. a non-multiple-of-16
+/// `tile_size`).
+pub fn try_write_geotiff_typed_f32_chw_affine_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    affine: [f64; 6],
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    try_write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        Some(GeoTiffPlacement::from_affine(affine)),
+    )
+}
+
+fn write_geotiff_typed_f32_chw_placed_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    placement_override: Option<GeoTiffPlacement>,
+) -> Bytes {
+    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
+    try_write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        placement_override,
+    )
+    .expect("geotiff compression")
+}
+
+fn try_write_geotiff_typed_f32_chw_placed_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    placement_override: Option<GeoTiffPlacement>,
+) -> Result<Bytes, cogzilla_codec::CodecError> {
     let GeoTiffGridSpec {
         width,
         height,
@@ -3155,13 +3237,18 @@ pub fn write_geotiff_typed_f32_chw_with_options(
                 })
                 .collect::<Vec<u8>>()
         });
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
-    write_geotiff_placed_with_options_and_mask(
+    let placement = placement_override.unwrap_or_else(|| {
+        let (pixel_size, corner) = spec.pixel_size_and_corner();
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
+    });
+    let effective = downgrade_unsupported_compression(options);
+    try_write_geotiff_placed_with_options_and_mask_inner(
         &spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
-        options,
+        placement,
+        effective,
         overview_validity,
         internal_mask,
+        PayloadLengthPolicy::PadOrTruncate,
         |buf| {
             write_typed_sample_stream(
                 buf,
@@ -6604,5 +6691,29 @@ mod cog_compressed_tests {
         assert_eq!(dec2.sample(0).unwrap().value, SampleValue::I16(0));
         assert_eq!(dec2.sample(1).unwrap().value, SampleValue::I16(-9999));
         assert_eq!(dec2.sample(2).unwrap().value, SampleValue::I16(7));
+
+        // Retyping a rotated/south-up affine GeoTIFF preserves all 6 affine terms.
+        let rot = [2.0, 0.5, 100.0, -0.25, 3.0, 200.0];
+        let rot_src = try_write_geotiff_typed_f32_chw_affine_with_options(
+            &raw_f32,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            grid,
+            rot,
+        )
+        .unwrap();
+        let rot_out = retype_f32_geotiff_with_options(
+            &rot_src,
+            SampleType::Int16,
+            false,
+            Some(-9999.0),
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .unwrap();
+        let aff = parse_cog(&rot_out).unwrap().full_res().pixel_to_crs;
+        assert_eq!([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f], rot);
     }
 }

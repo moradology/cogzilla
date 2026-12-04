@@ -25,9 +25,10 @@ impl Band0 {
     pub(crate) fn from_1based(b1: u16, max_bands: u16) -> Result<Self, TilerError> {
         let b0 = b1.saturating_sub(1);
         if b1 == 0 || b0 >= max_bands {
-            return Err(TilerError::BadRequest(format!(
-                "band {b1} out of range (dataset has {max_bands} bands)"
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(b1),
+                usize::from(max_bands),
+            ));
         }
         Ok(Self(b0))
     }

@@ -323,6 +323,13 @@ impl CatalogScene {
 #[derive(Debug, Clone, Default)]
 pub struct CatalogQuery {
     pub bbox_3857: [f64; 4],
+    /// Optional exact WGS84 `[west, south, east, north]` (degrees) query bounds.
+    ///
+    /// When `Some`, catalogs whose native spatial index is in WGS84 (such as
+    /// [`crate::geoparquet::GeoparquetCatalog`]) query these bounds directly instead of
+    /// reverse-projecting `bbox_3857`, avoiding Web Mercator's `±85.051129°` latitude clamp
+    /// on polar requests. Catalogs indexed in EPSG:3857 continue to use `bbox_3857`.
+    pub wgs84_bbox: Option<[f64; 4]>,
     pub grid: Option<crate::coverage::SampleGrid>,
     pub assets: Vec<String>,
     pub datetime: Option<String>,
@@ -2550,6 +2557,100 @@ mod tests {
         assert_eq!(info["name"], "prefixed");
         assert_eq!(info["tiles_count"], 3);
         assert_eq!(info["quadkeys"], serde_json::json!(["0", "1", "2"]));
+    }
+
+    #[test]
+    fn mosaicjson_asset_prefix_joining_quadkey_zoom_inference_and_null_bounds() {
+        // Direct asset_prefix joining rules: with/without trailing slash, empty prefix,
+        // leading-slash absolute paths, and scheme URIs.
+        assert_eq!(
+            apply_asset_prefix("s3://bucket/scenes", "sub/tile.tif"),
+            "s3://bucket/scenes/sub/tile.tif"
+        );
+        assert_eq!(
+            apply_asset_prefix("s3://bucket/scenes/", "sub/tile.tif"),
+            "s3://bucket/scenes/sub/tile.tif"
+        );
+        assert_eq!(
+            apply_asset_prefix("s3://bucket/scenes", "/abs/local.tif"),
+            "/abs/local.tif"
+        );
+        assert_eq!(
+            apply_asset_prefix("s3://bucket/scenes/", "https://cdn.example/ne.tif"),
+            "https://cdn.example/ne.tif"
+        );
+        assert_eq!(
+            apply_asset_prefix("s3://bucket/scenes", "s3://other/b.tif"),
+            "s3://other/b.tif"
+        );
+        assert_eq!(apply_asset_prefix("", "rel.tif"), "rel.tif");
+
+        // End-to-end MosaicJSON parsing with prefix lacking a trailing slash, mixed relative,
+        // absolute, and scheme asset URIs.
+        let mj_no_slash = MosaicJsonCatalog::from_json_str(
+            r#"{
+                "mosaicjson": "0.0.3",
+                "minzoom": 0,
+                "maxzoom": 10,
+                "quadkey_zoom": 1,
+                "asset_prefix": "s3://bucket/scenes",
+                "tiles": {
+                    "0": ["rel.tif"],
+                    "1": ["https://cdn.example/ne.tif"],
+                    "2": ["/abs/sw.tif"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let hits = mj_no_slash.query_bbox_3857(-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT);
+        assert_eq!(
+            hits,
+            vec![
+                "s3://bucket/scenes/rel.tif".to_string(),
+                "https://cdn.example/ne.tif".to_string(),
+                "/abs/sw.tif".to_string(),
+            ]
+        );
+
+        // quadkey_zoom inference from tile key length when omitted or explicitly null.
+        let inferred_omitted = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.2","minzoom":0,"maxzoom":30,"tiles":{"0123":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(inferred_omitted.quadkey_zoom, 4);
+
+        let inferred_null = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":12,"quadkey_zoom":null,"tiles":{"012":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(inferred_null.quadkey_zoom, 3);
+
+        let inferred_zoom0 = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":2,"maxzoom":10,"tiles":{"":["world.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(inferred_zoom0.quadkey_zoom, 0);
+
+        let null_qk_empty_tiles = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":6,"maxzoom":14,"quadkey_zoom":null,"tiles":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(null_qk_empty_tiles.quadkey_zoom, 6);
+
+        // Explicit `bounds: null` and omitted `bounds` both default to Web Mercator WGS84 bounds.
+        let default_bounds = [-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT];
+        let null_bounds = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"bounds":null,"tiles":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(null_bounds.bounds_wgs84(), Some(default_bounds));
+        assert_eq!(inferred_omitted.bounds_wgs84(), Some(default_bounds));
+
+        let explicit_bounds = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"bounds":[-10.0,20.0,30.0,40.0],"tiles":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_bounds.bounds_wgs84(), Some([-10.0, 20.0, 30.0, 40.0]));
     }
 
     #[test]

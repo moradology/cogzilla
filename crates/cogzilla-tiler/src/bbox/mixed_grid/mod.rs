@@ -7,10 +7,11 @@ pub(crate) mod dem;
 mod encode;
 pub(crate) mod pansharpen;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_io::OpenedCog;
+use cogzilla_io::{MaybeSend, MaybeSync, OpenedCog};
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
 };
@@ -18,7 +19,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::core::{
-    BboxRenderRequest, render_same_grid_bbox_preleased, reserve_multi_asset_planes_working_mem,
+    BboxRenderRequest, render_same_grid_bbox_preleased, render_same_grid_bbox_with_ortho,
+    reserve_multi_asset_planes_working_mem,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -163,168 +165,263 @@ pub(super) fn wrap_raw_or_npy(
 }
 
 pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Vec<u16>, TilerError> {
+    if let RenderStyle::Pansharpen { band_count, .. } = bands
+        && !matches!(band_count, 4 | 5)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "pansharpen requires 4 or 5 bands, got {band_count}"
+        )));
+    }
     let mut needed: Vec<u16> = Vec::new();
-    let mut push_slice = |slice: &[u16]| -> Result<(), TilerError> {
-        for &b in slice {
-            if b == 0 || b > max_b {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b} out of range (dataset has {max_b} assets)"
-                )));
-            }
-            if !needed.contains(&b) {
-                needed.push(b);
-            }
+    bands.op_view().try_visit_source_bands(|b| {
+        if b == 0 || b > max_b {
+            return Err(TilerError::BadRequest(format!(
+                "band {b} out of range (dataset has {max_b} assets)"
+            )));
+        }
+        if !needed.contains(&b) {
+            needed.push(b);
         }
         Ok(())
-    };
-    match bands {
-        RenderStyle::Terrain { math: Some(prog), .. }
-        | RenderStyle::Dem { math: Some(prog), .. }
-        | RenderStyle::ExprVm { prog, .. } => push_slice(&prog.used_bands)?,
-        RenderStyle::SingleBand { band_1based, .. }
-        | RenderStyle::Complex { band_1based, .. }
-        | RenderStyle::Terrain { band_1based, .. }
-        | RenderStyle::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
-        RenderStyle::ComplexCoherence { bands_1based, .. }
-        | RenderStyle::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
-        RenderStyle::Spectral { expr, bands_1based, .. } => {
-            push_slice(&bands_1based[..expr.required_bands()])?;
-        }
-        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::ExprRgb { progs, .. } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::ExprMulti { progs } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
-            if !matches!(band_count, 4 | 5) {
-                return Err(TilerError::BadRequest(format!(
-                    "pansharpen requires 4 or 5 bands, got {band_count}"
-                )));
-            }
-            push_slice(&bands_1based[..usize::from(*band_count)])?;
-        }
-        RenderStyle::Vector { band_1based, math, .. } => {
-            if let Some(prog) = math {
-                push_slice(&prog.used_bands)?;
-            } else {
-                push_slice(&[*band_1based])?;
-            }
-        }
-    }
+    })?;
     Ok(needed)
 }
 
 /// Compute native CRS and native bounding box for a COG's full-resolution IFD.
 pub(crate) fn cog_native_crs_and_bbox(cog: &OpenedCog) -> Result<(CrsModel, [f64; 4]), TilerError> {
     let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
-    let full = cog.index.full_res();
-    let a = &full.pixel_to_crs;
-    let corners = [
-        a.forward(0.0, 0.0),
-        a.forward(full.width as f64, 0.0),
-        a.forward(0.0, full.height as f64),
-        a.forward(full.width as f64, full.height as f64),
-    ];
-    let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
-    let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
-    Ok((crs, [min_x, min_y, max_x, max_y]))
+    Ok((crs, crate::geo::cog_native_epsg_and_bounds(cog).1))
 }
 
-struct CogSlotSampleParams<'a> {
-    eff_bbox: [f64; 4],
-    eff_crs: &'a CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&'a PolygonMask>,
-    resample: ResampleMode,
-    nodata_override: Option<f64>,
-    return_mask: bool,
-    sub_unscale: bool,
-    ortho: &'a OrthoOptions,
-    native_preview: bool,
-    complex_mode: Option<cogzilla_raster::ComplexMode>,
+/// Parameters for sampling a single asset slot into a `(w * h)` `f32` plane.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "stac"), allow(unreachable_pub))]
+pub struct SlotPlaneParams<'a> {
+    /// 1-based source band index.
+    pub src_band: u16,
+    /// Effective bounding box in `eff_crs`.
+    pub eff_bbox: [f64; 4],
+    /// Effective coordinate reference system.
+    pub eff_crs: &'a CrsModel,
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Optional polygon mask in `eff_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Optional nodata override.
+    pub nodata_override: Option<f64>,
+    /// Whether to preserve an alpha mask.
+    pub return_mask: bool,
+    /// Whether to apply band scale/offset unscaling.
+    pub sub_unscale: bool,
+    /// Orthorectification options.
+    pub ortho: &'a OrthoOptions,
+    /// Whether to render directly in native pixel space.
+    pub native_preview: bool,
 }
 
-async fn sample_cog_slot_plane_mode<S: CogBlockStore>(
+/// Parameters for footprint mask resolution across asset slots.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlotFootprintParams<'a> {
+    /// Effective bounding box in `eff_crs`.
+    pub eff_bbox: [f64; 4],
+    /// Effective coordinate reference system.
+    pub eff_crs: &'a CrsModel,
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Optional polygon mask in `eff_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// Pre-compiled constant-1 mask band style.
+    pub mask_band: &'a RenderStyle,
+    /// Orthorectification options.
+    pub ortho: &'a OrthoOptions,
+}
+
+/// How per-slot footprint masks are combined across bands referenced by an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FootprintCombine {
+    /// Logical OR across referenced slots.
+    Union,
+    /// Logical AND across referenced slots.
+    #[cfg_attr(not(feature = "stac"), allow(dead_code))]
+    Intersection,
+}
+
+/// Static-dispatch raster slot source for mixed-grid multi-asset rendering and footprint masking.
+///
+/// Implemented by [`Arc<OpenedCog>`] (COG-only mixed-grid stacks) and by `StacRasterAsset<Z>`
+/// (format-polymorphic COG + Zarr stacks when `feature = "stac"` is enabled), keeping
+/// `S: CogBlockStore` independent of any Zarr store type `Z`.
+pub(crate) trait AssetSlotSource: MaybeSync {
+    /// Return the underlying [`OpenedCog`] when this slot is backed by a COG.
+    fn as_cog(&self) -> Option<&Arc<OpenedCog>>;
+
+    /// Native CRS and bounding box for `native_preview` target-grid resolution.
+    fn native_crs_and_bbox(&self) -> Result<(CrsModel, [f64; 4]), TilerError>;
+
+    /// Sample one `(w * h)` `f32` plane from this slot, assuming the caller has already
+    /// reserved aggregate working memory for the multi-asset request.
+    fn sample_plane_preleased<'a, S: CogBlockStore>(
+        &'a self,
+        ctx: &'a TilerContext<S>,
+        params: &'a SlotPlaneParams<'a>,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
+    ) -> impl Future<Output = Result<Vec<f32>, TilerError>> + MaybeSend + 'a;
+
+    /// Sample a `(w * h)` boolean footprint validity mask from this slot (pre-leased).
+    fn sample_footprint_preleased<'a, S: CogBlockStore>(
+        &'a self,
+        ctx: &'a TilerContext<S>,
+        params: &'a SlotFootprintParams<'a>,
+    ) -> impl Future<Output = Result<Vec<bool>, TilerError>> + MaybeSend + 'a;
+}
+
+pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cog: &Arc<OpenedCog>,
-    src_band: u16,
-    p: &CogSlotSampleParams<'_>,
+    p: &SlotPlaneParams<'_>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+    reserve_working_mem: bool,
 ) -> Result<Vec<f32>, TilerError> {
     let single_cog = [Arc::clone(cog)];
-    let single_band = match p.complex_mode {
+    let single_band = match complex_mode {
         Some(mode) => RenderStyle::Complex {
-            band_1based: src_band,
+            band_1based: p.src_band,
             mode,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         },
         None => RenderStyle::SingleBand {
-            band_1based: src_band,
+            band_1based: p.src_band,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         },
     };
-    let raw = Box::pin(render_same_grid_bbox_preleased(
-        ctx,
-        &single_cog,
-        &BboxRenderRequest {
-            bbox: p.eff_bbox,
-            dst_crs: p.eff_crs,
-            native_preview: p.native_preview,
-            width: p.w as u32,
-            height: p.h as u32,
-            poly_mask: p.poly_mask,
-            style: &single_band,
-            resample: p.resample,
-            format: OutputFormat::RawF32,
-            nodata_override: p.nodata_override,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: p.return_mask,
-            unscale: p.sub_unscale,
-            ortho: p.ortho,
-        },
-    ))
-    .await?;
+    let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
+    if p.w > max_dim || p.h > max_dim {
+        return Err(TilerError::BadRequest(format!(
+            "mixed-grid slot sample dimensions {}x{} exceed maximum {}x{}",
+            p.w, p.h, max_dim, max_dim
+        )));
+    }
+    let req = BboxRenderRequest {
+        bbox: p.eff_bbox,
+        dst_crs: p.eff_crs,
+        native_preview: p.native_preview,
+        width: p.w as u32,
+        height: p.h as u32,
+        poly_mask: p.poly_mask,
+        style: &single_band,
+        resample: p.resample,
+        format: OutputFormat::RawF32,
+        nodata_override: p.nodata_override,
+        custom_lut: None,
+        color_formula: None,
+        return_mask: p.return_mask,
+        unscale: p.sub_unscale,
+        ortho: p.ortho,
+    };
+    let raw = if reserve_working_mem {
+        Box::pin(render_same_grid_bbox_with_ortho(ctx, &single_cog, &req)).await?
+    } else {
+        Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req)).await?
+    };
     Ok(le_bytes_to_f32_vec(&raw, p.w * p.h))
 }
 
-struct CogFootprintParams<'a> {
-    eff_bbox: [f64; 4],
-    eff_crs: &'a CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&'a PolygonMask>,
-    mask_band: &'a RenderStyle,
-    ortho: &'a OrthoOptions,
+impl AssetSlotSource for Arc<OpenedCog> {
+    fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
+        Some(self)
+    }
+
+    fn native_crs_and_bbox(&self) -> Result<(CrsModel, [f64; 4]), TilerError> {
+        cog_native_crs_and_bbox(self)
+    }
+
+    fn sample_plane_preleased<'a, S: CogBlockStore>(
+        &'a self,
+        ctx: &'a TilerContext<S>,
+        params: &'a SlotPlaneParams<'a>,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
+    ) -> impl Future<Output = Result<Vec<f32>, TilerError>> + MaybeSend + 'a {
+        sample_cog_slot_plane_inner(ctx, self, params, complex_mode, false)
+    }
+
+    async fn sample_footprint_preleased<S: CogBlockStore>(
+        &self,
+        ctx: &TilerContext<S>,
+        p: &SlotFootprintParams<'_>,
+    ) -> Result<Vec<bool>, TilerError> {
+        let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
+        if p.w > max_dim || p.h > max_dim {
+            return Err(TilerError::BadRequest(format!(
+                "mixed-grid slot footprint dimensions {}x{} exceed maximum {}x{}",
+                p.w, p.h, max_dim, max_dim
+            )));
+        }
+        let single_cog = [Arc::clone(self)];
+        let raw = Box::pin(render_same_grid_bbox_preleased(
+            ctx,
+            &single_cog,
+            &BboxRenderRequest {
+                bbox: p.eff_bbox,
+                dst_crs: p.eff_crs,
+                native_preview: false,
+                width: p.w as u32,
+                height: p.h as u32,
+                poly_mask: p.poly_mask,
+                style: p.mask_band,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+                nodata_override: None,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: false,
+                unscale: false,
+                ortho: p.ortho,
+            },
+        ))
+        .await?;
+        Ok(raw
+            .chunks_exact(4)
+            .take(p.w * p.h)
+            .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
+            .collect())
+    }
 }
 
-async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
+/// Combined slot footprint mask across all bands referenced by `prog`, using
+/// [`FootprintCombine::Union`] (OR) or [`FootprintCombine::Intersection`] (AND),
+/// with per-slot memoization in `cache`.
+pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSource>(
     ctx: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
+    slots: &[A],
     prog: &ExprProgram,
-    p: &CogFootprintParams<'_>,
+    p: &SlotFootprintParams<'_>,
+    combine: FootprintCombine,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
-    let slots: Vec<usize> = if prog.used_bands.is_empty() {
+    if slots.is_empty() {
+        return Err(TilerError::BadRequest(
+            "cannot resolve expression footprint with no assets".into(),
+        ));
+    }
+    let slot_indices: Vec<usize> = if prog.used_bands.is_empty() {
         vec![0]
     } else {
         let mut s = Vec::new();
         for &b in &prog.used_bands {
+            if b == 0 || (b as usize) > slots.len() {
+                return Err(TilerError::BadRequest(format!(
+                    "band {b} out of range (dataset has {} assets)",
+                    slots.len()
+                )));
+            }
             let idx = (b - 1) as usize;
             if !s.contains(&idx) {
                 s.push(idx);
@@ -332,48 +429,39 @@ async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
         }
         s
     };
-    let mut combined = vec![false; p.w * p.h];
-    for slot in slots {
+    let mut combined = vec![combine == FootprintCombine::Intersection; p.w * p.h];
+    for slot in slot_indices {
         let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
             Some(pos) => pos,
             None => {
-                let single_cog = [Arc::clone(&cogs[slot])];
-                let raw = Box::pin(render_same_grid_bbox_preleased(
-                    ctx,
-                    &single_cog,
-                    &BboxRenderRequest {
-                        bbox: p.eff_bbox,
-                        dst_crs: p.eff_crs,
-                        native_preview: false,
-                        width: p.w as u32,
-                        height: p.h as u32,
-                        poly_mask: p.poly_mask,
-                        style: p.mask_band,
-                        resample: ResampleMode::Nearest,
-                        format: OutputFormat::RawF32,
-                        nodata_override: None,
-                        custom_lut: None,
-                        color_formula: None,
-                        return_mask: false,
-                        unscale: false,
-                        ortho: p.ortho,
-                    },
-                ))
-                .await?;
-                let mask_vec: Vec<bool> = raw
-                    .chunks_exact(4)
-                    .take(p.w * p.h)
-                    .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
-                    .collect();
+                let mask_vec = slots[slot].sample_footprint_preleased(ctx, p).await?;
                 cache.push((slot, mask_vec));
                 cache.len() - 1
             }
         };
-        for (dst, &v) in combined.iter_mut().zip(cache[cached_idx].1.iter()) {
-            *dst |= v;
+        let mask_vec = &cache[cached_idx].1;
+        match combine {
+            FootprintCombine::Union => {
+                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
+                    *dst |= v;
+                }
+            }
+            FootprintCombine::Intersection => {
+                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
+                    *dst &= v;
+                }
+            }
         }
     }
     Ok(combined)
+}
+
+fn collect_all_cogs<A: AssetSlotSource>(slots: &[A]) -> Option<Vec<Arc<OpenedCog>>> {
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        out.push(Arc::clone(slot.as_cog()?));
+    }
+    Some(out)
 }
 
 pub(crate) struct MixedPlanesEncodeParams<'a> {
@@ -686,6 +774,17 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
 ) -> Result<Bytes, TilerError> {
+    render_asset_slots_bbox_with_ortho(ctx, cogs, req, asset_bands).await
+}
+
+/// Shared mixed-grid multi-asset bbox renderer over any static-dispatch [`AssetSlotSource`]
+/// slice (`Arc<OpenedCog>` or `StacRasterAsset<Z>`).
+pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: AssetSlotSource>(
+    ctx: &TilerContext<S>,
+    slots: &[A],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+) -> Result<Bytes, TilerError> {
     let BboxRenderRequest {
         bbox,
         dst_crs,
@@ -710,56 +809,62 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
             .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
     }
 
-    if let Some(bytes) = try_render_all_cog_dem(
-        ctx,
-        cogs,
-        &BboxRenderRequest {
-            bbox,
-            dst_crs,
-            native_preview,
-            width: w as u32,
-            height: h as u32,
-            poly_mask,
-            style: bands,
-            resample,
-            format,
-            nodata_override,
-            custom_lut,
-            color_formula,
-            return_mask,
-            unscale,
-            ortho,
-        },
-        asset_bands,
-    )
-    .await?
+    if let RenderStyle::Dem {
+        math: Some(prog), ..
+    } = bands
+        && prog.used_bands.is_empty()
+    {
+        return Err(TilerError::BadRequest(
+            "a terrain algorithm's expression must read a band".into(),
+        ));
+    }
+
+    if matches!(bands, RenderStyle::Dem { .. })
+        && let Some(cogs) = collect_all_cogs(slots)
+        && let Some(bytes) = try_render_all_cog_dem(
+            ctx,
+            &cogs,
+            &BboxRenderRequest {
+                width: w as u32,
+                height: h as u32,
+                ..*req
+            },
+            asset_bands,
+        )
+        .await?
     {
         return Ok(bytes);
     }
 
-    if let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, cogs, req, asset_bands).await? {
+    if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        && let Some(cogs) = collect_all_cogs(slots)
+        && let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, &cogs, req, asset_bands).await?
+    {
         return Ok(bytes);
     }
 
-    let grid_idx = target_grid_asset_index(cogs.len(), bands);
+    let grid_idx = target_grid_asset_index(slots.len(), bands);
     let native_crs_owned;
-    let (eff_bbox, eff_crs) = if native_preview && !cogs.is_empty() {
-        let (crs, native_bbox) = cog_native_crs_and_bbox(&cogs[grid_idx])?;
+    let (eff_bbox, eff_crs) = if native_preview && !slots.is_empty() {
+        let (crs, native_bbox) = slots[grid_idx].native_crs_and_bbox()?;
         native_crs_owned = crs;
         (native_bbox, &native_crs_owned)
     } else {
         (bbox, dst_crs)
     };
 
-    let needed = collect_needed_bands(bands, cogs.len() as u16)?;
+    let needed = collect_needed_bands(bands, slots.len() as u16)?;
 
     if let RenderStyle::Pansharpen {
         bands_1based, band_count, params, ms_resample, rescale_min, rescale_max,
     } = bands
     {
+        let Some(cogs) = collect_all_cogs(slots) else {
+            return Err(TilerError::BadRequest("pansharpen algorithm requires COG assets".into()));
+        };
         return render_pansharpen_strips(
             ctx,
-            cogs,
+            &cogs,
             &PansharpenStripParams {
                 asset_bands,
                 eff_bbox,
@@ -805,7 +910,12 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     };
     let dem_halo = match bands {
         RenderStyle::Dem { algorithm, .. } => {
-            let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
+            let mut step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
+            if eff_crs.is_geographic() {
+                let (mx, _) = cogzilla_proj::Ellipsoid::WGS84
+                    .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
+                step_x = (step_x * mx).max(1e-6);
+            }
             let resolved = algorithm.resolve_for_pixel_size(step_x);
             Some((resolved, resolved.halo_pixels().max(1) as usize))
         }
@@ -847,47 +957,27 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
         let mut comp_pairs = Vec::with_capacity(2);
         for &b1 in bands_1based {
             let src_band = slot_band_at(asset_bands, b1);
-            let cog = &cogs[(b1 - 1) as usize];
-            let re = sample_cog_slot_plane_mode(
-                ctx,
-                cog,
+            let slot = &slots[(b1 - 1) as usize];
+            let slot_params = SlotPlaneParams {
                 src_band,
-                &CogSlotSampleParams {
-                    eff_bbox: pad_bbox,
-                    eff_crs,
-                    w: pw,
-                    h: ph,
-                    poly_mask: None,
-                    resample,
-                    nodata_override,
-                    return_mask,
-                    sub_unscale,
-                    ortho,
-                    native_preview: false,
-                    complex_mode: Some(cogzilla_raster::ComplexMode::Real),
-                },
-            )
-            .await?;
-            let im = sample_cog_slot_plane_mode(
-                ctx,
-                cog,
-                src_band,
-                &CogSlotSampleParams {
-                    eff_bbox: pad_bbox,
-                    eff_crs,
-                    w: pw,
-                    h: ph,
-                    poly_mask: None,
-                    resample,
-                    nodata_override,
-                    return_mask,
-                    sub_unscale,
-                    ortho,
-                    native_preview: false,
-                    complex_mode: Some(cogzilla_raster::ComplexMode::Imag),
-                },
-            )
-            .await?;
+                eff_bbox: pad_bbox,
+                eff_crs,
+                w: pw,
+                h: ph,
+                poly_mask: None,
+                resample,
+                nodata_override,
+                return_mask,
+                sub_unscale,
+                ortho,
+                native_preview: false,
+            };
+            let re = slot
+                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Real))
+                .await?;
+            let im = slot
+                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Imag))
+                .await?;
             comp_pairs.push((re, im));
         }
         let mut coh = cogzilla_kernel::eval_coherence_plane(
@@ -900,28 +990,29 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     } else {
         for &b1 in &needed {
             let src_band = slot_band_at(asset_bands, b1);
+            let slot = &slots[(b1 - 1) as usize];
             let vals = if any_halo > 0 {
                 let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
-                let padded = sample_cog_slot_plane_mode(
-                    ctx,
-                    &cogs[(b1 - 1) as usize],
-                    src_band,
-                    &CogSlotSampleParams {
-                        eff_bbox: pad_bbox,
-                        eff_crs,
-                        w: pw,
-                        h: ph,
-                        poly_mask: None,
-                        resample,
-                        nodata_override,
-                        return_mask,
-                        sub_unscale,
-                        ortho,
-                        native_preview: false,
-                        complex_mode: None,
-                    },
-                )
-                .await?;
+                let padded = slot
+                    .sample_plane_preleased(
+                        ctx,
+                        &SlotPlaneParams {
+                            src_band,
+                            eff_bbox: pad_bbox,
+                            eff_crs,
+                            w: pw,
+                            h: ph,
+                            poly_mask: None,
+                            resample,
+                            nodata_override,
+                            return_mask,
+                            sub_unscale,
+                            ortho,
+                            native_preview: false,
+                        },
+                        None,
+                    )
+                    .await?;
                 if let Some((_, filter_alg)) = speckle_cfg {
                     let mut filtered =
                         cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
@@ -933,11 +1024,10 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
                     padded
                 }
             } else {
-                sample_cog_slot_plane_mode(
+                slot.sample_plane_preleased(
                     ctx,
-                    &cogs[(b1 - 1) as usize],
-                    src_band,
-                    &CogSlotSampleParams {
+                    &SlotPlaneParams {
+                        src_band,
                         eff_bbox,
                         eff_crs,
                         w,
@@ -948,9 +1038,9 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
                         return_mask,
                         sub_unscale,
                         ortho,
-                        native_preview: native_preview && cogs.len() == 1,
-                        complex_mode: slot_complex_mode,
+                        native_preview: native_preview && slots.len() == 1,
                     },
+                    slot_complex_mode,
                 )
                 .await?
             };
@@ -959,12 +1049,6 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     }
 
     let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
-    let mut single_cog_masks: Vec<(usize, Vec<bool>)> = Vec::new();
-    let mask_band = RenderStyle::ExprVm {
-        prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
     let mut expr_valid_mask: Option<Vec<bool>> = None;
     let mut expr_rgb_masks: [Option<Vec<bool>>; 3] = [None, None, None];
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
@@ -974,9 +1058,15 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
         RenderStyle::ExprMulti { progs } => progs.as_slice(),
         _ => &[],
     };
-    if !expr_progs.is_empty() {
+    if expr_progs.iter().any(prog_needs_mask) {
+        let mut single_slot_masks: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mask_band = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
         let mut resolved = Vec::with_capacity(expr_progs.len());
-        let fp_params = CogFootprintParams {
+        let fp_params = SlotFootprintParams {
             eff_bbox,
             eff_crs,
             w,
@@ -988,8 +1078,13 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
         for prog in expr_progs {
             if prog_needs_mask(prog) {
                 resolved.push(Some(
-                    resolve_cog_expr_footprint_mask(
-                        ctx, cogs, prog, &fp_params, &mut single_cog_masks,
+                    resolve_expr_footprint_mask(
+                        ctx,
+                        slots,
+                        prog,
+                        &fp_params,
+                        FootprintCombine::Union,
+                        &mut single_slot_masks,
                     )
                     .await?,
                 ));

@@ -1121,6 +1121,148 @@ impl EqualEarth {
     }
 }
 
+/// Mollweide pseudocylindrical equal-area projection (`+proj=moll`, `ESRI:54009`).
+///
+/// Matches PROJ's spherical Mollweide formulation (`src/projections/moll.cpp`), which uses
+/// the ellipsoid's semi-major axis `a` as the sphere radius `R`. Used by GHSL global
+/// population/settlement rasters and global equal-area datasets (`ESRI:54009`, World Mollweide).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mollweide {
+    /// Sphere radius / semi-major axis in metres (`6_378_137.0` for WGS84 / `ESRI:54009`).
+    pub a: f64,
+    /// Central meridian in **radians**.
+    pub lon0: f64,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    /// Metres per CRS linear unit (1.0 for metres). False origins are in CRS units.
+    pub unit: f64,
+}
+
+impl Mollweide {
+    /// `2 * sqrt(2) / pi`
+    const C_X: f64 = 2.0 * std::f64::consts::SQRT_2 / std::f64::consts::PI;
+    /// `sqrt(2)`
+    const C_Y: f64 = std::f64::consts::SQRT_2;
+
+    pub fn new(ellip: Ellipsoid, lon0_deg: f64, false_easting: f64, false_northing: f64) -> Self {
+        Self {
+            a: ellip.a,
+            lon0: lon0_deg.to_radians(),
+            false_easting,
+            false_northing,
+            unit: 1.0,
+        }
+    }
+
+    /// Forward Mollweide projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Non-finite inputs or latitudes outside `[-π/2, π/2]` produce `(f64::NAN, f64::NAN)`.
+    /// At the exact poles (`|lat| == π/2`), `θ = ±π/2`, yielding `x = 0` and `y = ±√2 R`.
+    #[inline(always)]
+    pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let dlon = wrap_dlon(lon - self.lon0);
+        let lat_abs = lat.abs();
+        let delta = (std::f64::consts::FRAC_PI_2 - lat_abs).max(0.0);
+        if delta == 0.0 {
+            let y = self.a * Self::C_Y * lat.signum();
+            return (self.false_easting, self.false_northing + y / self.unit);
+        }
+
+        let (sin_t, cos_t) = if lat_abs > 1.4 {
+            // Near ±π/2, solve the cancellation-free complementary equation:
+            //   2*eps - sin(2*eps) = 2*pi*sin^2(delta/2),  where theta = sign*(pi/2 - eps).
+            let half_delta_sin = (0.5 * delta).sin();
+            let rhs = 2.0 * std::f64::consts::PI * half_delta_sin * half_delta_sin;
+            let mut eps = (0.75 * rhs).cbrt();
+            for _ in 0..20 {
+                let u = 2.0 * eps;
+                let f = if u < 1e-2 {
+                    let u2 = u * u;
+                    u * u2
+                        * (1.0 / 6.0 - u2 * (1.0 / 120.0 - u2 * (1.0 / 5040.0 - u2 / 362_880.0)))
+                } else {
+                    u - u.sin()
+                };
+                let s_eps = eps.sin();
+                let df = 4.0 * s_eps * s_eps;
+                if df == 0.0 {
+                    break;
+                }
+                let deps = (f - rhs) / df;
+                eps -= deps;
+                if deps.abs() <= 1e-15 * eps.max(1e-15) {
+                    break;
+                }
+            }
+            eps = eps.clamp(0.0, std::f64::consts::FRAC_PI_2);
+            let (sin_e, cos_e) = eps.sin_cos();
+            (lat.signum() * cos_e, sin_e)
+        } else {
+            // Solve 2*theta + sin(2*theta) = pi * sin(lat) via Newton-Raphson.
+            let k = std::f64::consts::PI * lat.sin();
+            let mut theta = lat;
+            for _ in 0..20 {
+                let two_theta = 2.0 * theta;
+                let (s2, c2) = two_theta.sin_cos();
+                let denom = 1.0 + c2;
+                if denom.abs() < 1e-15 {
+                    break;
+                }
+                let dtheta = (two_theta + s2 - k) / (2.0 * denom);
+                theta -= dtheta;
+                if dtheta.abs() < 1e-14 {
+                    break;
+                }
+            }
+            theta = theta.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+            theta.sin_cos()
+        };
+
+        let x = self.a * Self::C_X * dlon * cos_t;
+        let y = self.a * Self::C_Y * sin_t;
+        (
+            self.false_easting + x / self.unit,
+            self.false_northing + y / self.unit,
+        )
+    }
+
+    /// Inverse Mollweide projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the Mollweide ellipse (`|y| > √2 R` or
+    /// `|Δlon| > π`) or for non-finite inputs.
+    pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
+        if !easting.is_finite() || !northing.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let x = (easting - self.false_easting) * self.unit;
+        let y = (northing - self.false_northing) * self.unit;
+        let sin_t = y / (self.a * Self::C_Y);
+        if sin_t.abs() > 1.0 + 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let theta = sin_t.clamp(-1.0, 1.0).asin();
+        let cos_t = theta.cos();
+        if cos_t.abs() < 1e-12 {
+            // The Mollweide ellipse collapses to a point at ±90°; any nonzero x lies outside Earth.
+            if x.abs() > 1e-6 {
+                return (f64::NAN, f64::NAN);
+            }
+            return (self.lon0, theta.signum() * std::f64::consts::FRAC_PI_2);
+        }
+        let dlon = x / (self.a * Self::C_X * cos_t);
+        if dlon.abs() > std::f64::consts::PI + 1e-9 {
+            return (f64::NAN, f64::NAN);
+        }
+        let sin_lat = ((2.0 * theta + (2.0 * theta).sin()) / std::f64::consts::PI).clamp(-1.0, 1.0);
+        (self.lon0 + dlon, sin_lat.asin())
+    }
+}
+
 /// Solve `asinh(tan(lat)) - e * atanh(e * sin(lat)) = psi` for geodetic latitude `lat` (rad).
 #[inline(always)]
 fn inverse_isometric_lat(psi: f64, e: f64) -> f64 {
@@ -2886,5 +3028,112 @@ mod tests {
         assert!(nx.is_nan() && ny.is_nan());
         let (ix, iy) = rp.inverse(0.0, f64::INFINITY);
         assert!(ix.is_nan() && iy.is_nan());
+    }
+
+    #[test]
+    fn mollweide_forward_inverse_proj_reference_and_edges() {
+        let moll = Mollweide::new(Ellipsoid::WGS84, 0.0, 0.0, 0.0);
+
+        // Exact PROJ reference values (`pyproj` ESRI:54009 / `+proj=moll +datum=WGS84 +units=m`).
+        let proj_refs: &[(f64, f64, f64, f64)] = &[
+            (0.0, 0.0, 0.0, 0.0),
+            (90.0, 0.0, 9_020_047.848_073_646, 0.0),
+            (180.0, 0.0, 18_040_095.696_147_293, 0.0),
+            (-180.0, 0.0, -18_040_095.696_147_293, 0.0),
+            (0.0, 45.0, 0.0, 5_340_244.911_544_235),
+            (90.0, 45.0, 7_269_322.352_617_465, 5_340_244.911_544_235),
+            (180.0, 45.0, 14_538_644.705_234_93, 5_340_244.911_544_235),
+            (0.0, 89.9, 0.0, 9_018_990.687_123_366),
+            (90.0, 89.9, 138_094.775_860_630_6, 9_018_990.687_123_366),
+            (180.0, 89.9, 276_189.551_721_261_3, 9_018_990.687_123_366),
+            (-122.4194, 37.7749, -10_602_433.557_909_9, 4_539_202.337_684_206),
+            (139.6917, 35.6895, 12_305_263.289_015_248, 4_302_129.440_933_382),
+        ];
+        for &(lon_deg, lat_deg, exp_x, exp_y) in proj_refs {
+            let (x, y) = moll.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            assert!(
+                (x - exp_x).abs() < 1e-4 && (y - exp_y).abs() < 1e-4,
+                "forward({lon_deg}, {lat_deg}): got ({x}, {y}), expected ({exp_x}, {exp_y})"
+            );
+            let (rlon, rlat) = moll.inverse(x, y);
+            assert!(
+                (rlon.to_degrees() - lon_deg).abs() < 1e-7
+                    && (rlat.to_degrees() - lat_deg).abs() < 1e-7,
+                "round-trip({lon_deg}, {lat_deg}): got ({}, {})",
+                rlon.to_degrees(),
+                rlat.to_degrees()
+            );
+        }
+
+        // Exact poles: lat = ±90° -> x = 0, y = ±sqrt(2)*R; inverse recovers (lon0, ±90°).
+        let y_pole = Ellipsoid::WGS84.a * std::f64::consts::SQRT_2;
+        for &(lon_deg, lat_deg, sign) in &[
+            (0.0_f64, 90.0_f64, 1.0_f64),
+            (90.0, 90.0, 1.0),
+            (0.0, -90.0, -1.0),
+            (-135.0, -90.0, -1.0),
+        ] {
+            let (x, y) = moll.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            assert!(x.abs() < 1e-9, "pole x should be 0, got {x}");
+            assert!((y - sign * y_pole).abs() < 1e-6, "pole y mismatch: {y}");
+            let (rlon, rlat) = moll.inverse(x, y);
+            assert!(rlon.abs() < 1e-12);
+            assert!((rlat.to_degrees() - lat_deg).abs() < 1e-12);
+        }
+
+        // Non-zero central meridian, false easting/northing, and non-metre unit (ft).
+        let shifted = Mollweide::new(Ellipsoid::WGS84, 15.0, 500_000.0, -200_000.0);
+        let (sx, sy) = shifted.forward(30.0_f64.to_radians(), 45.0_f64.to_radians());
+        assert!((sx - 1_711_553.725_436_244).abs() < 1e-4);
+        assert!((sy - 5_140_244.911_544_235).abs() < 1e-4);
+        let (slon, slat) = shifted.inverse(sx, sy);
+        assert!((slon.to_degrees() - 30.0).abs() < 1e-9);
+        assert!((slat.to_degrees() - 45.0).abs() < 1e-9);
+
+        let mut in_feet = Mollweide::new(Ellipsoid::WGS84, 0.0, 0.0, 0.0);
+        in_feet.unit = 0.3048;
+        let (fx, fy) = in_feet.forward(30.0_f64.to_radians(), 45.0_f64.to_radians());
+        assert!((fx - 7_949_827.594_726_009).abs() < 1e-3);
+        assert!((fy - 17_520_488.554_935_154).abs() < 1e-3);
+        let (flon, flat) = in_feet.inverse(fx, fy);
+        assert!((flon.to_degrees() - 30.0).abs() < 1e-9);
+        assert!((flat.to_degrees() - 45.0).abs() < 1e-9);
+
+        // Out-of-ellipse and non-finite coordinates return (NaN, NaN).
+        let x_eq_max = 2.0 * std::f64::consts::SQRT_2 * Ellipsoid::WGS84.a;
+        for &(bx, by) in &[
+            (0.0, y_pole + 100.0),
+            (0.0, -y_pole - 100.0),
+            (x_eq_max + 100.0, 0.0),
+            (-x_eq_max - 100.0, 0.0),
+            (15_000_000.0, 6_000_000.0),
+            (1_000.0, y_pole),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let (lo, la) = moll.inverse(bx, by);
+            assert!(
+                lo.is_nan() && la.is_nan(),
+                "expected NaN outside Mollweide ellipse for ({bx}, {by}), got ({lo}, {la})"
+            );
+        }
+        let (nx, ny) = moll.forward(f64::NAN, 0.0);
+        assert!(nx.is_nan() && ny.is_nan());
+
+        // |lat| > 90° must be rejected as (NaN, NaN) rather than clamped to a pole.
+        for &bad_lat in &[91.0_f64, -90.5_f64] {
+            let (bx, by) = moll.forward(0.0, bad_lat.to_radians());
+            assert!(
+                bx.is_nan() && by.is_nan(),
+                "expected NaN for lat={bad_lat}°, got ({bx}, {by})"
+            );
+        }
+
+        // Near-pole precision: (180°, 89.9999999°) must preserve ~27.62 m easting.
+        let (px, py) = moll.forward(180.0_f64.to_radians(), 89.999_999_9_f64.to_radians());
+        assert!(
+            (px - 27.6199).abs() < 0.05 && py.is_finite() && py < y_pole,
+            "near-pole (180°, 89.9999999°) lost precision: ({px}, {py})"
+        );
     }
 }

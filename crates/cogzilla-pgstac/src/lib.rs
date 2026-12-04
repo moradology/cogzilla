@@ -48,6 +48,18 @@
 //! [`PgStac::items_for_pixels`], and their `*_cached` / `items_for_search_*` variants) requires a
 //! live PostgreSQL instance with the `pgstac` schema.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Parse PostgreSQL/pgSTAC connection strings, TLS, & pool config | [`PgStacConfig`], [`PgStacConfig::from_connection_string`], [`PgStacConfig::from_env`], [`PgStacConfig::from_lookup`], [`TlsVerify`], [`LeanMode`] |
+//! | Construct a lazy pool, check version, & inspect/clear TTL caches | [`PgStac`], [`PgStac::new`], [`PgStac::version`], [`PgStac::stats`], [`PgStac::clear_caches`], [`PgStacStats`] |
+//! | Register, compile, look up, and list pgSTAC searches | [`PgStac::register_search`], [`PgStac::compile_search`], [`PgStac::get_search`], [`PgStac::list_searches`], [`SearchRecord`], [`SearchOrder`], [`SearchField`] |
+//! | Query mosaic items by geometry or lean pixel-coverage grid | [`PgStac::items_for_geometry`], [`PgStac::items_for_search_geometry`], [`PgStac::items_for_pixels`], [`PgStac::items_for_search_pixels`], [`SearchLimits`], [`Lookup`], [`SampleGrid`] |
+//! | Fetch individual STAC collections and items | [`PgStac::get_collection`], [`PgStac::get_item`] |
+//! | Resolve & validate mosaic asset hrefs and `jsonb` key ordering | [`MosaicItem`], [`MosaicItem::asset_href`], [`MosaicItem::check_asset_href_remote_policy`], [`MosaicItem::to_json`], [`is_remote_uri`], [`jsonb_key_order`] |
+//! | Classify PostgreSQL, policy, and configuration errors | [`PgStacError`], [`ErrorKind`] |
+//!
 //! # Examples
 //!
 //! Configure a lazy [`PgStac`] pool, query limits, and mosaic item href policy **without a live

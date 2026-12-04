@@ -36,18 +36,59 @@ use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body, resolve_custom_lut_opt};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
-pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, raw_query: &str) -> Result<Arc<dyn SceneCatalog>, EngineError> {
-    let opts = super::mosaic_render::geoparquet_opts_from_query(raw_query);
+pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, pq: &ParsedQuery) -> Result<Arc<dyn SceneCatalog>, EngineError> {
+    let opts = super::mosaic_render::geoparquet_opts_from_pq(pq);
     resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await
 }
 
+/// Validate `pixel_selection*` and `quality_expr` pairing across the `num_windows` active
+/// temporal windows (`override.unwrap_or(pq.pixel_selection)`), ignoring unused window slots.
+pub(in crate::http) fn validate_bitemporal_quality_selection(
+    pq: &ParsedQuery,
+    num_windows: usize,
+) -> Result<(), String> {
+    let slots = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
+    let mut requires = None;
+    let mut any_accepts = false;
+    let mut active_names: Vec<String> = Vec::new();
+    for sel in slots[..num_windows.min(4)].iter().map(|s| s.unwrap_or(pq.pixel_selection)) {
+        if sel.requires_quality_expr() && requires.is_none() {
+            requires = Some(sel);
+        }
+        if sel.accepts_quality_expr() {
+            any_accepts = true;
+        }
+        let name = sel.name().into_owned();
+        if !active_names.contains(&name) {
+            active_names.push(name);
+        }
+    }
+    if let Some(sel) = requires
+        && pq.quality_expr.is_none()
+    {
+        return Err(format!("pixel_selection={} requires ?quality_expr=...", sel.name()));
+    }
+    if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr")) && !any_accepts {
+        let got = if active_names.is_empty() {
+            pq.pixel_selection.name().into_owned()
+        } else {
+            active_names.join(", ")
+        };
+        return Err(format!(
+            "quality_expr requires pixel_selection=quality_high or quality_low (got {got})"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, EngineError> {
-    let raw = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
+    let raw: Vec<_> = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
+    validate_bitemporal_quality_selection(pq, raw.len()).map_err(EngineError::BadRequest)?;
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
         pq.has_percentile_rescale(), pq.expr_raw.is_some(), raw, pq.pixel_selection,
     )
@@ -87,7 +128,8 @@ pub(in crate::http) fn encode_temporal_selected_output(
     }
     let is_rgb = selected.bands == 3;
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
-    let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, None)?;
+    let custom_lut = resolve_custom_lut_opt(pq, None, &dummy_bands)?;
+    let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, custom_lut.as_ref())?;
     if auto_fmt { return Ok(crate::stats::encode_auto_image(out_w as usize, out_h as usize, &rgba, pq.jpeg_quality, pq.return_mask)); }
     let rgba_bytes = Bytes::from(rgba);
     let encoded = if is_rgb {
@@ -249,7 +291,7 @@ where
         }.await,
         (&Method::GET, ["bbox", bbox_seg]) | (&Method::GET, ["bbox", bbox_seg, _]) => async {
             let Some((raw_bbox, bbox_ext)) = crate::http::parsing::parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
-            let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext((sub.len() == 3).then_some(sub[2]), bbox_ext)?);
+            let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(sub.get(2).copied(), bbox_ext)?);
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.coord_crs_epsg, pq.coord_crs_3857, explicit_dims, pq.max_size, pq.width, pq.height)?;
             let (b, ct, used) = render_temporal_mosaic_bbox(
@@ -575,7 +617,7 @@ mod tests {
                 forwarded_prefix: "",
                 if_none_match: None,
             },
-            catalog,
+            Arc::clone(&catalog),
             Method::POST,
             &["feature.png"],
             parse_query(None),
@@ -585,5 +627,88 @@ mod tests {
         assert_eq!(resp_bad_feat.status(), StatusCode::BAD_REQUEST);
         let feat_body = resp_bad_feat.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&feat_body).contains("invalid GeoJSON"));
+
+        // Regression test: valid 2-segment bitemporal bbox without explicit dimensions must not panic.
+        let raw_q = "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&datetime_b=2024-06-01T00:00:00Z/2024-06-30T00:00:00Z&expression=t2_b1-t1_b1";
+        let resp_bbox_2seg = handle_catalog_subroute(
+            RequestCtx {
+                engine: &engine,
+                path: "/mosaic/bbox/-10,-10,10,10.png",
+                raw_query: raw_q,
+                host: "http://localhost:8080",
+                forwarded_prefix: "",
+                if_none_match: None,
+            },
+            catalog,
+            Method::GET,
+            &["bbox", "-10,-10,10,10.png"],
+            parse_query(Some(raw_q)),
+            Request::new(Full::new(Bytes::new())),
+        )
+        .await;
+        assert_eq!(resp_bbox_2seg.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn validate_bitemporal_quality_selection_covers_all_combinations() {
+        // Global median + window B quality_high without quality_expr -> error.
+        let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+
+        // Global median + window B quality_high with quality_expr -> ok.
+        let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+
+        // Global quality_high overridden on all active windows by first/median + quality_expr -> error
+        // reporting the active window selections rather than the overridden global selection.
+        let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1"));
+        let err = validate_bitemporal_quality_selection(&pq, 2).unwrap_err();
+        assert!(err.contains("first, median"), "expected active selections in error, got: {err}");
+        assert!(!err.contains("got quality_high"), "should not report overridden global selection: {err}");
+
+        // Global quality_high overridden on all active windows without quality_expr -> ok.
+        let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+
+        // Unused window C quality_high is ignored when only 2 windows are present.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_c=quality_high"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+        // Same query with 3 windows requires quality_expr.
+        assert!(validate_bitemporal_quality_selection(&pq, 3).is_err());
+
+        // Unused window C quality_high does not justify quality_expr when only 2 windows are present.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_c=quality_high&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        assert!(validate_bitemporal_quality_selection(&pq, 3).is_ok());
+
+        // Plain non-quality selections without quality_expr -> ok; with quality_expr (including blank) -> error.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
+        assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
+    }
+
+    #[test]
+    fn encode_temporal_selected_output_applies_inline_custom_colormap() {
+        let pq = parse_query(Some(r#"colormap={"1":[255,0,0,255],"2":[0,255,0,255]}"#));
+        let sel = Selected { bands: 1, values: vec![1.0, 2.0, 1.0, 2.0] };
+        let (rgba, ct) = encode_temporal_selected_output(
+            sel,
+            &test_spec(OutputFormat::RawRgba, "application/octet-stream", false),
+            &pq,
+        )
+        .unwrap();
+        assert_eq!(ct, "application/octet-stream");
+        assert_eq!(
+            rgba.as_ref(),
+            &[
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+            ]
+        );
     }
 }

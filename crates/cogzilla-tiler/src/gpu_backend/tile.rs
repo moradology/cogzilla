@@ -304,7 +304,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(prog).ok()?;
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
@@ -403,10 +403,15 @@ impl GpuBackend {
         if batch_size < 2 || tile_size == 0 || !tile_size.is_multiple_of(4) {
             return None;
         }
-        // The batch shares one zoom: the first tile's axes give its scale.
-        let (u0, v0) = tile_uvs[0];
-        let gpu_mode =
-            map_resample_on_widened(style.resample, &BboxCoordSource::Separable { u: u0, v: v0 })?;
+        // Every tile in the batch must stay within the GPU widened-scale limit.
+        let mut gpu_mode = None;
+        for &(u, v) in tile_uvs {
+            gpu_mode = Some(map_resample_on_widened(
+                style.resample,
+                &BboxCoordSource::Separable { u, v },
+            )?);
+        }
+        let gpu_mode = gpu_mode?;
         let out_kind = match style.format {
             OutputFormat::Png => GpuPixelOutput::IndexedU8,
             OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {

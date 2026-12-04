@@ -200,14 +200,16 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         }
         "tile_size" | "tilesize" | "size" => {
             let max_ts = crate::config::Config::global().max_tilesize;
-            match parse_u32_like(v) {
+            let dec = percent_decode(v);
+            match parse_u32_like(&dec) {
                 Some(sz) if (1..=max_ts).contains(&sz) => pq.tile_size = sz,
                 _ => bad(&format!("expected a tile size from 1 to {max_ts}")),
             }
         }
         "scale" => {
             let max_ts = crate::config::Config::global().max_tilesize;
-            match parse_u32_like(v) {
+            let dec = percent_decode(v);
+            match parse_u32_like(&dec) {
                 Some(sc) => match checked_scale_tilesize(sc, max_ts) {
                     Ok(sz) => pq.tile_size = sz,
                     Err(err) => bad(&err.to_string()),
@@ -215,10 +217,13 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 None => bad("expected scale in 1..=4"),
             }
         }
-        "tile_scale" => match parse_u32_like(v) {
-            Some(sc) if (1..=4).contains(&sc) => pq.tile_scale = Some(sc),
-            _ => bad("expected tile_scale in 1..=4"),
-        },
+        "tile_scale" => {
+            let dec = percent_decode(v);
+            match parse_u32_like(&dec) {
+                Some(sc) if (1..=4).contains(&sc) => pq.tile_scale = Some(sc),
+                _ => bad("expected tile_scale in 1..=4"),
+            }
+        }
         "max_size" => match parse_u32_like(v) {
             Some(ms) => {
                 pq.max_size_zero = ms == 0;
@@ -255,12 +260,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             _ => bad(&format!("expected {k} in 1..=4096")),
         },
         "tile_format" => {
-            let raw_fmt = percent_decode(v).trim().to_ascii_lowercase();
-            let fmt = match raw_fmt.as_str() {
-                "geotiff" => "tif".to_string(),
-                "raw_f32" => "f32".to_string(),
-                _ => raw_fmt,
-            };
+            let fmt = super::types::decode_format_alias(v);
             if !fmt.is_empty()
                 && (parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
             {
@@ -773,5 +773,17 @@ mod tests {
         ]);
         assert_eq!(errs_bad.len(), 17);
         assert_eq!(errs_bad[4].kind, QueryErrorKind::UnsupportedPixelSelection);
+    }
+
+    #[test]
+    fn percent_encoded_tilesize_scale_and_tile_scale_parse_cleanly() {
+        let (pq_ts, errs_ts) = run_ext(&[("tilesize", "%32%35%36"), ("tile_scale", "%32")]);
+        assert!(errs_ts.is_empty(), "unexpected errors: {errs_ts:?}");
+        assert_eq!(pq_ts.tile_size, 256);
+        assert_eq!(pq_ts.tile_scale, Some(2));
+
+        let (pq_sc, errs_sc) = run_ext(&[("scale", "%32")]);
+        assert!(errs_sc.is_empty(), "unexpected errors: {errs_sc:?}");
+        assert_eq!(pq_sc.tile_size, 512);
     }
 }

@@ -869,6 +869,52 @@ mod tests {
     }
 
     #[test]
+    fn antimeridian_split_request_area_and_mercator_rows() {
+        // Request area itself is a split antimeridian MultiPolygon ([170°E..180°] and [-180°..-170°W]).
+        // On a 36x2 global grid (10° columns), only the 4 samples in the ±170°..±180° bands are open.
+        let antimeridian_area = [
+            square(-180.0, -10.0, -170.0, 10.0),
+            square(170.0, -10.0, 180.0, 10.0),
+        ];
+        let mut cover = Coverage::new(
+            &antimeridian_area,
+            SampleGrid { cols: 36, rows: 2, mercator_rows: false },
+        )
+        .unwrap();
+        assert_eq!(cover.remaining(), 4);
+
+        // Non-covering controls at the prime meridian and mid-Pacific add 0 samples.
+        assert_eq!(cover.add(&[square(-10.0, -10.0, 10.0, 10.0)]), 0);
+        assert_eq!(cover.add(&[square(150.0, -10.0, 169.0, 10.0)]), 0);
+        assert_eq!(cover.add(&[square(-169.0, -10.0, -150.0, 10.0)]), 0);
+        assert_eq!(cover.remaining(), 4);
+
+        // Covering east and west hemispheres of the dateline fills the split request completely.
+        assert_eq!(cover.add(&[square(170.0, -10.0, 180.0, 10.0)]), 2);
+        assert_eq!(cover.remaining(), 2);
+        assert!(!cover.is_full());
+        assert_eq!(cover.add(&[square(-180.0, -10.0, -170.0, 10.0)]), 2);
+        assert!(cover.is_full());
+
+        // Web Mercator row spacing across the antimeridian covers both hemispheres and leaves 0° open.
+        let mut mercator_global = Coverage::new(
+            &[square(-180.0, 0.0, 180.0, 70.0)],
+            SampleGrid { cols: 36, rows: 10, mercator_rows: true },
+        )
+        .unwrap();
+        assert_eq!(mercator_global.remaining(), 360);
+        let mercator_split = [
+            square(-180.0, 0.0, -170.0, 70.0),
+            square(170.0, 0.0, 180.0, 70.0),
+        ];
+        assert_eq!(mercator_global.add(&mercator_split), 20);
+        assert_eq!(mercator_global.remaining(), 340);
+        // Non-covering control outside the split band still finds all its samples open.
+        assert_eq!(mercator_global.add(&[square(-10.0, 0.0, 10.0, 70.0)]), 20);
+        assert_eq!(mercator_global.remaining(), 320);
+    }
+
+    #[test]
     fn wkb_ewkb_srid_geometry_collection_and_error_cases() {
         let ring: &[[f64; 2]] = &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
         let expect = vec![vec![ring.to_vec()]];

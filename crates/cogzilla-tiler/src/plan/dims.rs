@@ -216,13 +216,11 @@ pub fn resolve_input_bbox(
     coord_crs: Option<&cogzilla_proj::CrsModel>,
 ) -> Result<[f64; 4], TilerError> {
     if !bbox.iter().all(|v| v.is_finite()) {
-        return Err(TilerError::BadRequest(
-            "invalid bbox: coordinates must be finite".into(),
-        ));
+        return Err(TilerError::invalid_bbox("coordinates must be finite"));
     }
     if bbox[1] >= bbox[3] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: miny ({}) must be less than maxy ({})",
+        return Err(TilerError::invalid_bbox(format!(
+            "miny ({}) must be less than maxy ({})",
             bbox[1], bbox[3]
         )));
     }
@@ -246,14 +244,14 @@ pub fn resolve_input_bbox(
         {
             bbox[2] += 360.0;
         } else {
-            return Err(TilerError::BadRequest(format!(
-                "invalid bbox: minx ({}) must be less than maxx ({})",
+            return Err(TilerError::invalid_bbox(format!(
+                "minx ({}) must be less than maxx ({})",
                 bbox[0], bbox[2]
             )));
         }
     } else if bbox[0] == bbox[2] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: minx ({}) must be less than maxx ({})",
+        return Err(TilerError::invalid_bbox(format!(
+            "minx ({}) must be less than maxx ({})",
             bbox[0], bbox[2]
         )));
     }
@@ -272,16 +270,7 @@ pub fn reads_whole_numbers(
             bands,
             RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
         )
-        && !matches!(
-            sample_type,
-            cogzilla_raster::SampleType::Float16
-                | cogzilla_raster::SampleType::Float32
-                | cogzilla_raster::SampleType::Float64
-                | cogzilla_raster::SampleType::CInt16
-                | cogzilla_raster::SampleType::CInt32
-                | cogzilla_raster::SampleType::CFloat32
-                | cogzilla_raster::SampleType::CFloat64
-        )
+        && sample_type.storable_range().is_some()
 }
 
 /// Apply optional `q_w` / `q_h` dimension overrides onto aspect-preserving float dimensions,

@@ -1,6 +1,5 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use crate::http::paint;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::CustomColormap;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
@@ -8,7 +7,6 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::paint::Paint;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
 use crate::http::stac_helpers::names_in_expression;
@@ -41,16 +39,13 @@ pub(super) fn catalog_query_from_pq(
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }
 
-pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
-    let (pq, mut opts) = (
-        super::query::parse_query(Some(raw_query)),
-        cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
-    );
+pub(super) fn geoparquet_opts_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
+    let mut opts = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
     if !pq.assets.is_empty() {
-        opts.assets = pq.assets;
+        opts.assets = pq.assets.clone();
     }
     if !pq.collections.is_empty() {
-        opts.collections = pq.collections;
+        opts.collections = pq.collections.clone();
     }
     if let Some(n) = pq.scan_limit {
         opts.scan_limit = n;
@@ -82,44 +77,34 @@ pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[
 }
 
 pub(super) fn paint_selected(
-    mut selected: Selected, pixels: usize, bands: &RenderStyle, pq: &ParsedQuery, custom: Option<&CustomColormap>,
+    selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    pq: &ParsedQuery,
+    custom: Option<&CustomColormap>,
 ) -> Result<Vec<u8>, EngineError> {
-    let (formula, three) = (pq.parse_color_formula()?, selected.bands >= 3);
-    let paint = match (Paint::of(bands), bands) {
-        (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
-        (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => Paint::Rgb { min: *rescale_min, max: *rescale_max },
-        (_, RenderStyle::MultiBand { .. }) if three && !pq.rescale.is_empty() => {
-            let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-            let (r1, r2) = (pq.numeric_rescale_at(1)?.unwrap_or(r0), pq.numeric_rescale_at(2)?.unwrap_or(r0));
-            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+    let formula = pq.parse_color_formula()?;
+    let rescales = if matches!(bands, RenderStyle::MultiBand { .. }) && !pq.rescale.is_empty() {
+        let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+        if selected.bands >= 3 {
+            let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
+            let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
+            vec![r0, r1, r2]
+        } else {
+            vec![r0]
         }
-        (_, RenderStyle::MultiBand { .. }) if !three && !pq.rescale.is_empty() => {
-            let (min, max) = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-            Paint::Gray { min, max, colormap: pq.colormap }
-        }
-        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
-        _ => Paint::Gray { min: 0.0, max: 255.0, colormap: pq.colormap },
+    } else {
+        Vec::new()
     };
-    if three {
-        selected.bands = 3;
-        let mut rgba = paint.rgba(&selected, pixels);
-        if let Some(f) = &formula { f.apply_buffer_in_place(&mut rgba, 4); }
-        return Ok(rgba);
-    }
-    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
-        let inv = 255.0 / cogzilla_tiler::deps::kernel::safe_rescale_denom(min, max);
-        let mut rgba = vec![0u8; pixels * 4];
-        for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
-            if v.is_finite() { px.copy_from_slice(&custom.lookup(*v, min, inv)); }
-        }
-        if let Some(f) = &formula { f.apply_buffer_in_place(&mut rgba, 4); }
-        return Ok(rgba);
-    }
-    Ok(match &formula {
-        Some(f) => paint.rgba_through(&selected, pixels, &paint::formula_levels(f)),
-        None => paint.rgba(&selected, pixels),
-    })
+    Ok(render_ops::paint_selected(
+        selected,
+        pixels,
+        bands,
+        &rescales,
+        pq.colormap,
+        custom,
+        formula.as_ref(),
+    ))
 }
 
 pub(super) async fn render_mosaic_tile_styled(
@@ -134,6 +119,18 @@ pub(super) async fn render_mosaic_scenes_styled(
     engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
     first_has_colormap: bool, first_on_one_grid: bool, failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
+    render_mosaic_scenes_styled_with_coverage(
+        engine, scenes, treq, pq, first_has_colormap, first_on_one_grid, false, failed_out,
+    )
+    .await
+    .map(|out| out.bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn render_mosaic_scenes_styled_with_coverage(
+    engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
+    first_has_colormap: bool, first_on_one_grid: bool, probe_unfilled: bool, failed_out: &mut Vec<String>,
+) -> Result<render_ops::MosaicStyledTile, EngineError> {
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
     let spec = MosaicTileSpec {
@@ -150,8 +147,8 @@ pub(super) async fn render_mosaic_scenes_styled(
         has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),
         colormap_explicit: pq.colormap_explicit, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
     };
-    render_ops::render_mosaic_scenes_styled(
-        &engine.tiler, scenes, spec, &opts, first_has_colormap, first_on_one_grid, failed_out,
+    render_ops::render_mosaic_scenes_styled_with_coverage(
+        &engine.tiler, scenes, spec, &opts, first_has_colormap, first_on_one_grid, probe_unfilled, failed_out,
         |b, cogs| apply_unscale_cogs(b, cogs, None),
         |cog, b| resolve_custom_lut(pq, cog, b),
         |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),
@@ -200,21 +197,29 @@ mod tests {
     }
 
     #[test]
-    fn geoparquet_opts_from_query_parses_overrides_and_keeps_defaults() {
-        let def = geoparquet_opts_from_query("");
+    fn geoparquet_opts_from_pq_applies_overrides_and_keeps_defaults() {
+        let def = geoparquet_opts_from_pq(&parse_query(None));
         let expected_def = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
         assert_eq!(def.assets, expected_def.assets);
         assert_eq!(def.collections, expected_def.collections);
         assert_eq!(def.scan_limit, expected_def.scan_limit);
         assert_eq!(def.sort_by_datetime, expected_def.sort_by_datetime);
 
-        let opts = geoparquet_opts_from_query(
+        let pq = parse_query(Some(
             "assets=red,nir&collections=landsat&scan_limit=77&sort_by_datetime=false",
-        );
+        ));
+        let opts = geoparquet_opts_from_pq(&pq);
         assert_eq!(opts.assets, vec!["red", "nir"]);
         assert_eq!(opts.collections, vec!["landsat"]);
         assert_eq!(opts.scan_limit, 77);
         assert!(!opts.sort_by_datetime);
+
+        // Partial overrides leave untouched fields at GeoparquetOptions::default().
+        let partial = geoparquet_opts_from_pq(&parse_query(Some("scan_limit=15")));
+        assert_eq!(partial.assets, expected_def.assets);
+        assert_eq!(partial.collections, expected_def.collections);
+        assert_eq!(partial.scan_limit, 15);
+        assert_eq!(partial.sort_by_datetime, expected_def.sort_by_datetime);
     }
 
     #[test]

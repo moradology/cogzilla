@@ -14,7 +14,7 @@ pub const AVAILABLE_COLORMAPS: &[&str] = &[
 
 pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, TilerError> {
     let cm = ColormapName::from_str_opt(id)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown colormap '{id}'")))?;
+        .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let mut map = serde_json::Map::with_capacity(256);
     for i in 0..256 {
@@ -31,7 +31,7 @@ pub fn get_colormap_png(
     height: Option<u32>,
 ) -> Result<Bytes, TilerError> {
     let cm = ColormapName::from_str_opt(id)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown colormap '{id}'")))?;
+        .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
     let w = width.unwrap_or(def_w).clamp(1, 4096) as usize;
@@ -72,7 +72,7 @@ pub fn get_colormap_image(
         return get_colormap_png(id, vertical, width, height);
     }
     let cm = ColormapName::from_str_opt(id)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown colormap '{id}'")))?;
+        .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
     let w = width.unwrap_or(def_w).clamp(1, 4096) as usize;

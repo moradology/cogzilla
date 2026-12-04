@@ -115,6 +115,30 @@ pub fn prepare_mask_slots(
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
+    let mut lease = cogzilla_raster::WorkingMemoryLease::inert();
+    let mut cumulative_retained = 0u64;
+    prepare_mask_slots_into_lease(
+        params,
+        None,
+        &mut lease,
+        &mut cumulative_retained,
+        active_map,
+        active_chunks,
+    )
+}
+
+/// Like [`prepare_mask_slots`], but grows a single request-level [`cogzilla_raster::WorkingMemoryLease`]
+/// cumulatively across features (`cumulative_retained + next_feature_peak` during preparation,
+/// then shrunk to the updated `cumulative_retained`) so earlier features never self-contend
+/// later features into `Busy` (503) and oversized collections cleanly return `TooLarge` (413).
+pub(crate) fn prepare_mask_slots_into_lease(
+    params: &ZarrMaskSlotParams<'_>,
+    working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    req_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    cumulative_retained: &mut u64,
+    active_map: &mut BTreeMap<(u32, u32), usize>,
+    active_chunks: &mut Vec<(u32, u32)>,
+) -> Result<PreparedFeatureSlots, TilerError> {
     let ZarrMaskSlotParams {
         meta,
         dims,
@@ -125,8 +149,18 @@ pub fn prepare_mask_slots(
         tile_w,
         tile_h,
     } = *params;
-    let Some(zone) = PreparedZarrZone::prepare(meta, dims, geo, mask, empty_if_outside)
-        .map_err(zarr_err_to_tiler_err)?
+    let base = *cumulative_retained;
+    let Some(zone) = PreparedZarrZone::prepare_into_lease(
+        meta,
+        dims,
+        geo,
+        mask,
+        empty_if_outside,
+        working_mem,
+        req_lease,
+        base,
+    )
+    .map_err(zarr_err_to_tiler_err)?
     else {
         return Ok(PreparedFeatureSlots {
             geom_kind: cogzilla_zonal::geom_kind_for_mask(mask),
@@ -135,9 +169,45 @@ pub fn prepare_mask_slots(
             is_empty: true,
         });
     };
+    let covered_pixels = zone
+        .cov
+        .iter()
+        .filter(|&&c| c > cogzilla_zonal::COV_EPS)
+        .count();
+    let retained_pixels_bytes = cogzilla_raster::checked_working_bytes(&[
+        covered_pixels,
+        std::mem::size_of::<crate::zarr::zonal::ZoneChunkPixel>(),
+    ])
+    .ok_or_else(|| {
+        if let Some(budget) = working_mem {
+            TilerError::Work(budget.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                u64::MAX,
+            ))
+        } else {
+            TilerError::BadRequest("zone chunk pixel buffer size overflow".into())
+        }
+    })?;
+    if let Some(budget) = working_mem {
+        let peak_bytes = base
+            .checked_add(zone.retained_bytes())
+            .and_then(|b| b.checked_add(retained_pixels_bytes))
+            .ok_or_else(|| {
+                TilerError::Work(budget.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::NativeZonal,
+                    u64::MAX,
+                ))
+            })?;
+        crate::zarr::zonal::ensure_zarr_lease(budget, req_lease, peak_bytes)
+            .map_err(zarr_err_to_tiler_err)?;
+    }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
     let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
+    drop(zone);
+    let new_retained = base.saturating_add(retained_pixels_bytes);
+    req_lease.shrink_to(new_retained);
+    *cumulative_retained = new_retained;
     let mut mapped = Vec::with_capacity(chunk_slots.len());
     for cs in chunk_slots {
         let key = (cs.ty, cs.tx);
@@ -179,6 +249,28 @@ pub fn prepare_feature_slots(
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
+    let mut lease = cogzilla_raster::WorkingMemoryLease::inert();
+    let mut cumulative_retained = 0u64;
+    prepare_feature_slots_with_working_mem(
+        params,
+        None,
+        &mut lease,
+        &mut cumulative_retained,
+        active_map,
+        active_chunks,
+    )
+}
+
+/// Like [`prepare_feature_slots`], but grows a request-level `req_lease` cumulatively against
+/// `working_mem` across all features in the request.
+pub(crate) fn prepare_feature_slots_with_working_mem(
+    params: &ZarrFeatureSlotParams<'_>,
+    working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    req_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    cumulative_retained: &mut u64,
+    active_map: &mut BTreeMap<(u32, u32), usize>,
+    active_chunks: &mut Vec<(u32, u32)>,
+) -> Result<PreparedFeatureSlots, TilerError> {
     let ZarrFeatureSlotParams {
         meta,
         sel_var,
@@ -192,7 +284,7 @@ pub fn prepare_feature_slots(
     } = *params;
     let (mask, _bbox) = PolygonMask::from_geojson_in_crs(geojson, coord_crs_model)
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-    prepare_mask_slots(
+    prepare_mask_slots_into_lease(
         &ZarrMaskSlotParams {
             meta,
             dims: &sel_var.dims,
@@ -203,6 +295,9 @@ pub fn prepare_feature_slots(
             tile_w,
             tile_h,
         },
+        working_mem,
+        req_lease,
+        cumulative_retained,
         active_map,
         active_chunks,
     )
@@ -433,8 +528,10 @@ pub async fn timeseries_over_zones(
     let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();
     let mut prepared: Vec<PreparedFeatureSlots> = Vec::with_capacity(zones.len());
+    let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
+    let mut cumulative_retained = 0u64;
     for mask in zones {
-        prepared.push(prepare_mask_slots(
+        prepared.push(prepare_mask_slots_into_lease(
             &ZarrMaskSlotParams {
                 meta: &meta,
                 dims,
@@ -445,10 +542,14 @@ pub async fn timeseries_over_zones(
                 tile_w,
                 tile_h,
             },
+            Some(&caches.working_mem),
+            &mut req_lease,
+            &mut cumulative_retained,
             &mut active_map,
             &mut active_chunks,
         )?);
     }
+    let _req_lease = req_lease;
 
     let n_slices = resolved.raw_slices.len();
     let mut times = Vec::with_capacity(n_slices);
@@ -728,6 +829,9 @@ pub struct PreparedZonesTimeseries {
     pub features_slots: Vec<PreparedFeatureSlots>,
     pub fc_meta: Vec<(Option<Value>, Value)>,
     pub active_chunks: Vec<(u32, u32)>,
+    /// Single request-level working-memory lease covering all retained `ZoneChunkPixel` buffers
+    /// across `features_slots`.
+    pub(crate) _work_lease: cogzilla_raster::WorkingMemoryLease,
 }
 
 impl PreparedZonesTimeseries {
@@ -738,6 +842,7 @@ impl PreparedZonesTimeseries {
         geojson: &Value,
         coord_crs_model: Option<&CrsModel>,
         area_weighted: bool,
+        working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
     ) -> Result<Self, TilerError> {
         let tile_w = (plan.effective_chunk_shape[sel_var.dims.x_axis] as usize).max(1);
         let tile_h = (plan.effective_chunk_shape[sel_var.dims.y_axis] as usize).max(1);
@@ -747,6 +852,8 @@ impl PreparedZonesTimeseries {
         let mut active_chunks: Vec<(u32, u32)> = Vec::new();
         let mut features_slots: Vec<PreparedFeatureSlots> = Vec::new();
         let mut fc_meta: Vec<(Option<Value>, Value)> = Vec::new();
+        let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        let mut cumulative_retained = 0u64;
 
         if is_fc {
             let feats = geojson
@@ -758,7 +865,7 @@ impl PreparedZonesTimeseries {
             features_slots.reserve(feats.len());
             fc_meta.reserve(feats.len());
             for feat in feats {
-                let prepared = prepare_feature_slots(
+                let prepared = prepare_feature_slots_with_working_mem(
                     &ZarrFeatureSlotParams {
                         meta: sel_var.meta,
                         sel_var,
@@ -770,6 +877,9 @@ impl PreparedZonesTimeseries {
                         tile_w,
                         tile_h,
                     },
+                    working_mem,
+                    &mut req_lease,
+                    &mut cumulative_retained,
                     &mut active_map,
                     &mut active_chunks,
                 )?;
@@ -780,7 +890,7 @@ impl PreparedZonesTimeseries {
                 ));
             }
         } else {
-            let prepared = prepare_feature_slots(
+            let prepared = prepare_feature_slots_with_working_mem(
                 &ZarrFeatureSlotParams {
                     meta: sel_var.meta,
                     sel_var,
@@ -792,6 +902,9 @@ impl PreparedZonesTimeseries {
                     tile_w,
                     tile_h,
                 },
+                working_mem,
+                &mut req_lease,
+                &mut cumulative_retained,
                 &mut active_map,
                 &mut active_chunks,
             )?;
@@ -803,6 +916,7 @@ impl PreparedZonesTimeseries {
             features_slots,
             fc_meta,
             active_chunks,
+            _work_lease: req_lease,
         })
     }
 }
@@ -1369,6 +1483,7 @@ mod tests {
             &poly_geojson(0.0, 2.0, 2.0, 4.0),
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(!single.is_fc);
@@ -1398,7 +1513,7 @@ mod tests {
                 }
             ]
         });
-        let prep_fc = PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &fc, None, false)
+        let prep_fc = PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &fc, None, false, None)
             .unwrap();
         assert!(prep_fc.is_fc);
         assert_eq!(prep_fc.features_slots.len(), 3);
@@ -1413,9 +1528,151 @@ mod tests {
         // FeatureCollection missing 'features' -> BadRequest
         let bad_fc = json!({"type": "FeatureCollection"});
         assert!(matches!(
-            PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &bad_fc, None, false),
+            PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &bad_fc, None, false, None),
             Err(TilerError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn prepared_zones_timeseries_enforces_working_mem_and_holds_lease_1904() {
+        use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
+        use cogzilla_zarr::{ZarrCrs, ZarrGrid};
+
+        let (w, h) = (512usize, 512usize);
+        let meta = ArrayMeta::from_v2_value(
+            &json!({
+                "zarr_format": 2,
+                "shape": [2, h, w],
+                "chunks": [1, 256, 256],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }),
+            Some(&json!({ "_ARRAY_DIMENSIONS": ["time", "y", "x"] })),
+        )
+        .unwrap();
+        let dims = ArrangedDims {
+            rank: 3,
+            x_axis: 2,
+            y_axis: 1,
+            x_name: Some("x".to_string()),
+            y_name: Some("y".to_string()),
+            non_spatial: vec![cogzilla_zarr::NonSpatialAxis {
+                axis: 0,
+                name: Some("time".to_string()),
+                len: 2,
+            }],
+        };
+        let geo = ZarrGeo {
+            crs: ZarrCrs {
+                model: CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".to_string(),
+            },
+            grid: ZarrGrid::Regular(Affine2D {
+                a: 1.0 / (w as f64),
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: -1.0 / (h as f64),
+                f: 1.0,
+            }),
+            width: w as u32,
+            height: h as u32,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            x_dim: "x".to_string(),
+            y_dim: "y".to_string(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        };
+        let sel_var = SelectedVariable {
+            name: "temp".to_string(),
+            store_prefix: "temp".to_string(),
+            meta: &meta,
+            dims: dims.clone(),
+            valid_min: None,
+            valid_max: None,
+        };
+        let resolved = ResolvedTemporalAxis {
+            time_axis: 0,
+            time_dim_name: "time".to_string(),
+            pinned: Vec::new(),
+            raw_slices: vec![(0, 0.0), (1, 1.0)],
+            time_labels: HashMap::new(),
+            cf_time: None,
+        };
+        let plan = build_timeseries_plan(&meta, &dims, &resolved, None, false).unwrap();
+        let poly = poly_geojson(0.0, 0.0, 1.0, 1.0);
+
+        let expected_retained =
+            (w * h * std::mem::size_of::<crate::zarr::zonal::ZoneChunkPixel>()) as u64;
+        assert!(expected_retained >= 12 * 1024 * 1024);
+
+        // 1. Over-budget (10 MiB fits 6 MiB rasterization but NOT the ~14 MiB retained ZoneChunkPixel list) -> TooLarge.
+        let tight = Arc::new(WorkingMemoryBudget::new(10 * 1024 * 1024));
+        let err = PreparedZonesTimeseries::prepare(
+            &sel_var,
+            &geo,
+            &plan,
+            &poly,
+            None,
+            false,
+            Some(&tight),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
+            "expected WorkError::TooLarge, got {err:?}"
+        );
+        assert_eq!(tight.snapshot().live_bytes, 0);
+
+        // 2. Generous budget succeeds and holds the retained ZoneChunkPixel lease until dropped.
+        let generous = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
+        let prepared = PreparedZonesTimeseries::prepare(
+            &sel_var,
+            &geo,
+            &plan,
+            &poly,
+            None,
+            false,
+            Some(&generous),
+        )
+        .unwrap();
+        assert_eq!(
+            generous.snapshot().live_bytes,
+            expected_retained,
+            "PreparedZonesTimeseries must retain the ZoneChunkPixel lease while alive"
+        );
+        drop(prepared);
+        assert_eq!(generous.snapshot().live_bytes, 0);
+
+        // 3. Multi-feature FeatureCollection where each feature fits singly (~16 MiB peak <= 24 MiB)
+        //    but 2 features cumulatively exceed the 24 MiB budget (~30 MiB) -> TooLarge (413), not Busy (503).
+        let fc_two = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "id": 1, "properties": {}, "geometry": poly.clone() },
+                { "type": "Feature", "id": 2, "properties": {}, "geometry": poly }
+            ]
+        });
+        let mid_budget = Arc::new(WorkingMemoryBudget::new(24 * 1024 * 1024));
+        let err_fc = PreparedZonesTimeseries::prepare(
+            &sel_var,
+            &geo,
+            &plan,
+            &fc_two,
+            None,
+            false,
+            Some(&mid_budget),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_fc, TilerError::Work(WorkError::TooLarge { .. })),
+            "expected WorkError::TooLarge (not Busy) for oversized multi-feature collection, got {err_fc:?}"
+        );
+        assert_eq!(mid_budget.snapshot().live_bytes, 0);
     }
 
     #[tokio::test]

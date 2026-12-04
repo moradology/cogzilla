@@ -10,8 +10,11 @@ use cogzilla_kernel::{BandSource, SpectralExpr};
 use super::*;
 
 impl GpuBackend {
+    /// Deterministic `Auto` minimum pixel cutoff for unmasked / bbox / speckle GPU band
+    /// statistics (`512×1024` on unified memory / Apple GPUs, `512×512` on discrete GPUs) so
+    /// small rasters stay on exact CPU and large rasters never flip non-deterministically.
     #[inline]
-    pub(super) fn fused_stats_min_pixels(&self) -> usize {
+    pub(super) fn stats_auto_min_pixels(&self) -> usize {
         if self.ctx.info.unified_memory {
             512 * 1024
         } else {
@@ -27,12 +30,7 @@ impl GpuBackend {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
-        let raw = self.submit_coalesced_sync(CoalescedJob::WithStats {
-            inner: Box::new(inner),
-            nodata: None,
-            num_bins,
-            hist_range,
-        })?;
+        let raw = self.submit_coalesced_sync(inner.with_stats(None, num_bins, hist_range))?;
         Some(cogzilla_gpu::decode_stats_readback(
             &raw,
             total_pixels,
@@ -42,8 +40,8 @@ impl GpuBackend {
         ))
     }
 
-    /// Compute GPU-accelerated band statistics, histogram, and percentiles for large `f32`
-    /// rasters (`>= 262_144` pixels on discrete/Vulkan, `>= 524_288` on unified/Metal).
+    /// Compute GPU-accelerated band statistics, histogram, and percentiles for `f32` rasters,
+    /// gated deterministically by pixel cutoff under `Auto` (and `Always`/`Never` overrides).
     pub fn try_reduce_f32_stats(
         &self,
         pixels: &[f32],
@@ -56,13 +54,8 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        let min_px = if self.ctx.info.unified_memory {
-            512 * 1024
-        } else {
-            512 * 512
-        };
-        if pixels.len() < min_px {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+        if pixels.is_empty() {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
         let nodata_f32 = match nodata {
@@ -74,12 +67,16 @@ impl GpuBackend {
                 return None;
             }
         };
+        if !self.allow_deterministic_gpu(pixels.len(), self.stats_auto_min_pixels()) {
+            return None;
+        }
         let mut guard = self.lock_or_fallback(&self.stats)?;
         self.map_gpu_result(guard.reduce_f32(pixels, nodata_f32, num_bins, hist_range, percentiles))
     }
 
     /// Single-submit GPU weighted zonal statistics across one or more aligned bands sharing
-    /// the same analytical coverage mask `covs` and normalized per-row areas `row_areas`.
+    /// the same analytical coverage mask `covs` and normalized per-row areas `row_areas`,
+    /// gated deterministically by pixel cutoff under `Auto` (`512×512` unified / `256×256` discrete).
     pub fn try_reduce_weighted_zonal_stats(
         &self,
         bands: &[&[f32]],
@@ -89,17 +86,20 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
+        if bands.is_empty() {
+            self.record_fallback(GpuFallbackReason::Unsupported);
+            return None;
+        }
+        if cfg.covs.is_empty() {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
         let min_px = if self.ctx.info.unified_memory {
             512 * 512
         } else {
             256 * 256
         };
-        if bands.is_empty() {
-            self.record_fallback(GpuFallbackReason::Unsupported);
-            return None;
-        }
-        if cfg.covs.len() < min_px {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -121,7 +121,8 @@ impl GpuBackend {
 
     /// 1-pass fused GPU expression VM + single-submit weighted zonal statistics across `E`
     /// expressions sharing `1..=8` raw input bands, analytical coverage `covs`, and normalized
-    /// per-row areas `row_areas`.
+    /// per-row areas `row_areas`. Enforces the `1..=8` band hard cap BEFORE policy checks,
+    /// and gates `Auto` deterministically (`512×512` unified for 1 expr, `256×256` otherwise).
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         raw_bands: &[&[f32]],
@@ -132,17 +133,20 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
+        if raw_bands.is_empty() || raw_bands.len() > 8 || exprs.is_empty() {
+            self.record_fallback(GpuFallbackReason::Unsupported);
+            return None;
+        }
+        if cfg.covs.is_empty() {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
         let min_px = if self.ctx.info.unified_memory && exprs.len() < 2 {
             512 * 512
         } else {
             256 * 256
         };
-        if raw_bands.is_empty() || raw_bands.len() > 8 || exprs.is_empty() {
-            self.record_fallback(GpuFallbackReason::Unsupported);
-            return None;
-        }
-        if cfg.covs.len() < min_px {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -174,8 +178,12 @@ impl GpuBackend {
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
-            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+        if dst_w == 0 || dst_h == 0 {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
+        {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
@@ -207,7 +215,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         self.try_render_bbox_instrs_stats(expr.cache_key, coords, expr.srcs, instrs, stats)
     }
 
@@ -235,17 +243,16 @@ impl GpuBackend {
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(stats.resample, &coords)?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0
-            || dst_h == 0
-            || srcs.is_empty()
-            || srcs.len() > 8
-            || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels()
+        if srcs.is_empty() || srcs.len() > 8 {
+            self.record_fallback(GpuFallbackReason::Unsupported);
+            return None;
+        }
+        if dst_w == 0 || dst_h == 0 {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
         {
-            self.record_fallback(if srcs.is_empty() || srcs.len() > 8 {
-                GpuFallbackReason::Unsupported
-            } else {
-                GpuFallbackReason::BelowSizeThreshold
-            });
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
@@ -289,7 +296,12 @@ impl GpuBackend {
         }
         gpu_alg.gpu_mode()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
+        if dst_w == 0 || dst_h == 0 {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
+        {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
@@ -333,12 +345,18 @@ impl GpuBackend {
             || expr.srcs.is_empty()
             || expr.srcs.len() > 8
         {
+            self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
+        if dst_w == 0 || dst_h == 0 {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
+        {
             return None;
         }
         let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k));

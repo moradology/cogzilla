@@ -17,6 +17,17 @@
 //! - **Pixel-coverage early exit** ([`SampleGrid`], [`Coverage`]): tracks sample-grid coverage
 //!   as candidate scenes are scanned so catalogs stop reading as soon as every pixel is covered.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Query scene catalogs in `EPSG:3857` with priority & filters | [`SceneCatalog`], [`InMemoryCatalog`], [`MosaicJsonCatalog`], [`SceneEntry`], [`CatalogScene`], [`CatalogQuery`] |
+//! | Query partitioned STAC-GeoParquet catalogs with row-group pruning | `GeoparquetCatalog`, `GeoparquetOptions`, `is_geoparquet_catalog_uri`, `geoparquet` *(requires `native-io`)* |
+//! | Load MosaicJSON / STAC JSON catalogs & convert tile quadkeys/bboxes | [`load_catalog_json_file`], [`load_catalog_json_str`], [`load_catalog_json_str_for_uri`], [`tile_to_quadkey`], [`wgs84_bbox_to_3857`] |
+//! | Parse & evaluate OGC CQL2-Text/JSON filters and ISO-8601 intervals | [`cql2`], [`DatetimeRange`], [`parse_iso_datetime_bounds_ns`], [`epoch_int_to_ns`] |
+//! | Track pixel coverage & decode WKB footprints for early-exit scans | [`SampleGrid`], [`Coverage`], [`Polygon`], [`Ring`], [`decode_wkb_checked`], [`polygons_from_wkb`], [`wkb_envelope`] |
+//! | Inspect catalog errors and fatal-vs-skippable status | [`CatalogError`], [`ErrorKind`] |
+//!
 //! # Example
 //!
 //! Query an [`InMemoryCatalog`] via [`SceneCatalog`] and construct a [`SampleGrid`] for

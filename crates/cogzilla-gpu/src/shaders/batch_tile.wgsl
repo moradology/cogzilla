@@ -11,7 +11,7 @@ struct BatchParams {
     scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     /// GDAL widened vertical kernel scale (>= 1.0); values <= 1.0 take the fixed-tap fast path.
     scale_y: f32,
 }
@@ -27,13 +27,6 @@ struct BatchParams {
 /// Contiguous per-tile output words (tile_idx * tile_words + local_word)
 @group(0) @binding(5) var<storage, read_write> dst_words: array<u32>;
 
-fn sample_mode(u: f32, v: f32) -> f32 {
-    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
-        return sample_widened_1band(params.mode, u, v, params.scale_x, params.scale_y);
-    }
-    return sample_mode_1band(params.mode, u, v);
-}
-
 @compute @workgroup_size(16, 16, 1)
 fn batch_colormap_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.x;
@@ -46,12 +39,7 @@ fn batch_colormap_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = v_batch[tile_idx * params.tile_h + py];
     let val = sample_mode(u, v);
     let out_idx = (tile_idx * params.tile_h + py) * params.tile_w + px;
-    if (is_nan_f32(val)) {
-        dst_words[out_idx] = 0u;
-    } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[out_idx] = cmap_lut[u32(scaled)];
-    }
+    dst_words[out_idx] = value_to_rgba8(val);
 }
 
 /// 3D batched IndexedU8 dispatch: gid.z = tile_idx, each invocation packs 4 horizontal pixels into 1 u32.
@@ -73,11 +61,7 @@ fn batch_colormap_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
         let px = base_x + k;
         if (px < params.tile_w) {
             let val = sample_mode(u_batch[u_base + px], v);
-            var idx: u32 = 0u;
-            if (!is_nan_f32(val)) {
-                let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-                idx = max(1u, u32(scaled));
-            }
+            let idx = value_to_indexed_u8(val);
             packed = packed | ((idx & 0xffu) << (k * 8u));
         }
     }

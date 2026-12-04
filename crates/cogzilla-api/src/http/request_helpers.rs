@@ -20,6 +20,50 @@ pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
+/// Resolved tile grid plan for integer-buffered (base `GeoBox` + `buffer_px`) and
+/// fractional-buffered (already-expanded `GeoBox` + `buffer_px == 0`) tile requests.
+pub(super) struct TileGridPlan {
+    pub(super) geobox: cogzilla_tiler::deps::tms::GeoBox,
+    pub(super) buffer_px: u32,
+    pub(super) out_dim: u32,
+    pub(super) out_bbox: [f64; 4],
+}
+
+pub(super) fn build_tile_geobox(
+    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    tms_name: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_size: u32,
+    buffer: f32,
+) -> Result<TileGridPlan, EngineError> {
+    let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms_name} matrix"));
+    if buffer.fract() == 0.0 {
+        let geobox = cogzilla_tiler::deps::tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(tile_size))
+            .map_err(|_| oob())?;
+        let buffer_px = buffer as u32;
+        let (out_dim, out_bbox) = if buffer_px == 0 {
+            (tile_size, geobox.bounds())
+        } else {
+            let padded = geobox.pad_pixels(buffer_px)?;
+            (padded.width, padded.bounds())
+        };
+        Ok(TileGridPlan { geobox, buffer_px, out_dim, out_bbox })
+    } else {
+        let out_bbox = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(oob)?;
+        let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+        let geobox = cogzilla_tiler::deps::tms::GeoBox::from_bbox(
+            out_bbox,
+            tms_def.crs_model()?,
+            out_dim,
+            out_dim,
+        )?
+        .try_with_epsg(tms_def.epsg)?;
+        Ok(TileGridPlan { geobox, buffer_px: 0, out_dim, out_bbox })
+    }
+}
+
 pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
     cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
@@ -763,6 +807,34 @@ mod tests {
         assert!((buffered[1] - (min_y - pad_y)).abs() < 1e-6);
         assert!((buffered[2] - (max_x + pad_x)).abs() < 1e-6);
         assert!((buffered[3] - (max_y + pad_y)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
+        let wm = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
+
+        let p0 = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 0.0).unwrap();
+        assert_eq!((p0.buffer_px, p0.out_dim, p0.geobox.width), (0, 256, 256));
+        assert_eq!(p0.out_bbox, web_mercator_buffered_3857_bbox(2, 1, 1, 0.0, 256));
+
+        let p_int = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 8.0).unwrap();
+        assert_eq!((p_int.buffer_px, p_int.out_dim, p_int.geobox.width), (8, 272, 256));
+
+        let p_frac = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 0.5).unwrap();
+        assert_eq!((p_frac.buffer_px, p_frac.out_dim, p_frac.geobox.width), (0, 257, 257));
+        let expected_frac = web_mercator_buffered_3857_bbox(2, 1, 1, 0.5, 256);
+        for i in 0..4 {
+            assert!((p_frac.out_bbox[i] - expected_frac[i]).abs() < 1e-5);
+        }
+
+        // Named TMS preserves EPSG on fractional buffers and rejects OOB with NotFound.
+        let crs84 = cogzilla_tiler::deps::tms::lookup_tms("WorldCRS84Quad").unwrap();
+        let p_crs84 = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 0, 0, 256, 0.5).unwrap();
+        assert_eq!(p_crs84.geobox.epsg, Some(crs84.epsg));
+        let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0).err().unwrap();
+        assert!(matches!(err, EngineError::NotFound(_)));
+        let err_frac = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.5).err().unwrap();
+        assert!(matches!(err_frac, EngineError::NotFound(_)));
     }
 
     #[test]

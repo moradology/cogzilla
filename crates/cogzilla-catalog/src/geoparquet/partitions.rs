@@ -440,11 +440,13 @@ fn parse_min_max_pair(
         }
         (Value::Bool(a), Value::Bool(b)) => PropertyBound::Bool(*a, *b),
         (Value::String(a), Value::String(b)) => {
-            if (prop == "datetime" || prop == "properties.datetime")
-                && let (Some((ta, _)), Some((tb, db))) =
-                    (parse_rfc3339_to_utc_ns(a), parse_rfc3339_to_utc_ns(b))
+            // Only promote single-value partition constants (a == b) to TimestampNs;
+            // multi-value lexical string min/max bounds do not preserve chronological order (#1988).
+            if a == b
+                && (prop == "datetime" || prop == "properties.datetime")
+                && let Some((ta, da)) = parse_rfc3339_to_utc_ns(a)
             {
-                PropertyBound::TimestampNs(ta, if db { tb + NS_PER_DAY - 1 } else { tb })
+                PropertyBound::TimestampNs(ta, if da { ta + NS_PER_DAY - 1 } else { ta })
             } else {
                 PropertyBound::StrRange(a.clone(), b.clone())
             }
@@ -700,7 +702,31 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
     let mut partitions = Vec::with_capacity(data_entries.len());
     for entry in data_entries {
+        if let Some(status) = entry.get("status") {
+            let is_deleted = match status {
+                Value::Number(n) => n.as_i64() == Some(2),
+                Value::String(s) => s.eq_ignore_ascii_case("DELETED"),
+                _ => false,
+            };
+            if is_deleted {
+                continue;
+            }
+        }
         let df = entry.get("data_file").unwrap_or(&entry);
+        if let Some(content) = df.get("content")
+            && !content.is_null()
+        {
+            let is_data = match content {
+                Value::Number(n) => n.as_i64() == Some(0),
+                Value::String(s) => s.eq_ignore_ascii_case("DATA"),
+                _ => false,
+            };
+            if !is_data {
+                return Err(CatalogError::BadRequest(format!(
+                    "unsupported Iceberg delete file content {content}; merge-on-read delete files are not supported"
+                )));
+            }
+        }
         let Some(raw_path) = df
             .get("file_path")
             .or_else(|| df.get("uri"))
@@ -1292,17 +1318,22 @@ mod tests {
         let b = parse_property_bound_value("valid", &json!([false, true]), None).unwrap();
         assert!(matches!(b.bound, Some(PropertyBound::Bool(false, true))));
 
-        let dt = parse_property_bound_value(
+        // Multi-value datetime string bounds stay StrRange; single-value constant promotes to TimestampNs.
+        let dt_range = parse_property_bound_value(
             "datetime",
             &json!(["2024-06-01", "2024-06-02"]),
             None,
         )
         .unwrap();
-        let d1 = days_from_civil(2024, 6, 1) as i128 * NS_PER_DAY;
-        let d2_end = days_from_civil(2024, 6, 2) as i128 * NS_PER_DAY + NS_PER_DAY - 1;
         assert!(matches!(
-            dt.bound,
-            Some(PropertyBound::TimestampNs(a, b)) if a == d1 && b == d2_end
+            dt_range.bound,
+            Some(PropertyBound::StrRange(ref a, ref b)) if a == "2024-06-01" && b == "2024-06-02"
+        ));
+        let dt_const = parse_property_bound_value("datetime", &json!("2024-06-01"), None).unwrap();
+        let d1 = days_from_civil(2024, 6, 1) as i128 * NS_PER_DAY;
+        assert!(matches!(
+            dt_const.bound,
+            Some(PropertyBound::TimestampNs(a, b)) if a == d1 && b == d1 + NS_PER_DAY - 1
         ));
 
         // Non-datetime string uses StrRange
@@ -1532,7 +1563,12 @@ mod tests {
         store.insert(
             "https://cdn.example/warehouse/stac/m0.json",
             serde_json::to_vec(&json!({
-                "entries": [{"data_file": {"file_path": "data/from_manifest.parquet", "record_count": 7}}]
+                "entries": [
+                    {"status": 0, "data_file": {"file_path": "data/from_manifest.parquet", "record_count": 7}},
+                    {"status": 1, "data_file": {"file_path": "data/added.parquet", "record_count": 3}},
+                    {"status": 2, "data_file": {"file_path": "data/deleted_num.parquet", "record_count": 9}},
+                    {"status": "DELETED", "data_file": {"file_path": "data/deleted_str.parquet", "record_count": 4}}
+                ]
             }))
             .unwrap(),
         );
@@ -1550,12 +1586,40 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ml_parts.len(), 1);
+        assert_eq!(ml_parts.len(), 2);
         assert_eq!(
             ml_parts[0].uri,
             "https://cdn.example/warehouse/stac/data/from_manifest.parquet"
         );
         assert_eq!(ml_parts[0].num_rows, Some(7));
+        assert_eq!(
+            ml_parts[1].uri,
+            "https://cdn.example/warehouse/stac/data/added.parquet"
+        );
+        assert_eq!(ml_parts[1].num_rows, Some(3));
+
+        // Live delete file (content != 0 / "DATA") rejected explicitly.
+        store.insert(
+            "https://cdn.example/warehouse/stac/m_del.json",
+            serde_json::to_vec(&json!({
+                "entries": [{"status": 1, "data_file": {"content": 1, "file_path": "data/pos_del.parquet"}}]
+            }))
+            .unwrap(),
+        );
+        store.insert(
+            "https://cdn.example/warehouse/stac/snap-del.json",
+            serde_json::to_vec(&json!({"manifests": [{"manifest_path": "m_del.json"}]})).unwrap(),
+        );
+        let del_meta = json!({
+            "format-version": 2,
+            "location": "https://cdn.example/warehouse/stac/",
+            "current-snapshot-id": 1,
+            "snapshots": [{"snapshot-id": 1, "manifest-list": "snap-del.json"}]
+        });
+        assert!(matches!(
+            parse_iceberg_metadata(&store, "https://cdn.example/warehouse/stac/metadata.json", true, &del_meta).await,
+            Err(CatalogError::BadRequest(_))
+        ));
 
         // 3) Avro manifest-list rejected with clear BadRequest
         let avro_meta = json!({

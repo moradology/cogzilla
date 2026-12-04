@@ -1216,10 +1216,20 @@ pub async fn fetch_s3_object_capped(
     max_bytes: usize,
 ) -> Result<bytes::Bytes, IoError> {
     Ok(
-        fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None)
+        fetch_s3_object_capped_with_meta(ctx, bucket, key, range_header, max_bytes)
             .await?
             .bytes,
     )
+}
+
+pub(crate) async fn fetch_s3_object_capped_with_meta(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    range_header: Option<&str>,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None).await
 }
 
 /// Execute a ranged S3 `GET` returning full [`crate::error::RangeResponse`] metadata (`ETag`,
@@ -1424,28 +1434,17 @@ pub(crate) async fn revalidate_s3_object(
             return Ok(true);
         }
         if status == 200 || status == 206 {
-            let resp_etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let resp_lm = resp
-                .headers()
-                .get("last-modified")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
             if region_redirected {
                 bucket_region_cache().insert(region_key.clone(), region.clone());
             }
-            let unchanged = match (&validator.etag, &resp_etag) {
-                (Some(exp), Some(got)) => exp == got,
-                _ => match (&validator.last_modified, &resp_lm) {
-                    (Some(exp), Some(got)) => exp == got,
-                    _ => false,
+            let unchanged = crate::range_classify::matches_revalidation(
+                validator,
+                crate::range_classify::ValidatorHeaders {
+                    etag: resp_etag.as_deref(),
+                    last_modified: resp_lm.as_deref(),
                 },
-            };
+            );
             // Keep the origin `AimdPermit` across the bounded 206 body drain so a stalled body
             // or cancelled caller never overshoots origin concurrency (#1666).
             let drained_ok = if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
@@ -1860,138 +1859,9 @@ async fn fetch_s3_inner(
         };
 
         let status = resp.status().as_u16();
-        if status == 412 && validator.is_some() {
-            return Err(IoError::SourceChanged {
-                url: crate::error::redact_http_url(&url),
-            });
-        }
-        // Reject HTTP 200 when a non-zero start range was requested: the upstream ignored Range
-        // and sent bytes from offset 0, which would silently corrupt tile/IFD parsing.
-        if status == 200
-            && let Some(rng) = range_header
-            && ((!rng.starts_with("bytes=0-") && !rng.starts_with("bytes=-"))
-                || max_bytes.is_some_and(|cap| {
-                    resp.content_length().is_some_and(|cl| cl > cap as u64)
-                }))
-        {
-            return Err(IoError::RangeNotSupported {
-                url: crate::error::redact_http_url(&url),
-            });
-        }
-        if status == 206
-            && let Some(rng) = range_header
-            && let Some(req_start) = crate::error::parse_range_header_start(rng)
-            && !crate::error::validate_content_range_start(&resp, req_start)
-        {
-            return Err(IoError::RangeNotSupported {
-                url: crate::error::redact_http_url(&url),
-            });
-        }
-        if status == 200 || status == 206 {
-            let resp_etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let resp_lm = resp
-                .headers()
-                .get("last-modified")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(v) = validator {
-                let empty_body = resp.content_length() == Some(0);
-                if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
-                    v.check_headers(
-                        &url,
-                        resp_etag.as_deref(),
-                        resp_lm.as_deref(),
-                        strong_etag.is_some(),
-                    )?;
-                }
-            }
-            let content_range_total = if status == 206 {
-                crate::error::parse_content_range_total(&resp)
-            } else {
-                None
-            };
-            // The body can still fail after a good status line (connection reset mid-transfer)
-            // or trickle past the total fetch deadline.
-            let body_future = async {
-                if let Some(cap) = max_bytes {
-                    crate::retry::read_response_capped(resp, cap).await
-                } else {
-                    resp.bytes().await.map_err(IoError::Http)
-                }
-            };
-            match tokio::time::timeout_at(overall_deadline, body_future).await {
-                Ok(Ok(body)) => {
-                    if let Some(p) = permit {
-                        p.on_success();
-                    }
-                    if region_redirected {
-                        bucket_region_cache().insert(region_key.clone(), region.clone());
-                    }
-                    if let Some(m) = metrics {
-                        m.remote_bytes_fetched
-                            .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let total_size = if status == 206 {
-                        content_range_total
-                    } else {
-                        Some(body.len() as u64)
-                    };
-                    return Ok(crate::error::RangeResponse {
-                        bytes: body,
-                        etag: resp_etag,
-                        last_modified: resp_lm,
-                        total_size,
-                    });
-                }
-                Ok(Err(IoError::ResponseTooLarge { .. }))
-                    if status == 200 && range_header.is_some() =>
-                {
-                    return Err(IoError::RangeNotSupported {
-                        url: crate::error::redact_http_url(&url),
-                    });
-                }
-                Ok(Err(IoError::Http(e))) => {
-                    if let Some(p) = permit {
-                        if e.is_timeout() {
-                            p.on_throttle();
-                        } else {
-                            drop(p);
-                        }
-                    }
-                    if attempt < cfg.max_retries
-                        && is_retryable_transport_error(&e)
-                        && crate::retry::sleep_before_retry(
-                            retry_backoff_duration(attempt, None),
-                            overall_deadline,
-                        )
-                        .await
-                    {
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(IoError::Http(e.without_url()));
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    if let Some(p) = permit {
-                        p.on_throttle();
-                    }
-                    return Err(crate::retry::deadline_exceeded_error(
-                        fetch_deadline,
-                        &crate::error::redact_http_url(&url),
-                    ));
-                }
-            }
-        }
-
         // Automatic S3 bucket region discovery on 301 / 307 / 400 / 403 with `x-amz-bucket-region`.
         // Strictly validate region syntax to prevent SSRF/credential exfiltration via spoofed headers.
+        // Must run BEFORE terminal classification so wrong-region responses redirect once.
         if let Some(discovered) =
             discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
@@ -2001,43 +1871,143 @@ async fn fetch_s3_inner(
             continue;
         }
 
-        // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
-        // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.
-        if is_retryable_status(status) {
-            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            // Drop the unread error response *before* releasing the origin permit and sleeping
-            // so a stalled 429/503 body never holds a connection past permit release (#1666).
-            drop(resp);
-            if let Some(p) = permit {
-                if crate::retry::is_throttle_response(status, has_retry_after) {
-                    p.on_throttle();
-                } else {
-                    drop(p);
+        let redacted_url = crate::error::redact_http_url(&url);
+        let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
+        let shape = crate::range_classify::parse_range_header_shape(range_header);
+        let read_spec = crate::range_classify::ReadSpec {
+            url_redacted: &redacted_url,
+            shape,
+            pin: crate::range_classify::PinPolicy::IfMatchWhenStrong(validator),
+            max_full_response_len: max_bytes.map(|cap| cap as u64),
+        };
+        let head =
+            crate::retry::reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
+        let decision = match crate::range_classify::classify_read(&read_spec, &head) {
+            Ok(d) => d,
+            Err(err) => return Err(attach_credential_diagnostic(err, fallback_error)),
+        };
+
+        let (is_partial, content_range_total) = match decision {
+            crate::range_classify::ReadDecision::Partial { total } => (true, total),
+            crate::range_classify::ReadDecision::Full => (false, None),
+            crate::range_classify::ReadDecision::Retryable => {
+                // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
+                // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.
+                let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                // Drop the unread error response *before* releasing the origin permit and sleeping
+                // so a stalled 429/503 body never holds a connection past permit release (#1666).
+                drop(resp);
+                if let Some(p) = permit {
+                    if crate::retry::is_throttle_response(status, has_retry_after) {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
                 }
+                if attempt < cfg.max_retries
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, retry_after),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(attach_credential_diagnostic(
+                    IoError::HttpStatus {
+                        status,
+                        url: redacted_url,
+                    },
+                    fallback_error,
+                ));
             }
-            if attempt < cfg.max_retries
-                && crate::retry::sleep_before_retry(
-                    retry_backoff_duration(attempt, retry_after),
-                    overall_deadline,
-                )
-                .await
+            crate::range_classify::ReadDecision::Unsatisfiable => {
+                return Err(attach_credential_diagnostic(
+                    IoError::HttpStatus {
+                        status: 416,
+                        url: redacted_url,
+                    },
+                    fallback_error,
+                ));
+            }
+        };
+
+        // The body can still fail after a good status line (connection reset mid-transfer)
+        // or trickle past the total fetch deadline.
+        let body_future = async {
+            if let Some(cap) = max_bytes {
+                crate::retry::read_response_capped(resp, cap).await
+            } else {
+                resp.bytes().await.map_err(IoError::Http)
+            }
+        };
+        match tokio::time::timeout_at(overall_deadline, body_future).await {
+            Ok(Ok(body)) => {
+                if let Some(p) = permit {
+                    p.on_success();
+                }
+                if region_redirected {
+                    bucket_region_cache().insert(region_key.clone(), region.clone());
+                }
+                if let Some(m) = metrics {
+                    m.remote_bytes_fetched
+                        .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                let total_size = if is_partial {
+                    content_range_total
+                } else {
+                    Some(body.len() as u64)
+                };
+                return Ok(crate::error::RangeResponse {
+                    bytes: body,
+                    etag: resp_etag,
+                    last_modified: resp_lm,
+                    total_size,
+                });
+            }
+            Ok(Err(IoError::ResponseTooLarge { .. }))
+                if !is_partial && range_header.is_some() =>
             {
-                attempt += 1;
-                continue;
+                return Err(IoError::RangeNotSupported { url: redacted_url });
+            }
+            Ok(Err(IoError::Http(e))) => {
+                if let Some(p) = permit {
+                    if e.is_timeout() {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
+                }
+                if attempt < cfg.max_retries
+                    && is_retryable_transport_error(&e)
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, None),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(IoError::Http(e.without_url()));
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if let Some(p) = permit {
+                    p.on_throttle();
+                }
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &redacted_url,
+                ));
             }
         }
-        return Err(attach_credential_diagnostic(
-            IoError::HttpStatus {
-                status,
-                url: crate::error::redact_http_url(&url),
-            },
-            fallback_error,
-        ));
     }
 }
 
@@ -2518,5 +2488,483 @@ mod uri_tests {
             }
             other => panic!("expected HttpStatus 403, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::error::RemoteValidator;
+        use crate::limiter::AimdLimiter;
+        use crate::IoMetrics;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let headers_sent = Arc::new(tokio::sync::Notify::new());
+        let headers_sent_srv = Arc::clone(&headers_sent);
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                headers_sent_srv.notify_one();
+                // Intentionally withhold the 1-byte body to stall the drain while keeping the
+                // listener and socket alive until the test aborts this task.
+                std::future::pending::<()>().await;
+            }
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1));
+        let metrics = Arc::new(IoMetrics::default());
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let mut reval_fut = Box::pin(revalidate_s3_object(
+            &ctx,
+            "test-bucket",
+            "trickle.tif",
+            &validator,
+        ));
+
+        tokio::select! {
+            _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
+            _ = headers_sent.notified() => {}
+        }
+        tokio::select! {
+            _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        assert_eq!(
+            limiter.in_flight(),
+            1,
+            "origin AimdPermit must stay held while S3 206 body drain is stalled"
+        );
+
+        drop(reval_fut);
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "dropping stalled S3 revalidation must release origin AimdPermit immediately"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::error::RemoteValidator;
+        use crate::limiter::AimdLimiter;
+        use crate::IoMetrics;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                std::future::pending::<()>().await;
+            }
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1).with_fetch_deadline(Duration::from_millis(120)));
+        let metrics = Arc::new(IoMetrics::default());
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let unchanged = tokio::time::timeout(
+            Duration::from_secs(5),
+            revalidate_s3_object(&ctx, "test-bucket", "deadline.tif", &validator),
+        )
+        .await
+        .expect("S3 206 body drain must be bounded by overall_deadline")
+        .expect("matching ETag 206 with timed-out drain should still return Ok(true)");
+
+        assert!(unchanged);
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "origin AimdPermit must be released after bounded S3 206 drain timeout"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_retry_1666() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use crate::IoMetrics;
+        use crate::limiter::AimdLimiter;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_conn_closed_tx, first_conn_closed_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _keep_listener = &listener;
+
+            // Attempt 1: send 503 with Retry-After and an unread stalled body; verify the client
+            // drops the response (closing the connection) before releasing the permit & retrying.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock1.read(&mut buf).await;
+            let hdr503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 1024\r\n\r\n";
+            let _ = sock1.write_all(hdr503.as_bytes()).await;
+            let _ = sock1.flush().await;
+            tokio::spawn(async move {
+                let mut eof = [0u8; 16];
+                if let Ok(0) | Err(_) = sock1.read(&mut eof).await {
+                    let _ = first_conn_closed_tx.send(());
+                }
+            });
+
+            // Attempt 2: fresh connection returns 206 Partial Content.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let resp206 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nABCD";
+            let _ = sock2.write_all(resp206.as_bytes()).await;
+            let _ = sock2.flush().await;
+
+            std::future::pending::<()>().await;
+            #[allow(unreachable_code)]
+            let _ = _keep_listener;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 1,
+        };
+        let limiter = Arc::new(AimdLimiter::new(1, 1));
+        let metrics = Arc::new(IoMetrics::default());
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: Some(&limiter),
+            metrics: Some(&metrics),
+        };
+
+        let rr = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_s3_range_with_meta(&ctx, "test-bucket", "retry.tif", "bytes=0-3", 4, None),
+        )
+        .await
+        .expect("S3 503 retry test timed out")
+        .expect("second attempt should succeed with 206");
+
+        assert_eq!(rr.bytes.as_ref(), b"ABCD");
+        assert_eq!(limiter.in_flight(), 0);
+        assert_eq!(limiter.throttle_events(), 1);
+        tokio::time::timeout(Duration::from_secs(2), first_conn_closed_rx)
+            .await
+            .expect("unread 503 response connection was not closed before retry")
+            .expect("connection-closed notifier dropped unexpectedly");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "ETag: \"etag-new\"\r\n",
+                "Content-Range: bytes 0-3/100\r\n",
+                "Content-Length: 4\r\n",
+                "\r\n",
+                "ABCD",
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://user:supersecret@{addr}")),
+            requester_pays: false,
+            no_sign_request: true,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"etag-old\"".to_string()),
+            last_modified: None,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_s3_range_with_meta(
+                &S3RequestContext {
+                    client: &client,
+                    cfg: &cfg,
+                    dynamic_creds: None,
+                    limiter: None,
+                    metrics: None,
+                },
+                "priv-bucket",
+                "scene.tif",
+                "bytes=0-3",
+                4,
+                Some(&validator),
+            )
+            .await
+            .unwrap_err();
+            srv.await.unwrap();
+            err
+        })
+        .await
+        .expect("S3 validator redaction test timed out");
+
+        match err {
+            IoError::SourceChanged { url } => {
+                assert!(
+                    !url.contains("supersecret") && !url.contains("user:"),
+                    "expected credentials/query to be redacted in SourceChanged url, got: {url}"
+                );
+                assert!(
+                    url.contains("/priv-bucket/scene.tif"),
+                    "expected bucket/key path preserved in redacted url, got: {url}"
+                );
+            }
+            other => panic!("expected SourceChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed_1901() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                ETag: \"v2\"\r\n\
+                Content-Range: bytes */64\r\n\
+                Content-Length: 0\r\n\
+                Connection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let err = fetch_s3_range_with_meta(
+            &S3RequestContext {
+                client: &client,
+                cfg: &cfg,
+                dynamic_creds: None,
+                limiter: None,
+                metrics: None,
+            },
+            "test-bucket",
+            "shrunk.tif",
+            "bytes=4096-8191",
+            4096,
+            Some(&validator),
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+
+        assert!(
+            matches!(err, IoError::SourceChanged { .. }),
+            "expected SourceChanged on S3 416 with changed ETag, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_bare_416_under_strong_etag_pin_returns_http_status_416_1901() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                Content-Range: bytes */64\r\n\
+                Content-Length: 0\r\n\
+                Connection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let err = fetch_s3_range_with_meta(
+            &S3RequestContext {
+                client: &client,
+                cfg: &cfg,
+                dynamic_creds: None,
+                limiter: None,
+                metrics: None,
+            },
+            "test-bucket",
+            "truncated.tif",
+            "bytes=4096-8191",
+            4096,
+            Some(&validator),
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+
+        assert!(
+            matches!(err, IoError::HttpStatus { status: 416, .. }),
+            "expected HttpStatus 416 on bare S3 416 under strong ETag pin, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\n\
+                    Content-Length: 10\r\n\
+                    Connection: close\r\n\r\n\
+                    0123456789";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: None,
+            metrics: None,
+        };
+
+        for rng in ["Bytes=5-9", "items=0-9"] {
+            let err = fetch_s3_object_capped(&ctx, "test-bucket", "obj.bin", Some(rng), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, IoError::RangeNotSupported { .. }),
+                "expected RangeNotSupported for Range: {rng:?} on 200 OK, got {err:?}"
+            );
+        }
+
+        srv.await.unwrap();
     }
 }

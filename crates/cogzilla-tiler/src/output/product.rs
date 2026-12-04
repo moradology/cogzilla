@@ -38,6 +38,15 @@ impl ValidatedProduct {
                 "pansharpen requires 4 or 5 bands, got {band_count}"
             )));
         }
+        if let RenderStyle::Dem {
+            math: Some(prog), ..
+        } = style
+            && prog.used_bands.is_empty()
+        {
+            return Err(TilerError::BadRequest(
+                "a terrain algorithm's expression must read a band".into(),
+            ));
+        }
         let is_vector_style = matches!(style, RenderStyle::Vector { .. });
         let reject_multiband_visual = || -> Option<TilerError> {
             match style {
@@ -176,6 +185,20 @@ mod tests {
         assert!(
             ValidatedProduct::classify(&vec_style, &TilerOutputFormat::Raster(OutputFormat::Png))
                 .is_err()
+        );
+
+        let const_dem = RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_raster::DemAlgorithm::Slope { z_factor: 1.0 },
+            rescale: (0.0, 90.0),
+            colormap: cogzilla_kernel::ColormapName::Terrain,
+            math: Some(cogzilla_kernel::ExprProgram::compile("5").unwrap()),
+        };
+        let err = ValidatedProduct::classify(&const_dem, &TilerOutputFormat::Raster(OutputFormat::Png))
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::error::TilerError::BadRequest(msg) if msg.contains("a terrain algorithm's expression must read a band")),
+            "expected constant DEM expression BadRequest, got {err:?}"
         );
     }
 }

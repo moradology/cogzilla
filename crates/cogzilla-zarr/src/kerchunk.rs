@@ -11,9 +11,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use serde_json::Value;
 
-use crate::codecs::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrStore};
-use crate::virtual_store::{ChunkLocation, VirtualChunkResolver, virtual_target_error};
+use crate::virtual_store::{ChunkLocation, ChunkTarget, VirtualChunkResolver};
 use crate::{ZarrError, ZarrVersion};
 
 /// Default upper bound (128 MiB) when loading a Kerchunk v1 JSON manifest.
@@ -255,6 +254,31 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
     }
 }
 
+impl<S: ZarrStore> KerchunkStore<S> {
+    fn resolve_target(&self, trimmed: &str) -> Option<ChunkTarget> {
+        if let Some(loc) = self.refs.get(trimmed) {
+            return Some(ChunkTarget::from(loc.clone()));
+        }
+        if trimmed == ".zmetadata" {
+            return self.synthesize_v2_consolidated().map(ChunkTarget::Inline);
+        }
+        None
+    }
+
+    fn prepare_read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> (
+        &'a dyn ZarrStore,
+        &'a str,
+        impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
+    ) {
+        let trimmed = key.trim_start_matches('/');
+        let target = self.resolve_target(trimmed);
+        (&self.inner, trimmed, std::future::ready(Ok(target)))
+    }
+}
+
 impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
     fn has_decoded_chunk_cache(&self) -> bool {
         self.inner.has_decoded_chunk_cache()
@@ -280,61 +304,14 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
         self.inner.put_decoded_chunk_at(key, generation, bytes);
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let trimmed = key.trim_start_matches('/');
-        Box::pin(async move {
-            let Some(loc) = self.refs.get(trimmed) else {
-                if trimmed == ".zmetadata"
-                    && let Some(synthesized) = self.synthesize_v2_consolidated()
-                {
-                    return Ok(Some(synthesized));
-                }
-                return Ok(None);
-            };
-            match loc {
-                ChunkLocation::Inline(bytes) => Ok(Some(bytes.clone())),
-                ChunkLocation::StoreKey(k) => self.inner.get(k).await,
-                ChunkLocation::WholeObject { uri } => {
-                    self.inner.check_external_uri(uri)?;
-                    match self
-                        .inner
-                        .get_external_object(uri, MAX_DECODED_CHUNK_BYTES)
-                        .await
-                    {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(trimmed, uri, None)),
-                        Err(err) => Err(virtual_target_error(trimmed, uri, Some(err))),
-                    }
-                }
-                ChunkLocation::ByteRange {
-                    uri,
-                    offset,
-                    length,
-                } => {
-                    self.inner.check_external_uri(uri)?;
-                    if *length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: trimmed.to_string(),
-                            bytes: usize::try_from(*length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let mut res = match self
-                        .inner
-                        .get_external_ranges(uri, &[(*offset, *length)])
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return Err(virtual_target_error(trimmed, uri, Some(err))),
-                    };
-                    match res.pop().flatten() {
-                        Some(raw) => Ok(Some(raw)),
-                        None => Err(virtual_target_error(trimmed, uri, None)),
-                    }
-                }
-            }
-        })
+    fn get_resolved_store_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
     }
+
+    crate::impl_resolved_reads!();
 
     fn list_dir<'a>(
         &'a self,

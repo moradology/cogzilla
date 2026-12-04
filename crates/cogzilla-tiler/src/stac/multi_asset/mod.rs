@@ -3,30 +3,31 @@
 
 mod render;
 
+use std::future::Future;
 use std::sync::Arc;
 
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_io::{MaybeSend, OpenedCog};
+use cogzilla_kernel::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
-use crate::bbox::core::{
-    BboxRenderRequest, render_same_grid_bbox_preleased, render_same_grid_bbox_with_ortho,
-    reserve_multi_asset_planes_working_mem,
+use crate::bbox::core::reserve_multi_asset_planes_working_mem;
+#[cfg(test)]
+use crate::bbox::mixed_grid::FootprintCombine;
+use crate::bbox::mixed_grid::{
+    AssetSlotSource, cog_native_crs_and_bbox, sample_cog_slot_plane_inner,
 };
-pub(crate) use crate::bbox::mixed_grid::{
-    apply_bool_mask_nan, collect_needed_bands, crop_2d_f32, le_bytes_to_f32_vec, pad_bbox_for_halo,
-    slot_band_at,
-};
+pub(crate) use crate::bbox::mixed_grid::{SlotFootprintParams, crop_2d_f32, le_bytes_to_f32_vec};
+pub use crate::bbox::mixed_grid::SlotPlaneParams;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TilerContext, block_in_place_if_multithread};
 use crate::error::TilerError;
-use crate::ortho::OrthoOptions;
-use crate::plan::{BandSelection, ReadOpts, RenderStyle};
+use crate::plan::{BandSelection, ReadOpts};
 use crate::stac::assets::StacRasterAsset;
+#[cfg(test)]
 use crate::stac::item::EpochFootprintMode;
 
 pub use crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho;
@@ -63,33 +64,45 @@ pub(crate) fn f32_planes_to_raster_buffer(
     }
 }
 
-/// Parameters for [`sample_slot_plane`] and [`sample_slot_plane_mode`].
-#[derive(Debug, Clone, Copy)]
-pub struct SlotPlaneParams<'a> {
-    /// 1-based source band index.
-    pub src_band: u16,
-    /// Effective bounding box in `eff_crs`.
-    pub eff_bbox: [f64; 4],
-    /// Effective coordinate reference system.
-    pub eff_crs: &'a CrsModel,
-    /// Output width in pixels.
-    pub w: usize,
-    /// Output height in pixels.
-    pub h: usize,
-    /// Optional polygon mask in `eff_crs`.
-    pub poly_mask: Option<&'a PolygonMask>,
-    /// Resampling kernel.
-    pub resample: ResampleMode,
-    /// Optional nodata override.
-    pub nodata_override: Option<f64>,
-    /// Whether to preserve an alpha mask.
-    pub return_mask: bool,
-    /// Whether to apply band scale/offset unscaling.
-    pub sub_unscale: bool,
-    /// Orthorectification options.
-    pub ortho: &'a OrthoOptions,
-    /// Whether to render directly in native pixel space.
-    pub native_preview: bool,
+impl<Z: crate::stac::ZarrByteStore> AssetSlotSource for StacRasterAsset<Z> {
+    fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
+        StacRasterAsset::as_cog(self)
+    }
+
+    fn native_crs_and_bbox(&self) -> Result<(CrsModel, [f64; 4]), TilerError> {
+        match self {
+            Self::Cog(cog) => cog_native_crs_and_bbox(cog),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(z) => Ok((z.geo.crs.model.clone(), z.geo.bounds)),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
+        }
+    }
+
+    fn sample_plane_preleased<'a, S: CogBlockStore>(
+        &'a self,
+        ctx: &'a TilerContext<S>,
+        params: &'a SlotPlaneParams<'a>,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
+    ) -> impl Future<Output = Result<Vec<f32>, TilerError>> + MaybeSend + 'a {
+        sample_slot_plane_mode_inner(ctx, self, params, complex_mode, false)
+    }
+
+    async fn sample_footprint_preleased<S: CogBlockStore>(
+        &self,
+        ctx: &TilerContext<S>,
+        p: &SlotFootprintParams<'_>,
+    ) -> Result<Vec<bool>, TilerError> {
+        match self {
+            Self::Cog(cog) => cog.sample_footprint_preleased(ctx, p).await,
+            #[cfg(feature = "zarr")]
+            Self::Zarr(zarr) => Ok(crate::zarr::sample_zarr_footprint(
+                zarr, p.eff_bbox, p.eff_crs, p.w as u32, p.h as u32, p.poly_mask,
+            )),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
+        }
+    }
 }
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
@@ -115,19 +128,7 @@ pub(crate) async fn sample_slot_plane_preleased<S: CogBlockStore, Z: crate::stac
     asset: &StacRasterAsset<Z>,
     params: &SlotPlaneParams<'_>,
 ) -> Result<Vec<f32>, TilerError> {
-    sample_slot_plane_mode_inner(ctx, asset, params, None, false).await
-}
-
-pub(crate) async fn sample_slot_plane_mode_preleased<
-    S: CogBlockStore,
-    Z: crate::stac::ZarrByteStore,
->(
-    ctx: &TilerContext<S>,
-    asset: &StacRasterAsset<Z>,
-    params: &SlotPlaneParams<'_>,
-    complex_mode: Option<cogzilla_raster::ComplexMode>,
-) -> Result<Vec<f32>, TilerError> {
-    sample_slot_plane_mode_inner(ctx, asset, params, complex_mode, false).await
+    asset.sample_plane_preleased(ctx, params, None).await
 }
 
 async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
@@ -137,65 +138,23 @@ async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: crate::stac::ZarrByte
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     reserve_working_mem: bool,
 ) -> Result<Vec<f32>, TilerError> {
-    let SlotPlaneParams {
-        src_band,
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        poly_mask,
-        resample,
-        nodata_override,
-        return_mask,
-        sub_unscale,
-        ortho,
-        native_preview,
-    } = *params;
     match asset {
         StacRasterAsset::Cog(cog) => {
-            let single_cog = [Arc::clone(cog)];
-            let single_band = match complex_mode {
-                Some(mode) => RenderStyle::Complex {
-                    band_1based: src_band,
-                    mode,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                None => RenderStyle::SingleBand {
-                    band_1based: src_band,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                },
-            };
-            let req = BboxRenderRequest {
-                bbox: eff_bbox,
-                dst_crs: eff_crs,
-                native_preview,
-                width: w as u32,
-                height: h as u32,
-                poly_mask,
-                style: &single_band,
-                resample,
-                format: OutputFormat::RawF32,
-                nodata_override,
-                custom_lut: None,
-                color_formula: None,
-                return_mask,
-                unscale: sub_unscale,
-                ortho,
-            };
-            let raw = if reserve_working_mem {
-                Box::pin(render_same_grid_bbox_with_ortho(ctx, &single_cog, &req)).await?
-            } else {
-                Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req)).await?
-            };
-            Ok(le_bytes_to_f32_vec(&raw, w * h))
+            sample_cog_slot_plane_inner(ctx, cog, params, complex_mode, reserve_working_mem).await
         }
         #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(zarr) => {
             crate::zarr::sample_zarr_plane(
-                zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask, resample,
-                nodata_override, sub_unscale, native_preview,
+                zarr,
+                params.eff_bbox,
+                params.eff_crs,
+                params.w as u32,
+                params.h as u32,
+                params.poly_mask,
+                params.resample,
+                params.nodata_override,
+                params.sub_unscale,
+                params.native_preview,
             )
             .await
         }
@@ -204,25 +163,7 @@ async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: crate::stac::ZarrByte
     }
 }
 
-/// Parameters for footprint mask resolution across STAC asset slots.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SlotFootprintParams<'a> {
-    /// Effective bounding box in `eff_crs`.
-    pub eff_bbox: [f64; 4],
-    /// Effective coordinate reference system.
-    pub eff_crs: &'a CrsModel,
-    /// Output width in pixels.
-    pub w: usize,
-    /// Output height in pixels.
-    pub h: usize,
-    /// Optional polygon mask in `eff_crs`.
-    pub poly_mask: Option<&'a PolygonMask>,
-    /// Pre-compiled constant-1 mask band style.
-    pub mask_band: &'a RenderStyle,
-    /// Orthorectification options.
-    pub ortho: &'a OrthoOptions,
-}
-
+#[cfg(test)]
 pub(crate) async fn sample_slot_footprint_with_mask_band<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
@@ -231,48 +172,12 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
     asset: &StacRasterAsset<Z>,
     p: &SlotFootprintParams<'_>,
 ) -> Result<Vec<bool>, TilerError> {
-    match asset {
-        StacRasterAsset::Cog(cog) => {
-            let single_cog = [Arc::clone(cog)];
-            let raw = Box::pin(render_same_grid_bbox_preleased(
-                ctx,
-                &single_cog,
-                &BboxRenderRequest {
-                    bbox: p.eff_bbox,
-                    dst_crs: p.eff_crs,
-                    native_preview: false,
-                    width: p.w as u32,
-                    height: p.h as u32,
-                    poly_mask: p.poly_mask,
-                    style: p.mask_band,
-                    resample: ResampleMode::Nearest,
-                    format: OutputFormat::RawF32,
-                    nodata_override: None,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask: false,
-                    unscale: false,
-                    ortho: p.ortho,
-                },
-            ))
-            .await?;
-            Ok(raw
-                .chunks_exact(4)
-                .take(p.w * p.h)
-                .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
-                .collect())
-        }
-        #[cfg(feature = "zarr")]
-        StacRasterAsset::Zarr(zarr) => Ok(crate::zarr::sample_zarr_footprint(
-            zarr, p.eff_bbox, p.eff_crs, p.w as u32, p.h as u32, p.poly_mask,
-        )),
-        #[cfg(not(feature = "zarr"))]
-        StacRasterAsset::_Phantom(_, never) => match *never {},
-    }
+    asset.sample_footprint_preleased(ctx, p).await
 }
 
 /// Combined slot footprint mask across all bands referenced by `prog`, using
 /// [`EpochFootprintMode::Union`] (OR) or [`EpochFootprintMode::Intersection`] (AND).
+#[cfg(test)]
 pub(crate) async fn resolve_expr_footprint_mask_with_mode<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
@@ -284,47 +189,16 @@ pub(crate) async fn resolve_expr_footprint_mask_with_mode<
     mode: EpochFootprintMode,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
-    let slots: Vec<usize> = if prog.used_bands.is_empty() {
-        vec![0]
-    } else {
-        let mut s = Vec::new();
-        for &b in &prog.used_bands {
-            let idx = (b - 1) as usize;
-            if !s.contains(&idx) {
-                s.push(idx);
-            }
-        }
-        s
+    let combine = match mode {
+        EpochFootprintMode::Union => FootprintCombine::Union,
+        EpochFootprintMode::Intersection => FootprintCombine::Intersection,
     };
-    let mut combined = vec![mode == EpochFootprintMode::Intersection; params.w * params.h];
-    for slot in slots {
-        let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
-            Some(pos) => pos,
-            None => {
-                let mask_vec =
-                    sample_slot_footprint_with_mask_band(ctx, &assets[slot], params).await?;
-                cache.push((slot, mask_vec));
-                cache.len() - 1
-            }
-        };
-        let mask_vec = &cache[cached_idx].1;
-        match mode {
-            EpochFootprintMode::Union => {
-                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
-                    *dst |= v;
-                }
-            }
-            EpochFootprintMode::Intersection => {
-                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
-                    *dst &= v;
-                }
-            }
-        }
-    }
-    Ok(combined)
+    crate::bbox::mixed_grid::resolve_expr_footprint_mask(ctx, assets, prog, params, combine, cache)
+        .await
 }
 
 /// Combined slot footprint OR-mask across all bands referenced by `prog`.
+#[cfg(test)]
 pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
@@ -413,6 +287,8 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
     if assets.is_empty() {
         return Err(TilerError::BadRequest("no STAC assets provided".into()));
     }
+    crate::plan::grid::ValidatedGrid::try_new(geobox)?
+        .require_north_up("read_mixed_raster_geobox")?;
 
     let mut needed_slots = Vec::new();
     let progs: Option<Vec<ExprProgram>> = match &opts.bands {
@@ -573,12 +449,18 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bbox::core::BboxRenderRequest;
+    use crate::ortho::OrthoOptions;
+    use crate::plan::RenderStyle;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{PansharpenParams, SpeckleAlgorithm};
+    use cogzilla_kernel::{
+        ColormapName, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm,
+    };
     use cogzilla_raster::WorkingMemoryBudget;
     use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     };
+    use cogzilla_zonal::PolygonMask;
 
     fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
         let mut raw = Vec::with_capacity((w * h) as usize * band_vals.len() * 4);
@@ -1578,5 +1460,75 @@ mod tests {
             matches!(&err, TilerError::BadRequest(msg) if msg.contains("pansharpen algorithm requires COG assets")),
             "expected pansharpen COG-only BadRequest, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_axis_aligned() {
+        use cogzilla_raster::Affine2D;
+
+        let bounds = [0.0, 0.0, 4.0, 4.0];
+        let store = MemoryByteStore::new();
+        store.insert("mem://nu1.tif", make_const_cog_bytes(4, 4, bounds, &[10.0]));
+        store.insert("mem://nu2.tif", make_const_cog_bytes(4, 4, bounds, &[20.0]));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
+            StacRasterAsset::Cog(ctx.open_cog("mem://nu1.tif").await.unwrap()),
+            StacRasterAsset::Cog(ctx.open_cog("mem://nu2.tif").await.unwrap()),
+        ];
+
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let x_flipped = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: -1.0, b: 0.0, c: 4.0, d: 0.0, e: -1.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let rotated = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
+
+        let opts = ReadOpts::default();
+        let names = vec!["b1".to_string(), "b2".to_string()];
+        for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped), ("rotated", &rotated)] {
+            let err = read_mixed_raster_geobox(&ctx, &assets, None, &names, gb, &opts)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::NotImplemented(_)),
+                "{label}: expected NotImplemented from read_mixed_raster_geobox, got {err:?}"
+            );
+        }
+
+        // Vector sampling allows axis-aligned grids (producing canonical north-up sample GeoBoxes)
+        // and rejects rotated/sheared grids.
+        for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
+            for corner_lattice in [false, true] {
+                let sampled = crate::cog_reader::vector_sample_geobox(gb, corner_lattice).unwrap();
+                assert!(
+                    crate::plan::grid::ValidatedGrid::try_new(&sampled)
+                        .unwrap()
+                        .is_north_up(),
+                    "{label} (corner_lattice={corner_lattice}): expected north-up sample GeoBox"
+                );
+            }
+        }
+        for corner_lattice in [false, true] {
+            let verr = crate::cog_reader::vector_sample_geobox(&rotated, corner_lattice).unwrap_err();
+            assert!(
+                matches!(verr, TilerError::NotImplemented(_)),
+                "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
+            );
+        }
     }
 }

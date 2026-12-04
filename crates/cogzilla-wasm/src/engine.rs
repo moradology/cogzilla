@@ -38,6 +38,7 @@ impl WasmError {
     pub const BAD_REQUEST: &'static str = "BAD_REQUEST";
     pub const NOT_FOUND: &'static str = "NOT_FOUND";
     pub const UNSUPPORTED: &'static str = "UNSUPPORTED";
+    pub const OUTPUT_LIMIT_EXCEEDED: &'static str = "OUTPUT_LIMIT_EXCEEDED";
     pub const IO_ERROR: &'static str = "IO_ERROR";
     pub const INTERNAL: &'static str = "INTERNAL";
 
@@ -820,7 +821,7 @@ impl WasmEngine {
         }
     }
 
-    fn resolve_uri(&self, uri: &str) -> String {
+    pub(crate) fn resolve_uri(&self, uri: &str) -> String {
         self.with_tables(|t| {
             t.local_aliases
                 .get(uri)
@@ -1440,9 +1441,13 @@ impl WasmEngine {
             }
             if existing.is_some() || self.ctx.zarr_caches.hierarchies.contains(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
-                // store: clear Zarr caches so stale chunks/coords/geo are never served (#1686).
+                // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
                 self.ctx.zarr_caches.clear();
             }
+            // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
+            // store whose prior revision may still be cached in `SharedFetchPool`, mark the store
+            // prefix for reload-once so reused chunk URLs bypass stale shared/HTTP caches (#1888).
+            self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
         let open_opts = ZarrOpenOpts {
@@ -1849,6 +1854,7 @@ impl WasmEngine {
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
+        self.ctx.store.clear_reload_prefixes();
         self.ctx.clear_cog_cache();
         self.ctx.zarr_caches.clear();
         self.with_tables_mut(|t| {

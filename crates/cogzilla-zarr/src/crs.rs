@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
-    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
-    RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
+    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide,
+    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
     validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
     validate_wkt_against_model_with_ellipsoid,
 };
@@ -219,21 +219,66 @@ fn finalize_epsg_crs(
         || matches!(crs.model.unshifted(), CrsModel::RotatedPole(_))
     {
         None
+    } else if let CrsModel::Geostationary(geos) = crs.model.unshifted() {
+        let h = geos.h;
+        let parse_geos_unit = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
+            let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            match raw.to_ascii_lowercase().as_str() {
+                "rad" | "radian" | "radians" => Ok(Some(h)),
+                _ => parse_linear_unit_metres(raw).map(Some).ok_or_else(|| {
+                    ZarrError::UnsupportedCrs {
+                        crs: crs.description.clone(),
+                        detail: format!("unsupported geostationary coordinate units {raw:?}"),
+                    }
+                }),
+            }
+        };
+        let ux = parse_geos_unit(x_units)?;
+        let uy = parse_geos_unit(y_units)?;
+        if let (Some(a), Some(b)) = (ux, uy)
+            && (a - b).abs() / a.max(b) > 1e-6
+        {
+            return Err(ZarrError::UnsupportedCrs {
+                crs: crs.description.clone(),
+                detail: "geostationary x and y coordinate arrays have mismatched units".into(),
+            });
+        }
+        ux.or(uy)
+            .or(parse_geos_unit(gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str))?)
     } else {
         let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
         resolve_projected_linear_unit(&crs.description, x_units, y_units, gm_units)?
     };
 
-    if let Some((gm_proj, gm)) = cf_gm
-        && let Some(code) = crs.epsg
-    {
-        let cf_params = extract_params_from_cf_attrs(gm_proj, gm, explicit_linear_unit);
-        validate_crs_params_against_epsg(code, &crs.model, &cf_params).map_err(|detail| {
-            ZarrError::UnsupportedCrs {
-                crs: format!("EPSG:{code}"),
-                detail: format!("CF grid_mapping parameters contradict EPSG:{code}: {detail}"),
-            }
-        })?;
+    if let Some((gm_proj, gm)) = cf_gm {
+        let mut cf_params = extract_params_from_cf_attrs(gm_proj, gm, explicit_linear_unit);
+        if gm_proj == "geostationary" {
+            cf_params.sweep_axis = parse_cf_geostationary_sweep(gm, &crs.description)?;
+        }
+        if let Some(code) = crs.epsg {
+            validate_crs_params_against_epsg(code, &crs.model, &cf_params).map_err(|detail| {
+                ZarrError::UnsupportedCrs {
+                    crs: format!("EPSG:{code}"),
+                    detail: format!("CF grid_mapping parameters contradict EPSG:{code}: {detail}"),
+                }
+            })?;
+        } else {
+            validate_crs_params_against_model_with_ellipsoid(
+                &crs.description,
+                &crs.model,
+                None,
+                &cf_params,
+            )
+            .map_err(|detail| ZarrError::UnsupportedCrs {
+                crs: crs.description.clone(),
+                detail: format!(
+                    "CF grid_mapping parameters contradict {}: {detail}",
+                    crs.description
+                ),
+            })?;
+        }
     }
 
     if let Some(target_unit) = explicit_linear_unit {
@@ -359,6 +404,14 @@ fn crs_from_cf_grid_mapping(
             ee.unit = coord_unit;
             CrsModel::EqualEarth(ee)
         }
+        "mollweide" => {
+            let lon0 = attr_f64(attrs, "longitude_of_central_meridian")
+                .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
+                .unwrap_or(0.0);
+            let mut moll = Mollweide::new(ellip, lon0, fe, fn_);
+            moll.unit = coord_unit;
+            CrsModel::Mollweide(moll)
+        }
         "mercator" => {
             let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
@@ -425,31 +478,7 @@ fn crs_from_cf_grid_mapping(
                 });
             }
             let lon0 = attr_f64(attrs, "longitude_of_projection_origin").unwrap_or(0.0);
-            let sweep = if let Some(s) = attrs.get("sweep_angle_axis").and_then(Value::as_str) {
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "x" => SweepAxis::X,
-                    "y" => SweepAxis::Y,
-                    other => {
-                        return Err(ZarrError::UnsupportedCrs {
-                            crs: name.to_string(),
-                            detail: format!("unsupported geostationary sweep_angle_axis {other:?}"),
-                        });
-                    }
-                }
-            } else if let Some(f) = attrs.get("fixed_angle_axis").and_then(Value::as_str) {
-                match f.trim().to_ascii_lowercase().as_str() {
-                    "y" => SweepAxis::X,
-                    "x" => SweepAxis::Y,
-                    other => {
-                        return Err(ZarrError::UnsupportedCrs {
-                            crs: name.to_string(),
-                            detail: format!("unsupported geostationary fixed_angle_axis {other:?}"),
-                        });
-                    }
-                }
-            } else {
-                SweepAxis::Y
-            };
+            let sweep = parse_cf_geostationary_sweep(attrs, name)?.unwrap_or(SweepAxis::Y);
 
             let parse_geos_unit = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
                 let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -618,13 +647,21 @@ fn resolve_crs_in_scope<'a>(
 
     let mut record = |attr: &'static str, crs: ZarrCrs| -> Result<(), ZarrError> {
         if let Some((prev_attr, prev_crs)) = &resolved {
-            if let (Some(prev_code), Some(new_code)) = (prev_crs.epsg, crs.epsg)
-                && prev_code != new_code
-            {
+            if let (Some(prev_code), Some(new_code)) = (prev_crs.epsg, crs.epsg) {
+                if prev_code != new_code {
+                    return Err(ZarrError::UnsupportedCrs {
+                        crs: format!("EPSG:{prev_code} vs EPSG:{new_code}"),
+                        detail: format!(
+                            "conflicting CRS declarations in {scope_label}: {prev_attr} declares EPSG:{prev_code} but {attr} declares EPSG:{new_code}"
+                        ),
+                    });
+                }
+            } else if !crs_models_compatible(&prev_crs.model, &crs.model) {
                 return Err(ZarrError::UnsupportedCrs {
-                    crs: format!("EPSG:{prev_code} vs EPSG:{new_code}"),
+                    crs: format!("{} vs {}", prev_crs.description, crs.description),
                     detail: format!(
-                        "conflicting CRS declarations in {scope_label}: {prev_attr} declares EPSG:{prev_code} but {attr} declares EPSG:{new_code}"
+                        "conflicting CRS declarations in {scope_label}: {prev_attr} ({}) contradicts {attr} ({})",
+                        prev_crs.description, crs.description
                     ),
                 });
             }
@@ -881,6 +918,10 @@ fn rescale_model_to_unit(model: CrsModel, new_unit: f64) -> CrsModel {
         CrsModel::EqualEarth(mut p) => {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
             CrsModel::EqualEarth(p)
+        }
+        CrsModel::Mollweide(mut p) => {
+            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
+            CrsModel::Mollweide(p)
         }
         CrsModel::Equirectangular(mut p) => {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
@@ -1215,9 +1256,104 @@ fn extract_params_from_cf_attrs(
                 out.false_northing_m = Some(fn_ * u);
             }
         }
+        if gm_proj == "geostationary" {
+            out.satellite_height_m =
+                attr_f64(attrs, "perspective_point_height").filter(|v| v.is_finite());
+            out.sweep_axis = parse_cf_geostationary_sweep(attrs, gm_proj).ok().flatten();
+        }
     }
 
     out
+}
+
+fn parse_cf_geostationary_sweep(
+    attrs: &BTreeMap<String, Value>,
+    crs_label: &str,
+) -> Result<Option<SweepAxis>, ZarrError> {
+    let from_sweep = match attrs.get("sweep_angle_axis") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "x" => Some(SweepAxis::X),
+            "y" => Some(SweepAxis::Y),
+            other => {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: crs_label.to_string(),
+                    detail: format!("unsupported geostationary sweep_angle_axis {other:?}"),
+                });
+            }
+        },
+        Some(other) => {
+            return Err(ZarrError::UnsupportedCrs {
+                crs: crs_label.to_string(),
+                detail: format!("invalid geostationary sweep_angle_axis {other}"),
+            });
+        }
+    };
+    let from_fixed = match attrs.get("fixed_angle_axis") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) => match f.trim().to_ascii_lowercase().as_str() {
+            "y" => Some(SweepAxis::X),
+            "x" => Some(SweepAxis::Y),
+            other => {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: crs_label.to_string(),
+                    detail: format!("unsupported geostationary fixed_angle_axis {other:?}"),
+                });
+            }
+        },
+        Some(other) => {
+            return Err(ZarrError::UnsupportedCrs {
+                crs: crs_label.to_string(),
+                detail: format!("invalid geostationary fixed_angle_axis {other}"),
+            });
+        }
+    };
+    if let (Some(s), Some(f)) = (from_sweep, from_fixed)
+        && s != f
+    {
+        return Err(ZarrError::UnsupportedCrs {
+            crs: crs_label.to_string(),
+            detail: format!(
+                "conflicting geostationary sweep_angle_axis ({s:?}) and fixed_angle_axis ({f:?})"
+            ),
+        });
+    }
+    Ok(from_sweep.or(from_fixed))
+}
+
+fn crs_models_compatible(a: &CrsModel, b: &CrsModel) -> bool {
+    if a == b {
+        return true;
+    }
+    let ang_close = |r1: f64, r2: f64| {
+        let mut d = (r1.to_degrees() - r2.to_degrees()) % 360.0;
+        if d > 180.0 {
+            d -= 360.0;
+        } else if d < -180.0 {
+            d += 360.0;
+        }
+        d.abs() <= 1e-3
+    };
+    match (a, b) {
+        (CrsModel::Geostationary(ga), CrsModel::Geostationary(gb)) => {
+            ga.sweep == gb.sweep
+                && (ga.h - gb.h).abs() <= 1.0
+                && (ga.a - gb.a).abs() <= 1.0
+                && (ga.b - gb.b).abs() <= 1.0
+                && ang_close(ga.lon0, gb.lon0)
+                && (ga.false_easting * ga.unit - gb.false_easting * gb.unit).abs() <= 1.0
+                && (ga.false_northing * ga.unit - gb.false_northing * gb.unit).abs() <= 1.0
+                && (ga.unit - gb.unit).abs() / ga.unit.max(gb.unit) <= 1e-6
+        }
+        (CrsModel::Mollweide(ma), CrsModel::Mollweide(mb)) => {
+            (ma.a - mb.a).abs() <= 1.0
+                && ang_close(ma.lon0, mb.lon0)
+                && (ma.false_easting * ma.unit - mb.false_easting * mb.unit).abs() <= 1.0
+                && (ma.false_northing * ma.unit - mb.false_northing * mb.unit).abs() <= 1.0
+                && (ma.unit - mb.unit).abs() / ma.unit.max(mb.unit) <= 1e-6
+        }
+        _ => false,
+    }
 }
 
 fn crs_snippet(s: &str) -> String {
@@ -1289,9 +1425,15 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
             }
             if !trimmed.is_empty() {
                 match CrsModel::from_wkt(trimmed) {
-                    Ok((_, code)) => return Ok(code),
+                    Ok((model, code))
+                        if code != 0 && !matches!(model, CrsModel::Mollweide(_)) =>
+                    {
+                        return Ok(code);
+                    }
+                    Ok(_) => {}
                     Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
                         if reason.contains("contradict")
+                            || reason.contains("conflicting")
                             || reason.contains("invalid WKT syntax") =>
                     {
                         return Err(ZarrError::UnsupportedCrs {
@@ -1345,13 +1487,30 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
                 });
             }
             match CrsModel::from_wkt(trimmed) {
-                Ok((model, code)) => WktOrProjJsonOutcome::Found(ZarrCrs {
-                    model,
-                    epsg: Some(code),
-                    description: format!("EPSG:{code}"),
-                }),
+                Ok((model, code)) => {
+                    if code != 0 && !matches!(model, CrsModel::Mollweide(_)) {
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: Some(code),
+                            description: format!("EPSG:{code}"),
+                        })
+                    } else {
+                        let description = if code == 54009 {
+                            "ESRI:54009".to_string()
+                        } else {
+                            crs_snippet(trimmed)
+                        };
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: None,
+                            description,
+                        })
+                    }
+                }
                 Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
-                    if reason.contains("contradict") || reason.contains("invalid WKT syntax") =>
+                    if reason.contains("contradict")
+                        || reason.contains("conflicting")
+                        || reason.contains("invalid WKT syntax") =>
                 {
                     WktOrProjJsonOutcome::HardErr(ZarrError::UnsupportedCrs {
                         crs: crs_snippet(trimmed),
@@ -3678,6 +3837,133 @@ mod tests {
         assert!(
             matches!(&omitted_vs_clarke, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting") && detail.contains("ellipsoid")),
             "expected conflicting ellipsoid error for omitted CF ellipsoid vs Clarke 1866, got: {omitted_vs_clarke:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn geostationary_spatial_ref_wkt_never_leaks_epsg_zero_and_honors_rad_units() {
+        let goes_wkt = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs"]]"#;
+        let mut store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "spatial_ref": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
+                        "attributes": {
+                            "spatial_ref": goes_wkt,
+                            "grid_mapping_name": "geostationary",
+                            "perspective_point_height": 35_786_023.0,
+                            "longitude_of_projection_origin": -75.0,
+                            "sweep_angle_axis": "x"
+                        }
+                    },
+                    "band": {
+                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
+                        "attributes": { "grid_mapping": "spatial_ref" }
+                    }
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+        let meta = g.array("band").unwrap();
+
+        let crs_m = resolve_crs(&g, meta).expect("Geostationary spatial_ref should resolve");
+        assert_eq!(crs_m.epsg, None, "must never leak Some(0) into epsg");
+        assert!(matches!(
+            crs_m.model,
+            CrsModel::Geostationary(p)
+                if p.sweep == SweepAxis::X && (p.h - 35_786_023.0).abs() < 1e-6 && (p.unit - 1.0).abs() < 1e-12
+        ));
+
+        let crs_rad = resolve_crs_with_units(&g, meta, Some("rad"), Some("rad"))
+            .expect("Geostationary spatial_ref with radian axis units should resolve");
+        assert_eq!(crs_rad.epsg, None);
+        assert!(matches!(
+            crs_rad.model,
+            CrsModel::Geostationary(p)
+                if p.sweep == SweepAxis::X && (p.unit - 35_786_023.0).abs() < 1e-6
+        ));
+
+        // Same-scope conflict: epsg=3857 + Geostationary spatial_ref must error
+        let err_epsg_vs_geos = resolve_cf_grid_mapping(serde_json::json!({
+            "epsg": 3857,
+            "spatial_ref": goes_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_epsg_vs_geos, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting CRS declarations")),
+            "expected conflict between epsg=3857 and geostationary spatial_ref, got: {err_epsg_vs_geos:?}"
+        );
+
+        // Same-scope conflict: sweep=x spatial_ref + sweep=y crs_wkt must error
+        let met_wkt = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=y +datum=WGS84 +units=m +no_defs"]]"#;
+        let err_sweep_vs_sweep = resolve_cf_grid_mapping(serde_json::json!({
+            "spatial_ref": goes_wkt,
+            "crs_wkt": met_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_sweep_vs_sweep, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting CRS declarations")),
+            "expected conflict between sweep=x and sweep=y WKTs, got: {err_sweep_vs_sweep:?}"
+        );
+
+        // Internal WKT conflict (central_meridian vs EXTENSION +lon_0) must be a hard error even with valid CF attrs
+        let bad_wkt = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-137 +sweep=x"]]"#;
+        let err_wkt_conflict = resolve_cf_grid_mapping(serde_json::json!({
+            "spatial_ref": bad_wkt,
+            "grid_mapping_name": "geostationary",
+            "perspective_point_height": 35_786_023.0,
+            "longitude_of_projection_origin": -75.0,
+            "sweep_angle_axis": "x"
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_wkt_conflict, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting")),
+            "expected hard error for conflicting WKT EXTENSION, got: {err_wkt_conflict:?}"
+        );
+
+        // Malformed CF sweep_angle_axis="z" and conflicting sweep_angle_axis + fixed_angle_axis must error
+        let err_bad_sweep = resolve_cf_grid_mapping(serde_json::json!({
+            "spatial_ref": goes_wkt,
+            "grid_mapping_name": "geostationary",
+            "perspective_point_height": 35_786_023.0,
+            "longitude_of_projection_origin": -75.0,
+            "sweep_angle_axis": "z"
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_bad_sweep, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("sweep_angle_axis")),
+            "expected error for malformed sweep_angle_axis, got: {err_bad_sweep:?}"
+        );
+
+        let err_conflicting_axes = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "geostationary",
+            "perspective_point_height": 35_786_023.0,
+            "longitude_of_projection_origin": -75.0,
+            "sweep_angle_axis": "x",
+            "fixed_angle_axis": "x"
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_conflicting_axes, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting")),
+            "expected error for conflicting sweep_angle_axis and fixed_angle_axis, got: {err_conflicting_axes:?}"
         );
     }
 }

@@ -75,7 +75,7 @@ pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
     HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak, KrovakParams,
-    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, ObliqueStereographic,
+    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide, ObliqueStereographic,
     PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, SwissObliqueMercator,
     TransverseMercator,
 };

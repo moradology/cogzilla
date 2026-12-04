@@ -53,14 +53,7 @@ pub(super) async fn cog_array_in_its_type(engine: &TileEngine, asked: Option<Arr
 pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, items: &[Arc<crate::stac::StacItem>], data: Bytes) -> Bytes {
     let Some(asked) = asked.filter(|_| !items.is_empty() && may_be_f32_array(&data)) else { return data; };
     let (pq_ref, expr, nodata) = asked.expr_and_nodata(|pq| pq.expr_raw.clone(), |pq| pq.nodata);
-    let open_opts = crate::stac::StacZarrOpenOpts {
-        top_variable: pq_ref.zarr_variable.as_deref(),
-        top_group: pq_ref.zarr_group.as_deref(),
-        top_sel: &pq_ref.zarr_sel,
-        decode_times: pq_ref.zarr_decode_times,
-        nodata,
-        require_pinned: true,
-    };
+    let open_opts = pq_ref.stac_zarr_open_opts(nodata, true);
     let (asked, assets, rw, sb, names_opt) = if items.len() == 1 {
         let Ok(names) = crate::stac::select_stac_asset_names(&items[0], &pq_ref.assets, expr.as_deref()) else { return data; };
         let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &super::stac_helpers::stac_zarr_slot_opts(pq_ref, &names), expr.as_deref(), &open_opts).await else { return data; };

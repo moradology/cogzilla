@@ -52,22 +52,7 @@ impl SplitMix64 {
     }
 }
 
-/// Spread lower 32 bits of `v` into even bit positions of a `u64`.
-#[inline]
-const fn part1by1(mut x: u64) -> u64 {
-    x &= 0x0000_0000_ffff_ffff;
-    x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
-    x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
-    x = (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
-    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
-    (x | (x << 1)) & 0x5555_5555_5555_5555
-}
-
-/// Interleave `(x, y)` into a 64-bit 2D Morton (`Z`-order) code (`x` in even bits, `y` in odd bits).
-#[inline]
-pub const fn morton2d(x: u32, y: u32) -> u64 {
-    part1by1(x as u64) | (part1by1(y as u64) << 1)
-}
+pub use cogzilla_tiler::point_batch::morton2d;
 
 /// Map signed grid index (`i64`) into unsigned `u32` preserving order around zero.
 #[inline]

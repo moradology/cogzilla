@@ -115,18 +115,7 @@ pub(super) async fn handle_statistics(
             bands: Arc::clone(&bands),
         };
         return super::super::statistics::execute_zones_statistics(
-            engine,
-            &super::super::statistics::ZonesStatsRequest {
-                zones_url,
-                id_field: q.common.id_field.as_deref(),
-                columns: q.common.columns.as_deref(),
-                return_geometry: q.common.return_geometry,
-                explicit_coord_crs: coord_crs_model.as_ref(),
-                dataset_wgs84_bounds: Some(ds_bounds),
-                bbox_param: q.common.bbox_param,
-                bbox_crs: q.common.bbox_crs.as_ref().map(|(c, _)| c),
-                ndjson,
-            },
+            engine, &q.common, zones_url, coord_crs_model.as_ref(), Some(ds_bounds), ndjson,
             move |mask, _| {
                 let r = runner.clone();
                 async move { Ok((r.run(mask).await?, Vec::new())) }
@@ -254,7 +243,7 @@ pub(super) async fn handle_post_profile(
     let target = resolve_zarr_profile_target(
         &engine.tiler.zarr_caches, q.url(), &reader.asset.validator, &reader.asset.store,
         &reader.hierarchy, q.zp.group.as_deref(), &sel_var, Arc::clone(&reader.asset.geo),
-        band_idx, &q.zp.sel, q.zp.bidx, q.zp.decode_times, q.zp.temporal_op.as_deref(),
+        band_idx, &q.common.zarr_sel, q.zp.bidx.first().map(|&b| b - 1), q.zp.decode_times, q.zp.temporal_op.as_deref(),
         q.zp.trend_unit.as_deref(), q.zp.threshold_explicit, ds_m,
     )
     .await;

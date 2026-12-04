@@ -8,7 +8,6 @@ pub mod options;
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports, dead_code, unreachable_pub)]
 pub(crate) mod options;
-mod polygon_mask;
 mod resampled;
 mod tiles;
 
@@ -29,12 +28,22 @@ use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
 
 use self::cpu::{CpuStatsParams, compute_statistics_cpu};
-use self::polygon_mask::{
-    StridedTileMaskParams, build_tile_polygon_mask, build_tile_polygon_mask_strided,
-    tile_probe_outside_polygon,
-};
-use self::resampled::{ResampledStatsParams, compute_resampled_statistics, polygon_window_dims};
+use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
+
+/// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
+/// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
+/// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).
+pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
+    let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
+    if has_polygons {
+        let cov_and_scratch = n.checked_mul(24)?;
+        let row_scratch = (h as u64).checked_mul(8)?;
+        n.checked_add(cov_and_scratch)?.checked_add(row_scratch)
+    } else {
+        n.checked_add(n.div_ceil(8))
+    }
+}
 
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
 /// fits within `max_size` (for `POST /statistics` with a polygon, sized to the polygon's pixel
@@ -78,9 +87,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let count = cog.index.full_res().samples_per_pixel;
         for &b in bidx {
             if b == 0 || b > count {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b} out of range (dataset has {count} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b),
+                    usize::from(count),
+                ));
             }
         }
     }
@@ -369,22 +379,36 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 &grid_opts,
             )?);
         }
-        // Reserve coverage bitset before rasterizing polygon on explicit_dims path (#1755).
-        let cov_bits_bytes = ((out_w as u64).saturating_mul(out_h as u64)).div_ceil(8);
-        let _explicit_cov_lease = if cov_bits_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            engine.working_mem.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                cov_bits_bytes,
-            )?
-        } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
+        // Reserve actual rasterization peak (`N` bool mask + `24*N + 8*H` coverage & scratch)
+        // scoped strictly to the burn so the lease releases before subsequent bbox renders (#1904).
+        let feature_covered_px = {
+            let burn_bytes = estimate_all_touched_burn_bytes(
+                out_w as usize,
+                out_h as usize,
+                !pm.polygons.is_empty(),
+            )
+            .ok_or_else(|| {
+                TilerError::Work(engine.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                    u64::MAX,
+                ))
+            })?;
+            let _burn_lease = if burn_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                engine.working_mem.try_acquire_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                    burn_bytes,
+                )?
+            } else {
+                cogzilla_raster::WorkingMemoryLease::inert()
+            };
+            pm.rasterize_all_touched_bits(
+                out_w as usize,
+                out_h as usize,
+                eff_bbox,
+                &cogzilla_proj::CrsModel::Geographic,
+            )
+            .1
         };
-        let (_, feature_covered_px) = pm.rasterize_all_touched_bits(
-            out_w as usize,
-            out_h as usize,
-            eff_bbox,
-            &cogzilla_proj::CrsModel::Geographic,
-        );
         let patch_valid_percent = |mut stat: serde_json::Value| -> serde_json::Value {
             if feature_covered_px > 0
                 && let Some(obj) = stat.as_object_mut()
@@ -549,102 +573,70 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         return Ok(serde_json::Value::Object(out));
     }
     let max_size = max_size.max(1);
-    let (ifd_idx, step, sample_dims, total_pixels, poly_win_pixels) = if let Some(pm) = poly_mask {
-        let mut idx = cog.index.ifds.len() - 1;
-        let mut win_w = cog.index.ifds[idx].width;
-        let mut win_h = cog.index.ifds[idx].height;
-        let mut win_max_dim = win_w.max(win_h);
-        for (i, ifd) in cog.index.ifds.iter().enumerate() {
-            let (ww, wh, intersects) = polygon_window_dims(ifd, &crs, pm.bbox);
-            let dim = ww.max(wh);
-            let ifd_tiles = (ifd.tiles_across as usize).saturating_mul(ifd.tiles_down as usize);
-            if intersects && dim <= max_size && ifd_tiles <= MAX_STATS_MASK_TILES {
-                idx = i;
-                win_w = ww;
-                win_h = wh;
-                win_max_dim = dim;
-                break;
-            }
-            win_w = ww;
-            win_h = wh;
-            win_max_dim = dim;
+    // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
+    // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
+    let full = cog.index.full_res();
+    let (out_w, out_h) = match (opts.width, opts.height) {
+        (Some(w), Some(h)) => (w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize),
+        (Some(w), None) => {
+            let w = w.clamp(1, 4096) as usize;
+            let h = ((full.height as f64 / full.width.max(1) as f64) * w as f64)
+                .round()
+                .clamp(1.0, 4096.0) as usize;
+            (w, h)
         }
-        let ifd = &cog.index.ifds[idx];
-        let step = win_max_dim.div_ceil(max_size).max(1) as usize;
-        let total = if step > 1 {
-            (ifd.width as usize).div_ceil(step) * (ifd.height as usize).div_ceil(step)
-        } else {
-            (ifd.width as usize) * (ifd.height as usize)
-        };
-        let est_w = (win_w.saturating_add(ifd.tile_width).min(ifd.width) as usize).div_ceil(step);
-        let est_h = (win_h.saturating_add(ifd.tile_height).min(ifd.height) as usize).div_ceil(step);
-        (idx, step, None, total, est_w.saturating_mul(est_h))
-    } else {
-        // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
-        // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
-        let full = cog.index.full_res();
-        let (out_w, out_h) = match (opts.width, opts.height) {
-            (Some(w), Some(h)) => (w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize),
-            (Some(w), None) => {
-                let w = w.clamp(1, 4096) as usize;
-                let h = ((full.height as f64 / full.width.max(1) as f64) * w as f64)
+        (None, Some(h)) => {
+            let h = h.clamp(1, 4096) as usize;
+            let w = ((full.width as f64 / full.height.max(1) as f64) * h as f64)
+                .round()
+                .clamp(1.0, 4096.0) as usize;
+            (w, h)
+        }
+        (None, None) => {
+            if full.width.max(full.height) <= max_size {
+                (full.width as usize, full.height as usize)
+            } else if full.width >= full.height {
+                let h = ((full.height as f64 / full.width as f64) * max_size as f64)
                     .round()
-                    .clamp(1.0, 4096.0) as usize;
-                (w, h)
-            }
-            (None, Some(h)) => {
-                let h = h.clamp(1, 4096) as usize;
-                let w = ((full.width as f64 / full.height.max(1) as f64) * h as f64)
+                    .max(1.0) as usize;
+                (max_size as usize, h)
+            } else {
+                let w = ((full.width as f64 / full.height as f64) * max_size as f64)
                     .round()
-                    .clamp(1.0, 4096.0) as usize;
-                (w, h)
-            }
-            (None, None) => {
-                if full.width.max(full.height) <= max_size {
-                    (full.width as usize, full.height as usize)
-                } else if full.width >= full.height {
-                    let h = ((full.height as f64 / full.width as f64) * max_size as f64)
-                        .round()
-                        .max(1.0) as usize;
-                    (max_size as usize, h)
-                } else {
-                    let w = ((full.width as f64 / full.height as f64) * max_size as f64)
-                        .round()
-                        .max(1.0) as usize;
-                    (w, max_size as usize)
-                }
-            }
-        };
-        let mut idx = 0usize;
-        for (i, ifd) in cog.index.ifds.iter().enumerate() {
-            if (ifd.width as usize) >= out_w && (ifd.height as usize) >= out_h {
-                idx = i;
+                    .max(1.0) as usize;
+                (w, max_size as usize)
             }
         }
-        let ifd = &cog.index.ifds[idx];
-        let dims = if (ifd.width as usize) == out_w && (ifd.height as usize) == out_h {
-            None
-        } else {
-            Some((out_w, out_h))
-        };
-        if dims.is_some() && opts.resample != ResampleMode::Nearest {
-            return compute_resampled_statistics(
-                engine,
-                &ResampledStatsParams {
-                    cog,
-                    crs: &crs,
-                    out_w,
-                    out_h,
-                    unscale,
-                    nodata_override,
-                    opts,
-                },
-            )
-            .await;
-        }
-        (idx, 1usize, dims, out_w * out_h, 0usize)
     };
+    let mut ifd_idx = 0usize;
+    for (i, ifd) in cog.index.ifds.iter().enumerate() {
+        if (ifd.width as usize) >= out_w && (ifd.height as usize) >= out_h {
+            ifd_idx = i;
+        }
+    }
     let ifd = &cog.index.ifds[ifd_idx];
+    let sample_dims = if (ifd.width as usize) == out_w && (ifd.height as usize) == out_h {
+        None
+    } else {
+        Some((out_w, out_h))
+    };
+    if sample_dims.is_some() && opts.resample != ResampleMode::Nearest {
+        return compute_resampled_statistics(
+            engine,
+            &ResampledStatsParams {
+                cog,
+                crs: &crs,
+                out_w,
+                out_h,
+                unscale,
+                nodata_override,
+                opts,
+            },
+        )
+        .await;
+    }
+    let step = 1usize;
+    let total_pixels = out_w * out_h;
     let count = ifd.samples_per_pixel as usize;
 
     let n_tiles = (ifd.tiles_across as usize).saturating_mul(ifd.tiles_down as usize);
@@ -672,110 +664,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         } else {
             (None, None)
         };
-    let tile_has_strided_sample = |tx: u32, ty: u32, x_max: usize, y_max: usize| -> bool {
+    let tile_has_sample = |tx: u32, ty: u32| -> bool {
         if let (Some(has_tx), Some(has_ty)) = (&sample_has_tx, &sample_has_ty) {
             return has_tx.get(tx as usize).copied().unwrap_or(false)
                 && has_ty.get(ty as usize).copied().unwrap_or(false);
         }
-        if step == 1 {
-            return true;
-        }
-        let x0_tile = (tx * ifd.tile_width) as usize;
-        let y0_tile = (ty * ifd.tile_height) as usize;
-        let lx0 = (step - (x0_tile % step)) % step;
-        let ly0 = (step - (y0_tile % step)) % step;
-        lx0 < x_max && ly0 < y_max
+        true
     };
-
-    type TileMaskList = Vec<Option<Vec<u8>>>;
-    let (tile_masks, mask_total_pixels): (Option<TileMaskList>, usize) =
-        if let Some(pm) = poly_mask {
-            pm.check_work_budget(poly_win_pixels)?;
-            if n_tiles > MAX_STATS_MASK_TILES {
-                return Err(TilerError::BadRequest(format!(
-                    "statistics IFD tile count ({n_tiles}) exceeds polygon mask limit ({MAX_STATS_MASK_TILES})"
-                )));
-            }
-            let build_masks = {
-                let ifd = ifd.clone();
-                let crs = crs.clone();
-                let pm = pm.clone();
-                move || -> Result<(Option<TileMaskList>, usize), TilerError> {
-                    let mut masks = Vec::with_capacity(n_tiles);
-                    let mut inside_total = 0usize;
-                    let mut active_blocks = 0usize;
-                    let mut tested_pixels = 0usize;
-                    for ty in 0..ifd.tiles_down {
-                        for tx in 0..ifd.tiles_across {
-                            let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
-                            let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
-                            let has_sample = if step == 1 {
-                                true
-                            } else {
-                                let x0_tile = (tx * ifd.tile_width) as usize;
-                                let y0_tile = (ty * ifd.tile_height) as usize;
-                                let lx0 = (step - (x0_tile % step)) % step;
-                                let ly0 = (step - (y0_tile % step)) % step;
-                                lx0 < x_max && ly0 < y_max
-                            };
-                            if !has_sample
-                                || tile_probe_outside_polygon(&ifd, &crs, &pm, tx, ty, x_max, y_max)
-                            {
-                                masks.push(None);
-                                continue;
-                            }
-                            let tile_px = if step > 1 {
-                                x_max.div_ceil(step).saturating_mul(y_max.div_ceil(step))
-                            } else {
-                                x_max.saturating_mul(y_max)
-                            };
-                            tested_pixels = tested_pixels.saturating_add(tile_px);
-                            pm.check_work_budget(tested_pixels)?;
-                            let built = if step > 1 {
-                                let x0_tile = (tx * ifd.tile_width) as usize;
-                                let y0_tile = (ty * ifd.tile_height) as usize;
-                                let lx0 = (step - (x0_tile % step)) % step;
-                                let ly0 = (step - (y0_tile % step)) % step;
-                                build_tile_polygon_mask_strided(&StridedTileMaskParams {
-                                    ifd: &ifd,
-                                    crs: &crs,
-                                    pm: &pm,
-                                    tx,
-                                    ty,
-                                    x_max,
-                                    y_max,
-                                    lx0,
-                                    ly0,
-                                    step,
-                                })
-                            } else {
-                                build_tile_polygon_mask(&ifd, &crs, &pm, tx, ty, x_max, y_max)
-                            };
-                            if let Some((bits, inside)) = built {
-                                active_blocks += 1;
-                                if active_blocks > MAX_STATS_BLOCKS {
-                                    return Err(TilerError::BadRequest(format!(
-                                        "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
-                                    )));
-                                }
-                                inside_total += inside;
-                                masks.push(Some(bits));
-                            } else {
-                                masks.push(None);
-                            }
-                        }
-                    }
-                    Ok((Some(masks), inside_total))
-                }
-            };
-            if n_tiles >= 4 || total_pixels >= 65_536 {
-                engine.run_heavy_cpu(build_masks).await?
-            } else {
-                build_masks()?
-            }
-        } else {
-            (None, 0)
-        };
 
     let fetched = match ifd.planar_config {
         PlanarConfig::Chunky => {
@@ -783,18 +678,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let mut active_blocks = 0usize;
             for ty in 0..ifd.tiles_down {
                 for tx in 0..ifd.tiles_across {
-                    let ti = (ty * ifd.tiles_across + tx) as usize;
-                    let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
-                    let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
-                    if !tile_has_strided_sample(tx, ty, x_max, y_max) {
+                    if !tile_has_sample(tx, ty) {
                         indices.push(None);
                         continue;
                     }
-                    if let Some(ref masks) = tile_masks
-                        && masks[ti].is_none() {
-                            indices.push(None);
-                            continue;
-                        }
                     active_blocks += 1;
                     if active_blocks > MAX_STATS_BLOCKS {
                         return Err(TilerError::BadRequest(format!(
@@ -830,8 +717,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             crate::work::Admitted::with_lease(
                 StatsTiles::Chunky {
                     tiles,
-                    tile_masks,
-                    mask_total_pixels,
+                    tile_masks: None,
+                    mask_total_pixels: 0,
                 },
                 stats_lease,
             )
@@ -876,19 +763,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 }
                 for ty in 0..ifd.tiles_down {
                     for tx in 0..ifd.tiles_across {
-                        let ti = (ty * ifd.tiles_across + tx) as usize;
-                        let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
-                        let y_max =
-                            (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
-                        if !tile_has_strided_sample(tx, ty, x_max, y_max) {
+                        if !tile_has_sample(tx, ty) {
                             all_indices.push(None);
                             continue;
                         }
-                        if let Some(ref masks) = tile_masks
-                            && masks[ti].is_none() {
-                                all_indices.push(None);
-                                continue;
-                            }
                         active_blocks += 1;
                         if active_blocks > MAX_STATS_BLOCKS {
                             return Err(TilerError::BadRequest(format!(
@@ -927,8 +805,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             crate::work::Admitted::with_lease(
                 StatsTiles::Planar {
                     band_tiles,
-                    tile_masks,
-                    mask_total_pixels,
+                    tile_masks: None,
+                    mask_total_pixels: 0,
                 },
                 stats_lease,
             )
@@ -1387,5 +1265,113 @@ mod tests {
         assert_eq!(b1["max"].as_f64(), Some(1.0));
         assert_eq!(b1["mean"].as_f64(), Some(1.0));
         assert_eq!(b1["sum"].as_f64(), Some(16.0));
+    }
+
+    #[tokio::test]
+    async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
+        use super::estimate_all_touched_burn_bytes;
+        use cogzilla_raster::{SampleType, WorkError, WorkingMemoryBudget};
+        use cogzilla_zonal::{PolygonMask, zones::ZoneGeometry};
+
+        // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
+        // ≈ 25 MiB (previously under-charged as N/8 = 128 KiB).
+        let est = estimate_all_touched_burn_bytes(1024, 1024, true).unwrap();
+        assert_eq!(est, 25 * 1024 * 1024 + 8 * 1024);
+
+        let raw: Vec<u8> = vec![42.0f32; 16 * 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tif = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: [-10.0, 40.0, -9.0, 41.0],
+                epsg: 4326,
+                return_mask: false,
+                options: cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec();
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [-9.8, 40.2],
+            [-9.2, 40.2],
+            [-9.2, 40.8],
+            [-9.8, 40.8],
+            [-9.8, 40.2],
+        ]]);
+        let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&poly, None).unwrap();
+        let explicit_opts = StatsOptions {
+            width: Some(1024),
+            height: Some(1024),
+            ..StatsOptions::default()
+        };
+
+        // 1. Oversized (16 MiB budget < 25 MiB burn peak) -> WorkError::TooLarge.
+        let store1 = MemoryByteStore::new();
+        store1.insert("mem://burn.tif", tif.clone());
+        let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
+        let ctx1 = TilerContext::new(store1, 4 * 1024 * 1024).with_working_mem(Arc::clone(&tight));
+        let cog1 = ctx1.open_cog("mem://burn.tif").await.unwrap();
+        let err = compute_statistics_with_options(
+            &ctx1,
+            &cog1,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
+            "expected WorkError::TooLarge for 25 MiB explicit-dims burn on 16 MiB budget, got {err:?}"
+        );
+        assert_eq!(tight.snapshot().live_bytes, 0);
+
+        // 2. Contended (32 MiB budget with 12 MiB held -> 20 MiB free < 25 MiB) -> WorkError::Busy.
+        let store2 = MemoryByteStore::new();
+        store2.insert("mem://burn.tif", tif);
+        let shared = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
+        let ctx2 = TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
+        let cog2 = ctx2.open_cog("mem://burn.tif").await.unwrap();
+        let held = shared.try_acquire(12 * 1024 * 1024).unwrap();
+        let err_busy = compute_statistics_with_options(
+            &ctx2,
+            &cog2,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_busy, TilerError::Work(WorkError::Busy { .. })),
+            "expected WorkError::Busy when headroom is contended, got {err_busy:?}"
+        );
+
+        // 3. Releasing contention allows the burn to succeed and drop its scoped lease cleanly.
+        drop(held);
+        let ok = compute_statistics_with_options(
+            &ctx2,
+            &cog2,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap();
+        assert!((ok["b1"]["mean"].as_f64().unwrap() - 42.0).abs() < 1e-4);
+        assert_eq!(shared.snapshot().live_bytes, 0);
     }
 }

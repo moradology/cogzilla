@@ -39,6 +39,137 @@ pub use super::selection::{
     resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 
+/// Build a [`crate::plan::RenderPlan`] for Zarr raster output when the output format, target EPSG,
+/// and algorithm/expression combination are supported by the unified `DatasetReader::render` path.
+pub fn try_build_zarr_render_plan(
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    is_complex_non_temporal: bool,
+    fmt: OutputFormat,
+    dst_epsg: u16,
+) -> Option<crate::plan::RenderPlan> {
+    use crate::plan::{RenderPlan, RenderStyle, TilerOutputFormat};
+
+    if !matches!(
+        fmt,
+        OutputFormat::Png
+            | OutputFormat::Webp { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::RawRgba
+    ) || !matches!(dst_epsg, 3857 | 4326)
+    {
+        return None;
+    }
+    if let Some(prog) = spec.expr.as_ref()
+        && opts.complex_mode.is_some()
+        && prog.first_spatial_op_name().is_none()
+    {
+        return None;
+    }
+
+    let style = match (&spec.alg, &spec.expr) {
+        (
+            Some(ZarrAlg::DemStencil {
+                alg,
+                default_rescale,
+                default_cmap,
+            }),
+            math,
+        ) => {
+            let rescale = opts.rescale.unwrap_or(*default_rescale);
+            let colormap = if opts.colormap_explicit {
+                opts.colormap
+            } else {
+                default_cmap.unwrap_or(opts.colormap)
+            };
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: *alg,
+                rescale,
+                colormap,
+                math: math.clone(),
+            }
+        }
+        (
+            Some(ZarrAlg::ShadedRelief {
+                alg,
+                default_rescale,
+            }),
+            math,
+        ) => {
+            let rescale = opts.rescale.unwrap_or(*default_rescale);
+            let colormap = if opts.colormap_explicit {
+                opts.colormap
+            } else {
+                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+            };
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: *alg,
+                rescale,
+                colormap,
+                math: math.clone(),
+            }
+        }
+        (Some(ZarrAlg::TerrainRgb(alg)), math) => RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: *alg,
+            math: math.clone(),
+        },
+        (Some(ZarrAlg::Speckle(alg)), None) => {
+            let def_r = if alg.to_db() { (-25.0, 0.0) } else { (0.0, 0.5) };
+            let r = opts.rescale.unwrap_or(def_r);
+            RenderStyle::Speckle {
+                bands_1based: vec![1],
+                algorithm: *alg,
+                post: None,
+                rescale_min: [r.0; 3],
+                rescale_max: [r.1; 3],
+                colormap: opts.colormap,
+            }
+        }
+        (Some(_), _) => return None,
+        (None, Some(prog)) => RenderStyle::ExprVm {
+            prog: prog.clone(),
+            rescale: opts.rescale.unwrap_or((0.0, 255.0)),
+            colormap: opts.colormap,
+        },
+        (None, None) if is_complex_non_temporal || opts.complex_mode.is_some() => {
+            let mode = opts.complex_mode.unwrap_or(ComplexMode::Amplitude);
+            let rescale = opts.rescale.unwrap_or_else(|| mode.default_rescale());
+            let colormap = if !opts.colormap_explicit && mode == ComplexMode::Phase {
+                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+            } else {
+                opts.colormap
+            };
+            RenderStyle::Complex {
+                band_1based: 1,
+                mode,
+                rescale,
+                colormap,
+            }
+        }
+        (None, None) => RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: opts.rescale.unwrap_or((0.0, 255.0)),
+            colormap: opts.colormap,
+        },
+    };
+
+    Some(RenderPlan {
+        style,
+        format: TilerOutputFormat::Raster(fmt),
+        resample: opts.resample,
+        unscale: opts.unscale,
+        nodata_override: opts.nodata,
+        return_mask: opts.return_mask,
+        buffer_px: 0,
+        custom_colormap: spec.custom_cmap.clone(),
+        color_formula: spec.color_formula.clone(),
+        ortho: Default::default(),
+    })
+}
+
 /// Returns `true` iff `validator` proves immutable snapshot / chunk-level freshness
 /// (matching [`crate::zarr::cache::StoreFreshness::ImmutableSnapshot`], currently Icechunk
 /// content-addressed snapshots prefixed with `"icechunk:"`).
@@ -222,21 +353,18 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         src,
     );
     let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
-        let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let eff_alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
-        if matches!(eff_alg, DemAlgorithm::Curvature { .. })
-            && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
-        {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-            dx = (dx * mx).max(1e-9);
-            dy = (dy * my).max(1e-9);
-        }
+        let (raw_dx, raw_dy) = super::render_encode::zarr_ground_meters_dxy(
+            dst_bounds, dst_epsg, out_w, out_h, false, 1e-12,
+        );
+        let eff_alg = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
+        let (dx, dy) = super::render_encode::zarr_ground_meters_dxy(
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            eff_alg.uses_ground_meters(),
+            1e-9,
+        );
         (eff_alg, dx as f32, dy as f32)
     };
 
@@ -1450,5 +1578,52 @@ mod tests {
             .unwrap();
             assert_ne!(k_a, k_thresh);
         }
+    }
+
+    #[test]
+    fn try_build_zarr_render_plan_handles_formats_epsg_and_complex_flag() {
+        let opts = ZarrRenderOpts::default();
+        let spec = ZarrRenderSpec::default();
+
+        assert!(try_build_zarr_render_plan(&opts, &spec, false, OutputFormat::Npy, 3857).is_none());
+        assert!(try_build_zarr_render_plan(&opts, &spec, false, OutputFormat::Png, 32610).is_none());
+
+        let single = try_build_zarr_render_plan(&opts, &spec, false, OutputFormat::Png, 3857).unwrap();
+        assert!(matches!(
+            single.style,
+            crate::plan::RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), .. }
+        ));
+
+        let complex = try_build_zarr_render_plan(&opts, &spec, true, OutputFormat::Png, 4326).unwrap();
+        assert!(matches!(
+            complex.style,
+            crate::plan::RenderStyle::Complex { mode: ComplexMode::Amplitude, .. }
+        ));
+
+        // When both a point-wise expression and complex_mode are set, RenderStyle::ExprVm cannot
+        // apply complex_mode, so try_build_zarr_render_plan returns None to fall back to render_rect.
+        let opts_cm = ZarrRenderOpts {
+            complex_mode: Some(ComplexMode::Imag),
+            ..ZarrRenderOpts::default()
+        };
+        let spec_expr = ZarrRenderSpec {
+            expr: Some(ExprProgram::compile("b1 * 2").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        assert!(
+            try_build_zarr_render_plan(&opts_cm, &spec_expr, true, OutputFormat::Png, 3857)
+                .is_none()
+        );
+
+        // Spatial expressions (e.g. focal_mean) must NOT fall back to per-pixel render_rect
+        // where spatial ops evaluate to all-NaN.
+        let spec_spatial = ZarrRenderSpec {
+            expr: Some(ExprProgram::compile("focal_mean(b1, 3)").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        assert!(
+            try_build_zarr_render_plan(&opts_cm, &spec_spatial, true, OutputFormat::Png, 3857)
+                .is_some()
+        );
     }
 }

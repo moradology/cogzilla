@@ -16,8 +16,10 @@ place exactly:
     by less than 2 m across the CRS's area of use.
 
 Writes:
-  crates/cogzilla-proj/src/epsg_table.rs            the table
-  crates/cogzilla-proj/tests/data/epsg_reference.csv  code,lon,lat,x,y from PROJ
+  crates/cogzilla-proj/src/epsg_table.rs                     core WGS84-equivalent table
+  crates/cogzilla-proj/tests/data/epsg_reference.csv         core PROJ reference points
+  crates/cogzilla-proj/src/epsg_extended_table.rs            extended Helmert-shifted table
+  crates/cogzilla-proj/tests/data/extended_epsg_reference.csv  extended directional reference points
 
 Attribution:
   Data is derived from the EPSG Geodetic Parameter Dataset, owned and
@@ -25,7 +27,17 @@ Attribution:
   (https://epsg.org/), extracted via PROJ (MIT License, Copyright (c) 2000
   Frank Warmerdam and PROJ contributors). See NOTICE at the repository root.
 
+Reproducible regeneration (using the pinned PROJ / EPSG wheel in benches/requirements-epsg.txt):
+
+    uv venv --python 3.12 benches/.venv
+    uv pip install --python benches/.venv/bin/python -r benches/requirements-epsg.txt
     benches/.venv/bin/python benches/gen_epsg_table.py
+
+    # Extended table only (keeps existing core table):
+    benches/.venv/bin/python benches/gen_epsg_table.py --extended-only --max-accuracy 2.0
+
+See docs/architecture.md#regenerating-the-epsg-tables for how to intentionally
+bump PROJ / EPSG versions.
 """
 
 from __future__ import annotations

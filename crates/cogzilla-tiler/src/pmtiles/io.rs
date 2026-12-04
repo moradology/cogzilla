@@ -648,9 +648,25 @@ pub struct PmTilesPointSample {
     pub zoom: u8,
 }
 
-/// Sample a single elevation value at `(norm_lon, lat)` from a terrain PMTiles archive.
+/// Sampled pixel values returned by [`sample_pmtiles_point`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PmTilesPointValues {
+    /// Single elevation value in meters decoded from a terrain PMTiles archive.
+    Elevation(f32),
+    /// Per-band raster pixel values (e.g. `[R, G, B]` or `[Gray]`) decoded from an ordinary
+    /// raster PMTiles archive (`f32::NAN` for transparent / nodata pixels).
+    Raster(Vec<f32>),
+}
+
+/// Result of sampling a point from a raster or terrain PMTiles archive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PmTilesPointResult {
+    pub values: PmTilesPointValues,
+    pub zoom: u8,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
+async fn sample_pmtiles_point_inner<S: CogBlockStore>(
     io: &S,
     pmtiles: &PmTilesState,
     url: &str,
@@ -661,7 +677,8 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
     z_override: Option<u8>,
     encoding_override: Option<TerrainEncoding>,
     nodata: Option<f64>,
-) -> Result<PmTilesPointSample, TilerError> {
+    require_terrain: bool,
+) -> Result<PmTilesPointResult, TilerError> {
     for attempt in 0..2 {
         let archive = match open_pmtiles(io, pmtiles, url).await {
             Ok(a) => a,
@@ -683,11 +700,12 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
             }
             Err(e) => return Err(e),
         };
-        let encoding = encoding_override.or(meta.terrain_encoding).ok_or_else(|| {
-            TilerError::BadRequest(
+        let encoding = encoding_override.or(meta.terrain_encoding);
+        if require_terrain && encoding.is_none() {
+            return Err(TilerError::BadRequest(
                 "PMTiles archive has no terrain encoding (metadata 'encoding' or terrain_encoding='terrarium'|'terrainrgb' required for point sampling)".into(),
-            )
-        })?;
+            ));
+        }
         if !archive.header.point_within_bounds(norm_lon, lat) {
             return Err(TilerError::NotFound(format!(
                 "point ({orig_px}, {orig_py}) is outside PMTiles archive bounds"
@@ -713,8 +731,43 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
         let tx = (fx.floor() as i64).clamp(0, (n as i64) - 1) as u32;
         let ty = (fy.floor() as i64).clamp(0, (n as i64) - 1) as u32;
 
-        let band = match fetch_and_decode_elevation(pmtiles, &archive, z, tx, ty, encoding).await {
-            Ok(b) => b,
+        if let Some(encoding) = encoding {
+            let band =
+                match fetch_and_decode_elevation(pmtiles, &archive, z, tx, ty, encoding).await {
+                    Ok(b) => b,
+                    Err(e) if attempt == 0 && is_source_changed(&e) => {
+                        pmtiles
+                            .archive_cache
+                            .remove_if_same(io.store_id(), url.trim(), &archive);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+            let Some(band) = band else {
+                return Err(TilerError::NoContent);
+            };
+
+            let tw = band.width.max(1) as usize;
+            let th = band.height.max(1) as usize;
+            let lx = (((fx - tx as f64) * (tw as f64)).floor() as usize).min(tw - 1);
+            let ly = (((fy - ty as f64) * (th as f64)).floor() as usize).min(th - 1);
+            let idx = ly * tw + lx;
+            let mut elev = band.data.get_f32(idx);
+            if let Some(nd) = nodata
+                && !nd.is_nan()
+                && f64::from(elev) == nd
+            {
+                elev = f32::NAN;
+            }
+
+            return Ok(PmTilesPointResult {
+                values: PmTilesPointValues::Elevation(elev),
+                zoom: z,
+            });
+        }
+
+        let tile = match fetch_and_decode_raster(pmtiles, &archive, z, tx, ty, true).await {
+            Ok(t) => t,
             Err(e) if attempt == 0 && is_source_changed(&e) => {
                 pmtiles
                     .archive_cache
@@ -723,29 +776,113 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
             }
             Err(e) => return Err(e),
         };
-        let Some(band) = band else {
+        let Some(tile) = tile else {
             return Err(TilerError::NoContent);
         };
-
-        let tw = band.width.max(1) as usize;
-        let th = band.height.max(1) as usize;
+        let n_channels = tile.bands.len();
+        if n_channels == 0 {
+            return Err(TilerError::BadGateway(
+                "decoded raster tile has 0 bands".into(),
+            ));
+        }
+        let data_bands = if n_channels == 4 { 3 } else { n_channels };
+        let tw = tile.bands[0].width.max(1) as usize;
+        let th = tile.bands[0].height.max(1) as usize;
         let lx = (((fx - tx as f64) * (tw as f64)).floor() as usize).min(tw - 1);
         let ly = (((fy - ty as f64) * (th as f64)).floor() as usize).min(th - 1);
         let idx = ly * tw + lx;
-        let mut elev = band.data.get_f32(idx);
-        if let Some(nd) = nodata
-            && !nd.is_nan()
-            && f64::from(elev) == nd
-        {
-            elev = f32::NAN;
+
+        let mut vals = Vec::with_capacity(data_bands);
+        for band in &tile.bands[..data_bands] {
+            let mut v = band.data.get_f32(idx);
+            if let Some(nd) = nodata
+                && !nd.is_nan()
+                && f64::from(v) == nd
+            {
+                v = f32::NAN;
+            }
+            vals.push(v);
         }
 
-        return Ok(PmTilesPointSample {
-            elevation: elev,
+        return Ok(PmTilesPointResult {
+            values: PmTilesPointValues::Raster(vals),
             zoom: z,
         });
     }
     unreachable!("point sampling loop returns on attempt 0 or 1")
+}
+
+/// Sample a point at `(norm_lon, lat)` from a terrain or ordinary raster PMTiles archive.
+///
+/// When `encoding_override` or the archive metadata specifies a terrain encoding, returns
+/// [`PmTilesPointValues::Elevation`] in meters. Otherwise decodes the raster tile and returns
+/// [`PmTilesPointValues::Raster`] (with alpha-zero and `nodata` pixels mapped to `f32::NAN`).
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_pmtiles_point<S: CogBlockStore>(
+    io: &S,
+    pmtiles: &PmTilesState,
+    url: &str,
+    orig_px: f64,
+    orig_py: f64,
+    norm_lon: f64,
+    lat: f64,
+    z_override: Option<u8>,
+    encoding_override: Option<TerrainEncoding>,
+    nodata: Option<f64>,
+) -> Result<PmTilesPointResult, TilerError> {
+    sample_pmtiles_point_inner(
+        io,
+        pmtiles,
+        url,
+        orig_px,
+        orig_py,
+        norm_lon,
+        lat,
+        z_override,
+        encoding_override,
+        nodata,
+        false,
+    )
+    .await
+}
+
+/// Sample a single elevation value at `(norm_lon, lat)` from a terrain PMTiles archive.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
+    io: &S,
+    pmtiles: &PmTilesState,
+    url: &str,
+    orig_px: f64,
+    orig_py: f64,
+    norm_lon: f64,
+    lat: f64,
+    z_override: Option<u8>,
+    encoding_override: Option<TerrainEncoding>,
+    nodata: Option<f64>,
+) -> Result<PmTilesPointSample, TilerError> {
+    let res = sample_pmtiles_point_inner(
+        io,
+        pmtiles,
+        url,
+        orig_px,
+        orig_py,
+        norm_lon,
+        lat,
+        z_override,
+        encoding_override,
+        nodata,
+        true,
+    )
+    .await?;
+    match res.values {
+        PmTilesPointValues::Elevation(elevation) => Ok(PmTilesPointSample {
+            elevation,
+            zoom: res.zoom,
+        }),
+        PmTilesPointValues::Raster(_) => {
+            unreachable!("require_terrain=true only returns Elevation")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1686,5 +1823,174 @@ mod tests {
             "dropping open_pmtiles mid-fetch must prune archive_cache.inflight"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sample_pmtiles_point_rgb_rgba_terrain_and_mvt() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::OutputFormat;
+        use cogzilla_pmtiles::PmTilesBuilder;
+
+        // 1. Ordinary 3-channel RGB PNG at 1/1/0 with pixel [100, 150, 200] (exact #1875 repro).
+        let mut rgb_px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rgb_px.extend_from_slice(&[100, 150, 200, 255]);
+        }
+        let rgb_png = crate::encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        let mut rgb_builder = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None);
+        rgb_builder.add_tile(1, 1, 0, rgb_png).unwrap();
+        let rgb_bytes = rgb_builder.build().unwrap();
+
+        let store = MemoryByteStore::new();
+        let rgb_uri = "mem://pmtiles/rgb.pmtiles";
+        store.insert(rgb_uri, rgb_bytes);
+        let pmtiles = PmTilesState::new();
+
+        // Point (45, 30) falls inside 1/1/0.
+        let sample = sample_pmtiles_point(
+            &store, &pmtiles, rgb_uri, 45.0, 30.0, 45.0, 30.0, None, None, None,
+        )
+        .await
+        .expect("RGB point sample should succeed");
+        assert_eq!(sample.zoom, 1);
+        assert_eq!(
+            sample.values,
+            PmTilesPointValues::Raster(vec![100.0, 150.0, 200.0])
+        );
+
+        // Nodata masks matching channel value to NaN.
+        let sample_nd = sample_pmtiles_point(
+            &store,
+            &pmtiles,
+            rgb_uri,
+            45.0,
+            30.0,
+            45.0,
+            30.0,
+            None,
+            None,
+            Some(150.0),
+        )
+        .await
+        .expect("RGB point sample with nodata should succeed");
+        match sample_nd.values {
+            PmTilesPointValues::Raster(v) => {
+                assert_eq!(v.len(), 3);
+                assert_eq!(v[0], 100.0);
+                assert!(v[1].is_nan(), "expected G=150 masked to NaN, got {}", v[1]);
+                assert_eq!(v[2], 200.0);
+            }
+            other => panic!("expected Raster values, got {other:?}"),
+        }
+
+        // Explicit terrain_encoding override on the same archive decodes elevation.
+        let sample_terr = sample_pmtiles_point(
+            &store,
+            &pmtiles,
+            rgb_uri,
+            45.0,
+            30.0,
+            45.0,
+            30.0,
+            None,
+            Some(TerrainEncoding::Terrarium),
+            None,
+        )
+        .await
+        .expect("terrarium override should decode elevation");
+        match sample_terr.values {
+            PmTilesPointValues::Elevation(elev) => {
+                let expected = 100.0 * 256.0 + 150.0 + 200.0 / 256.0 - 32_768.0;
+                assert!(
+                    (elev - expected).abs() < 1e-3,
+                    "expected {expected}, got {elev}"
+                );
+            }
+            other => panic!("expected Elevation, got {other:?}"),
+        }
+
+        // Point outside single-tile archive bounds -> NotFound.
+        let oob_err = sample_pmtiles_point(
+            &store, &pmtiles, rgb_uri, -90.0, 45.0, -90.0, 45.0, None, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(oob_err, TilerError::NotFound(_)));
+
+        // Interior sparse hole (1/0/0 absent inside bounds spanning 1/1/0 and 1/0/1) -> NoContent.
+        let mut sparse_builder = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None);
+        let tile_png = crate::encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        sparse_builder.add_tile(1, 1, 0, tile_png.clone()).unwrap();
+        sparse_builder.add_tile(1, 0, 1, tile_png).unwrap();
+        let sparse_uri = "mem://pmtiles/rgb-sparse.pmtiles";
+        store.insert(sparse_uri, sparse_builder.build().unwrap());
+        let hole_err = sample_pmtiles_point(
+            &store, &pmtiles, sparse_uri, -90.0, 45.0, -90.0, 45.0, None, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hole_err, TilerError::NoContent));
+
+        // 2. 4-channel RGBA PNG at 0/0/0: left half opaque [10, 20, 30, 255], right half transparent [10, 20, 30, 0].
+        let mut rgba_px = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 255]);
+                } else {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 0]);
+                }
+            }
+        }
+        let rgba_png = crate::encode_rgba_output(4, 4, &rgba_px, OutputFormat::Png, true).to_vec();
+        let mut rgba_builder = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None);
+        rgba_builder.add_tile(0, 0, 0, rgba_png).unwrap();
+        let rgba_uri = "mem://pmtiles/rgba.pmtiles";
+        store.insert(rgba_uri, rgba_builder.build().unwrap());
+
+        // Left half (lon=-90) -> opaque pixel [10, 20, 30].
+        let opaque = sample_pmtiles_point(
+            &store, &pmtiles, rgba_uri, -90.0, 0.0, -90.0, 0.0, None, None, None,
+        )
+        .await
+        .expect("RGBA opaque sample");
+        assert_eq!(
+            opaque.values,
+            PmTilesPointValues::Raster(vec![10.0, 20.0, 30.0])
+        );
+
+        // Right half (lon=90) -> transparent pixel [NaN, NaN, NaN].
+        let transparent = sample_pmtiles_point(
+            &store, &pmtiles, rgba_uri, 90.0, 0.0, 90.0, 0.0, None, None, None,
+        )
+        .await
+        .expect("RGBA transparent sample");
+        match transparent.values {
+            PmTilesPointValues::Raster(v) => {
+                assert_eq!(v.len(), 3);
+                assert!(v.iter().all(|x| x.is_nan()), "expected all NaN, got {v:?}");
+            }
+            other => panic!("expected Raster values, got {other:?}"),
+        }
+
+        // 3. MVT vector archive -> BadRequest.
+        let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None);
+        mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        let mvt_uri = "mem://pmtiles/vec.pmtiles";
+        store.insert(mvt_uri, mvt_builder.build().unwrap());
+        let mvt_err = sample_pmtiles_point(
+            &store, &pmtiles, mvt_uri, 0.0, 0.0, 0.0, 0.0, None, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(mvt_err, TilerError::BadRequest(_)));
     }
 }

@@ -334,13 +334,33 @@ impl ParsedQuery {
                 .map(|&r| r.as_numeric().ok_or(PERCENTILE_RESCALE_ERR)),
         )
     }
+
+    pub(in crate::http) fn stac_zarr_open_opts(
+        &self,
+        nodata: Option<f64>,
+        require_pinned: bool,
+    ) -> crate::stac::StacZarrOpenOpts<'_> {
+        crate::stac::StacZarrOpenOpts {
+            top_variable: self.zarr_variable.as_deref(),
+            top_group: self.zarr_group.as_deref(),
+            top_sel: &self.zarr_sel,
+            decode_times: self.zarr_decode_times,
+            nodata,
+            require_pinned,
+        }
+    }
 }
 
 pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
-    match v.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" | "t" | "y" => Some(true),
-        "false" | "0" | "no" | "off" | "f" | "n" => Some(false),
-        _ => None,
+    crate::api::parsing::parse_bool_token(v)
+}
+
+pub(in crate::http) fn decode_format_alias(raw: &str) -> String {
+    let fmt = percent_decode(raw).trim().to_ascii_lowercase();
+    match fmt.as_str() {
+        "geotiff" => "tif".to_string(),
+        "raw_f32" => "f32".to_string(),
+        _ => fmt,
     }
 }
 

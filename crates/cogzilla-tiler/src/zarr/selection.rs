@@ -981,13 +981,14 @@ pub async fn read_zarr_window<Z: ZarrStore>(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
-            cogzilla_zarr::TemporalWindowRequest::new(
+            cogzilla_zarr::TemporalWindowRequest::from_ranges(
                 &sel_var.store_prefix,
                 sel_var.meta,
                 &sel_var.dims,
                 plan.op,
                 &plan.slices,
-                cogzilla_zarr::PixelWindow::new(x0, y0, x1, y1),
+                x0..x1,
+                y0..y1,
             )
             .with_time_axis(plan.time_axis)
             .with_pinned(&plan.pinned)
@@ -2200,7 +2201,36 @@ mod tests {
                 other => panic!("expected BandData::F64, got {other:?}"),
             }
 
-            // Both reads recorded into ZarrCaches metrics (1 present block each).
+            let mut empty_read = ZarrWindowReadParams {
+                store: &store,
+                caches: &caches,
+                sel_var: &sv,
+                selection: &temporal,
+                x0: 1,
+                y0: 0,
+                x1: 1,
+                y1: 2,
+                max_concurrency: 4,
+                caps: &caps,
+                nodata: None,
+                unscale: false,
+                gpu: None,
+            };
+            assert!(read_zarr_window(&empty_read).await.unwrap().blocks.is_empty());
+
+            let ZarrBandSelection::Temporal(plan) = &temporal else {
+                panic!("expected temporal selection");
+            };
+            let mut invalid = plan.clone();
+            invalid.pinned.push((invalid.time_axis, 0));
+            let invalid = ZarrBandSelection::Temporal(invalid);
+            empty_read.selection = &invalid;
+            assert!(matches!(
+                read_zarr_window(&empty_read).await,
+                Err(ZarrError::InvalidSelection { .. })
+            ));
+
+            // The two non-empty reads each record one present block.
             let snap = caches.metrics.snapshot();
             assert_eq!(snap.chunks_fetched, 2);
             assert!(snap.bytes_decoded > 0);

@@ -13,7 +13,9 @@
 //! Parsing delegates to [`crate::expr_ast`] so `point_expr` and [`crate::expr_vm`] share one
 //! canonical tokenizer and precedence grammar.
 
-use crate::expr_ast::{BinaryOp, CmpOp, Expr, ParseOptions, UnaryOp, parse_expr};
+use crate::expr_ast::{
+    BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, push_unique,
+};
 
 /// A parsed expression: one tree per `;`-separated part.
 pub struct Program {
@@ -70,9 +72,9 @@ enum More {
     Bits(BitOp, Node, Node),
     /// `<<` (`true`) or `>>` (`false`): bit shifts over whole numbers.
     Shift(bool, Node, Node),
-    /// `~`: not, over a comparison/predicate; the bits turned over, over a whole number.
-    Not(Node),
-    /// Explicit `bitnot(x)`: always integer two's-complement NOT.
+    /// Logical NOT (`~` over a boolean expression, resolved during lowering): `1.0 - v`.
+    LogicalNot(Node),
+    /// Bitwise integer two's-complement NOT (`bitnot(x)` or `~` over a numeric expression).
     BitNotInt(Node),
     /// `bit(x, k)`: `1.0` when bit `k` (`0..32`) is set, else `0.0`.
     Bit(Node, Node),
@@ -130,24 +132,6 @@ impl Node {
             Node::More(more) => more.eval(bands),
         }
     }
-
-    /// The bands this tree reads.
-    fn reads(&self, into: &mut Vec<usize>) {
-        match self {
-            Node::Num(_) => {}
-            Node::Band(i) => {
-                if !into.contains(i) {
-                    into.push(*i);
-                }
-            }
-            Node::Neg(a) | Node::Call(_, a) => a.reads(into),
-            Node::Bin(_, a, b) => {
-                a.reads(into);
-                b.reads(into);
-            }
-            Node::More(more) => more.reads(into),
-        }
-    }
 }
 
 impl More {
@@ -163,15 +147,7 @@ impl More {
                 if a.is_nan() || b.is_nan() {
                     return f64::NAN;
                 }
-                let holds = match op {
-                    CmpOp::Lt => a < b,
-                    CmpOp::Le => a <= b,
-                    CmpOp::Gt => a > b,
-                    CmpOp::Ge => a >= b,
-                    CmpOp::Eq => a == b,
-                    CmpOp::Ne => a != b,
-                };
-                f64::from(u8::from(holds))
+                f64::from(u8::from(op.eval(a, b)))
             }
             More::Predicate(pred, a) => {
                 let v = a.eval(bands);
@@ -202,13 +178,9 @@ impl More {
                 }
                 _ => f64::NAN,
             },
-            More::Not(a) => {
+            More::LogicalNot(a) => {
                 let v = a.eval(bands);
-                if is_logical(a) {
-                    if v.is_nan() { v } else { 1.0 - v }
-                } else {
-                    whole(v).map_or(f64::NAN, |v| !v as f64)
-                }
+                if v.is_nan() { v } else { 1.0 - v }
             }
             More::BitNotInt(a) => whole(a.eval(bands)).map_or(f64::NAN, |v| !v as f64),
             More::Bit(x, k) => match (whole(x.eval(bands)), whole(k.eval(bands))) {
@@ -239,48 +211,6 @@ impl More {
             }
         }
     }
-
-    fn reads(&self, into: &mut Vec<usize>) {
-        match self {
-            More::Not(a) | More::BitNotInt(a) | More::Predicate(_, a) => a.reads(into),
-            More::Call2(_, a, b)
-            | More::Cmp(_, a, b)
-            | More::Bits(_, a, b)
-            | More::Shift(_, a, b)
-            | More::Bit(a, b)
-            | More::FloorDiv(a, b) => {
-                a.reads(into);
-                b.reads(into);
-            }
-            More::In(x, vals) => {
-                x.reads(into);
-                for v in vals.iter() {
-                    v.reads(into);
-                }
-            }
-            More::Where(c, a, b) => {
-                c.reads(into);
-                a.reads(into);
-                b.reads(into);
-            }
-        }
-    }
-}
-
-/// Whether a tree is true or false rather than a number: what `~` turns over as logic.
-///
-/// Kept in sync with [`crate::expr_vm`]'s boolean-result tracking so `~` chooses logical NOT
-/// versus bitwise integer NOT identically across point and tile evaluation.
-fn is_logical(node: &Node) -> bool {
-    match node {
-        Node::More(more) => match more.as_ref() {
-            More::Cmp(..) | More::Bit(..) | More::In(..) | More::Predicate(..) => true,
-            More::Bits(_, a, b) | More::Where(_, a, b) => is_logical(a) && is_logical(b),
-            More::Not(a) => is_logical(a),
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 impl Program {
@@ -297,16 +227,15 @@ impl Program {
             if parts.len() == MAX_RESULTS {
                 return Err(format!("expression has more than {MAX_RESULTS} results"));
             }
-            let ast = parse_expr(part, ParseOptions::point_expr())?;
+            let ast = parse_expr(part, ExprDialect::PointF64.parse_options())?;
             let mut lowerer = Lowerer {
                 bands,
                 extended: false,
+                reads: Vec::new(),
             };
             let (node, kind) = lowerer.lower(&ast)?;
             extended |= lowerer.extended;
-            let mut reads = Vec::new();
-            node.reads(&mut reads);
-            parts.push((node, part.to_string(), reads.into_boxed_slice(), kind));
+            parts.push((node, part.to_string(), lowerer.reads.into_boxed_slice(), kind));
         }
         if parts.is_empty() {
             return Err("Invalid expression ''".into());
@@ -431,9 +360,16 @@ pub const MAX_RESULTS: usize = 16;
 struct Lowerer {
     bands: usize,
     extended: bool,
+    reads: Vec<usize>,
 }
 
 impl Lowerer {
+    /// Lower an AST node into `(node, kind)`.
+    ///
+    /// `kind == Kind::Bool` tracks boolean expressions during lowering (matching
+    /// [`ResolvedCall::returns_bool`] in [`crate::expr_vm`]), resolving unary `~` to
+    /// [`More::LogicalNot`] vs [`More::BitNotInt`] at compile time rather than walking the
+    /// tree per pixel.
     fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Kind), String> {
         match expr {
             Expr::Num {
@@ -443,7 +379,10 @@ impl Lowerer {
                 if *is_float { Kind::Double } else { Kind::Whole },
             )),
             Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
-                Some(n) => Ok((Node::Band(n), Kind::Whole)),
+                Some(n) => {
+                    push_unique(&mut self.reads, n);
+                    Ok((Node::Band(n), Kind::Whole))
+                }
                 None => Err(format!("Invalid band/asset name '{ident}'")),
             },
             Expr::Unary { op, expr } => {
@@ -452,71 +391,41 @@ impl Lowerer {
                     UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Kind::Whole))),
                     UnaryOp::Not => {
                         self.extended = true;
-                        Ok((Node::More(Box::new(More::Not(inner))), k))
+                        let more = if k == Kind::Bool {
+                            More::LogicalNot(inner)
+                        } else {
+                            More::BitNotInt(inner)
+                        };
+                        Ok((Node::More(Box::new(more)), k))
                     }
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
                 let (l, lk) = self.lower(lhs)?;
                 let (r, rk) = self.lower(rhs)?;
-                match op {
-                    BinaryOp::Add => Ok((
-                        Node::Bin(b'+', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Sub => Ok((
-                        Node::Bin(b'-', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Mul => Ok((
-                        Node::Bin(b'*', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Div => Ok((Node::Bin(b'/', Box::new(l), Box::new(r)), Kind::Double)),
-                    BinaryOp::FloorDiv => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::FloorDiv(l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
-                    BinaryOp::Mod => Ok((
-                        Node::Bin(b'%', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::Pow => Ok((
-                        Node::Bin(b'^', Box::new(l), Box::new(r)),
-                        lk.max(rk).max(Kind::Whole),
-                    )),
-                    BinaryOp::BitAnd => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Bits(BitOp::And, l, r))),
-                            lk.max(rk),
-                        ))
-                    }
-                    BinaryOp::BitOr => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Bits(BitOp::Or, l, r))),
-                            lk.max(rk),
-                        ))
-                    }
-                    BinaryOp::Shl => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Shift(true, l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
-                    BinaryOp::Shr => {
-                        self.extended = true;
-                        Ok((
-                            Node::More(Box::new(More::Shift(false, l, r))),
-                            lk.max(rk).max(Kind::Whole),
-                        ))
-                    }
+                let jk = lk.max(rk);
+                let plain = match op {
+                    BinaryOp::Add => Some((b'+', jk.max(Kind::Whole))),
+                    BinaryOp::Sub => Some((b'-', jk.max(Kind::Whole))),
+                    BinaryOp::Mul => Some((b'*', jk.max(Kind::Whole))),
+                    BinaryOp::Div => Some((b'/', Kind::Double)),
+                    BinaryOp::Mod => Some((b'%', jk.max(Kind::Whole))),
+                    BinaryOp::Pow => Some((b'^', jk.max(Kind::Whole))),
+                    _ => None,
+                };
+                if let Some((sym, kind)) = plain {
+                    return Ok((Node::Bin(sym, Box::new(l), Box::new(r)), kind));
                 }
+                self.extended = true;
+                let (more, kind) = match op {
+                    BinaryOp::FloorDiv => (More::FloorDiv(l, r), jk.max(Kind::Whole)),
+                    BinaryOp::BitAnd => (More::Bits(BitOp::And, l, r), jk),
+                    BinaryOp::BitOr => (More::Bits(BitOp::Or, l, r), jk),
+                    BinaryOp::Shl => (More::Shift(true, l, r), jk.max(Kind::Whole)),
+                    BinaryOp::Shr => (More::Shift(false, l, r), jk.max(Kind::Whole)),
+                    _ => unreachable!(),
+                };
+                Ok((Node::More(Box::new(more)), kind))
             }
             Expr::Cmp { op, lhs, rhs } => {
                 let (l, _) = self.lower(lhs)?;
@@ -529,150 +438,122 @@ impl Lowerer {
     }
 
     fn lower_call(&mut self, ident: &str, raw_args: &[Expr<'_>]) -> Result<(Node, Kind), String> {
-        if matches!(
-            ident,
-            "focal_max" | "focal_min" | "focal_mean" | "focal_std" | "dx" | "dy" | "grad"
-        ) {
-            return Err(format!(
-                "spatial operator '{ident}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
-            ));
-        }
-        if raw_args.len() > 17 {
-            return Err(format!("function '{ident}' takes at most 17 arguments"));
-        }
-        if ident != "in" && raw_args.len() > 3 {
-            return Err(format!("function '{ident}' takes at most three arguments"));
-        }
+        let resolved = ExprDialect::PointF64.resolve_call(ident, raw_args.len())?;
         let mut args = Vec::with_capacity(raw_args.len());
-        let mut kinds = Vec::with_capacity(raw_args.len());
-        for a in raw_args {
+        let mut kinds = [Kind::Double; 3];
+        let mut arg_bools = [false; 3];
+        for (i, a) in raw_args.iter().enumerate() {
             let (node, kind) = self.lower(a)?;
             args.push(node);
-            kinds.push(kind);
+            if i < kinds.len() {
+                kinds[i] = kind;
+                arg_bools[i] = kind == Kind::Bool;
+            }
         }
 
-        let arity = |n: usize| {
-            if args.len() == n {
-                Ok(())
-            } else {
-                Err(format!(
-                    "function '{ident}' takes {n} argument{}",
-                    if n == 1 { "" } else { "s" }
-                ))
-            }
-        };
-
-        let two: Option<fn(f64, f64) -> f64> = match ident {
-            "arctan2" => Some(f64::atan2),
-            "fmod" => Some(|a, b| a % b),
-            "minimum" => Some(minimum),
-            "maximum" => Some(maximum),
-            _ => None,
-        };
-        if let Some(function) = two {
-            arity(2)?;
-            self.extended = true;
-            let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok((Node::More(Box::new(More::Call2(function, a, b))), Kind::Double));
-        }
-        if ident == "where" {
-            arity(3)?;
-            self.extended = true;
-            let kb = kinds[2];
-            let ka = kinds[1];
-            let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let c = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok((Node::More(Box::new(More::Where(c, a, b))), ka.max(kb)));
-        }
-        if ident == "in" {
-            if !(2..=17).contains(&args.len()) {
-                return Err("function 'in' takes 2 to 17 arguments".into());
-            }
-            self.extended = true;
-            let x = args.remove(0);
-            return Ok((
-                Node::More(Box::new(More::In(x, args.into_boxed_slice()))),
-                Kind::Bool,
-            ));
-        }
-        if matches!(ident, "bitand" | "bitor" | "xor" | "bitxor" | "shl" | "shr" | "bit") {
-            arity(2)?;
-            self.extended = true;
-            let (ka, kb) = (kinds[0], kinds[1]);
-            let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let (more, kind) = match ident {
-                "bitand" => (More::Bits(BitOp::And, a, b), ka.max(kb)),
-                "bitor" => (More::Bits(BitOp::Or, a, b), ka.max(kb)),
-                "xor" | "bitxor" => (More::Bits(BitOp::Xor, a, b), ka.max(kb)),
-                "shl" => (More::Shift(true, a, b), ka.max(kb).max(Kind::Whole)),
-                "shr" => (More::Shift(false, a, b), ka.max(kb).max(Kind::Whole)),
-                _ => (More::Bit(a, b), Kind::Bool),
-            };
-            return Ok((Node::More(Box::new(more)), kind));
-        }
-        if ident == "bitnot" {
-            arity(1)?;
-            self.extended = true;
-            let ka = kinds[0];
-            let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok((
-                Node::More(Box::new(More::BitNotInt(arg))),
-                ka.max(Kind::Whole),
-            ));
-        }
-        arity(1)?;
-        let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-        let predicate = match ident {
-            "isfinite" => Some(Predicate::Finite),
-            "isnan" => Some(Predicate::Nan),
-            "isinf" => Some(Predicate::Inf),
-            _ => None,
-        };
-        if let Some(pred) = predicate {
-            self.extended = true;
-            return Ok((Node::More(Box::new(More::Predicate(pred, arg))), Kind::Bool));
-        }
-        let later: Option<fn(f64) -> f64> = match ident {
-            "log1p" => Some(f64::ln_1p),
-            "expm1" => Some(f64::exp_m1),
-            "sinh" => Some(f64::sinh),
-            "cosh" => Some(f64::cosh),
-            "tanh" => Some(f64::tanh),
-            "arcsinh" => Some(f64::asinh),
-            "arccosh" => Some(f64::acosh),
-            "arctanh" => Some(f64::atanh),
+        type UnaryFn = fn(f64) -> f64;
+        let unary: Option<(UnaryFn, bool)> = match resolved {
+            // Plain unary functions (every expression reader has always taken these).
+            ResolvedCall::Sqrt => Some((f64::sqrt, false)),
+            ResolvedCall::Abs => Some((f64::abs, false)),
+            ResolvedCall::Exp => Some((f64::exp, false)),
+            ResolvedCall::Ln => Some((f64::ln, false)),
+            ResolvedCall::Log10 => Some((f64::log10, false)),
+            ResolvedCall::Sin => Some((f64::sin, false)),
+            ResolvedCall::Cos => Some((f64::cos, false)),
+            ResolvedCall::Tan => Some((f64::tan, false)),
+            ResolvedCall::Arcsin => Some((f64::asin, false)),
+            ResolvedCall::Arccos => Some((f64::acos, false)),
+            ResolvedCall::Arctan => Some((f64::atan, false)),
+            ResolvedCall::Floor => Some((f64::floor, false)),
+            ResolvedCall::Ceil => Some((f64::ceil, false)),
+            // Extended unary math functions.
+            ResolvedCall::Log1p => Some((f64::ln_1p, true)),
+            ResolvedCall::Expm1 => Some((f64::exp_m1, true)),
+            ResolvedCall::Sinh => Some((f64::sinh, true)),
+            ResolvedCall::Cosh => Some((f64::cosh, true)),
+            ResolvedCall::Tanh => Some((f64::tanh, true)),
+            ResolvedCall::Arcsinh => Some((f64::asinh, true)),
+            ResolvedCall::Arccosh => Some((f64::acosh, true)),
+            ResolvedCall::Arctanh => Some((f64::atanh, true)),
             // numpy rounds a half to the even neighbour.
-            "round" => Some(f64::round_ties_even),
-            "real" => Some(|x| x),
+            ResolvedCall::Round => Some((f64::round_ties_even, true)),
+            ResolvedCall::Real => Some((|x| x, true)),
             // One where the argument has a value; nowhere, as everything, where it has none.
-            "ones_like" => Some(|x| if x.is_nan() { x } else { 1.0 }),
+            ResolvedCall::OnesLike => Some((|x| if x.is_nan() { x } else { 1.0 }, true)),
             _ => None,
         };
-        if let Some(function) = later {
+        let (node, kind) = if let Some((function, is_extended)) = unary {
+            self.extended |= is_extended;
+            let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+            (Node::Call(function, Box::new(arg)), Kind::Double)
+        } else {
             self.extended = true;
-            return Ok((Node::Call(function, Box::new(arg)), Kind::Double));
-        }
-        // The functions every expression reader here has always taken.
-        let function: fn(f64) -> f64 = match ident {
-            "sqrt" => f64::sqrt,
-            "abs" => f64::abs,
-            "exp" => f64::exp,
-            "log" => f64::ln,
-            "log10" => f64::log10,
-            "sin" => f64::sin,
-            "cos" => f64::cos,
-            "tan" => f64::tan,
-            "arcsin" => f64::asin,
-            "arccos" => f64::acos,
-            "arctan" => f64::atan,
-            "floor" => f64::floor,
-            "ceil" => f64::ceil,
-            other => return Err(format!("function '{other}' is not supported in expressions")),
+            let (more, kind) = match resolved {
+                ResolvedCall::IsFinite | ResolvedCall::IsNan | ResolvedCall::IsInf => {
+                    let pred = match resolved {
+                        ResolvedCall::IsFinite => Predicate::Finite,
+                        ResolvedCall::IsNan => Predicate::Nan,
+                        _ => Predicate::Inf,
+                    };
+                    let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Predicate(pred, arg), Kind::Bool)
+                }
+                ResolvedCall::Arctan2
+                | ResolvedCall::Fmod
+                | ResolvedCall::Minimum
+                | ResolvedCall::Maximum => {
+                    let function: fn(f64, f64) -> f64 = match resolved {
+                        ResolvedCall::Arctan2 => f64::atan2,
+                        ResolvedCall::Fmod => |a, b| a % b,
+                        ResolvedCall::Minimum => minimum,
+                        _ => maximum,
+                    };
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Call2(function, a, b), Kind::Double)
+                }
+                ResolvedCall::Where => {
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let c = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::Where(c, a, b), kinds[1].max(kinds[2]))
+                }
+                ResolvedCall::In(_) => {
+                    let x = args.remove(0);
+                    (More::In(x, args.into_boxed_slice()), Kind::Bool)
+                }
+                ResolvedCall::BitAnd
+                | ResolvedCall::BitOr
+                | ResolvedCall::BitXor
+                | ResolvedCall::Shl
+                | ResolvedCall::Shr
+                | ResolvedCall::Bit => {
+                    let jk = kinds[0].max(kinds[1]);
+                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    match resolved {
+                        ResolvedCall::BitAnd => (More::Bits(BitOp::And, a, b), jk),
+                        ResolvedCall::BitOr => (More::Bits(BitOp::Or, a, b), jk),
+                        ResolvedCall::BitXor => (More::Bits(BitOp::Xor, a, b), jk),
+                        ResolvedCall::Shl => (More::Shift(true, a, b), jk.max(Kind::Whole)),
+                        ResolvedCall::Shr => (More::Shift(false, a, b), jk.max(Kind::Whole)),
+                        _ => (More::Bit(a, b), Kind::Bool),
+                    }
+                }
+                ResolvedCall::BitNotInt => {
+                    let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+                    (More::BitNotInt(arg), kinds[0].max(Kind::Whole))
+                }
+                _ => unreachable!("rejected by ExprDialect::PointF64::resolve_call"),
+            };
+            (Node::More(Box::new(more)), kind)
         };
-        Ok((Node::Call(function, Box::new(arg)), Kind::Double))
+        debug_assert_eq!(
+            kind == Kind::Bool,
+            resolved.returns_bool(&arg_bools[..raw_args.len().min(3)])
+        );
+        Ok((node, kind))
     }
 }
 
@@ -957,5 +838,41 @@ mod tests {
         ] {
             assert_eq!(Program::parse(e, 2).unwrap().kind(), Kind::Bool, "{e}");
         }
+    }
+
+    #[test]
+    fn case_insensitive_functions_preserve_sources_and_describe() {
+        let v = [Some(16.0), Some(81.0)];
+        let (out, names) = run("sQrT(B1);MINIMUM(b1, b2);WhErE(B1 < B2, B1, B2)", &v).unwrap();
+        assert_eq!(out, [Some(4.0), Some(16.0), Some(16.0)]);
+        assert_eq!(
+            names,
+            [
+                "sQrT(red_b1)",
+                "MINIMUM(red_b1, nir_b1)",
+                "WhErE(red_b1 < nir_b1, red_b1, nir_b1)",
+            ]
+        );
+
+        let prog = Program::parse("sQrT(B1);MINIMUM(b1, b2)", 2).unwrap();
+        let srcs: Vec<&str> = prog.sources().collect();
+        assert_eq!(srcs, ["sQrT(B1)", "MINIMUM(b1, b2)"]);
+        assert_eq!(prog.kind(), Kind::Double);
+
+        // Mixed-case predicates and logical NOT resolve identically to lowercase.
+        assert_eq!(run("~ISNAN(B1);ISFINITE(b1)", &v).unwrap().0, [Some(1.0), Some(1.0)]);
+        assert_eq!(Program::parse("~ISNAN(B1)", 2).unwrap().kind(), Kind::Bool);
+
+        // Mixed-case spatial operators are still rejected with the spatial diagnostic.
+        assert!(
+            run("FOCAL_MAX(b1, 2)", &v)
+                .unwrap_err()
+                .contains("spatial operator")
+        );
+        assert!(
+            run("Grad(B1)", &v)
+                .unwrap_err()
+                .contains("spatial operator")
+        );
     }
 }

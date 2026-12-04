@@ -385,7 +385,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         } else {
             cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat)
         };
-        let q = build_query([mx, my, mx, my]);
+        let mut q = build_query([mx, my, mx, my]);
+        q.wgs84_bbox = Some([lon, lat, lon, lat]);
         let scenes = catalog.query_scenes_3857_async(&q).await.map_err(|err| match err {
             cogzilla_catalog::CatalogError::Io(e) => TilerError::Io(e),
             cogzilla_catalog::CatalogError::NotFound(m) => TilerError::NotFound(m),
@@ -573,7 +574,6 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
             opts.pixel_selection,
             fold_nb,
             1,
-            false,
             opts.quality_expr,
         )
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
@@ -596,9 +596,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                             for part in 0..prog.len() {
                                 expr_row.push(prog.eval(part, row));
                             }
-                            fold.add(expr_row.iter().copied());
+                            fold.add(expr_row.iter().copied(), false);
                         } else {
-                            fold.add(row.iter().copied());
+                            fold.add(row.iter().copied(), false);
                         }
                         if fold.is_done() {
                             break;
@@ -629,9 +629,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                         for part in 0..prog.len() {
                             expr_row.push(prog.eval(part, &stacked));
                         }
-                        fold.add(expr_row.iter().copied());
+                        fold.add(expr_row.iter().copied(), false);
                     } else {
-                        fold.add(stacked.into_iter());
+                        fold.add(stacked.into_iter(), false);
                     }
                     if fold.is_done() {
                         break;
@@ -948,6 +948,7 @@ mod tests {
 
         let make_query = |bbox_3857: [f64; 4]| CatalogQuery {
             bbox_3857,
+            wgs84_bbox: None,
             grid: None,
             assets: Vec::new(),
             datetime: None,

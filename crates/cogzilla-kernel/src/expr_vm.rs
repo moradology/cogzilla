@@ -1,7 +1,20 @@
 use std::cell::RefCell;
 
-use crate::expr_ast::{BinaryOp, CmpOp, Expr, ParseOptions, UnaryOp, parse_expr};
+use crate::expr_ast::{
+    BinaryOp, CmpOp, Expr, ExprDialect, MAX_EXPR_BANDS, ResolvedCall, UnaryOp, parse_expr,
+    push_unique,
+};
 use crate::expr_focal::{SpatialOp, eval_spatial_op};
+
+/// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
+/// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
+pub const DIV_EPSILON: f32 = 1e-12;
+
+/// Guarded tile-rendering division shared by scalar `Op::Div` and `bandmath` presets.
+#[inline(always)]
+pub(crate) fn tile_div(n: f32, d: f32) -> f32 {
+    if d.abs() < DIV_EPSILON { f32::NAN } else { n / d }
+}
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
 /// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
@@ -238,7 +251,11 @@ pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     let ay = y.abs();
     let max_v = ax.max(ay);
     if max_v == 0.0 {
-        return y.atan2(x);
+        return if x.is_sign_negative() {
+            core::f32::consts::PI.copysign(y)
+        } else {
+            y
+        };
     }
     let z = ax.min(ay) / max_v;
     let mut r = fast_atan_unit_f32(z);
@@ -551,138 +568,94 @@ pub enum Op {
     Var(u8),
 }
 
-impl Op {
-    /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
-    ///
-    /// Returns `None` only for multi-band reductions (`Median`, `Std`, `Var`) that remain
-    /// CPU-only. Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
-    pub const fn wire_opcode(self) -> Option<u32> {
-        Some(match self {
-            Self::PushConst(_) => 0,
-            Self::LoadBand(_) => 1,
-            Self::Add => 2,
-            Self::Sub => 3,
-            Self::Mul => 4,
-            Self::Div => 5,
-            Self::Pow => 6,
-            Self::Neg => 7,
-            Self::Log10 => 8,
-            Self::Ln => 9,
-            Self::Log2 => 10,
-            Self::Db => 11,
-            Self::Exp => 12,
-            Self::Sqrt => 13,
-            Self::Abs => 14,
-            Self::Sin => 15,
-            Self::Cos => 16,
-            Self::Tan => 17,
-            Self::Min => 18,
-            Self::Max => 19,
-            Self::Clip => 20,
-            Self::Lt => 21,
-            Self::Le => 22,
-            Self::Gt => 23,
-            Self::Ge => 24,
-            Self::Eq => 25,
-            Self::Ne => 26,
-            Self::Where => 27,
-            Self::Ceil => 28,
-            Self::Floor => 29,
-            Self::Round => 30,
-            Self::Mod => 31,
-            Self::ModPow2(_) => 32,
-            Self::BitAnd => 33,
-            Self::BitOr => 34,
-            Self::BitNot => 35,
-            Self::Log1p => 36,
-            Self::Expm1 => 37,
-            Self::Sign => 38,
-            Self::Arcsin => 39,
-            Self::Arccos => 40,
-            Self::Arctan => 41,
-            Self::Arctan2 => 42,
-            Self::Sinh => 43,
-            Self::Cosh => 44,
-            Self::Tanh => 45,
-            Self::Trunc => 46,
-            Self::BitXor => 47,
-            Self::BitNotInt => 48,
-            Self::Shl => 49,
-            Self::Shr => 50,
-            Self::Bit => 51,
-            Self::In(_) => 52,
-            Self::IsFinite
-            | Self::IsNan
-            | Self::IsInf
-            | Self::Median(_)
-            | Self::Std(_)
-            | Self::Var(_)
-            | Self::LoadStage(_) => return None,
-        })
-    }
+macro_rules! gpu_wire_ops {
+    ($( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)?) => {
+        impl Op {
+            /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
+            ///
+            /// Returns `None` only for CPU-only ops (`IsFinite`, `IsNan`, `IsInf`, `Median`,
+            /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
+            pub const fn wire_opcode(self) -> Option<u32> {
+                Some(match self {
+                    $( Self::$variant $( ( $($pat)* ) )? => $id, )*
+                    Self::IsFinite
+                    | Self::IsNan
+                    | Self::IsInf
+                    | Self::Median(_)
+                    | Self::Std(_)
+                    | Self::Var(_)
+                    | Self::LoadStage(_) => return None,
+                })
+            }
 
-    /// True when this opcode is supported by the GPU WGSL expression evaluator.
-    pub const fn gpu_supported(self) -> bool {
-        self.wire_opcode().is_some()
-    }
+            /// True when this opcode is supported by the GPU WGSL expression evaluator.
+            pub const fn gpu_supported(self) -> bool {
+                self.wire_opcode().is_some()
+            }
 
-    /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
-    /// verified against `common_expr_vm.wgsl` by unit tests.
-    pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &[
-        ("PushConst", 0),
-        ("LoadBand", 1),
-        ("Add", 2),
-        ("Sub", 3),
-        ("Mul", 4),
-        ("Div", 5),
-        ("Pow", 6),
-        ("Neg", 7),
-        ("Log10", 8),
-        ("Ln", 9),
-        ("Log2", 10),
-        ("Db", 11),
-        ("Exp", 12),
-        ("Sqrt", 13),
-        ("Abs", 14),
-        ("Sin", 15),
-        ("Cos", 16),
-        ("Tan", 17),
-        ("Min", 18),
-        ("Max", 19),
-        ("Clip", 20),
-        ("Lt", 21),
-        ("Le", 22),
-        ("Gt", 23),
-        ("Ge", 24),
-        ("Eq", 25),
-        ("Ne", 26),
-        ("Where", 27),
-        ("Ceil", 28),
-        ("Floor", 29),
-        ("Round", 30),
-        ("Mod", 31),
-        ("ModPow2", 32),
-        ("BitAnd", 33),
-        ("BitOr", 34),
-        ("BitNot", 35),
-        ("Log1p", 36),
-        ("Expm1", 37),
-        ("Sign", 38),
-        ("Arcsin", 39),
-        ("Arccos", 40),
-        ("Arctan", 41),
-        ("Arctan2", 42),
-        ("Sinh", 43),
-        ("Cosh", 44),
-        ("Tanh", 45),
-        ("Trunc", 46),
-        ("BitXor", 47),
-        ("BitNotInt", 48),
-        ("Shl", 49),
-        ("Shr", 50),
-        ("Bit", 51),
-        ("In", 52),
-    ];
+            /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
+            /// verified against `common_expr_vm.wgsl` by unit tests.
+            pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &[
+                $( (stringify!($variant), $id), )*
+            ];
+        }
+    };
+}
+
+gpu_wire_ops! {
+    PushConst(_) => 0,
+    LoadBand(_) => 1,
+    Add => 2,
+    Sub => 3,
+    Mul => 4,
+    Div => 5,
+    Pow => 6,
+    Neg => 7,
+    Log10 => 8,
+    Ln => 9,
+    Log2 => 10,
+    Db => 11,
+    Exp => 12,
+    Sqrt => 13,
+    Abs => 14,
+    Sin => 15,
+    Cos => 16,
+    Tan => 17,
+    Min => 18,
+    Max => 19,
+    Clip => 20,
+    Lt => 21,
+    Le => 22,
+    Gt => 23,
+    Ge => 24,
+    Eq => 25,
+    Ne => 26,
+    Where => 27,
+    Ceil => 28,
+    Floor => 29,
+    Round => 30,
+    Mod => 31,
+    ModPow2(_) => 32,
+    BitAnd => 33,
+    BitOr => 34,
+    BitNot => 35,
+    Log1p => 36,
+    Expm1 => 37,
+    Sign => 38,
+    Arcsin => 39,
+    Arccos => 40,
+    Arctan => 41,
+    Arctan2 => 42,
+    Sinh => 43,
+    Cosh => 44,
+    Tanh => 45,
+    Trunc => 46,
+    BitXor => 47,
+    BitNotInt => 48,
+    Shl => 49,
+    Shr => 50,
+    Bit => 51,
+    In(_) => 52,
 }
 
 #[inline(always)]
@@ -842,7 +815,6 @@ pub struct ExprProgram {
 }
 
 const MAX_VM_STACK: usize = 32;
-const MAX_EXPR_BANDS: usize = 16;
 const MAX_STAGES: usize = 64;
 
 fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
@@ -1010,7 +982,7 @@ impl ExprProgram {
                 input.len()
             ));
         }
-        let ast = parse_expr(input, ParseOptions::expr_vm())?;
+        let ast = parse_expr(input, ExprDialect::TileF32.parse_options())?;
         let mut p = VmCompiler {
             ops: Vec::new(),
             used_bands: Vec::new(),
@@ -1049,24 +1021,15 @@ impl ExprProgram {
             }
         }
 
-        let stages = p
-            .stages
-            .into_iter()
-            .zip(out_halos)
-            .map(|(s, oh)| ExprStage {
-                op: s.op,
-                input_ops: s.input_ops,
-                input_max_depth: s.input_max_depth,
-                radius: s.radius,
-                out_halo: oh as u8,
-            })
-            .collect();
+        for (stage, oh) in p.stages.iter_mut().zip(out_halos) {
+            stage.out_halo = oh as u8;
+        }
 
         Ok(Self {
             ops: p.ops,
             used_bands: p.used_bands,
             max_depth,
-            stages,
+            stages: p.stages,
             halo_px: total_halo as u8,
         })
     }
@@ -1406,12 +1369,7 @@ fn eval_ops_scalar(
                 // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
                 Op::Div => {
                     sp -= 1;
-                    let d = stack[sp];
-                    stack[sp - 1] = if d.abs() < 1e-12 {
-                        f32::NAN
-                    } else {
-                        stack[sp - 1] / d
-                    };
+                    stack[sp - 1] = tile_div(stack[sp - 1], stack[sp]);
                 }
                 Op::ModPow2(c) => {
                     let a = stack[sp - 1];
@@ -1421,11 +1379,17 @@ fn eval_ops_scalar(
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < 1e-12 {
+                    stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
                         f32::NAN
                     } else {
                         let r = a % b;
-                        if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                        if r == 0.0 {
+                            0.0_f32.copysign(b)
+                        } else if (r < 0.0) != (b < 0.0) {
+                            r + b
+                        } else {
+                            r
+                        }
                     };
                 }
                 Op::Pow => {
@@ -1613,41 +1577,24 @@ fn eval_ops_scalar(
                         x.clamp(a, b)
                     };
                 }
-                Op::Lt => {
+                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
+                    let cmp = match op {
+                        Op::Lt => CmpOp::Lt,
+                        Op::Le => CmpOp::Le,
+                        Op::Gt => CmpOp::Gt,
+                        Op::Ge => CmpOp::Ge,
+                        Op::Eq => CmpOp::Eq,
+                        _ => CmpOp::Ne,
+                    };
                     sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a < b { 1.0 } else { 0.0 };
-                }
-                Op::Le => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a <= b { 1.0 } else { 0.0 };
-                }
-                Op::Gt => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a > b { 1.0 } else { 0.0 };
-                }
-                Op::Ge => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a >= b { 1.0 } else { 0.0 };
-                }
-                Op::Eq => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a == b { 1.0 } else { 0.0 };
-                }
-                Op::Ne => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a != b { 1.0 } else { 0.0 };
+                    let (a, b) = (stack[sp - 1], stack[sp]);
+                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
+                        f32::NAN
+                    } else if cmp.eval(a, b) {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
                 Op::Where => {
                     let b = stack[sp - 1];
@@ -1904,7 +1851,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = r2[i];
-                        dst[i] = if d.abs() < 1e-12 { f32::NAN } else { r1[i] / d };
+                        dst[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { r1[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1940,7 +1887,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1984,7 +1931,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Div => {
-                    if c.abs() < 1e-12 {
+                    if c.abs() < DIV_EPSILON {
                         lhs.fill(f32::NAN);
                     } else {
                         for v in lhs.iter_mut() {
@@ -2137,7 +2084,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let rhs = &hi[0];
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 Op::ModPow2(c) => {
@@ -2155,11 +2102,17 @@ fn eval_ops_row_with_slice<const N: usize>(
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < 1e-12 {
+                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
                             f32::NAN
                         } else {
                             let r = a % b;
-                            if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                            if r == 0.0 {
+                                0.0_f32.copysign(b)
+                            } else if (r < 0.0) != (b < 0.0) {
+                                r + b
+                            } else {
+                                r
+                            }
                         };
                     }
                 }
@@ -2677,28 +2630,15 @@ fn eval_ops_row_with_slice<const N: usize>(
         }
 }
 
-struct PendingStage {
-    op: SpatialOp,
-    input_ops: Vec<Op>,
-    input_max_depth: u8,
-    radius: u8,
-}
-
 struct VmCompiler {
     ops: Vec<Op>,
     used_bands: Vec<u16>,
-    stages: Vec<PendingStage>,
+    stages: Vec<ExprStage>,
 }
 
 impl VmCompiler {
     fn band_slot(&mut self, band_1based: u16) -> u8 {
-        if let Some(idx) = self.used_bands.iter().position(|&b| b == band_1based) {
-            idx as u8
-        } else {
-            let idx = self.used_bands.len() as u8;
-            self.used_bands.push(band_1based);
-            idx
-        }
+        push_unique(&mut self.used_bands, band_1based) as u8
     }
 
     fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, String> {
@@ -2742,63 +2682,42 @@ impl VmCompiler {
             Expr::Binary { op, lhs, rhs } => {
                 let lhs_bool = self.lower(lhs)?;
                 let rhs_bool = self.lower(rhs)?;
-                match op {
-                    BinaryOp::Add => {
-                        self.ops.push(Op::Add);
-                        Ok(false)
-                    }
-                    BinaryOp::Sub => {
-                        self.ops.push(Op::Sub);
-                        Ok(false)
-                    }
-                    BinaryOp::Mul => {
-                        self.ops.push(Op::Mul);
-                        Ok(false)
-                    }
-                    BinaryOp::Div => {
-                        self.ops.push(Op::Div);
-                        Ok(false)
-                    }
+                let vm_op = match op {
+                    BinaryOp::Add => Op::Add,
+                    BinaryOp::Sub => Op::Sub,
+                    BinaryOp::Mul => Op::Mul,
+                    BinaryOp::Div => Op::Div,
                     BinaryOp::FloorDiv => {
                         self.ops.push(Op::Div);
-                        self.ops.push(Op::Floor);
-                        Ok(false)
+                        Op::Floor
                     }
                     BinaryOp::Mod => {
+                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in
+                        // `[2^-20, 1e30]`: `c >= 2^-20` covers common fractional divisors
+                        // (`0.5`, `0.25`, ...) while keeping `a / c` finite for raster
+                        // magnitudes up to `±3e32`, and `c <= 1e30` (`< 2^104`) keeps
+                        // `c * floor(a / c)` from overflowing.
+                        const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
                         match self.ops.last() {
                             Some(&Op::PushConst(c))
-                                if c > 0.0
+                                if (MOD_POW2_MIN..=1.0e30).contains(&c)
                                     && c.is_normal()
                                     && c.to_bits() & 0x007f_ffff == 0 =>
                             {
                                 self.ops.pop();
-                                self.ops.push(Op::ModPow2(c));
+                                Op::ModPow2(c)
                             }
-                            _ => self.ops.push(Op::Mod),
+                            _ => Op::Mod,
                         }
-                        Ok(false)
                     }
-                    BinaryOp::Pow => {
-                        self.ops.push(Op::Pow);
-                        Ok(false)
-                    }
-                    BinaryOp::BitAnd => {
-                        self.ops.push(Op::BitAnd);
-                        Ok(lhs_bool && rhs_bool)
-                    }
-                    BinaryOp::BitOr => {
-                        self.ops.push(Op::BitOr);
-                        Ok(lhs_bool && rhs_bool)
-                    }
-                    BinaryOp::Shl => {
-                        self.ops.push(Op::Shl);
-                        Ok(false)
-                    }
-                    BinaryOp::Shr => {
-                        self.ops.push(Op::Shr);
-                        Ok(false)
-                    }
-                }
+                    BinaryOp::Pow => Op::Pow,
+                    BinaryOp::BitAnd => Op::BitAnd,
+                    BinaryOp::BitOr => Op::BitOr,
+                    BinaryOp::Shl => Op::Shl,
+                    BinaryOp::Shr => Op::Shr,
+                };
+                self.ops.push(vm_op);
+                Ok(matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr) && lhs_bool && rhs_bool)
             }
             Expr::Cmp { op, lhs, rhs } => {
                 self.lower(lhs)?;
@@ -2814,17 +2733,18 @@ impl VmCompiler {
                 Ok(true)
             }
             Expr::Call { name, args } => {
-                let lower_name = name.to_ascii_lowercase();
-                if let Some((spatial_op, has_radius)) = match lower_name.as_str() {
-                    "focal_max" => Some((SpatialOp::FocalMax, true)),
-                    "focal_min" => Some((SpatialOp::FocalMin, true)),
-                    "focal_mean" => Some((SpatialOp::FocalMean, true)),
-                    "focal_std" => Some((SpatialOp::FocalStd, true)),
-                    "dx" => Some((SpatialOp::Dx, false)),
-                    "dy" => Some((SpatialOp::Dy, false)),
-                    "grad" => Some((SpatialOp::Grad, false)),
+                let resolved = ExprDialect::TileF32.resolve_call(name, args.len())?;
+                if let Some((spatial_op, has_radius)) = match resolved {
+                    ResolvedCall::FocalMax => Some((SpatialOp::FocalMax, true)),
+                    ResolvedCall::FocalMin => Some((SpatialOp::FocalMin, true)),
+                    ResolvedCall::FocalMean => Some((SpatialOp::FocalMean, true)),
+                    ResolvedCall::FocalStd => Some((SpatialOp::FocalStd, true)),
+                    ResolvedCall::Dx => Some((SpatialOp::Dx, false)),
+                    ResolvedCall::Dy => Some((SpatialOp::Dy, false)),
+                    ResolvedCall::Grad => Some((SpatialOp::Grad, false)),
                     _ => None,
                 } {
+                    let lower_name = name.to_ascii_lowercase();
                     return self.lower_spatial_call(&lower_name, spatial_op, has_radius, args);
                 }
 
@@ -2835,56 +2755,67 @@ impl VmCompiler {
                         arg_bools[i] = b;
                     }
                 }
-                let argc = args.len();
-                let (op, returns_bool) = match (lower_name.as_str(), argc) {
-                    ("log10", 1) => (Op::Log10, false),
-                    ("ln" | "log", 1) => (Op::Ln, false),
-                    ("log2", 1) => (Op::Log2, false),
-                    ("log1p", 1) => (Op::Log1p, false),
-                    ("db", 1) => (Op::Db, false),
-                    ("exp", 1) => (Op::Exp, false),
-                    ("expm1", 1) => (Op::Expm1, false),
-                    ("sqrt", 1) => (Op::Sqrt, false),
-                    ("abs", 1) => (Op::Abs, false),
-                    ("sign", 1) => (Op::Sign, false),
-                    ("sin", 1) => (Op::Sin, false),
-                    ("cos", 1) => (Op::Cos, false),
-                    ("tan", 1) => (Op::Tan, false),
-                    ("arcsin" | "asin", 1) => (Op::Arcsin, false),
-                    ("arccos" | "acos", 1) => (Op::Arccos, false),
-                    ("arctan" | "atan", 1) => (Op::Arctan, false),
-                    ("arctan2" | "atan2", 2) => (Op::Arctan2, false),
-                    ("sinh", 1) => (Op::Sinh, false),
-                    ("cosh", 1) => (Op::Cosh, false),
-                    ("tanh", 1) => (Op::Tanh, false),
-                    ("ceil", 1) => (Op::Ceil, false),
-                    ("floor", 1) => (Op::Floor, false),
-                    ("round", 1) => (Op::Round, false),
-                    ("trunc", 1) => (Op::Trunc, false),
-                    ("isfinite", 1) => (Op::IsFinite, true),
-                    ("isnan", 1) => (Op::IsNan, true),
-                    ("isinf", 1) => (Op::IsInf, true),
-                    ("min" | "minimum", 2) => (Op::Min, false),
-                    ("max" | "maximum", 2) => (Op::Max, false),
-                    ("clip", 3) => (Op::Clip, false),
-                    ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
-                    ("bitand", 2) => (Op::BitAnd, false),
-                    ("bitor", 2) => (Op::BitOr, false),
-                    ("xor" | "bitxor", 2) => (Op::BitXor, false),
-                    ("bitnot", 1) => (Op::BitNotInt, false),
-                    ("shl", 2) => (Op::Shl, false),
-                    ("shr", 2) => (Op::Shr, false),
-                    ("bit", 2) => (Op::Bit, true),
-                    ("in", n) if (2..=17).contains(&n) => (Op::In((n - 1) as u8), true),
-                    ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => {
-                        (Op::Median(n as u8), false)
+                let op = match resolved {
+                    ResolvedCall::Log10 => Op::Log10,
+                    ResolvedCall::Ln => Op::Ln,
+                    ResolvedCall::Log2 => Op::Log2,
+                    ResolvedCall::Log1p => Op::Log1p,
+                    ResolvedCall::Db => Op::Db,
+                    ResolvedCall::Exp => Op::Exp,
+                    ResolvedCall::Expm1 => Op::Expm1,
+                    ResolvedCall::Sqrt => Op::Sqrt,
+                    ResolvedCall::Abs => Op::Abs,
+                    ResolvedCall::Sign => Op::Sign,
+                    ResolvedCall::Sin => Op::Sin,
+                    ResolvedCall::Cos => Op::Cos,
+                    ResolvedCall::Tan => Op::Tan,
+                    ResolvedCall::Arcsin => Op::Arcsin,
+                    ResolvedCall::Arccos => Op::Arccos,
+                    ResolvedCall::Arctan => Op::Arctan,
+                    ResolvedCall::Arctan2 => Op::Arctan2,
+                    ResolvedCall::Sinh => Op::Sinh,
+                    ResolvedCall::Cosh => Op::Cosh,
+                    ResolvedCall::Tanh => Op::Tanh,
+                    ResolvedCall::Ceil => Op::Ceil,
+                    ResolvedCall::Floor => Op::Floor,
+                    ResolvedCall::Round => Op::Round,
+                    ResolvedCall::Trunc => Op::Trunc,
+                    ResolvedCall::IsFinite => Op::IsFinite,
+                    ResolvedCall::IsNan => Op::IsNan,
+                    ResolvedCall::IsInf => Op::IsInf,
+                    ResolvedCall::Minimum => Op::Min,
+                    ResolvedCall::Maximum => Op::Max,
+                    ResolvedCall::Clip => Op::Clip,
+                    ResolvedCall::Where => Op::Where,
+                    ResolvedCall::BitAnd => Op::BitAnd,
+                    ResolvedCall::BitOr => Op::BitOr,
+                    ResolvedCall::BitXor => Op::BitXor,
+                    ResolvedCall::BitNotInt => Op::BitNotInt,
+                    ResolvedCall::Shl => Op::Shl,
+                    ResolvedCall::Shr => Op::Shr,
+                    ResolvedCall::Bit => Op::Bit,
+                    ResolvedCall::In(n) => Op::In(n),
+                    ResolvedCall::Median(n) => Op::Median(n),
+                    ResolvedCall::Std(n) => Op::Std(n),
+                    ResolvedCall::Var(n) => Op::Var(n),
+                    ResolvedCall::FocalMax
+                    | ResolvedCall::FocalMin
+                    | ResolvedCall::FocalMean
+                    | ResolvedCall::FocalStd
+                    | ResolvedCall::Dx
+                    | ResolvedCall::Dy
+                    | ResolvedCall::Grad
+                    | ResolvedCall::Fmod
+                    | ResolvedCall::Arcsinh
+                    | ResolvedCall::Arccosh
+                    | ResolvedCall::Arctanh
+                    | ResolvedCall::Real
+                    | ResolvedCall::OnesLike => {
+                        unreachable!("handled above or rejected by ExprDialect::TileF32")
                     }
-                    ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Std(n as u8), false),
-                    ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Var(n as u8), false),
-                    _ => return Err(format!("unknown function '{lower_name}' with {argc} args")),
                 };
                 self.ops.push(op);
-                Ok(returns_bool)
+                Ok(resolved.returns_bool(&arg_bools[..args.len().min(3)]))
             }
         }
     }
@@ -2896,14 +2827,7 @@ impl VmCompiler {
         has_radius: bool,
         args: &[Expr<'_>],
     ) -> Result<bool, String> {
-        if has_radius {
-            if args.len() != 2 {
-                return Err(format!("'{name}' requires 2 arguments (expr, radius)"));
-            }
-        } else if args.len() != 1 {
-            return Err(format!("'{name}' takes 1 argument (expr)"));
-        }
-
+        // Arity already validated by `ExprDialect::TileF32::resolve_call`.
         let radius: u8 = if has_radius {
             match args[1] {
                 Expr::Num {
@@ -2934,11 +2858,12 @@ impl VmCompiler {
             ));
         }
         let stage_idx = self.stages.len() as u8;
-        self.stages.push(PendingStage {
+        self.stages.push(ExprStage {
             op,
             input_ops,
             input_max_depth,
             radius,
+            out_halo: 0,
         });
         self.ops.push(Op::LoadStage(stage_idx));
         Ok(false)
@@ -3683,5 +3608,172 @@ mod tests {
             retained <= MAX_STAGE_SCRATCH_BYTES,
             "STAGE_SCRATCH retained {retained} bytes, exceeding cap {MAX_STAGE_SCRATCH_BYTES}"
         );
+    }
+
+    #[test]
+    fn functional_bit_ops_propagate_returns_bool_for_unary_not() {
+        use crate::point_expr::Program as PointProgram;
+
+        // Boolean operands: `~` must lower to logical NOT (`Op::BitNot`) and match `point_expr`.
+        let logical_cases: &[(&str, [f32; 2], f32)] = &[
+            ("~bitand(b1 > 0, b2 > 0)", [1.0, 1.0], 0.0),
+            ("~bitand(b1 > 0, b2 > 0)", [1.0, 0.0], 1.0),
+            ("~bitand(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~bitor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~bitor(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~xor(b1 > 0, b2 > 0)", [1.0, 1.0], 1.0),
+            ("~xor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~xor(b1 > 0, b2 > 0)", [0.0, 0.0], 1.0),
+            ("~bitxor(b1 > 0, b2 > 0)", [1.0, 0.0], 0.0),
+            ("~bitxor(b1 > 0, b2 > 0)", [1.0, 1.0], 1.0),
+        ];
+
+        for &(expr, bands, expected) in logical_cases {
+            let vm = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                vm.ops.last(),
+                Some(&Op::BitNot),
+                "expected Op::BitNot for boolean `{expr}`, got {:?}",
+                vm.ops
+            );
+            let vm_val = vm.eval(&bands);
+            assert_eq!(vm_val, expected, "expr_vm mismatch for `{expr}` on {bands:?}");
+
+            let pt = PointProgram::parse(expr, 2).unwrap();
+            let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+            assert_eq!(
+                f64::from(vm_val),
+                pt_val,
+                "point_expr parity mismatch for `{expr}` on {bands:?}"
+            );
+        }
+
+        // Operator vs function-call equivalence.
+        for bands in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+            assert_eq!(
+                ExprProgram::compile("~bitand(b1 > 0, b2 > 0)").unwrap().eval(&bands),
+                ExprProgram::compile("~((b1 > 0) & (b2 > 0))").unwrap().eval(&bands)
+            );
+            assert_eq!(
+                ExprProgram::compile("~bitor(b1 > 0, b2 > 0)").unwrap().eval(&bands),
+                ExprProgram::compile("~((b1 > 0) | (b2 > 0))").unwrap().eval(&bands)
+            );
+        }
+
+        // Non-boolean (and mixed) operands: `~` must lower to bitwise integer NOT (`Op::BitNotInt`)
+        // and match `point_expr`.
+        let bitwise_cases: &[(&str, [f32; 2], f32)] = &[
+            ("~bitand(b1, b2)", [6.0, 3.0], -3.0),     // ~(6 & 3) = ~2 = -3
+            ("~bitor(b1, b2)", [6.0, 3.0], -8.0),      // ~(6 | 3) = ~7 = -8
+            ("~xor(b1, b2)", [6.0, 3.0], -6.0),        // ~(6 ^ 3) = ~5 = -6
+            ("~bitxor(b1, b2)", [6.0, 3.0], -6.0),     // ~(6 ^ 3) = ~5 = -6
+            ("~bitand(b1 > 0, b2)", [1.0, 3.0], -2.0), // ~(1 & 3) = ~1 = -2
+        ];
+
+        for &(expr, bands, expected) in bitwise_cases {
+            let vm = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                vm.ops.last(),
+                Some(&Op::BitNotInt),
+                "expected Op::BitNotInt for non-boolean `{expr}`, got {:?}",
+                vm.ops
+            );
+            let vm_val = vm.eval(&bands);
+            assert_eq!(vm_val, expected, "expr_vm mismatch for `{expr}` on {bands:?}");
+
+            let pt = PointProgram::parse(expr, 2).unwrap();
+            let pt_val = pt.eval(0, &[f64::from(bands[0]), f64::from(bands[1])]);
+            assert_eq!(
+                f64::from(vm_val),
+                pt_val,
+                "point_expr parity mismatch for `{expr}` on {bands:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
+        // 2^-40 = 9.094947e-13 is a positive normal power of two, but < DIV_EPSILON (1e-12).
+        // Lowering must NOT emit Op::ModPow2 (which skips the `< 1e-12` guard).
+        let prog = ExprProgram::compile("b1 % 9.094947e-13").unwrap();
+        assert_eq!(
+            prog.ops.last(),
+            Some(&Op::Mod),
+            "tiny pow2 divisor < 1e-12 must lower to Op::Mod, got {:?}",
+            prog.ops
+        );
+        assert!(prog.eval(&[1.5]).is_nan());
+        let mut out = [0.0f32; 4];
+        let b1 = [0.0f32, 1.5, -3.25, 42.0];
+        prog.eval_row(&[b1], &mut out);
+        assert!(out.iter().all(|v| v.is_nan()), "expected all NaN, got {out:?}");
+
+        // Constant `% c` must agree bit-for-bit with dynamic `b1 % b2` on both scalar and row
+        // paths, including fractional powers of two (`0.25` via `ModPow2`, `2^-39` via `Mod`),
+        // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats up to `±3e32`.
+        let dyn_prog = ExprProgram::compile("b1 % b2").unwrap();
+        let samples = [
+            0.0f32,
+            -0.0,
+            4.0,
+            -4.0,
+            -256.0,
+            1.5,
+            -1.5,
+            1e30,
+            -1e30,
+            3e32,
+            -3e32,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        for (expr, c, expect_pow2) in [
+            ("b1 % 4", 4.0f32, true),
+            ("b1 % 256", 256.0f32, true),
+            ("b1 % 0.25", 0.25f32, true),
+            ("b1 % 1.8189894e-12", 1.8189894e-12f32, false),
+            ("b1 % 9.094947e-13", 9.094947e-13f32, false),
+        ] {
+            let cp = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                matches!(cp.ops.last(), Some(Op::ModPow2(_))),
+                expect_pow2,
+                "{expr}: ops={:?}",
+                cp.ops
+            );
+            let mut row_const = [0.0f32; 13];
+            let mut row_dyn = [0.0f32; 13];
+            let c_row = [c; 13];
+            cp.eval_row::<13>(&[samples], &mut row_const);
+            dyn_prog.eval_row::<13>(&[samples, c_row], &mut row_dyn);
+            for (i, &a) in samples.iter().enumerate() {
+                let sc = cp.eval(&[a]);
+                let sd = dyn_prog.eval(&[a, c]);
+                assert_eq!(sc.is_nan(), sd.is_nan(), "{expr} on {a}: const={sc} dyn={sd}");
+                assert_eq!(
+                    row_const[i].is_nan(),
+                    row_dyn[i].is_nan(),
+                    "{expr} row on {a}: const={} dyn={}",
+                    row_const[i],
+                    row_dyn[i]
+                );
+                if !sc.is_nan() {
+                    assert_eq!(
+                        sc.to_bits(),
+                        sd.to_bits(),
+                        "{expr} scalar bits on {a}: const={sc} (0x{:08x}) vs dyn={sd} (0x{:08x})",
+                        sc.to_bits(),
+                        sd.to_bits()
+                    );
+                    assert_eq!(
+                        row_const[i].to_bits(),
+                        row_dyn[i].to_bits(),
+                        "{expr} row bits on {a}: const={} vs dyn={}",
+                        row_const[i],
+                        row_dyn[i]
+                    );
+                }
+            }
+        }
     }
 }

@@ -1071,7 +1071,7 @@ pub(crate) fn sparse_tile_for_cog(
     let tile = Arc::new(DecodedTile {
         bands: (0..bands).map(|_| band()).collect(),
     });
-    cache.complete(key, tile.clone());
+    cache.insert_ready(key, tile.clone());
     Some(tile)
 }
 
@@ -1810,90 +1810,81 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         }
     }
 
-    for (slot, key, mut flight) in waiting {
-        loop {
-            if let Some(outcome) = flight.take_outcome() {
-                match outcome {
-                    Ok(hit) => {
-                        results[slot] = Some(hit);
-                        break;
-                    }
-                    Err(err) => return Err(IoError::Shared(err)),
-                }
-            }
-            let switch_to = {
-                let fut = flight.notify.notified();
-                let mut fut = std::pin::pin!(fut);
-                fut.as_mut().enable();
-                if let Some(outcome) = flight.take_outcome() {
-                    match outcome {
-                        Ok(hit) => {
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Err(err) => return Err(IoError::Shared(err)),
-                    }
-                }
-                match cache.peek_state(&key) {
-                    Some(Ok(hit)) => {
-                        if let Some(Err(err)) = flight.take_outcome() {
-                            return Err(IoError::Shared(err));
-                        }
-                        results[slot] = Some(hit);
-                        break;
-                    }
-                    Some(Err(live_flight)) => {
-                        if !Arc::ptr_eq(&flight, &live_flight) {
-                            if let Some(outcome) = flight.take_outcome() {
-                                match outcome {
-                                    Ok(hit) => {
-                                        results[slot] = Some(hit);
-                                        break;
-                                    }
-                                    Err(err) => return Err(IoError::Shared(err)),
-                                }
-                            }
-                            Some(live_flight)
-                        } else {
-                            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                            let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
-                                .then(crate::upstream_wait::track_upstream_wait);
-                            fut.await;
-                            None
-                        }
-                    }
-                    None => {
-                        if let Some(outcome) = flight.take_outcome() {
-                            match outcome {
-                                Ok(hit) => {
-                                    results[slot] = Some(hit);
-                                    break;
-                                }
-                                Err(err) => return Err(IoError::Shared(err)),
-                            }
-                        }
-                        let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
-                            store,
-                            cache,
-                            raw_cache,
-                            cog,
-                            ifd_idx,
-                            &[key.tile_idx],
-                            1,
-                        ))
-                        .await?;
-                        results[slot] = retry.into_iter().next().flatten();
-                        break;
-                    }
-                }
-            };
-            if let Some(next_flight) = switch_to {
-                flight = next_flight;
-            }
-        }
+    for (slot, key, flight) in waiting {
+        results[slot] = wait_for_block(cache, key, flight, &cog.uri, || async {
+            let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
+                store,
+                cache,
+                raw_cache,
+                cog,
+                ifd_idx,
+                &[key.tile_idx],
+                1,
+            ))
+            .await?;
+            Ok(retry.into_iter().next().flatten())
+        })
+        .await?;
     }
 
     Ok(results)
+}
+
+async fn wait_for_block<Fut>(
+    cache: &SingleflightBlockCache,
+    key: BlockKey,
+    mut flight: Arc<crate::cache::InFlightBlock>,
+    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    uri: &str,
+    on_absent: impl FnOnce() -> Fut,
+) -> Result<Option<Arc<DecodedTile>>, IoError>
+where
+    Fut: std::future::Future<Output = Result<Option<Arc<DecodedTile>>, IoError>>,
+{
+    loop {
+        if let Some(outcome) = flight.take_outcome() {
+            return outcome.map(Some).map_err(IoError::Shared);
+        }
+        let switch_to = {
+            let fut = flight.notify.notified();
+            let mut fut = std::pin::pin!(fut);
+            fut.as_mut().enable();
+            if let Some(outcome) = flight.take_outcome() {
+                return outcome.map(Some).map_err(IoError::Shared);
+            }
+            match cache.peek_state(&key) {
+                Some(Ok(hit)) => {
+                    if let Some(Err(err)) = flight.take_outcome() {
+                        return Err(IoError::Shared(err));
+                    }
+                    return Ok(Some(hit));
+                }
+                Some(Err(live_flight)) => {
+                    if !Arc::ptr_eq(&flight, &live_flight) {
+                        if let Some(outcome) = flight.take_outcome() {
+                            return outcome.map(Some).map_err(IoError::Shared);
+                        }
+                        Some(live_flight)
+                    } else {
+                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                        let _upstream_wait = crate::allowlist::is_remote_uri(uri)
+                            .then(crate::upstream_wait::track_upstream_wait);
+                        fut.await;
+                        None
+                    }
+                }
+                None => {
+                    if let Some(outcome) = flight.take_outcome() {
+                        return outcome.map(Some).map_err(IoError::Shared);
+                    }
+                    return on_absent().await;
+                }
+            }
+        };
+        if let Some(next_flight) = switch_to {
+            flight = next_flight;
+        }
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2125,8 +2116,7 @@ impl crate::budget::EvictTarget for CogStore {
     }
 }
 
-/// Result of a conditional full-object fetch via [`CogStore::fetch_uri_bytes_conditional`].
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+/// Result of a conditional full-object fetch (see `CogStore::fetch_uri_bytes_conditional`).
 #[derive(Debug, Clone)]
 pub enum ConditionalBytes {
     /// Origin confirmed the cached validator is still current (`304 Not Modified`).
@@ -2134,7 +2124,7 @@ pub enum ConditionalBytes {
     /// Object bytes fetched (initial fetch, modified content, or unconditional fetch).
     Modified {
         bytes: bytes::Bytes,
-        validator: Option<crate::backend::RemoteValidator>,
+        validator: Option<crate::error::RemoteValidator>,
     },
 }
 
@@ -3371,7 +3361,8 @@ impl CogStore {
                 }
                 // Singleflight TTL revalidation: serialize concurrent waiters and re-check TTL
                 // (and whether this cog was already invalidated) after acquiring the lock.
-                let _guard = revalidate_lock.lock().await;
+                let _guard =
+                    crate::upstream_wait::lock_tracking_upstream_wait(revalidate_lock).await;
                 let now_ms = opened_at.elapsed().as_millis() as u64;
                 let prev_ms = last_checked_ms.load(Ordering::Acquire);
                 if ttl_ms > 0 && now_ms.saturating_sub(prev_ms) < ttl_ms {
@@ -5549,80 +5540,14 @@ impl CogStore {
         results: &mut [Option<Arc<DecodedTile>>],
     ) -> Result<(), IoError> {
         let mut retry_slots: Vec<(usize, u32)> = Vec::new();
-        for BlockWaiter {
-            slot,
-            key,
-            mut flight,
-        } in waiters
-        {
-            loop {
-                if let Some(outcome) = flight.take_outcome() {
-                    match outcome {
-                        Ok(hit) => {
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Err(err) => return Err(IoError::Shared(err)),
-                    }
-                }
-                let switch_to = {
-                    let fut = flight.notify.notified();
-                    tokio::pin!(fut);
-                    fut.as_mut().enable();
-                    if let Some(outcome) = flight.take_outcome() {
-                        match outcome {
-                            Ok(hit) => {
-                                results[slot] = Some(hit);
-                                break;
-                            }
-                            Err(err) => return Err(IoError::Shared(err)),
-                        }
-                    }
-                    match self.cache.peek_state(&key) {
-                        Some(Ok(hit)) => {
-                            if let Some(Err(err)) = flight.take_outcome() {
-                                return Err(IoError::Shared(err));
-                            }
-                            results[slot] = Some(hit);
-                            break;
-                        }
-                        Some(Err(live_flight)) => {
-                            if !Arc::ptr_eq(&flight, &live_flight) {
-                                if let Some(outcome) = flight.take_outcome() {
-                                    match outcome {
-                                        Ok(hit) => {
-                                            results[slot] = Some(hit);
-                                            break;
-                                        }
-                                        Err(err) => return Err(IoError::Shared(err)),
-                                    }
-                                }
-                                Some(live_flight)
-                            } else {
-                                let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
-                                    .then(crate::upstream_wait::track_upstream_wait);
-                                fut.await;
-                                None
-                            }
-                        }
-                        None => {
-                            if let Some(outcome) = flight.take_outcome() {
-                                match outcome {
-                                    Ok(hit) => {
-                                        results[slot] = Some(hit);
-                                        break;
-                                    }
-                                    Err(err) => return Err(IoError::Shared(err)),
-                                }
-                            }
-                            retry_slots.push((slot, key.tile_idx));
-                            break;
-                        }
-                    }
-                };
-                if let Some(new_flight) = switch_to {
-                    flight = new_flight;
-                }
+        for BlockWaiter { slot, key, flight } in waiters {
+            if let Some(hit) = wait_for_block(&self.cache, key, flight, &cog.uri, || {
+                retry_slots.push((slot, key.tile_idx));
+                std::future::ready(Ok(None))
+            })
+            .await?
+            {
+                results[slot] = Some(hit);
             }
         }
 
@@ -5921,53 +5846,20 @@ impl CogStore {
             let source = self.open_source_unchecked(uri)?;
             if let Some(v) = validator
                 && v.is_present()
-                && matches!(source.revalidate_remote(v).await, Ok(true))
             {
-                return Ok(ConditionalBytes::NotModified);
-            }
-            let fetch_end = (max_bytes as u64).saturating_add(1);
-            match source.fetch_range_with_meta(0, fetch_end, None).await {
-                Ok(resp) => {
-                    if resp.bytes.len() > max_bytes
-                        || resp.total_size.is_some_and(|t| t > max_bytes as u64)
-                    {
-                        return Err(IoError::ResponseTooLarge {
-                            limit: max_bytes,
-                            actual: resp.total_size,
-                        });
-                    }
-                    if resp.total_size.is_some_and(|t| (resp.bytes.len() as u64) < t) {
-                        return Err(IoError::Transport(format!(
-                            "truncated cloud metadata object for {}: got {} of {} bytes",
-                            crate::backend::redact_http_url(uri),
-                            resp.bytes.len(),
-                            resp.total_size.unwrap_or(0)
-                        )));
-                    }
-                    let next_validator =
-                        if resp.etag.is_some() || resp.last_modified.is_some() {
-                            Some(crate::backend::RemoteValidator {
-                                etag: resp.etag,
-                                last_modified: resp.last_modified,
-                            })
-                        } else {
-                            None
-                        };
-                    return Ok(ConditionalBytes::Modified {
-                        bytes: resp.bytes,
-                        validator: next_validator,
-                    });
+                match source.revalidate_remote(v).await {
+                    Ok(true) => return Ok(ConditionalBytes::NotModified),
+                    // `416` is how cloud stores answer the 1-byte probe on an empty object.
+                    Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
+                    Err(e) => return Err(e),
                 }
-                Err(IoError::HttpStatus { status: 416, .. }) => {
-                    // Empty 0-byte object on S3/GCS/Azure returns 416 for `bytes=0-N`.
-                    let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
-                    return Ok(ConditionalBytes::Modified {
-                        bytes,
-                        validator: None,
-                    });
-                }
-                Err(e) => return Err(e),
             }
+            let resp = source.fetch_object_capped_with_meta(max_bytes).await?;
+            let next_validator = crate::backend::RemoteValidator::from_response(&resp);
+            return Ok(ConditionalBytes::Modified {
+                bytes: resp.bytes,
+                validator: next_validator,
+            });
         }
 
         let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
@@ -6267,6 +6159,18 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         source.fetch_suffix_with_meta(suffix_bytes).await
+    }
+
+    /// Whether a remote object still matches `validator`, at the cost of one conditional 1-byte GET.
+    pub async fn revalidate_uri(
+        &self,
+        uri: &str,
+        validator: &crate::backend::RemoteValidator,
+    ) -> Result<bool, IoError> {
+        self.allowlist.check_url(uri)?;
+        self.open_source_unchecked(uri)?
+            .revalidate_remote(validator)
+            .await
     }
 
     /// Cheaply probe an HTTP(S) or cloud (`s3://`, `gs://`, `az://`/`abfs://`) URI to extract a
@@ -8973,6 +8877,163 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         }
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() {
+        use crate::byte_store::ByteStore;
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        #[derive(Clone)]
+        struct CountingTiffStore {
+            tiff: Arc<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ByteStore for CountingTiffStore {
+            fn get_range(
+                &self,
+                _uri: &str,
+                offset: u64,
+                len: u64,
+            ) -> impl std::future::Future<Output = Result<crate::RangeResponse, IoError>> + crate::MaybeSend
+            {
+                let tiff = self.tiff.clone();
+                self.calls.fetch_add(1, AOrd::SeqCst);
+                async move {
+                    let start = offset as usize;
+                    let end = (start + len as usize).min(tiff.len());
+                    Ok(crate::RangeResponse {
+                        bytes: bytes::Bytes::copy_from_slice(&tiff[start..end]),
+                        etag: None,
+                        last_modified: None,
+                        total_size: Some(tiff.len() as u64),
+                    })
+                }
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<crate::RangeResponse>, IoError> {
+                Ok(None)
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(Some(self.tiff.len() as u64))
+            }
+            async fn get_bytes_capped(
+                &self,
+                _uri: &str,
+                _max_bytes: usize,
+            ) -> Result<bytes::Bytes, IoError> {
+                Ok(bytes::Bytes::new())
+            }
+        }
+
+        let tiff = Arc::new(build_non_sparse_tiled_u8_tiff(16));
+        let idx = parse_cog(&tiff).unwrap();
+        let cog = Arc::new(OpenedCog::from_index(1662, "mem://take-outcome-1662.tif", idx));
+        let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let store = CountingTiffStore {
+            tiff,
+            calls: calls.clone(),
+        };
+        let key = BlockKey {
+            dataset_id: cog.id,
+            ifd_idx: 0,
+            tile_idx: 0,
+        };
+
+        // 1. Leader fails while waiter is parked: peek_state == None, take_outcome == Some(Err).
+        //    Waiter must propagate the shared 503 error without issuing a store retry.
+        let LookupResult::Owner(f_err) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_err = cache.guard(key, f_err);
+        let waiter_err = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        guard_err.fail(Arc::new(IoError::HttpStatus {
+            status: 503,
+            url: "mem://take-outcome-1662.tif".into(),
+        }));
+        assert!(cache.peek_state(&key).is_none());
+        let err = waiter_err
+            .await
+            .unwrap()
+            .expect_err("waiter must observe leader's shared 503 error");
+        assert!(matches!(err.root(), IoError::HttpStatus { status: 503, .. }));
+        assert_eq!(calls.load(AOrd::SeqCst), 0, "failed leader must not trigger retry");
+
+        // 2. Leader completes and entry is immediately cleared so peek_state == None while
+        //    take_outcome == Some(Ok(tile)): waiter must return that exact tile with 0 retries.
+        let expected_tile = Arc::new(DecodedTile {
+            bands: vec![cogzilla_codec::DecodedBand {
+                data: cogzilla_codec::AlignedF32Slab::filled(16 * 16, 42.0).into(),
+                width: 16,
+                height: 16,
+                stats: cogzilla_codec::BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 42.0,
+                    max: 42.0,
+                },
+            }],
+        });
+        let LookupResult::Owner(f_ok) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_ok = cache.guard(key, f_ok);
+        let waiter_ok = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        guard_ok.complete(expected_tile.clone());
+        cache.clear();
+        assert!(cache.peek_state(&key).is_none());
+        let tiles = waiter_ok
+            .await
+            .unwrap()
+            .expect("waiter must recover completed tile via take_outcome even after clear");
+        let got = tiles[0].as_ref().expect("expected decoded tile");
+        assert!(Arc::ptr_eq(got, &expected_tile));
+        assert_eq!(calls.load(AOrd::SeqCst), 0, "completed+cleared leader must not trigger retry");
+
+        // 3. Leader is cancelled (guard dropped without outcome): peek_state == None and
+        //    take_outcome == None, so waiter must take over and fetch from store once.
+        let LookupResult::Owner(f_cancel) = cache.acquire(key) else {
+            panic!("expected Owner");
+        };
+        let guard_cancel = cache.guard(key, f_cancel);
+        let waiter_cancel = {
+            let store = store.clone();
+            let cache = cache.clone();
+            let cog = cog.clone();
+            tokio::spawn(async move {
+                fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0], 1).await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(guard_cancel);
+        let tiles = waiter_cancel
+            .await
+            .unwrap()
+            .expect("waiter must take over after leader cancellation");
+        assert!(tiles[0].is_some());
+        assert_eq!(calls.load(AOrd::SeqCst), 1, "cancelled leader must trigger exactly 1 retry");
+    }
+
     #[test]
     fn heavy_lane_permits_matches_expected_core_counts() {
         assert_eq!(heavy_lane_permits(0), 1);
@@ -9073,5 +9134,125 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         assert_eq!(&body[..], b"hello");
         assert_eq!(lim.in_flight(), 0);
         assert_eq!(custom_store.upstream_limiter.origin_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
+        let tmp = std::env::temp_dir().join(format!(
+            "cgz_overflow_1665_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"0123456789abcdef").unwrap();
+        let store = CogStore::new(1024 * 1024);
+        let path_str = tmp.to_str().unwrap();
+
+        for bad in [&[(u64::MAX, 1u64)][..], &[(u64::MAX - 10, 11u64)][..]] {
+            let err = store.fetch_uri_ranges(path_str, bad).await.unwrap_err();
+            assert!(
+                matches!(err, IoError::InvalidUri(ref msg) if msg.contains("overflows u64")),
+                "expected InvalidUri overflow error for {bad:?}, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
+
+        // 2. Remote HTTP URI with range coalescing enabled: single-range overflow must bypass
+        //    the coalescer fast path and fail before opening any upstream connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((_sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut coalesced_store = CogStore::new(1024 * 1024);
+        coalesced_store.range_coalescer =
+            Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+                Duration::from_millis(5),
+                32 * 1024,
+                1024 * 1024,
+            ));
+        let url = format!("http://{addr}/overflow.tif");
+        let err = coalesced_store
+            .fetch_uri_ranges(&url, &[(u64::MAX, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidUri(ref msg) if msg.contains("overflows u64")),
+            "expected InvalidUri overflow error for remote single range, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "overflowing range must be rejected before issuing any upstream request"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_conditional_probe_403_propagates_without_second_get_1901() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 403 Forbidden\r\n\
+                    Content-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let cfg = crate::s3::S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let mut store = CogStore::builder()
+            .allowlist(crate::UrlAllowlist::allow_all())
+            .build();
+        store.s3_cfg = Some(cfg);
+        let pinned = crate::RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let err = store
+            .fetch_uri_bytes_conditional("s3://test-bucket/meta.json", 1024, Some(&pinned))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::HttpStatus { status: 403, .. }),
+            "expected HttpStatus 403 from cloud conditional probe, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "403 from revalidate_remote must propagate without issuing a second GET"
+        );
+
+        srv.abort();
     }
 }

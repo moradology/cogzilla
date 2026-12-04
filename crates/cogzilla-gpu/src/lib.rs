@@ -34,6 +34,21 @@
 //! - **VRAM residency & encoding** ([`context`], [`cache`], [`policy`], [`jpeg`]): shared device
 //!   lifecycle, LRU GPU slab caches, dispatch heuristics, and fused VRAM-to-DCT JPEG encoding.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Initialize a `wgpu` device, adapter info, & software opt-in | [`GpuContext`], [`GpuContext::new`], [`GpuOptions`], [`GpuAdapterInfo`], [`gpu_required_by_env`] |
+//! | Decide CPU vs. GPU dispatch via startup calibration | [`DispatchPolicy`], [`PolicyOverride`], [`DispatchRequest`], [`DispatchDecision`], [`GpuOp`], [`GpuProfile`], [`GPU_POLICY_ENV`] |
+//! | Micro-batch heterogeneous render, expression, DEM, & speckle jobs | [`GpuCoalescer`], [`CoalescedJob`], [`CoalescedOutput`], [`OwnedCoordPlan`], [`CoalescerStats`], [`CoalescerTelemetrySnapshot`] |
+//! | Dispatch homogeneous 3D tile batches | [`GpuTileBatcher`], [`BatchRenderOptions`], [`TileCoordSlice`] |
+//! | Manage VRAM-resident single-band & multi-band slab caches | [`GpuSlab`], [`GpuMultiBandSlab`], [`GpuSlabCache`], [`GpuMultiBandCache`], [`SlabKey`], [`MultiBandSlabKey`], [`GpuCacheStats`] |
+//! | Configure colormaps, band-math bytecode, color formulas, & speckle | [`GpuColormapMode`], [`GpuPixelOutput`], [`pack_rgb_lut`], [`GpuInstr`], [`GpuColorFormula`], [`GpuSpecklePost`] |
+//! | Composite multi-scene mosaics on GPU | [`GpuMosaicCompositor`], [`GpuPixelSelection`], [`GpuSceneStack`], [`MosaicUpload`], [`MosaicCompositeResult`] |
+//! | Run GPU band statistics, weighted zonal stats, & temporal reductions | [`GpuStatsReducer`], [`GpuBandStats`], [`GpuWeightedStatsReducer`], [`GpuWeightedBandStats`], [`WeightedStatsRequest`], [`GpuTemporalReducer`], [`GpuTemporalGrid`] |
+//! | Encode VRAM tiles directly to JPEG DCT & Huffman streams | [`GpuJpegEncoder`], [`JpegDctPipeline`], [`JpegReadbackTicket`], [`huffman_encode_coeffs`] |
+//! | Classify GPU initialization and execution errors | [`GpuError`], [`ErrorKind`] |
+//!
 //! ## Feature Gates & Platform Support
 //!
 //! This crate has no optional Cargo features of its own — compiling `cogzilla-gpu` always enables
@@ -94,14 +109,14 @@ pub use batch::{BatchRenderOptions, GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
 pub use coalesce::{
     COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
-    CoalescedJob, CoalescedOutput, CoalescerRejectionReason, CoalescerStats,
-    CoalescerTelemetrySnapshot, GpuCoalescer, GpuSpecklePost, OwnedCoordPlan,
-    ReadbackFailureReason, StagingEvent,
+    CoalescedJob, CoalescedOutput, CoalescedPostPass, CoalescedSubmission,
+    CoalescerRejectionReason, CoalescerStats, CoalescerTelemetrySnapshot, GpuCoalescer,
+    GpuSpecklePost, MAX_GPU_WIDENED_SCALE, OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
 };
 pub use colormap::{GpuColormapMode, GpuPixelOutput, pack_rgb_lut};
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions, gpu_required_by_env};
 pub use expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
-pub use jpeg::{GpuJpegEncoder, JpegReadbackTicket, huffman_encode_coeffs};
+pub use jpeg::{GpuJpegEncoder, JpegDctPipeline, JpegReadbackTicket, huffman_encode_coeffs};
 pub use mosaic::{
     GpuMosaicCompositor, GpuPixelSelection, GpuSceneStack, MosaicCompositeResult, MosaicOutput,
     MosaicUpload,
@@ -111,7 +126,7 @@ pub use policy::{
     GpuProfile, PolicyOverride,
 };
 pub use resample::GpuSlab;
-pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
+pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};
 pub use cogzilla_raster::{
     CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
     TemporalOp,

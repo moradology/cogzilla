@@ -1,12 +1,10 @@
 //! HTTP route dispatcher and response/ETag helpers for `/zarr/*`.
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use cogzilla_tiler::zarr::{parse_dims_ext, split_bbox_ext};
 use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::http::parsing::percent_decode;
@@ -27,24 +25,13 @@ fn binary_ok_with_etag_hdr(
     etag_hdr: HeaderValue,
     if_none_match: Option<&str>,
 ) -> Response<Full<Bytes>> {
-    let etag = etag_hdr.to_str().unwrap_or("");
-    let cc = crate::config::Config::global().zarr_cache_control_header().clone();
-    if let Some(inm) = if_none_match
-        && crate::http::responses::etag_matches(inm, etag)
-    {
-        let mut resp = Response::new(Full::new(Bytes::new()));
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        resp.headers_mut().insert(ETAG, etag_hdr);
-        resp.headers_mut().insert(CACHE_CONTROL, cc);
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        return resp;
-    }
-    let mut resp = Response::new(Full::new(body));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ETAG, etag_hdr);
-    resp.headers_mut().insert(CACHE_CONTROL, cc);
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    resp
+    crate::http::responses::tagged_binary_response(
+        body,
+        content_type,
+        etag_hdr,
+        crate::config::Config::global().zarr_cache_control_header().clone(),
+        if_none_match,
+    )
 }
 
 pub(super) fn binary_ok_with_etag(
@@ -67,32 +54,16 @@ pub(super) fn binary_ok_from_cached_tile(
     binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match)
 }
 
-fn finish_head(mut resp: super::super::Resp, is_head: bool) -> super::super::Resp {
-    use hyper::body::Body as _;
-    if is_head {
-        if let Some(len) = resp.body().size_hint().exact()
-            && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
-        {
-            resp.headers_mut()
-                .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
-        }
-        *resp.body_mut() = super::super::RespBody::empty();
-    }
-    resp
-}
-
 fn finish_engine_resp(
     caches: &cogzilla_tiler::zarr::ZarrCaches,
     res: Result<super::super::Resp, crate::engine::EngineError>,
-    is_head: bool,
 ) -> super::super::Resp {
-    let resp = res.unwrap_or_else(|e| {
+    res.unwrap_or_else(|e| {
         if let crate::engine::EngineError::Zarr(ref z) = e {
             record_zarr_cap_refusal(caches, z);
         }
         crate::http::responses::error_to_http_response(&e)
-    });
-    finish_head(resp, is_head)
+    })
 }
 
 /// Main dispatcher for all `/zarr/*` routes.
@@ -128,33 +99,29 @@ where
         Box<dyn std::future::Future<Output = super::super::Resp> + Send + '_>,
     > = Box::pin(async move {
     let caches = &engine.tiler.zarr_caches;
-    let is_head = method == Method::HEAD;
-    let dm = if is_head { Method::GET } else { method };
+    let dm = if method == Method::HEAD { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
     if let Err(err) = q.validate_resample() {
-        return finish_head(
-            zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full),
-            is_head,
-        );
+        return zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full);
     }
 
     if (dm == Method::GET || dm == Method::POST) && sub == ["statistics"] {
         let r = handle_statistics(engine, &dm, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
-        return finish_engine_resp(caches, r, is_head);
+        return finish_engine_resp(caches, r);
     }
     if sub == ["timeseries"] {
         if dm != Method::POST {
             return crate::http::ogc::method_not_allowed_resp("POST");
         }
         let r = handle_post_timeseries(engine, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
-        return finish_engine_resp(caches, r, false);
+        return finish_engine_resp(caches, r);
     }
     if let ["timeseries", coords] = sub {
         if dm != Method::GET {
             return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
         }
         let r = handle_get_timeseries_point(engine, &q, &percent_decode(coords), accept_hdr.as_deref()).await;
-        return finish_engine_resp(caches, r, is_head);
+        return finish_engine_resp(caches, r);
     }
 
     let result: Result<Response<Full<Bytes>>, ZarrError> = match (dm, sub) {
@@ -215,11 +182,11 @@ where
         },
         (Method::GET, ["contours"]) => handle_get_contours(engine, &q, raw_query, if_none_match).await,
         (Method::POST, ["points"]) => {
-            return finish_engine_resp(caches, handle_post_points(engine, &q, post_body.unwrap_or_default()).await, false);
+            return finish_engine_resp(caches, handle_post_points(engine, &q, post_body.unwrap_or_default()).await);
         }
         (_, ["points"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
-            return finish_engine_resp(caches, handle_post_profile(engine, &q, raw_query, post_body.unwrap_or_default()).await, false);
+            return finish_engine_resp(caches, handle_post_profile(engine, &q, raw_query, post_body.unwrap_or_default()).await);
         }
         (_, ["profile"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {
@@ -247,14 +214,10 @@ where
         }
     };
 
-    let resp = match result {
+    match result {
         Ok(resp) => resp.map(super::super::RespBody::Full),
         Err(err) => zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full),
-    };
-    if resp.status() == StatusCode::NOT_MODIFIED {
-        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
     }
-    finish_head(resp, is_head)
     });
     fut.await
 }
@@ -264,14 +227,34 @@ mod tests {
     use super::*;
     use crate::engine::{EngineError, TileEngine};
     use crate::http::query::{FamilyParams, parse_zarr_request};
-    use crate::http::{RequestCtx, RespBody};
+    use crate::http::{RequestCtx, RespBody, handle_request};
     use crate::tile_cache::CachedTile;
     use http_body_util::BodyExt;
-    use hyper::header::{ALLOW, CONTENT_LENGTH};
+    use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_LENGTH, ETAG};
     use serde_json::{Value, json};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    async fn send_router_zarr(
+        engine: &Arc<TileEngine>,
+        method: Method,
+        path: &str,
+        query: &str,
+        if_none_match: Option<&str>,
+    ) -> crate::http::Resp {
+        let uri = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(inm) = if_none_match {
+            builder = builder.header(hyper::header::IF_NONE_MATCH, inm);
+        }
+        let req = builder.body(Full::new(Bytes::new())).unwrap();
+        handle_request(Arc::clone(engine), req).await.unwrap()
+    }
 
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
@@ -429,40 +412,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_head_strips_body_and_sets_content_length_only_when_head() {
-        let make_resp = || Response::new(RespBody::Full(Full::new(Bytes::from_static(b"hello world"))));
-
-        // Non-HEAD leaves body intact.
-        let r_get = finish_head(make_resp(), false);
-        assert!(r_get.headers().get(CONTENT_LENGTH).is_none());
-        assert_eq!(r_get.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(b"hello world"));
-
-        // HEAD sets Content-Length to exact body length and empties body.
-        let r_head = finish_head(make_resp(), true);
-        assert_eq!(r_head.headers().get(CONTENT_LENGTH).unwrap(), "11");
-        assert!(r_head.into_body().collect().await.unwrap().to_bytes().is_empty());
-
-        // HEAD preserves an explicit pre-existing Content-Length.
-        let mut preset = make_resp();
-        preset.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from_static("999"));
-        let r_preset = finish_head(preset, true);
-        assert_eq!(r_preset.headers().get(CONTENT_LENGTH).unwrap(), "999");
-        assert!(r_preset.into_body().collect().await.unwrap().to_bytes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn finish_engine_resp_maps_errors_records_cap_refusals_and_handles_head() {
+    async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
         let engine = TileEngine::new(1024 * 1024);
         let caches = &engine.tiler.zarr_caches;
 
         let ok_r = finish_engine_resp(
             caches,
             Ok(Response::new(RespBody::Full(Full::new(Bytes::from_static(b"1234"))))),
-            true,
         );
         assert_eq!(ok_r.status(), StatusCode::OK);
-        assert_eq!(ok_r.headers().get(CONTENT_LENGTH).unwrap(), "4");
-        assert!(ok_r.into_body().collect().await.unwrap().to_bytes().is_empty());
+        assert_eq!(ok_r.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(b"1234"));
 
         let before = caches.metrics.cap_refusals.load(Ordering::Relaxed);
         let cap_err = EngineError::Zarr(ZarrError::CapExceeded {
@@ -470,7 +429,7 @@ mod tests {
             computed: 100,
             cap: 10,
         });
-        let err_r = finish_engine_resp(caches, Err(cap_err), false);
+        let err_r = finish_engine_resp(caches, Err(cap_err));
         assert_eq!(err_r.status(), StatusCode::BAD_REQUEST);
         assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 1);
     }
@@ -479,11 +438,13 @@ mod tests {
     async fn handle_rejects_invalid_resampling_and_enforces_method_not_allowed_and_404() {
         let engine = Arc::new(TileEngine::new(1024 * 1024));
 
-        // Invalid resampling method -> 400 (and HEAD strips body with Content-Length).
-        let resp_resamp = dispatch_zarr(&engine, Method::HEAD, &["info"], "resampling=not_a_mode", None, Bytes::new()).await;
-        assert_eq!(resp_resamp.status(), StatusCode::BAD_REQUEST);
-        assert!(resp_resamp.headers().get(CONTENT_LENGTH).is_some());
-        assert!(resp_resamp.into_body().collect().await.unwrap().to_bytes().is_empty());
+        // Invalid resampling method -> 400 from zarr::handle directly, 422 via outer router (with HEAD stripping + Content-Length).
+        let resp_resamp_inner = dispatch_zarr(&engine, Method::GET, &["info"], "resampling=not_a_mode", None, Bytes::new()).await;
+        assert_eq!(resp_resamp_inner.status(), StatusCode::BAD_REQUEST);
+        let resp_resamp_head = send_router_zarr(&engine, Method::HEAD, "/zarr/info", "resampling=not_a_mode", None).await;
+        assert_eq!(resp_resamp_head.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(resp_resamp_head.headers().get(CONTENT_LENGTH).is_some());
+        assert!(resp_resamp_head.into_body().collect().await.unwrap().to_bytes().is_empty());
 
         // 405 Method Not Allowed routes with exact Allow headers.
         let ts_get = dispatch_zarr(&engine, Method::GET, &["timeseries"], "", None, Bytes::new()).await;
@@ -525,13 +486,13 @@ mod tests {
     async fn handle_dispatches_map_html_and_local_zarr_info_head_and_304_counter() {
         let engine = Arc::new(TileEngine::new(1024 * 1024));
 
-        // GET and HEAD on /zarr/map.html succeed without a backing store.
-        let map_get = dispatch_zarr(&engine, Method::GET, &["map.html"], "url=file:///tmp/x.zarr", None, Bytes::new()).await;
+        // GET and HEAD on /zarr/map.html succeed without a backing store (HEAD stripped by router).
+        let map_get = send_router_zarr(&engine, Method::GET, "/zarr/map.html", "url=file:///tmp/x.zarr", None).await;
         assert_eq!(map_get.status(), StatusCode::OK);
         let map_bytes = map_get.into_body().collect().await.unwrap().to_bytes();
         assert!(!map_bytes.is_empty());
 
-        let map_head = dispatch_zarr(&engine, Method::HEAD, &["WebMercatorQuad", "map.html"], "url=file:///tmp/x.zarr", None, Bytes::new()).await;
+        let map_head = send_router_zarr(&engine, Method::HEAD, "/zarr/WebMercatorQuad/map.html", "url=file:///tmp/x.zarr", None).await;
         assert_eq!(map_head.status(), StatusCode::OK);
         assert_eq!(
             map_head.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap().parse::<usize>().unwrap(),
@@ -539,29 +500,34 @@ mod tests {
         );
         assert!(map_head.into_body().collect().await.unwrap().to_bytes().is_empty());
 
-        // Local Zarr v3 store: GET info, HEAD info, GET preview -> 200, then 304 increments stats counter.
+        // Local Zarr v3 store: GET info, HEAD info, GET preview -> 200, then 304 increments stats counter via router.
         let tmp = make_temp_dir("dispatch");
         let store = write_minimal_zarr_v3(&tmp.0);
         let q = format!("url={store}&variable=band");
 
-        let info_get = dispatch_zarr(&engine, Method::GET, &["info"], &q, None, Bytes::new()).await;
+        let info_get = send_router_zarr(&engine, Method::GET, "/zarr/info", &q, None).await;
         assert_eq!(info_get.status(), StatusCode::OK);
         let info_body: Value = serde_json::from_slice(&info_get.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(info_body["width"], 2);
         assert_eq!(info_body["height"], 2);
 
-        let info_head = dispatch_zarr(&engine, Method::HEAD, &["info"], &q, None, Bytes::new()).await;
+        let info_head = send_router_zarr(&engine, Method::HEAD, "/zarr/info", &q, None).await;
         assert_eq!(info_head.status(), StatusCode::OK);
         assert!(info_head.headers().get(CONTENT_LENGTH).is_some());
         assert!(info_head.into_body().collect().await.unwrap().to_bytes().is_empty());
 
-        let prev_200 = dispatch_zarr(&engine, Method::GET, &["preview.png"], &q, None, Bytes::new()).await;
+        let prev_200 = send_router_zarr(&engine, Method::GET, "/zarr/preview.png", &q, None).await;
         assert_eq!(prev_200.status(), StatusCode::OK);
         let etag = prev_200.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
 
         let before_304 = engine.stats.http_304_not_modified.load(Ordering::Relaxed);
-        let prev_304 = dispatch_zarr(&engine, Method::GET, &["preview.png"], &q, Some(&etag), Bytes::new()).await;
+        let prev_304 = send_router_zarr(&engine, Method::GET, "/zarr/preview.png", &q, Some(&etag)).await;
         assert_eq!(prev_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), before_304 + 1);
+
+        let prev_head_304 = send_router_zarr(&engine, Method::HEAD, "/zarr/preview.png", &q, Some(&etag)).await;
+        assert_eq!(prev_head_304.status(), StatusCode::NOT_MODIFIED);
+        assert!(prev_head_304.headers().get(CONTENT_LENGTH).is_none());
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), before_304 + 2);
     }
 }

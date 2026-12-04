@@ -20,7 +20,7 @@ pub enum TilerError {
     Tms(#[from] TmsError),
     #[cfg(feature = "zarr")]
     #[error("Zarr error: {0}")]
-    Zarr(#[from] ZarrError),
+    Zarr(ZarrError),
     #[error("invalid request: {0}")]
     BadRequest(String),
     #[error("payload too large: {0}")]
@@ -41,6 +41,16 @@ pub enum TilerError {
     Work(#[from] cogzilla_raster::WorkError),
     #[error("{0}")]
     Shared(Arc<TilerError>),
+}
+
+#[cfg(feature = "zarr")]
+impl From<ZarrError> for TilerError {
+    fn from(err: ZarrError) -> Self {
+        match err {
+            ZarrError::Work(w) => Self::Work(w),
+            other => Self::Zarr(other),
+        }
+    }
 }
 
 #[cfg(feature = "mosaic")]
@@ -116,6 +126,28 @@ fn classify_zarr_error(err: &ZarrError) -> ErrorKind {
 }
 
 impl TilerError {
+    /// Construct a [`Self::BadRequest`] for an out-of-range 1-based band index.
+    pub fn band_out_of_range(band: usize, band_count: usize) -> Self {
+        Self::BadRequest(format!(
+            "band {band} out of range (dataset has {band_count} bands)"
+        ))
+    }
+
+    /// Construct a [`Self::NotFound`] for an unrecognized colormap identifier.
+    pub fn unknown_colormap(name: &str) -> Self {
+        Self::NotFound(format!("unknown colormap '{name}'"))
+    }
+
+    /// Construct a [`Self::NotFound`] for an unrecognized TileMatrixSet identifier.
+    pub fn unknown_tms(id: &str) -> Self {
+        Self::NotFound(format!("unknown TileMatrixSet '{id}'"))
+    }
+
+    /// Construct a [`Self::BadRequest`] for a malformed or invalid bounding box.
+    pub fn invalid_bbox(detail: impl std::fmt::Display) -> Self {
+        Self::BadRequest(format!("invalid bbox: {detail}"))
+    }
+
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -363,6 +395,25 @@ mod tests {
                 .kind(),
                 ErrorKind::Io
             );
+            let too_large = TilerError::from(ZarrError::Work(
+                cogzilla_raster::WorkError::TooLarge {
+                    needed: 32,
+                    limit: 16,
+                },
+            ));
+            assert!(matches!(
+                too_large,
+                TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })
+            ));
+            let busy = TilerError::from(ZarrError::Work(cogzilla_raster::WorkError::Busy {
+                needed: 32,
+                available: 8,
+                limit: 32,
+            }));
+            assert!(matches!(
+                busy,
+                TilerError::Work(cogzilla_raster::WorkError::Busy { .. })
+            ));
         }
     }
 
@@ -378,5 +429,36 @@ mod tests {
         );
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         assert!(matches!(err, TilerError::Io(IoError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn canonical_constructors_format_and_classify() {
+        let band_err = TilerError::band_out_of_range(5, 3);
+        assert_eq!(band_err.kind(), ErrorKind::InvalidInput);
+        assert!(matches!(
+            &band_err,
+            TilerError::BadRequest(msg) if msg == "band 5 out of range (dataset has 3 bands)"
+        ));
+
+        let cmap_err = TilerError::unknown_colormap("nope");
+        assert_eq!(cmap_err.kind(), ErrorKind::NotFound);
+        assert!(matches!(
+            &cmap_err,
+            TilerError::NotFound(msg) if msg == "unknown colormap 'nope'"
+        ));
+
+        let tms_err = TilerError::unknown_tms("FakeQuad");
+        assert_eq!(tms_err.kind(), ErrorKind::NotFound);
+        assert!(matches!(
+            &tms_err,
+            TilerError::NotFound(msg) if msg == "unknown TileMatrixSet 'FakeQuad'"
+        ));
+
+        let bbox_err = TilerError::invalid_bbox("coordinates must be finite");
+        assert_eq!(bbox_err.kind(), ErrorKind::InvalidInput);
+        assert!(matches!(
+            &bbox_err,
+            TilerError::BadRequest(msg) if msg == "invalid bbox: coordinates must be finite"
+        ));
     }
 }

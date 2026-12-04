@@ -35,7 +35,8 @@ use super::cache::{ZarrCaches, ZarrGeoResolveParams};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
-    ZarrMultiscaleTileParams, resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+    ZarrMultiscaleTileParams, resolve_default_multiscale_target,
+    resolve_multiscale_target_for_tile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::ops::eval_scalar_plane_expr_f64;
@@ -238,10 +239,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, validator) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let eff_group = if opts.default_multiscale {
-            resolve_default_multiscale_group(&hierarchy, group, variable)
+        let (eff_group, eff_variable) = if opts.default_multiscale {
+            resolve_default_multiscale_target(&hierarchy, group, variable)
         } else {
-            group.map(str::to_string)
+            (group.map(str::to_string), variable.map(str::to_string))
         };
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
@@ -251,7 +252,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             gpu,
             stats,
             uri,
-            variable,
+            variable: eff_variable.as_deref(),
             group: eff_group.as_deref(),
             opts,
         })
@@ -276,19 +277,20 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, validator) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let eff_group = resolve_multiscale_group_for_tile(&ZarrMultiscaleTileParams {
-            caches,
-            url: (!uri.is_empty()).then_some(uri),
-            validator: &validator,
-            store: &adapter,
-            hierarchy: &hierarchy,
-            explicit_group: group,
-            variable,
-            dst_crs,
-            tile_bounds,
-            out_dim,
-        })
-        .await;
+        let (eff_group, eff_variable) =
+            resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
+                caches,
+                url: (!uri.is_empty()).then_some(uri),
+                validator: &validator,
+                store: &adapter,
+                hierarchy: &hierarchy,
+                explicit_group: group,
+                variable,
+                dst_crs,
+                tile_bounds,
+                out_dim,
+            })
+            .await;
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
             hierarchy,
@@ -297,7 +299,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             gpu,
             stats,
             uri,
-            variable,
+            variable: eff_variable.as_deref(),
             group: eff_group.as_deref(),
             opts,
         })
@@ -803,41 +805,17 @@ impl<S: ZarrByteStore> ZarrReader<S> {
 
         if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
             let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() {
-                    4326
-                } else {
-                    0
-                }
+                if target_geobox.crs.is_geographic() { 4326 } else { 0 }
             });
-            let (plane, rem_spec, halo) = self
-                .render_scalar_plane(
-                    &target_geobox.crs,
-                    dst_bounds,
-                    out_w,
-                    out_h,
-                    &opts,
-                    spec,
-                    None,
-                )
+            let bytes = self
+                .render_raw_f32(&target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, spec)
                 .await
                 .map_err(|e| match e {
-                    ZarrError::NotFound { key }
-                        if key.contains("outside Zarr dataset bounds") =>
-                    {
+                    ZarrError::NotFound { key } if key.contains("outside Zarr dataset bounds") => {
                         TilerError::Zarr(ZarrError::OutOfBounds { detail: key })
                     }
                     other => TilerError::Zarr(other),
                 })?;
-            let bytes = crate::zarr::render_encode::encode_zarr_plane_raw_f32(
-                &plane,
-                out_w,
-                out_h,
-                halo,
-                dst_bounds,
-                dst_epsg,
-                &opts,
-                &rem_spec,
-            );
             return Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(OutputFormat::RawF32),
@@ -875,38 +853,11 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             })
         };
 
-        let sel_var = self.asset.selected_variable();
-        let (bytes, path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
-            &ZarrCoordsRenderParams {
-                gpu: self.gpu.as_deref(),
-                stats: self.stats.as_deref(),
-                caches: &self.asset.caches,
-                store_url: &self.asset.store_url,
-                validator: &self.asset.validator,
-                store: &self.asset.store,
-                sel_var: &sel_var,
-                geo: &self.asset.geo,
-                selection: &self.selection,
-                dst_crs: &target_geobox.crs,
-                dst_bounds,
-                dst_epsg,
-                out_w,
-                out_h,
-                poly_mask: None,
-                opts: &opts,
-                spec: &spec,
-                fmt,
-            },
-            &self.asset.caps,
+        self.render_rect(
+            &target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, &spec, fmt, content_type,
         )
         .await
-        .map_err(TilerError::Zarr)?;
-
-        Ok(EncodedOutput {
-            bytes,
-            content_type,
-            path,
-        })
+        .map_err(TilerError::Zarr)
     }
 
     /// Render a raster tile using the 256×256 SIMD/GPU fast path when eligible and falling back
@@ -1008,6 +959,51 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             content_type,
             path,
         })
+    }
+
+    /// Sample a scalar `f32` plane over `dst_bounds`, apply an optional polygon mask, and
+    /// encode as raw little-endian `f32` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_raw_f32(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        dst_epsg: u16,
+        out_w: u32,
+        out_h: u32,
+        poly_mask: Option<&PolygonMask>,
+        opts: &ZarrRenderOpts,
+        spec: ZarrRenderSpec,
+    ) -> Result<bytes::Bytes, ZarrError> {
+        if let Some(ZarrAlg::Vector(name)) = spec.alg {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
+                ),
+            });
+        }
+        let (mut plane, rem_spec, halo) = self
+            .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, opts, spec, None)
+            .await?;
+        if let Some(mask) = poly_mask {
+            let (w, h) = (out_w as usize, out_h as usize);
+            let rw = w + 2 * halo;
+            let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
+            let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
+            for row in 0..h {
+                let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
+                for col in 0..w {
+                    let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
+                    let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+                    if !mask.contains(lon, lat) {
+                        plane[(row + halo) * rw + (col + halo)] = f32::NAN;
+                    }
+                }
+            }
+        }
+        Ok(crate::zarr::render_encode::encode_zarr_plane_raw_f32(
+            &plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, &rem_spec,
+        ))
     }
 
     /// Sample a scalar `f32` plane over `dst_bounds` (used by vector tiles and contours).
@@ -1234,6 +1230,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
 }
 
 impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.asset.caches.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         self.dataset_info()
     }

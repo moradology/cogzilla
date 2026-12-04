@@ -106,10 +106,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             .map_or_else(|| vec![req.band_1based], |prog| prog.used_bands.clone());
         for &b in &wanted {
             if b == 0 || b > ifd.samples_per_pixel {
-                return Err(TilerError::BadRequest(format!(
-                    "band {} out of range (dataset has {} bands)",
-                    b, ifd.samples_per_pixel
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b),
+                    usize::from(ifd.samples_per_pixel),
+                ));
             }
         }
         // A chunky raster's blocks hold every band; a planar one's, one band each.

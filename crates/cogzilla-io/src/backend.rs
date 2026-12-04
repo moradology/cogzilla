@@ -15,8 +15,6 @@ use crate::cloud::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use crate::error::io_error_from_reqwest;
-#[cfg(test)]
-use crate::error::parse_range_header_start;
 pub use crate::error::{
     ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
     redact_http_url, validate_content_range_headers,
@@ -229,77 +227,7 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LocalFileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    #[cfg(unix)]
-    mtime: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(not(unix))]
-    mtime_ns: u128,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl LocalFileIdentity {
-    #[inline]
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                len: meta.len(),
-                mtime: meta.mtime(),
-                mtime_nsec: meta.mtime_nsec(),
-                ctime: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            Self {
-                len: meta.len(),
-                mtime_ns,
-            }
-        }
-    }
-
-    fn to_etag(self) -> String {
-        #[cfg(unix)]
-        {
-            format!(
-                "\"local:{}:{}:{}:{}:{}:{}:{}\"",
-                self.dev,
-                self.ino,
-                self.len,
-                self.mtime,
-                self.mtime_nsec,
-                self.ctime,
-                self.ctime_nsec,
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            format!("\"local:{}:{}\"", self.len, self.mtime_ns)
-        }
-    }
-}
+use cogzilla_raster::LocalFileIdentity;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn fetch_local_range(
@@ -312,7 +240,7 @@ fn fetch_local_range(
 ) -> Result<RangeResponse, IoError> {
     let meta_before = file.metadata()?;
     let id_before = LocalFileIdentity::from_metadata(&meta_before);
-    let total_size = id_before.len;
+    let total_size = id_before.len();
     let mut formatted_etag: Option<String> = None;
     if let Some(v) = validator {
         let etag = id_before.to_etag();
@@ -658,7 +586,7 @@ impl CogSource {
             Self::LocalFile { file, .. } => {
                 let meta_before = file.metadata()?;
                 let id_before = LocalFileIdentity::from_metadata(&meta_before);
-                let total = id_before.len;
+                let total = id_before.len();
                 let n = suffix_bytes.min(total);
                 let start = total - n;
                 let len = usize::try_from(n).map_err(|_| {
@@ -693,7 +621,7 @@ impl CogSource {
             } => {
                 let range_hdr = format!("bytes=-{suffix_bytes}");
                 let redacted = redact_http_url(url);
-                let res = crate::retry::execute_get_with_retry(
+                let res = crate::retry::execute_get_with_shape_and_retry(
                     || Ok((client.get(url).header("Range", &range_hdr), redacted.clone())),
                     crate::retry::FetchSpec {
                         range: None,
@@ -701,6 +629,7 @@ impl CogSource {
                         validator: None,
                         max_retries: *max_retries,
                     },
+                    Some(crate::range_classify::ReadShape::Suffix),
                     limiter,
                     metrics,
                 )
@@ -1030,6 +959,87 @@ impl CogSource {
         }
     }
 
+    /// Fetch a whole cloud object up to `max_bytes` while preserving response `ETag` /
+    /// `Last-Modified` validators (used by `CogStore::fetch_uri_bytes_conditional`).
+    pub(crate) async fn fetch_object_capped_with_meta(
+        &self,
+        max_bytes: usize,
+    ) -> Result<RangeResponse, IoError> {
+        match self {
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => {
+                crate::s3::fetch_s3_object_capped_with_meta(
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
+                    bucket,
+                    key,
+                    None,
+                    max_bytes,
+                )
+                .await
+            }
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::fetch_gcs_object_capped_with_meta(
+                    &crate::cloud::GcsRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
+                    bucket,
+                    key,
+                    max_bytes,
+                )
+                .await
+            }
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::fetch_azure_object_capped_with_meta(
+                    &crate::cloud::AzureRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
+                    target,
+                    max_bytes,
+                )
+                .await
+            }
+            _ => Err(IoError::Unsupported(
+                "fetch_object_capped_with_meta is only supported for cloud sources".into(),
+            )),
+        }
+    }
+
     /// Whether this source reads from a local file via positioned `pread` / `seek_read`.
     #[inline(always)]
     pub fn is_local(&self) -> bool {
@@ -1090,7 +1100,7 @@ impl CogSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_range_header_start, redact_http_url, validate_content_range_headers};
+    use super::{redact_http_url, validate_content_range_headers};
 
     #[test]
     fn redact_http_url_strips_credentials_query_and_fragment() {
@@ -1120,9 +1130,6 @@ mod tests {
             None,
             4096
         ));
-        assert_eq!(parse_range_header_start("bytes=262144-524287"), Some(262144));
-        assert_eq!(parse_range_header_start("bytes=0-1023"), Some(0));
-        assert_eq!(parse_range_header_start("items=0-10"), None);
     }
 
     #[test]

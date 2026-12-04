@@ -275,6 +275,32 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: buf }, [buf]);
         return;
       }
+      case 'export_cog': {
+        const onProgress = (stage, fraction) => {
+          self.postMessage({ id, type: 'progress', stage, fraction });
+        };
+        const u8 =
+          typeof mod.export_cog_cancelable === 'function'
+            ? await mod.export_cog_cancelable(id, msg.url, msg.requestJson || '{}', onProgress)
+            : await mod.export_cog(msg.url, msg.requestJson || '{}');
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
+      case 'encode_cog': {
+        const dataU8 = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+        const maskU8 = msg.mask == null
+          ? undefined
+          : (msg.mask instanceof Uint8Array ? msg.mask : new Uint8Array(msg.mask));
+        const u8 = mod.encode_cog(dataU8, maskU8, msg.specJson);
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
       case 'cache_stats': {
         const s = mod.cache_stats();
         try {
@@ -326,6 +352,8 @@ self.onmessage = async (event) => {
       id,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      code: err && typeof err === 'object' ? err.code : undefined,
+      name: err && typeof err === 'object' ? err.name : undefined,
     });
   }
 };

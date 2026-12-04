@@ -10,8 +10,7 @@ use http_body_util::Full;
 #[cfg(feature = "pgstac")]
 use hyper::Method;
 use hyper::{Response, StatusCode};
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, ETAG, HeaderName, HeaderValue};
-use std::sync::atomic::Ordering;
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue};
 #[cfg(feature = "pgstac")]
 pub(super) fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
     if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
@@ -141,8 +140,36 @@ pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'stati
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
+pub(in crate::http) fn tagged_binary_response(
+    body: Bytes,
+    content_type: &'static str,
+    etag: HeaderValue,
+    cache_control: HeaderValue,
+    if_none_match: Option<&str>,
+) -> Response<Full<Bytes>> {
+    if let Some(inm) = if_none_match
+        && etag.to_str().is_ok_and(|s| etag_matches(inm, s))
+    {
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().insert(ETAG, etag);
+        resp.headers_mut().insert(CACHE_CONTROL, cache_control);
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        if crate::http::router::is_compressible_content_type(content_type) {
+            crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+        }
+        return resp;
+    }
+    let mut resp = Response::new(Full::new(body));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ETAG, etag);
+    resp.headers_mut().insert(CACHE_CONTROL, cache_control);
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
 pub(super) fn to_http_response(
-    engine: &TileEngine,
+    _engine: &TileEngine,
     res: Result<(Bytes, &'static str), EngineError>,
     if_none_match: Option<&str>,
 ) -> Resp {
@@ -150,7 +177,7 @@ pub(super) fn to_http_response(
         Ok((bytes, content_type)) => {
             let etag = crate::is_binary_content_type(content_type)
                 .then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
-            binary_or_plain_response(engine, bytes, content_type, etag, if_none_match)
+            binary_or_plain_response(bytes, content_type, etag, if_none_match)
         }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
@@ -158,7 +185,7 @@ pub(super) fn to_http_response(
 }
 
 pub(super) fn to_http_response_cached(
-    engine: &TileEngine,
+    _engine: &TileEngine,
     res: Result<crate::tile_cache::CachedTile, EngineError>,
     if_none_match: Option<&str>,
 ) -> Resp {
@@ -170,7 +197,7 @@ pub(super) fn to_http_response_cached(
                     .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 return resp;
             }
-            binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match)
+            binary_or_plain_response(tile.bytes, tile.content_type, tile.etag, if_none_match)
         }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
@@ -178,7 +205,6 @@ pub(super) fn to_http_response_cached(
 }
 
 fn binary_or_plain_response(
-    engine: &TileEngine,
     bytes: Bytes,
     content_type: &'static str,
     etag: Option<HeaderValue>,
@@ -186,29 +212,18 @@ fn binary_or_plain_response(
 ) -> Resp {
     let Some(etag_hv) = etag else {
         if if_none_match.is_some_and(|inm| inm.trim() == "*") {
-            engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
             let mut resp = Response::new(RespBody::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            if crate::http::router::is_compressible_content_type(content_type) {
+                crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+            }
             return resp;
         }
         return plain_resp(StatusCode::OK, bytes, content_type);
     };
-    if let Some(inm) = if_none_match
-        && etag_hv.to_str().is_ok_and(|s| etag_matches(inm, s))
-    {
-        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
-        let mut resp = Response::new(RespBody::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        resp.headers_mut().insert(ETAG, etag_hv);
-        resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        return resp;
-    }
-    let mut resp = plain_resp(StatusCode::OK, bytes, content_type);
-    resp.headers_mut().insert(ETAG, etag_hv);
-    resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
-    resp
+    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
+        .map(RespBody::Full)
 }
 
 fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
@@ -542,5 +557,56 @@ mod tests {
             busy.headers().get(hyper::header::RETRY_AFTER).unwrap(),
             "1"
         );
+    }
+
+    #[test]
+    fn tagged_binary_response_304_sets_vary_accept_encoding_for_compressible_types_only() {
+        let etag = HeaderValue::from_static("\"abc123\"");
+        let cc = HeaderValue::from_static("public, max-age=60");
+
+        let resp_bin = tagged_binary_response(
+            Bytes::from_static(b"raw-bytes"),
+            "application/octet-stream",
+            etag.clone(),
+            cc.clone(),
+            Some("\"abc123\""),
+        );
+        assert_eq!(resp_bin.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_bin.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+
+        let resp_png = tagged_binary_response(
+            Bytes::from_static(b"png-bytes"),
+            "image/png",
+            etag,
+            cc,
+            Some("\"abc123\""),
+        );
+        assert_eq!(resp_png.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_png.headers().get(hyper::header::VARY).is_none());
+
+        // Wildcard If-None-Match: * without ETag also emits Vary: Accept-Encoding only for compressible types.
+        let resp_wild_json = binary_or_plain_response(
+            Bytes::from_static(b"{}"),
+            "application/json",
+            None,
+            Some("*"),
+        );
+        assert_eq!(resp_wild_json.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_wild_json.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+
+        let resp_wild_png = binary_or_plain_response(
+            Bytes::from_static(b"png-bytes"),
+            "image/png",
+            None,
+            Some("*"),
+        );
+        assert_eq!(resp_wild_png.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_wild_png.headers().get(hyper::header::VARY).is_none());
     }
 }

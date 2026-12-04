@@ -106,6 +106,14 @@ impl DtypeRule {
         self.mask == 0
     }
 
+    /// Returns `true` if at least one sample type has been accumulated and every accumulated
+    /// type is an integer type (i.e. `SampleType::storable_range().is_some()`, excluding
+    /// `Float16`, `Float32`, `Float64`, and complex types).
+    #[inline]
+    pub const fn is_all_integer(self) -> bool {
+        self.mask != 0 && (self.mask & Self::ANY_FLOAT_MASK) == 0
+    }
+
     /// Record another sample type into this accumulator.
     #[inline]
     pub fn insert(&mut self, st: SampleType) {
@@ -231,12 +239,14 @@ pub fn wider_type_many(types: impl IntoIterator<Item = SampleType>) -> Option<Sa
     types.into_iter().collect::<DtypeRule>().resolve()
 }
 
-/// Split a top-level `where(cond, a, b)` call into its `(then_branch, else_branch)` substrings.
+/// Split a top-level `where(cond, a, b)` call (ASCII case-insensitively) into its
+/// `(then_branch, else_branch)` substrings.
 fn where_branches(expr: &str) -> Option<(&str, &str)> {
     let trimmed = expr.trim();
-    let inner = trimmed
-        .strip_prefix("where")
-        .or_else(|| trimmed.strip_prefix("WHERE"))?
+    if trimmed.len() < 5 || !trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"where") {
+        return None;
+    }
+    let inner = trimmed[5..]
         .trim_start()
         .strip_prefix('(')?
         .strip_suffix(')')?;
@@ -317,10 +327,10 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
                 }
                 let ident = &e[start..i];
                 let is_band = ident
-                    .strip_prefix('b')
+                    .strip_prefix(['b', 'B'])
                     .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()));
                 let is_int_fn = matches!(
-                    ident,
+                    ident.to_ascii_lowercase().as_str(),
                     "bit" | "in" | "bitand" | "bitor" | "xor" | "bitxor" | "bitnot" | "shl" | "shr"
                 );
                 if !is_band && !is_int_fn {
@@ -376,9 +386,34 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
         }
         false
     };
-    let plain = |e: &str| {
-        !has_non_pow_float_literal(e) && !e.contains("minimum(") && !e.contains("maximum(")
+    let has_double_only_fn = |e: &str| {
+        let bytes = e.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &e[start..i];
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'('
+                    && (ident.eq_ignore_ascii_case("minimum")
+                        || ident.eq_ignore_ascii_case("maximum"))
+                {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
     };
+    let plain = |e: &str| !has_non_pow_float_literal(e) && !has_double_only_fn(e);
     if matches!(
         read,
         SampleType::Float16 | SampleType::Float32 | SampleType::CInt16 | SampleType::CFloat32
@@ -943,6 +978,42 @@ mod tests {
         // Single element returns itself unchanged.
         for st in DtypeRule::ALL_TYPES {
             assert_eq!(DtypeRule::of(st).resolve(), Some(st));
+        }
+    }
+
+    #[test]
+    fn band_math_type_is_case_insensitive_for_minimum_maximum_and_int_fns() {
+        use SampleType as T;
+
+        // `minimum`/`maximum` promote Float32 to Float64 regardless of case or whitespace before `(`.
+        for expr in [
+            "minimum(b1,b2)",
+            "MINIMUM(b1,b2)",
+            "Minimum(b1, b2)",
+            "MiNiMuM (b1, b2)",
+            "maximum(b1,b2)",
+            "MAXIMUM(b1,b2)",
+            "Maximum (B1, B2)",
+        ] {
+            assert_eq!(
+                ArrayRule::Math { unscale: false }.kind(&[T::Float32], Some(expr)),
+                Some(T::Float64),
+                "Float32 `{expr}` must promote to Float64"
+            );
+        }
+
+        // Mixed-case band names, integer bitwise helpers, and `where` match lowercase output dtypes.
+        for expr in [
+            "B1+B2",
+            "BITAND(B1, 24)",
+            "IN(B1, 3, 8, 9)",
+            "Where(b1>0, B1, 0)",
+        ] {
+            assert_eq!(
+                ArrayRule::Math { unscale: false }.kind(&[T::Uint16], Some(expr)),
+                Some(T::Int32),
+                "Uint16 `{expr}` must stay Int32"
+            );
         }
     }
 }

@@ -331,6 +331,9 @@ impl Plan {
         // An item's document is large and stored out of line, so reading an href out of it
         // costs more than everything else a row needs. The first query of a walk reads
         // hrefs ($7), because most walks end in it; later ones leave them for the few rows kept.
+        // Ensure a deterministic total order across OFFSET pagination so tied rows across
+        // collections cannot shift between page 1 and continuation cursors.
+        let orderby = deterministic_orderby(&orderby);
         let sql = format!(
             "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, \
              tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF_WHEN_RELATIVE} END \
@@ -396,8 +399,15 @@ impl Plan {
         if let Some((start, end)) = runs.next()
             && first_limit > 0
         {
-            // The first query stands alone, with no transaction around it, and asks for a
-            // page with hrefs: most walks end here.
+            // Run page 1, continuation cursors, and deferred href loading inside a single
+            // REPEATABLE READ READ ONLY transaction so concurrent deletes cannot shift
+            // OFFSET or drop rows between queries.
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await?;
             let (page, offset, with_hrefs) = (FIRST_PAGE.min(first_limit), 0i64, true);
             let params: [(&(dyn ToSql + Sync), Type); 7] = [
                 (&geometry_text, Type::TEXT),
@@ -409,7 +419,7 @@ impl Plan {
                 (&with_hrefs, Type::BOOL),
             ];
             let asked = Instant::now();
-            let rows = client.query_typed(&self.sql, &params).await?;
+            let rows = tx.query_typed(&self.sql, &params).await?;
             walk.in_queries += asked.elapsed();
             walk.queries += 1;
             step = walk.take(&rows)?;
@@ -417,7 +427,6 @@ impl Plan {
             if matches!(step, Step::On) && (more_in_run || runs.more()) {
                 // The rest is read as pgSTAC reads it, through cursors: a page at a time,
                 // nothing run twice, and no more held in memory than a page.
-                let tx = client.transaction().await?;
                 let query = (geometry_text.as_str(), asset_keys.as_slice());
                 if more_in_run {
                     let rest = first_limit - page;
@@ -431,23 +440,26 @@ impl Plan {
                     };
                     step = self.read(&tx, &mut walk, query, run, 0, remaining).await?;
                 }
-                tx.commit().await?;
             }
+            if !matches!(step, Step::Aside(_))
+                && !(opens_empty && walk.scanned >= first_limit)
+                && !walk.owed.is_empty()
+            {
+                let asked = Instant::now();
+                let found = owed_hrefs(&tx, &mut walk.kept, &walk.owed, assets).await?;
+                walk.in_queries += asked.elapsed();
+                walk.queries += 1;
+                if !found {
+                    step = Step::Aside(Aside::Asset);
+                }
+            }
+            tx.commit().await?;
         }
         if let Step::Aside(why) = step {
             return Ok(Outcome::Aside(why));
         }
         if opens_empty && walk.scanned >= first_limit {
             return Ok(Outcome::Aside(Aside::Limit));
-        }
-        if !walk.owed.is_empty() {
-            let asked = Instant::now();
-            let found = owed_hrefs(client, &mut walk.kept, &walk.owed, assets).await?;
-            walk.in_queries += asked.elapsed();
-            walk.queries += 1;
-            if !found {
-                return Ok(Outcome::Aside(Aside::Asset));
-            }
         }
         tracing::debug!(
             queries = walk.queries,
@@ -495,6 +507,26 @@ impl Plan {
             asked = Instant::now();
         }
     }
+}
+
+/// Append primary-key tie-breakers (`collection`, `id`) when absent so `OFFSET`
+/// pagination across `REPEATABLE READ` queries has a deterministic total order.
+fn deterministic_orderby(orderby: &str) -> String {
+    let mut out = orderby.trim().to_string();
+    let has_term = |col: &str| {
+        orderby.split(',').any(|term| {
+            term.split_whitespace()
+                .next()
+                .is_some_and(|head| head.trim_matches('"').eq_ignore_ascii_case(col))
+        })
+    };
+    if !has_term("collection") {
+        out.push_str(", collection ASC");
+    }
+    if !has_term("id") {
+        out.push_str(", id ASC");
+    }
+    out
 }
 
 /// The runs of a plan's chunks: one chunk with rows, then two, then four, each with the
@@ -648,7 +680,7 @@ fn set_hrefs(
 /// Read the hrefs of the items in `owed`, each from the table its row came from: one
 /// statement, a primary-key lookup per table. `false` when an item is gone or lacks an asset.
 async fn owed_hrefs(
-    client: &tokio_postgres::Client,
+    tx: &tokio_postgres::Transaction<'_>,
     kept: &mut [MosaicItem],
     owed: &[(usize, String)],
     assets: &[String],
@@ -679,7 +711,7 @@ async fn owed_hrefs(
         ));
         params.push((ids, Type::TEXT_ARRAY));
     }
-    let rows = client.query_typed(&sql, &params).await?;
+    let rows = tx.query_typed(&sql, &params).await?;
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
     let mut filled = 0;
     for row in &rows {
@@ -707,6 +739,13 @@ mod tests {
 
     fn ts(secs: u64) -> Bound {
         Timestamp::Value(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn deterministic_orderby_appends_missing_pk_tiebreakers() {
+        assert_eq!(deterministic_orderby("datetime DESC, id DESC"), "datetime DESC, id DESC, collection ASC");
+        assert_eq!(deterministic_orderby("datetime ASC, collection DESC, id ASC"), "datetime ASC, collection DESC, id ASC");
+        assert_eq!(deterministic_orderby("datetime DESC"), "datetime DESC, collection ASC, id ASC");
     }
 
     #[test]

@@ -23,10 +23,10 @@ use serde_json::{Map, Value};
 use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
-use crate::{ArrayMeta, GroupMeta};
 use crate::virtual_store::{
-    ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri, virtual_target_error,
+    ChunkLocation, ChunkTarget, VirtualChunkResolver, fetch_target_get, is_local_or_non_remote_uri,
 };
+use crate::{ArrayMeta, GroupMeta};
 
 const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
 const IMPL_NAME_LEN: usize = 24;
@@ -1186,13 +1186,77 @@ fn parse_u32_coords(tail: &str) -> Option<Vec<u32>> {
         .collect::<Option<Vec<u32>>>()
 }
 
-fn slice_subrange(bytes: Vec<u8>, range: Option<(u64, u64)>) -> Vec<u8> {
-    let Some((start, end)) = range else {
-        return bytes;
-    };
-    let s = (start as usize).min(bytes.len());
-    let e = (end as usize).clamp(s, bytes.len());
-    bytes[s..e].to_vec()
+fn parse_native_target(key: &str) -> Option<ChunkTarget> {
+    let rest = key.trim_matches('/').strip_prefix("__icechunk_native__/")?;
+    let mut parts = rest.splitn(3, '/');
+    let (cid, off_s, len_s) = (parts.next()?, parts.next()?, parts.next()?);
+    let (offset, length) = (off_s.parse::<u64>().ok()?, len_s.parse::<u64>().ok()?);
+    Some(ChunkTarget::StoreByteRange {
+        key: format!("chunks/{cid}"),
+        offset,
+        length,
+    })
+}
+
+impl IcechunkStore {
+    fn decoded_cache_key(&self, key: &str) -> String {
+        format!("icechunk/{}/{}/{key}", self.snapshot_id(), self.config_fingerprint)
+    }
+
+    fn prepare_read<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> (
+        &'a dyn ZarrStore,
+        &'a str,
+        impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
+    ) {
+        (self.backing.as_ref(), key, self.resolve_target(key))
+    }
+
+    async fn resolve_target(&self, key: &str) -> Result<Option<ChunkTarget>, ZarrError> {
+        if let Some(target) = parse_native_target(key) {
+            return Ok(Some(target));
+        }
+        let norm = key.trim_matches('/');
+        if norm.ends_with("/zarr.json") || norm == "zarr.json" {
+            let node_path = norm.strip_suffix("/zarr.json").unwrap_or("");
+            if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
+                let json = node_to_v3_json(group);
+                return Ok(Some(ChunkTarget::Inline(serde_json::to_vec(&json)?)));
+            }
+            let json = self.snapshot.array_docs.get(node_path);
+            return Ok(json
+                .map(serde_json::to_vec)
+                .transpose()?
+                .map(ChunkTarget::Inline));
+        }
+        let Some(cref) = self.lookup_chunk_ref(key).await? else {
+            return Ok(None);
+        };
+        let target = match cref {
+            DecodedChunkRef::Inline(b) => ChunkTarget::Inline(b),
+            DecodedChunkRef::Native {
+                chunk_id,
+                offset,
+                length,
+            } => ChunkTarget::StoreByteRange {
+                key: format!("chunks/{chunk_id}"),
+                offset,
+                length,
+            },
+            DecodedChunkRef::Virtual {
+                location,
+                offset,
+                length,
+            } => ChunkTarget::ExternalByteRange {
+                uri: location.into(),
+                offset,
+                length,
+            },
+        };
+        Ok(Some(target))
+    }
 }
 
 impl VirtualChunkResolver for IcechunkStore {
@@ -1239,238 +1303,37 @@ impl ZarrStore for IcechunkStore {
     }
 
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.get_decoded_chunk(&scoped)
+        self.backing.get_decoded_chunk(&self.decoded_cache_key(key))
     }
 
     fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.get_decoded_chunk_at(&scoped, generation)
+        self.backing
+            .get_decoded_chunk_at(&self.decoded_cache_key(key), generation)
     }
 
     fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
-        self.backing.put_decoded_chunk(&scoped, bytes);
+        self.backing
+            .put_decoded_chunk(&self.decoded_cache_key(key), bytes);
     }
 
     fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        let scoped = format!(
-            "icechunk/{}/{}/{key}",
-            self.snapshot_id(),
-            self.config_fingerprint
-        );
         self.backing
-            .put_decoded_chunk_at(&scoped, generation, bytes);
+            .put_decoded_chunk_at(&self.decoded_cache_key(key), generation, bytes);
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let norm = key.trim_matches('/');
-            if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
-                let mut parts = rest.splitn(3, '/');
-                if let (Some(cid), Some(off_s), Some(len_s)) = (parts.next(), parts.next(), parts.next())
-                    && let (Ok(off), Ok(len)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
-                {
-                    if len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let end = off.checked_add(len).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{cid}");
-                    return match self.backing.get_range(&target, off, end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(norm, &target, None)),
-                        Err(err) => Err(virtual_target_error(norm, &target, Some(err))),
-                    };
-                }
-            }
-            if norm.ends_with("/zarr.json") || norm == "zarr.json" {
-                let node_path = norm
-                    .strip_suffix("/zarr.json")
-                    .unwrap_or("");
-                if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
-                    let json = node_to_v3_json(group);
-                    return Ok(Some(serde_json::to_vec(&json)?));
-                }
-                let json = self.snapshot.array_docs.get(node_path);
-                return Ok(json.map(serde_json::to_vec).transpose()?);
-            }
-            let Some(cref) = self.lookup_chunk_ref(key).await? else {
-                return Ok(None);
-            };
-            match cref {
-                DecodedChunkRef::Inline(b) => Ok(Some(b)),
-                DecodedChunkRef::Native {
-                    chunk_id,
-                    offset,
-                    length,
-                } => {
-                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let end = offset.checked_add(length).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{chunk_id}");
-                    match self.backing.get_range(&target, offset, end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(key, &target, None)),
-                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
-                    }
-                }
-                DecodedChunkRef::Virtual {
-                    location,
-                    offset,
-                    length,
-                } => {
-                    self.authorize_external_uri(&location)?;
-                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    if offset.checked_add(length).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "icechunk".into(),
-                            chunk_key: key.to_string(),
-                            detail: "virtual chunk range overflow".into(),
-                        });
-                    }
-                    let mut res = match self
-                        .backing
-                        .get_external_ranges(&location, &[(offset, length)])
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
-                    };
-                    match res.pop().flatten() {
-                        Some(raw) => Ok(Some(raw)),
-                        None => Err(virtual_target_error(key, &location, None)),
-                    }
-                }
-            }
-        })
-    }
-
-    fn get_range<'a>(
+    fn get_resolved_store_key<'a>(
         &'a self,
         key: &'a str,
-        start: u64,
-        end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
-            if start >= end {
-                return Ok(Some(Vec::new()));
+            if let Some(target) = parse_native_target(key) {
+                return fetch_target_get(self, self.backing.as_ref(), key, target).await;
             }
-            let Some(cref) = self.lookup_chunk_ref(key).await? else {
-                return Ok(None);
-            };
-            match cref {
-                DecodedChunkRef::Inline(b) => Ok(Some(slice_subrange(b, Some((start, end))))),
-                DecodedChunkRef::Native {
-                    chunk_id,
-                    offset,
-                    length,
-                } => {
-                    let s = start.min(length);
-                    let e = end.clamp(s, length);
-                    let req_len = e - s;
-                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let abs_end = offset.checked_add(e).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{chunk_id}");
-                    match self.backing.get_range(&target, abs_start, abs_end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(key, &target, None)),
-                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
-                    }
-                }
-                DecodedChunkRef::Virtual {
-                    location,
-                    offset,
-                    length,
-                } => {
-                    self.authorize_external_uri(&location)?;
-                    let s = start.min(length);
-                    let e = end.clamp(s, length);
-                    let req_len = e - s;
-                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "virtual chunk range overflow".into(),
-                    })?;
-                    if abs_start.checked_add(req_len).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "icechunk".into(),
-                            chunk_key: key.to_string(),
-                            detail: "virtual chunk range overflow".into(),
-                        });
-                    }
-                    let mut res = match self
-                        .backing
-                        .get_external_ranges(&location, &[(abs_start, req_len)])
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
-                    };
-                    match res.pop().flatten() {
-                        Some(raw) => Ok(Some(raw)),
-                        None => Err(virtual_target_error(key, &location, None)),
-                    }
-                }
-            }
+            self.backing.get(key).await
         })
     }
+
+    crate::impl_resolved_reads!();
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
@@ -1510,6 +1373,17 @@ impl ZarrStore for IcechunkStore {
             self.backing.get_external_ranges(uri, ranges).await
         })
     }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            self.authorize_external_uri(uri)?;
+            self.backing.get_external_object(uri, max_bytes).await
+        })
+    }
 }
 
 fn node_to_v3_json(group: &GroupMeta) -> Value {
@@ -1529,6 +1403,7 @@ fn node_to_v3_json(group: &GroupMeta) -> Value {
 pub mod tests {
     use super::*;
     use crate::hierarchy::MemoryStore;
+    use crate::store::RangeWithValidator;
 
     // Minimal back-to-front spec FlatBuffers builder for Icechunk test fixtures.
     // Every `FbOff` stores byte distance from the buffer end (`buf.len() - pos`).
@@ -1689,8 +1564,9 @@ pub mod tests {
         out.extend_from_slice(&impl_name);
         out.push(1); // spec_version = V1
         out.push(file_type);
-        out.push(if zstd { COMP_ZSTD } else { COMP_NONE });
-        if zstd {
+        let use_zstd = zstd && cfg!(all(feature = "c-codecs", not(target_arch = "wasm32")));
+        out.push(if use_zstd { COMP_ZSTD } else { COMP_NONE });
+        if use_zstd {
             let comp = cogzilla_codec::compress_zstd(fb_payload, 3).unwrap();
             out.extend_from_slice(&comp);
         } else {
@@ -2169,5 +2045,221 @@ pub mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn icechunk_sharded_array_caches_shard_index_via_get_range() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::sharding::read_sharded_inner_chunk;
+        use crate::{ShardIndexCache, ShardingConfig, read_chunk_window};
+
+        struct CachingCountingBacking {
+            inner: MemoryStore,
+            range_cache: Mutex<HashMap<(String, u64, u64), Vec<u8>>>,
+            index_range: (u64, u64),
+            index_range_misses: AtomicUsize,
+            range_misses: AtomicUsize,
+            range_with_validator_calls: AtomicUsize,
+        }
+
+        impl ZarrStore for CachingCountingBacking {
+            fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get(key)
+            }
+            fn get_range<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                let cache_key = (key.to_string(), start, end);
+                if let Some(hit) = self.range_cache.lock().unwrap().get(&cache_key).cloned() {
+                    return Box::pin(async move { Ok(Some(hit)) });
+                }
+                self.range_misses.fetch_add(1, Ordering::Relaxed);
+                if (start, end) == self.index_range {
+                    self.index_range_misses.fetch_add(1, Ordering::Relaxed);
+                }
+                Box::pin(async move {
+                    let fetched = self.inner.get_range(key, start, end).await?;
+                    if let Some(ref bytes) = fetched {
+                        self.range_cache
+                            .lock()
+                            .unwrap()
+                            .insert(cache_key, bytes.clone());
+                    }
+                    Ok(fetched)
+                })
+            }
+            fn get_range_with_validator<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+                self.range_with_validator_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    Ok(self
+                        .inner
+                        .get_range(key, start, end)
+                        .await?
+                        .map(|b| (b, Some("etag-1".to_string()))))
+                })
+            }
+            fn list_dir<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+                self.inner.list_dir(prefix)
+            }
+            fn list_prefix_objects<'a>(
+                &'a self,
+                prefix: &'a str,
+                max_keys: usize,
+            ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+                self.inner.list_prefix_objects(prefix, max_keys)
+            }
+        }
+
+        let node_temp: [u8; 8] = [0x12; 8];
+        let snap_id: [u8; 12] = [0x22; 12];
+        let man_id: [u8; 12] = [0x32; 12];
+        let native_cid: [u8; 12] = [0x42; 12];
+        let snap_id_str = encode_crockford(&snap_id);
+        let man_id_str = encode_crockford(&man_id);
+        let native_cid_str = encode_crockford(&native_cid);
+
+        let arr_meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 4],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [1, 2],
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_location": "end"
+                }
+            }],
+            "dimension_names": ["y", "x"]
+        });
+        let arr_meta_bytes = serde_json::to_vec(&arr_meta).unwrap();
+
+        let mut shard_bytes = Vec::new();
+        for v in [10.0f32, 20.0, 30.0, 40.0] {
+            shard_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        // Shard index at end: two 8-byte inner chunks at offsets 0 and 8.
+        shard_bytes.extend_from_slice(&0u64.to_le_bytes());
+        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
+        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
+        shard_bytes.extend_from_slice(&8u64.to_le_bytes());
+
+        let prefix_pad = 32u64;
+        let mut blob = vec![0xAAu8; prefix_pad as usize];
+        blob.extend_from_slice(&shard_bytes);
+        blob.extend_from_slice(&[0xBBu8; 16]);
+
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            format!("snapshots/{snap_id_str}"),
+            build_test_snapshot(
+                snap_id,
+                br#"{"attributes":{}}"#,
+                &[TestArraySpec {
+                    node_id: node_temp,
+                    path: "/temp".into(),
+                    zarr_json: arr_meta_bytes.clone(),
+                    shape: vec![(1, 1), (4, 4)],
+                    dim_names: vec!["y".into(), "x".into()],
+                    manifests: vec![(man_id, vec![(0, 1), (0, 1)])],
+                }],
+            ),
+        );
+        mem.insert(
+            format!("manifests/{man_id_str}"),
+            build_test_manifest(
+                man_id,
+                node_temp,
+                &[TestChunk::Native(
+                    vec![0, 0],
+                    native_cid,
+                    prefix_pad,
+                    shard_bytes.len() as u64,
+                )],
+            ),
+        );
+        mem.insert(format!("chunks/{native_cid_str}"), blob);
+        mem.insert(
+            "refs/branch.main/00000001.json",
+            format!(r#"{{"snapshot":"{snap_id_str}"}}"#).into_bytes(),
+        );
+
+        let index_range = (prefix_pad + 16, prefix_pad + shard_bytes.len() as u64);
+        let backing = Arc::new(CachingCountingBacking {
+            inner: mem,
+            range_cache: Mutex::new(HashMap::new()),
+            index_range,
+            index_range_misses: AtomicUsize::new(0),
+            range_misses: AtomicUsize::new(0),
+            range_with_validator_calls: AtomicUsize::new(0),
+        });
+        let store = IcechunkStore::open(
+            Arc::clone(&backing) as Arc<dyn ZarrStore>,
+            &IcechunkRef::Default,
+        )
+        .await
+        .unwrap();
+
+        let meta = ArrayMeta::from_v3(&arr_meta_bytes).unwrap();
+        let scfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
+
+        // First read populates the shard index + first inner chunk in the backing range cache.
+        let idx1 = ShardIndexCache::new();
+        let c0 = read_sharded_inner_chunk(store.as_ref(), "temp", &meta, &scfg, &idx1, &[0, 0])
+            .await
+            .unwrap()
+            .expect("first inner chunk");
+        assert_eq!(
+            c0,
+            [10.0f32, 20.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        );
+        assert_eq!(backing.range_with_validator_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
+        let misses_after_first = backing.range_misses.load(Ordering::Relaxed);
+        assert_eq!(misses_after_first, 2); // 1 shard index tail + 1 inner chunk
+
+        // Second read with a fresh ShardIndexCache must hit the backing range cache (0 new misses).
+        let idx2 = ShardIndexCache::new();
+        let c0_again = read_sharded_inner_chunk(store.as_ref(), "temp", &meta, &scfg, &idx2, &[0, 0])
+            .await
+            .unwrap()
+            .expect("second read");
+        assert_eq!(c0_again, c0);
+        assert_eq!(backing.range_misses.load(Ordering::Relaxed), misses_after_first);
+        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.range_with_validator_calls.load(Ordering::Relaxed), 0);
+
+        // Parallel reads through read_chunk_window (which uses get_shard_index_tail) also
+        // reuse the cached shard index without calling get_range_with_validator.
+        let (w1, w2) = tokio::join!(
+            read_chunk_window(store.as_ref(), "temp", &meta, 0, 0, 4, 1),
+            read_chunk_window(store.as_ref(), "temp", &meta, 0, 0, 4, 1),
+        );
+        assert_eq!(w1.unwrap().blocks[1].as_ref().unwrap().data.get_f32(1), 40.0);
+        assert_eq!(w2.unwrap().blocks[0].as_ref().unwrap().data.get_f32(0), 10.0);
+        assert_eq!(backing.range_with_validator_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backing.index_range_misses.load(Ordering::Relaxed), 1);
     }
 }

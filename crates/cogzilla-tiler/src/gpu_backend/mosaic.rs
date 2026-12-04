@@ -20,14 +20,14 @@ impl GpuBackend {
             | GpuPixelSelection::Medoid
                 if num_scenes >= 6 =>
             {
-                GpuOp::DemHornLanczos3
+                GpuOp::MosaicOrderHeavy
             }
             GpuPixelSelection::Median
             | GpuPixelSelection::Percentile(_)
             | GpuPixelSelection::Iqr
             | GpuPixelSelection::Medoid
-            | GpuPixelSelection::Stdev => GpuOp::DemHornCubic,
-            _ => GpuOp::FusedColormapBilinear,
+            | GpuPixelSelection::Stdev => GpuOp::MosaicOrder,
+            _ => GpuOp::MosaicSimple,
         }
     }
 
@@ -76,11 +76,13 @@ impl GpuBackend {
             mcu_w.saturating_mul(mcu_h).saturating_mul(192 * 4)
         };
 
-        // 1. Validate shape + compute policy dimensions in one table.
+        // 1. Validate shape + hard caps (`2..=32` scenes) BEFORE `decide_gpu` so even
+        //    `PolicyOverride::Always` cannot dispatch unsupported scene counts.
         let (num_scenes, dst_pixels, upload_bytes, readback_bytes, batch_size, styled_out_kind) =
             match (&req.input, &req.output) {
                 (MosaicCompositeInput::Single(planes), MosaicCompositeOutput::F32) => {
                     if !(2..=32).contains(&planes.len()) {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     (
@@ -94,10 +96,12 @@ impl GpuBackend {
                 }
                 (MosaicCompositeInput::Bands(band_planes), MosaicCompositeOutput::F32) => {
                     if band_planes.is_empty() {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     let ns = band_planes[0].len();
                     if !(2..=32).contains(&ns) || band_planes.iter().any(|bp| bp.len() != ns) {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     let nb = band_planes.len();
@@ -119,6 +123,7 @@ impl GpuBackend {
                     },
                 ) => {
                     if !(2..=32).contains(&planes.len()) {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     let out_kind = match format {
@@ -127,7 +132,10 @@ impl GpuBackend {
                         | OutputFormat::Webp { .. }
                         | OutputFormat::Jpeg { .. }
                         | OutputFormat::RawRgba => GpuPixelOutput::Rgba8,
-                        _ => return None,
+                        _ => {
+                            self.record_fallback(GpuFallbackReason::Unsupported);
+                            return None;
+                        }
                     };
                     let rb = match format {
                         OutputFormat::Jpeg { .. } => jpeg_readback(),
@@ -154,6 +162,7 @@ impl GpuBackend {
                         || rgb_planes[1].len() != ns
                         || rgb_planes[2].len() != ns
                     {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     if !matches!(
@@ -163,6 +172,7 @@ impl GpuBackend {
                             | OutputFormat::Jpeg { .. }
                             | OutputFormat::RawRgba
                     ) {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
                         return None;
                     }
                     let rb = match format {

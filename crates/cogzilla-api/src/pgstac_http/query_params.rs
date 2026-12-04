@@ -73,11 +73,7 @@ pub fn py_whole(s: &str) -> bool {
 
 /// Strict FastAPI/pydantic boolean spelling.
 pub fn parse_bool_strict(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "t" | "y" | "yes" | "on" => Some(true),
-        "false" | "0" | "f" | "n" | "no" | "off" => Some(false),
-        _ => None,
-    }
+    crate::api::parsing::parse_bool_token(s.trim())
 }
 
 /// Parse `scan_limit`, `items_limit`, `time_limit`, `exitwhenfull`, and `skipcovered`.

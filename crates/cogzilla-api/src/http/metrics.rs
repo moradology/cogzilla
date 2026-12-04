@@ -76,7 +76,7 @@ struct GpuSnapshot {
 
 struct MetricsSnapshot {
     core: [MetricEntry; 17],
-    aimd: [MetricEntry; 12],
+    aimd: [MetricEntry; 13],
     working_memory: [MetricEntry; 5],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
@@ -207,6 +207,12 @@ impl MetricsSnapshot {
                 "cogzilla_aimd_in_flight",
                 "Current in-flight HTTP requests admitted by AIMD.",
                 aimd.in_flight as u64,
+            ),
+            MetricEntry::gauge(
+                "waiting",
+                "cogzilla_aimd_waiting",
+                "Admitted requests that are only waiting on an origin or on another request's fetch.",
+                aimd.waiting as u64,
             ),
             MetricEntry::counter(
                 "rejected_429",

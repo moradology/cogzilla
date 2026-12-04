@@ -40,10 +40,10 @@ use super::search::asset_hrefs;
 use super::stats::stats_options;
 use super::tile::checked_tile_side;
 use super::validation::{
-    MosaicQuery, check_coord_crs, check_mosaic_query, format_error, in_degrees, parse_feature_body,
-    parse_feature_path, parse_limits, parse_lookup, part_grid, part_size_from_query, path_size,
-    point_coords, point_query_error, render_query_error, resolve_coord_crs, resolve_dst_crs,
-    resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
+    MosaicQuery, check_coord_crs, check_temporal_mosaic_query, format_error, in_degrees,
+    parse_feature_body, parse_feature_path, parse_limits, parse_lookup, part_grid,
+    part_size_from_query, path_size, point_coords, point_query_error, render_query_error,
+    resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
 };
 use super::{
     Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail,
@@ -75,22 +75,8 @@ async fn resolve_pg_windows(
     if pq.has_percentile_rescale() {
         return Err(detail(StatusCode::BAD_REQUEST, "rescale=auto / percentile rescale is not supported on multi-scene pgSTAC mosaic routes; supply numeric min,max"));
     }
-    let any_window_quality = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d]
-        .into_iter()
-        .flatten()
-        .any(Selection::requires_quality_expr);
-    if pq.pixel_selection == Selection::First && any_window_quality && pq.quality_expr.is_none() {
-        return Err(detail(StatusCode::BAD_REQUEST, "pixel_selection=quality_high/quality_low requires ?quality_expr=..."));
-    }
     let windows = pq.temporal_windows().map_err(|e| engine_error(&e))?;
-    let mut pq_for_check = pq.clone();
-    if any_window_quality && !pq_for_check.pixel_selection.accepts_quality_expr() {
-        pq_for_check.quality_expr = None;
-    }
-    let mut query = check_mosaic_query(&pq_for_check, pairs)?;
-    if any_window_quality {
-        query.quality_expr = pq.quality_expr.clone();
-    }
+    let query = check_temporal_mosaic_query(pq, pairs, windows.len())?;
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
         bad_request("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into())
     })?;

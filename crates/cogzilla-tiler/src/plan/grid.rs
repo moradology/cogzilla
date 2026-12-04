@@ -99,6 +99,32 @@ impl<'a> ValidatedGrid<'a> {
         matches!(self.orientation, GridOrientation::NorthUp)
     }
 
+    /// Whether this grid is axis-aligned (`b == 0`, `d == 0`, i.e. north-up, south-up, or
+    /// X-flipped, with no rotation or shear).
+    #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+    #[inline]
+    pub(crate) fn is_axis_aligned(&self) -> bool {
+        self.geobox.affine.is_axis_aligned()
+    }
+
+    /// Require an axis-aligned grid (north-up, south-up, or X-flipped — no rotation or shear),
+    /// returning its CRS envelope `[min_x, min_y, max_x, max_y]`, or
+    /// [`TilerError::NotImplemented`] otherwise.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+    pub(crate) fn require_axis_aligned(&self, operation: &str) -> Result<[f64; 4], TilerError> {
+        if self.is_axis_aligned() {
+            Ok(self.envelope())
+        } else {
+            Err(TilerError::NotImplemented(format!(
+                "{operation} requires an axis-aligned GeoBox (got affine a={}, b={}, d={}, e={})",
+                self.geobox.affine.a,
+                self.geobox.affine.b,
+                self.geobox.affine.d,
+                self.geobox.affine.e,
+            )))
+        }
+    }
+
     /// Narrow this grid to a [`NorthUp`] witness when axis-aligned north-up.
     #[inline]
     pub(crate) fn north_up(&self) -> Option<NorthUp> {
@@ -285,6 +311,8 @@ mod tests {
         .unwrap();
         let gs = ValidatedGrid::try_new(&south_up).unwrap();
         assert!(!gs.is_north_up());
+        assert!(gs.is_axis_aligned());
+        assert_eq!(gs.require_axis_aligned("test").unwrap(), [10.0, 18.0, 12.0, 20.0]);
         assert!(gs.north_up().is_none());
         assert!(gs.require_north_up("test").is_err());
         assert_eq!(gs.general_affine(), Some(south_up.affine));
@@ -299,6 +327,8 @@ mod tests {
         .unwrap();
         let gr = ValidatedGrid::try_new(&rotated).unwrap();
         assert!(!gr.is_north_up());
+        assert!(!gr.is_axis_aligned());
+        assert!(gr.require_axis_aligned("test").is_err());
         assert!(gr.north_up().is_none());
         assert_eq!(gr.pixel_center(0.0, 0.0), (10.25, 19.75));
     }

@@ -5,9 +5,13 @@ pub(crate) const COLORMAP_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/colormap.wgsl"),
     "\n",
+    include_str!("shaders/common_colormap.wgsl"),
+    "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -17,9 +21,13 @@ pub(crate) const BATCH_TILE_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/batch_tile.wgsl"),
     "\n",
+    include_str!("shaders/common_colormap.wgsl"),
+    "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
 );
 
 pub(crate) const TERRAIN_WGSL: &str = concat!(
@@ -32,6 +40,8 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -49,6 +59,8 @@ pub(crate) const EXPR_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/common_sample_multiband.wgsl"),
     "\n",
+    include_str!("shaders/common_sample.wgsl"),
+    "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
 
@@ -60,6 +72,8 @@ pub(crate) const SPECKLE_WGSL: &str = concat!(
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -122,5 +136,27 @@ mod tests {
                 "{name} must not inline raw sample-extent comparisons"
             );
         }
+    }
+
+    #[test]
+    fn srgb_transfer_is_shared_and_dead_inv_range_254_removed() {
+        assert!(
+            TERRAIN_WGSL.contains("fn lin_to_srgb(")
+                && TERRAIN_WGSL.contains("fn lin_to_srgb_u32_rounded("),
+            "TERRAIN_WGSL must share common_color.wgsl sRGB transfer"
+        );
+        assert!(
+            !TERRAIN_WGSL.contains("fn srgb_to_linear_ch(")
+                && !TERRAIN_WGSL.contains("fn linear_to_srgb_ch("),
+            "TERRAIN_WGSL must not duplicate sRGB transfer helpers"
+        );
+        assert!(
+            !COLORMAP_WGSL.contains("inv_range_254"),
+            "colormap.wgsl must not retain dead inv_range_254 uniform"
+        );
+        assert!(
+            !BATCH_TILE_WGSL.contains("inv_range_254"),
+            "batch_tile.wgsl must not retain dead inv_range_254 uniform"
+        );
     }
 }

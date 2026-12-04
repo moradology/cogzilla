@@ -282,6 +282,7 @@ pub async fn run_zones_timeseries(
         &geojson,
         coord_crs_model,
         area_weighted,
+        Some(&caches.working_mem),
     )?;
     let is_fc = prepared.is_fc;
 
@@ -302,9 +303,11 @@ pub async fn run_zones_timeseries(
     let var_name = sel_var.name.clone();
     let features_slots = Arc::new(prepared.features_slots);
     let fc_meta = Arc::new(prepared.fc_meta);
+    let work_lease = prepared._work_lease;
 
     if ndjson {
         let byte_stream = slab_stream.map(move |res| {
+            let _keep_lease = &work_lease;
             let slab = res.map_err(|e| std::io::Error::other(e.to_string()))?;
             caches.record_timeseries_slab_metrics(&slab);
             let mut acc = StreamingZonalAcc::new();

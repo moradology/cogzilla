@@ -9,7 +9,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_catalog::coverage::SampleGrid;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
@@ -75,22 +74,23 @@ pub fn cache_key_for_windows(
 pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerError> {
     if assets.len() > 1 {
         return Err(TilerError::BadRequest(
-            "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
+            "multi-asset selection is not supported on temporal catalog mosaics; specify a single asset".into(),
         ));
     }
     Ok(())
 }
 
-pub(crate) async fn query_catalog_window_with_assets(
+pub(crate) async fn query_catalog_window_with_assets_wgs84(
     catalog: &dyn SceneCatalog,
     window: &TemporalWindow,
     bbox_3857: [f64; 4],
+    wgs84_bbox: Option<[f64; 4]>,
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<String>, TilerError> {
     validate_temporal_assets(assets)?;
     let win_grid = (window.selection == Selection::First).then_some(grid).flatten();
-    if assets.is_empty() {
+    if assets.is_empty() && wgs84_bbox.is_none() {
         catalog
             .query_bbox_3857_in_datetime_async(
                 bbox_3857[0],
@@ -105,6 +105,7 @@ pub(crate) async fn query_catalog_window_with_assets(
     } else {
         let q = cogzilla_catalog::CatalogQuery {
             bbox_3857,
+            wgs84_bbox,
             grid: win_grid,
             datetime: Some(window.datetime.clone()),
             assets: assets.to_vec(),
@@ -131,6 +132,26 @@ pub async fn query_catalog_windows(
     query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, &[]).await
 }
 
+pub(crate) async fn query_catalog_windows_with_assets_wgs84(
+    catalog: &dyn SceneCatalog,
+    windows: &[TemporalWindow],
+    bbox_3857: [f64; 4],
+    wgs84_bbox: Option<[f64; 4]>,
+    grid: Option<SampleGrid>,
+    assets: &[String],
+) -> Result<Vec<Vec<String>>, TilerError> {
+    validate_temporal_assets(assets)?;
+    let mut out = Vec::with_capacity(windows.len());
+    for w in windows {
+        let urls = query_catalog_window_with_assets_wgs84(
+            catalog, w, bbox_3857, wgs84_bbox, grid, assets,
+        )
+        .await?;
+        out.push(urls);
+    }
+    Ok(out)
+}
+
 pub async fn query_catalog_windows_with_assets(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
@@ -138,13 +159,7 @@ pub async fn query_catalog_windows_with_assets(
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<Vec<String>>, TilerError> {
-    validate_temporal_assets(assets)?;
-    let mut out = Vec::with_capacity(windows.len());
-    for w in windows {
-        let urls = query_catalog_window_with_assets(catalog, w, bbox_3857, grid, assets).await?;
-        out.push(urls);
-    }
-    Ok(out)
+    query_catalog_windows_with_assets_wgs84(catalog, windows, bbox_3857, None, grid, assets).await
 }
 
 pub fn check_windows_availability(
@@ -177,18 +192,37 @@ fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
     }
 }
 
-fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, st: SampleType) -> bool {
-    !unscale
-        && matches!(bands, RenderStyle::MultiBand { .. })
-        && matches!(
-            st,
-            SampleType::Uint8
-                | SampleType::Int8
-                | SampleType::Uint16
-                | SampleType::Int16
-                | SampleType::Uint32
-                | SampleType::Int32
-        )
+/// Validate `pixel_selection` and `quality_expr` pairing across temporal windows before any
+/// scene lookup or empty-window/empty-mask short-circuit.
+pub(crate) fn validate_window_quality_expr(
+    selections: impl IntoIterator<Item = Selection>,
+    quality_expr: Option<&str>,
+) -> Result<(), TilerError> {
+    let eff_qe = quality_expr.map(str::trim).filter(|s| !s.is_empty());
+    let mut requires = None;
+    let mut any_accepts = false;
+    for sel in selections {
+        if sel.requires_quality_expr() && requires.is_none() {
+            requires = Some(sel);
+        }
+        if sel.accepts_quality_expr() {
+            any_accepts = true;
+        }
+    }
+    if let Some(sel) = requires
+        && eff_qe.is_none()
+    {
+        return Err(TilerError::BadRequest(format!(
+            "pixel_selection={} requires quality_expr",
+            sel.name()
+        )));
+    }
+    if quality_expr.is_some() && !any_accepts {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,12 +241,8 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     check_windows_availability(window_urls, &referenced_epochs, mode, empty_err)?;
-    if opts.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
 
     let out_w = out_w.clamp(1, 4096);
     let out_h = out_h.clamp(1, 4096);
@@ -266,10 +296,10 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             } else {
                 for &b in opts.bidx {
                     if b == 0 || b > full.samples_per_pixel {
-                        return Err(TilerError::BadRequest(format!(
-                            "band index b{b} out of range (dataset has {} bands)",
-                            full.samples_per_pixel
-                        )));
+                        return Err(TilerError::band_out_of_range(
+                            usize::from(b),
+                            usize::from(full.samples_per_pixel),
+                        ));
                     }
                 }
                 RenderStyle::MultiBand {
@@ -312,7 +342,8 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             if nb == 0 {
                 continue;
             }
-            let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
+            let integer =
+                crate::plan::dims::reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
             let fold_ref = match &mut fold {
                 Some(f) => f,
                 None => {
@@ -335,7 +366,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                             method,
                             nb,
                             total_px,
-                            integer,
                             method.accepts_quality_expr().then_some(opts.quality_expr).flatten(),
                         )
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
@@ -345,9 +375,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             };
             if fold_ref.bands() != nb {
                 continue;
-            }
-            if !integer {
-                fold_ref.set_non_integer();
             }
             taken += 1;
             Fold::<f32>::check_held_limit(
@@ -359,7 +386,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                 "temporal window scene count, tile_size, or band count",
             )
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-            fold_ref.add_le_bytes(&raw);
+            fold_ref.add_le_bytes(&raw, integer);
             used_assets.push(format!("t{}:{u}", w_idx + 1));
             if fold_ref.is_done() {
                 break;
@@ -444,6 +471,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(opts.assets)?;
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     if mask.is_empty() {
         return Ok((
             crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
@@ -452,8 +480,15 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     }
     crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog,
+        windows,
+        bbox_3857,
+        Some(bbox),
+        None,
+        opts.assets,
+    )
+    .await?;
     let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -498,9 +533,17 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog,
+        windows,
+        bbox_3857,
+        Some(wgs_bbox),
+        None,
+        opts.assets,
+    )
+    .await?;
     let (def_w, def_h) = aspect_preserving_dims(wgs_bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -621,7 +664,7 @@ pub async fn prepare_temporal_tile_plan(
         )));
     }
     let tms_def = cogzilla_tms::lookup_tms(tms)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+        .ok_or_else(|| TilerError::unknown_tms(tms))?;
     let query_ts = match sc {
         Some(s) if (1..=4).contains(&s) => s * 256,
         _ => tile_size,
@@ -633,14 +676,21 @@ pub async fn prepare_temporal_tile_plan(
         })?;
     let dst_crs = tms_def.crs_model()?;
     let out_dim = (query_ts as f32 + 2.0 * buffer).round() as u32;
-    let bbox_3857 = if tms_def.epsg == 3857 {
-        buf_bbox
+    let (bbox_3857, wgs84_bbox) = if tms_def.epsg == 3857 {
+        (buf_bbox, None)
     } else {
-        wgs84_bbox_to_3857(crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?)
+        let wgs = crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?;
+        (wgs84_bbox_to_3857(wgs), Some(wgs))
     };
-    let grid = SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857);
-    let window_urls =
-        query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, assets).await?;
+    let grid = if matches!(dst_crs, CrsModel::Epsg3857 | CrsModel::Geographic) {
+        SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857)
+    } else {
+        None
+    };
+    let window_urls = query_catalog_windows_with_assets_wgs84(
+        catalog, windows, bbox_3857, wgs84_bbox, grid, assets,
+    )
+    .await?;
     let all_urls = window_urls.iter().flatten().cloned().collect();
     Ok(TemporalTilePlan {
         buf_bbox,
@@ -674,7 +724,6 @@ mod tests {
     use cogzilla_catalog::CatalogError;
     use cogzilla_catalog::catalog::DatetimeRange;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::ColormapName;
     use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
     };
@@ -918,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn data_band_count_and_reads_whole_numbers_helpers() {
+    fn data_band_count_helper() {
         let bytes = make_const_wgs84_cog(2, 2, [-1.0, -1.0, 1.0, 1.0], &[1.0], None);
         let idx = cogzilla_tiff::parse_cog(&bytes).expect("parse synthetic cog");
         let mut ifd = idx.full_res().clone();
@@ -938,22 +987,6 @@ mod tests {
         ifd.samples_per_pixel = 2;
         ifd.extra_samples = vec![1];
         assert_eq!(data_band_count(&ifd), 1);
-
-        let multi = RenderStyle::MultiBand {
-            bands_1based: vec![1, 2],
-        };
-        let single = RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        };
-        assert!(reads_whole_numbers(false, &multi, SampleType::Uint8));
-        assert!(reads_whole_numbers(false, &multi, SampleType::Int16));
-        assert!(reads_whole_numbers(false, &multi, SampleType::Uint32));
-        assert!(!reads_whole_numbers(true, &multi, SampleType::Uint8));
-        assert!(!reads_whole_numbers(false, &multi, SampleType::Float32));
-        assert!(!reads_whole_numbers(false, &multi, SampleType::Float64));
-        assert!(!reads_whole_numbers(false, &single, SampleType::Uint8));
     }
 
     #[test]

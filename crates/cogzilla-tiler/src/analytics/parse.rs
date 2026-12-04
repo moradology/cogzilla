@@ -14,19 +14,9 @@ use crate::profile::{
     discretize_native_profile,
 };
 
-pub(crate) fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
-    expr.split(';').map(str::trim).filter(|p| !p.is_empty())
-}
-
+pub(crate) use crate::algorithm_math::expression_parts;
 #[cfg(feature = "stac")]
-pub(crate) fn names_in_expression(expr: &str, names: &[String]) -> bool {
-    let found = std::cell::Cell::new(false);
-    let _ = crate::stac::item::rewrite_stac_expr_to(expr, names, |asset, _, _| {
-        found.set(true);
-        Ok(asset)
-    });
-    found.get()
-}
+pub(crate) use crate::stac::server_helpers::names_in_expression;
 
 pub(super) fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
     let mut out = Vec::new();
@@ -103,9 +93,7 @@ pub fn select_matrix_bands(
     let nb = matrix.band_names.len();
     for &b in bidx {
         if b == 0 || (b as usize) > nb {
-            return Err(TilerError::BadRequest(format!(
-                "band {b} out of range (dataset has {nb} bands)"
-            )));
+            return Err(TilerError::band_out_of_range(usize::from(b), nb));
         }
     }
     let band_names: Vec<String> =

@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
+#[cfg(test)]
+use cogzilla_tiler::deps::kernel::ColormapName;
+#[cfg(test)]
 use cogzilla_tiler::deps::raster::ComplexMode;
 use cogzilla_tiler::zarr::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
+    ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
     compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
     resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
@@ -190,124 +193,13 @@ fn try_build_zarr_render_plan(
     fmt: OutputFormat,
     dst_epsg: u16,
 ) -> Option<RenderPlan> {
-    if !matches!(
+    cogzilla_tiler::zarr::try_build_zarr_render_plan(
+        &q.to_render_opts(),
+        spec,
+        reader.asset.dtype.is_complex() && !reader.selection.is_temporal(),
         fmt,
-        OutputFormat::Png
-            | OutputFormat::Webp { .. }
-            | OutputFormat::Jpeg { .. }
-            | OutputFormat::RawRgba
-    ) || !matches!(dst_epsg, 3857 | 4326)
-    {
-        return None;
-    }
-
-    let style = match (&spec.alg, &spec.expr) {
-        (
-            Some(ZarrAlg::DemStencil {
-                alg,
-                default_rescale,
-                default_cmap,
-            }),
-            math,
-        ) => {
-            let rescale = q.rescale.and_then(|r| r.as_numeric()).unwrap_or(*default_rescale);
-            let colormap = if q.common.colormap_explicit {
-                q.common.colormap
-            } else {
-                default_cmap.unwrap_or(q.common.colormap)
-            };
-            RenderStyle::Dem {
-                band_1based: 1,
-                algorithm: *alg,
-                rescale,
-                colormap,
-                math: math.clone(),
-            }
-        }
-        (
-            Some(ZarrAlg::ShadedRelief {
-                alg,
-                default_rescale,
-            }),
-            math,
-        ) => {
-            let rescale = q.rescale.and_then(|r| r.as_numeric()).unwrap_or(*default_rescale);
-            let colormap = if q.common.colormap_explicit {
-                q.common.colormap
-            } else {
-                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
-            };
-            RenderStyle::Dem {
-                band_1based: 1,
-                algorithm: *alg,
-                rescale,
-                colormap,
-                math: math.clone(),
-            }
-        }
-        (Some(ZarrAlg::TerrainRgb(alg)), math) => RenderStyle::Terrain {
-            band_1based: 1,
-            algorithm: *alg,
-            math: math.clone(),
-        },
-        (Some(ZarrAlg::Speckle(alg)), None) => {
-            let def_r = if alg.to_db() { (-25.0, 0.0) } else { (0.0, 0.5) };
-            let r = q.rescale.and_then(|r| r.as_numeric()).unwrap_or(def_r);
-            RenderStyle::Speckle {
-                bands_1based: vec![1],
-                algorithm: *alg,
-                post: None,
-                rescale_min: [r.0; 3],
-                rescale_max: [r.1; 3],
-                colormap: q.common.colormap,
-            }
-        }
-        (Some(_), _) => return None,
-        (None, Some(prog)) => RenderStyle::ExprVm {
-            prog: prog.clone(),
-            rescale: q.rescale.and_then(|r| r.as_numeric()).unwrap_or((0.0, 255.0)),
-            colormap: q.common.colormap,
-        },
-        (None, None)
-            if (reader.asset.dtype.is_complex() && !reader.selection.is_temporal())
-                || q.common.complex_mode.is_some() =>
-        {
-            let mode = q.common.complex_mode.unwrap_or(ComplexMode::Amplitude);
-            let rescale = q
-                .rescale
-                .and_then(|r| r.as_numeric())
-                .unwrap_or_else(|| mode.default_rescale());
-            let colormap = if !q.common.colormap_explicit && mode == ComplexMode::Phase {
-                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
-            } else {
-                q.common.colormap
-            };
-            RenderStyle::Complex {
-                band_1based: 1,
-                mode,
-                rescale,
-                colormap,
-            }
-        }
-        (None, None) => RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: q.rescale.and_then(|r| r.as_numeric()).unwrap_or((0.0, 255.0)),
-            colormap: q.common.colormap,
-        },
-    };
-
-    Some(RenderPlan {
-        style,
-        format: TilerOutputFormat::Raster(fmt),
-        resample: q.zp.resample,
-        unscale: q.common.unscale,
-        nodata_override: q.common.nodata,
-        return_mask: q.common.return_mask,
-        buffer_px: 0,
-        custom_colormap: spec.custom_cmap.clone(),
-        color_formula: spec.color_formula.clone(),
-        ortho: Default::default(),
-    })
+        dst_epsg,
+    )
 }
 
 #[inline]
@@ -332,44 +224,9 @@ async fn render_zarr_raw_f32(
     spec: &ZarrRenderSpec,
 ) -> Result<Bytes, ZarrError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
-    if let Some(ZarrAlg::Vector(name)) = spec.alg {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
-            ),
-        });
-    }
-    let opts = q.to_render_opts();
-    let (mut plane, rem_spec, halo) = reader
-        .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, &opts, spec.clone(), None)
-        .await?;
-    let w = out_w as usize;
-    let h = out_h as usize;
-    let rw = w + 2 * halo;
-    if let Some(mask) = poly_mask {
-        let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-        let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
-        for row in 0..h {
-            let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
-            for col in 0..w {
-                let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
-                let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-                if !mask.contains(lon, lat) {
-                    plane[(row + halo) * rw + (col + halo)] = f32::NAN;
-                }
-            }
-        }
-    }
-    Ok(cogzilla_tiler::zarr::encode_zarr_plane_raw_f32(
-        &plane,
-        out_w,
-        out_h,
-        halo,
-        dst_bounds,
-        dst_epsg,
-        &opts,
-        &rem_spec,
-    ))
+    reader
+        .render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &q.to_render_opts(), spec.clone())
+        .await
 }
 
 pub(super) fn resolve_zarr_tile_size(
@@ -408,7 +265,7 @@ pub(super) fn resolve_zarr_tile_size(
         }
         None => {
             if q.common.has_explicit_tile_size() {
-                q.zp.tilesize.unwrap_or(q.common.tile_size)
+                q.common.tile_size
             } else {
                 base_tile_size
             }
@@ -884,9 +741,13 @@ async fn handle_rect_common(
                     q_res.common.height,
                 )
             };
+            let crs = &reader.asset.geo.crs;
+            let dst_epsg = crs
+                .epsg
+                .unwrap_or_else(|| if crs.model.is_geographic() { 4326 } else { 0 });
             (
-                reader.asset.geo.crs.model.clone(),
-                reader.asset.geo.crs.epsg.unwrap_or(4326),
+                crs.model.clone(),
+                dst_epsg,
                 reader.asset.geo.bounds,
                 wh,
             )
@@ -906,7 +767,12 @@ async fn handle_rect_common(
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
-    crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    crate::http::responses::attach_geo_headers(
+        &mut resp,
+        dst_bounds,
+        (dst_epsg != 0).then_some(dst_epsg),
+        false,
+    );
     Ok(resp)
 }
 

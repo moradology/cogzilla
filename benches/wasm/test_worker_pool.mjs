@@ -129,6 +129,10 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
     cache_misses: 8,
     remote_bytes_fetched: 4000,
     memory_bytes: 0,
+    worker_cache_hits: 20,
+    worker_cache_misses: 8,
+    worker_bytes_received: 4000,
+    shared_fetch: null,
   });
 
   await pool.registerLocalCog('local://drop.tif', new Uint8Array([1, 2, 3, 4]));

@@ -114,17 +114,7 @@ async fn sample_multi_epoch_stac_matrix(
     let max_blocks = crate::config::Config::global().max_batch_blocks;
     let plan = crate::stac::plan_multi_epoch_stac(items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine,
-        items,
-        &plan,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata: pq.nodata,
-            require_pinned: false,
-        },
+        engine, items, &plan, &pq.stac_zarr_open_opts(pq.nodata, false),
     ).await?;
     let cogs = match resolved {
         crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
@@ -234,17 +224,7 @@ pub(super) async fn handle_stac_profile(
             ProfileSampling::NativeGrid => {
                 let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
                 let resolved = crate::stac::open_multi_epoch_assets(
-                    engine,
-                    &items,
-                    &plan,
-                    &crate::stac::StacZarrOpenOpts {
-                        top_variable: pq.zarr_variable.as_deref(),
-                        top_group: pq.zarr_group.as_deref(),
-                        top_sel: &pq.zarr_sel,
-                        decode_times: pq.zarr_decode_times,
-                        nodata: pq.nodata,
-                        require_pinned: false,
-                    },
+                    engine, &items, &plan, &pq.stac_zarr_open_opts(pq.nodata, false),
                 ).await?;
                 let ref_cog = match &resolved {
                     crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),
@@ -309,7 +289,12 @@ pub(super) async fn handle_mosaic_catalog_profile(
     let (prof, ds_m) = match params.sampling {
         ProfileSampling::NativeGrid => {
             let (mut mx_min, mut my_min, mut mx_max, mut my_max) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let (mut lon_min, mut lat_min, mut lon_max, mut lat_max) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for &(lon, lat) in norm_parts.iter().flatten() {
+                if lon.is_finite() && lat.is_finite() {
+                    lon_min = lon_min.min(lon); lat_min = lat_min.min(lat);
+                    lon_max = lon_max.max(lon); lat_max = lat_max.max(lat);
+                }
                 let (mx, my) = cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator(lon, lat);
                 if mx.is_finite() && my.is_finite() {
                     mx_min = mx_min.min(mx); my_min = my_min.min(my);
@@ -318,7 +303,10 @@ pub(super) async fn handle_mosaic_catalog_profile(
             }
             let allow_flat_fallback = !catalog.supports_named_assets();
             let first_url = if mx_min.is_finite() {
-                let q = catalog_query_from_pq(pq, [mx_min, my_min, mx_max, my_max], None);
+                let mut q = catalog_query_from_pq(pq, [mx_min, my_min, mx_max, my_max], None);
+                if lon_min.is_finite() && lat_min.is_finite() {
+                    q.wgs84_bbox = Some([lon_min, lat_min, lon_max, lat_max]);
+                }
                 catalog.query_scenes_3857_async(&q).await?.into_iter()
                     .find_map(|s| s.resolve_hrefs(&pq.assets, allow_flat_fallback))
                     .and_then(|v| v.into_iter().next())

@@ -73,19 +73,8 @@ pub(super) async fn resolve_stac_poly(
     let names = select_stac_asset_names(item, &pq.assets, expr_raw)?;
     let slot_opts = stac_zarr_slot_opts(pq, &names);
     resolve_stac_assets_poly(
-        engine,
-        item,
-        &pq.assets,
-        &slot_opts,
-        expr_raw,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata,
-            require_pinned,
-        },
+        engine, item, &pq.assets, &slot_opts, expr_raw,
+        &pq.stac_zarr_open_opts(nodata, require_pinned),
     ).await
 }
 
@@ -168,19 +157,7 @@ pub(super) async fn compute_epochs_wgs84_bounds(
         |item, names| async move {
             let slot_opts = stac_zarr_slot_opts(pq, &names);
             let (_, resolved, _) = resolve_stac_assets_poly(
-                engine,
-                &item,
-                &names,
-                &slot_opts,
-                None,
-                &crate::stac::StacZarrOpenOpts {
-                    top_variable: pq.zarr_variable.as_deref(),
-                    top_group: pq.zarr_group.as_deref(),
-                    top_sel: &pq.zarr_sel,
-                    decode_times: pq.zarr_decode_times,
-                    nodata: None,
-                    require_pinned: false,
-                },
+                engine, &item, &names, &slot_opts, None, &pq.stac_zarr_open_opts(None, false),
             ).await?;
             Ok(resolved.as_polymorphic())
         },
@@ -197,6 +174,44 @@ pub(super) fn check_epochs_intersect_wgs84(
     check_epoch_bounds_overlap(&bounds, slot_epochs, referenced_epochs, footprint_mode, query_wgs)
 }
 
+async fn open_multi_epoch_raw(
+    engine: &TileEngine, items: Vec<Arc<StacItem>>, plan: crate::stac::MultiEpochPlan,
+    pq: &ParsedQuery, nodata: Option<f64>, require_pinned: bool,
+) -> Result<ResolvedStacRaw, EngineError> {
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine, &items, &plan, &pq.stac_zarr_open_opts(nodata, require_pinned),
+    ).await?;
+    Ok(ResolvedStacRaw {
+        slot_epochs: plan.selections.iter().map(|s| s.epoch_1based).collect(),
+        names: plan.qualified_names.clone(), rewritten_expr: plan.rewritten_expr.clone(),
+        referenced_epochs: plan.referenced_epochs.clone(), footprint_mode: plan.footprint_mode,
+        items, resolved, plan: Some(plan),
+    })
+}
+
+fn expand_raw_stac_for_render(
+    raw: ResolvedStacRaw, pq: &mut ParsedQuery, stac_prefix: &str,
+) -> Result<ResolvedStacExpanded, EngineError> {
+    if raw.items.len() == 1 {
+        let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { raw.rewritten_expr };
+        let selection_opts = stac_entry_options(pq, &raw.names);
+        let (assets, slot_bands) = expand_stac_asset_bidx(pq, &raw.names, raw.resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
+        let slot_epochs = vec![1usize; assets.len()];
+        return Ok(ResolvedStacExpanded {
+            items: raw.items, names: raw.names, assets, slot_bands, slot_epochs,
+            referenced_epochs: vec![1], footprint_mode: EpochFootprintMode::Union,
+            slot_descriptions: None, selection_opts, rewritten_expr: pq.expr_raw.clone(),
+        });
+    }
+    let expr_orig = pq.expr_raw.take();
+    let (expanded, clear_bidx) = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(raw, expr_orig.as_deref(), pq.asset_as_band)?;
+    pq.expr_raw = expanded.rewritten_expr.clone();
+    pq.asset_exprs.clear();
+    pq.asset_bidx.clear();
+    if clear_bidx { pq.bidx.clear(); }
+    Ok(expanded)
+}
+
 pub(super) async fn resolve_stac_epochs_raw(
     engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery,
     expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
@@ -211,25 +226,7 @@ pub(super) async fn resolve_stac_epochs_raw(
         });
     }
     let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, expr_raw, &pq.bidx)?;
-    let resolved = crate::stac::open_multi_epoch_assets(
-        engine,
-        &items,
-        &plan,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata,
-            require_pinned,
-        },
-    ).await?;
-    Ok(ResolvedStacRaw {
-        slot_epochs: plan.selections.iter().map(|s| s.epoch_1based).collect(),
-        names: plan.qualified_names.clone(), rewritten_expr: plan.rewritten_expr.clone(),
-        referenced_epochs: plan.referenced_epochs.clone(), footprint_mode: plan.footprint_mode,
-        items, resolved, plan: Some(plan),
-    })
+    open_multi_epoch_raw(engine, items, plan, pq, nodata, require_pinned).await
 }
 
 pub(super) struct SelectedStacTilePlan {
@@ -312,7 +309,7 @@ pub(super) async fn open_stac_tile_plan_for_render(
     stac_prefix: &str,
     require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
-    if plan.items.len() == 1 {
+    let raw = if plan.items.len() == 1 {
         let slot_opts = stac_zarr_slot_opts(pq, &plan.names);
         let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
             engine,
@@ -320,103 +317,28 @@ pub(super) async fn open_stac_tile_plan_for_render(
             &pq.assets,
             &slot_opts,
             pq.expr_raw.as_deref(),
-            &crate::stac::StacZarrOpenOpts {
-                top_variable: pq.zarr_variable.as_deref(),
-                top_group: pq.zarr_group.as_deref(),
-                top_sel: &pq.zarr_sel,
-                decode_times: pq.zarr_decode_times,
-                nodata: pq.nodata,
-                require_pinned,
-            },
+            &pq.stac_zarr_open_opts(pq.nodata, require_pinned),
         )
         .await?;
-        let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
-        let selection_opts = stac_entry_options(pq, &names);
-        let (assets, slot_bands) = expand_stac_asset_bidx(
-            pq,
-            &names,
-            resolved.as_polymorphic(),
-            rewritten_expr,
-            stac_prefix == "stac",
-        )?;
-        let slot_epochs = vec![1usize; assets.len()];
-        return Ok(ResolvedStacExpanded {
-            items: plan.items,
-            names,
-            assets,
-            slot_bands,
-            slot_epochs,
-            referenced_epochs: vec![1],
-            footprint_mode: EpochFootprintMode::Union,
-            slot_descriptions: None,
-            selection_opts,
-            rewritten_expr: pq.expr_raw.clone(),
-        });
-    }
-    let Some(multi_plan) = plan.multi_epoch_plan else {
-        return Err(EngineError::BadRequest("internal error: multi-epoch plan missing".into()));
+        let slot_epochs = vec![1usize; names.len()];
+        ResolvedStacRaw {
+            items: plan.items, names, resolved, rewritten_expr, plan: None, slot_epochs,
+            referenced_epochs: vec![1], footprint_mode: EpochFootprintMode::Union,
+        }
+    } else {
+        let Some(multi_plan) = plan.multi_epoch_plan else {
+            return Err(EngineError::BadRequest("internal error: multi-epoch plan missing".into()));
+        };
+        open_multi_epoch_raw(engine, plan.items, multi_plan, pq, pq.nodata, require_pinned).await?
     };
-    let resolved = crate::stac::open_multi_epoch_assets(
-        engine,
-        &plan.items,
-        &multi_plan,
-        &crate::stac::StacZarrOpenOpts {
-            top_variable: pq.zarr_variable.as_deref(),
-            top_group: pq.zarr_group.as_deref(),
-            top_sel: &pq.zarr_sel,
-            decode_times: pq.zarr_decode_times,
-            nodata: pq.nodata,
-            require_pinned,
-        },
-    )
-    .await?;
-    let raw = ResolvedStacRaw {
-        slot_epochs: multi_plan.selections.iter().map(|s| s.epoch_1based).collect(),
-        names: multi_plan.qualified_names.clone(),
-        rewritten_expr: multi_plan.rewritten_expr.clone(),
-        referenced_epochs: multi_plan.referenced_epochs.clone(),
-        footprint_mode: multi_plan.footprint_mode,
-        items: plan.items,
-        resolved,
-        plan: Some(multi_plan),
-    };
-    let expr_orig = pq.expr_raw.take();
-    let (expanded, clear_bidx) = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(
-        raw,
-        expr_orig.as_deref(),
-        pq.asset_as_band,
-    )?;
-    pq.expr_raw = expanded.rewritten_expr.clone();
-    pq.asset_exprs.clear();
-    pq.asset_bidx.clear();
-    if clear_bidx {
-        pq.bidx.clear();
-    }
-    Ok(expanded)
+    expand_raw_stac_for_render(raw, pq, stac_prefix)
 }
 
 pub(super) async fn resolve_stac_epochs_for_render(
     engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;
-    if raw.items.len() == 1 {
-        let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { raw.rewritten_expr };
-        let selection_opts = stac_entry_options(pq, &raw.names);
-        let (assets, slot_bands) = expand_stac_asset_bidx(pq, &raw.names, raw.resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
-        let slot_epochs = vec![1usize; assets.len()];
-        return Ok(ResolvedStacExpanded {
-            items: raw.items, names: raw.names, assets, slot_bands, slot_epochs,
-            referenced_epochs: vec![1], footprint_mode: EpochFootprintMode::Union,
-            slot_descriptions: None, selection_opts, rewritten_expr: pq.expr_raw.clone(),
-        });
-    }
-    let expr_orig = pq.expr_raw.take();
-    let (expanded, clear_bidx) = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(raw, expr_orig.as_deref(), pq.asset_as_band)?;
-    pq.expr_raw = expanded.rewritten_expr.clone();
-    pq.asset_exprs.clear();
-    pq.asset_bidx.clear();
-    if clear_bidx { pq.bidx.clear(); }
-    Ok(expanded)
+    expand_raw_stac_for_render(raw, pq, stac_prefix)
 }
 
 #[cfg(test)]

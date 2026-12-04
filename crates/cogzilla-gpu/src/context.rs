@@ -54,11 +54,17 @@ impl GpuHealth {
 
     pub(crate) fn mark_unhealthy(&self, reason: impl Into<String>) {
         let msg = reason.into();
-        {
+        let first = {
             let mut guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                *guard = Some(msg);
+                *guard = Some(msg.clone());
+                true
+            } else {
+                false
             }
+        };
+        if first {
+            eprintln!("[cogzilla-gpu] mark_unhealthy: {msg}");
         }
         self.healthy.store(false, Ordering::Release);
     }

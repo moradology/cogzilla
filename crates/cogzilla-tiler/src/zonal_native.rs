@@ -726,10 +726,10 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let win = TileWindow::from_proj(ifd, &proj);
     for &b1 in &sel_bands {
         if b1 == 0 || b1 > ifd.samples_per_pixel {
-            return Err(TilerError::BadRequest(format!(
-                "band index b{b1} out of range for {}-band dataset",
-                ifd.samples_per_pixel
-            )));
+            return Err(TilerError::band_out_of_range(
+                usize::from(b1),
+                usize::from(ifd.samples_per_pixel),
+            ));
         }
     }
 

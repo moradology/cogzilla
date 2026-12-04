@@ -11,7 +11,9 @@ use crate::zarr::cache::{CachedZarrStore, StoreFreshness, Timestamp, ZarrCaches,
 use super::kerchunk_parquet::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::store_adapter::local_path_stamp;
-use super::store_adapter::{ByteStoreZarrAdapter, ParquetRefInnerAdapter, ZarrByteStore, map_io_err};
+use super::store_adapter::{
+    ByteStoreZarrAdapter, ParquetRefInnerAdapter, ZarrByteStore, data_generation_scope, map_io_err,
+};
 
 type OpenedHierarchy = (
     Arc<ZarrHierarchy>,
@@ -752,12 +754,13 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     // On ordinary mutable Zarr stores, root metadata ETag validates the
                     // hierarchy but does NOT freeze individual chunks, shards, or coordinate
                     // arrays (#1703). Advance a fresh data generation AND rotate the coordinate
-                    // cache after TTL expiry while still reusing the parsed hierarchy.
+                    // cache after TTL expiry while still reusing the parsed hierarchy. The adapter
+                    // keeps an object's cached bytes once the origin confirms its `ETag`.
                     if entry.virtual_store.is_none()
                         && entry.freshness == StoreFreshness::MutableStore
                     {
                         let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
-                        entry.validator = format!("{remote_validator}#mgen:{seq}");
+                        entry.validator = data_generation_scope(&remote_validator, seq);
                         #[cfg_attr(
                             target_arch = "wasm32",
                             allow(clippy::arc_with_non_send_sync)
@@ -790,7 +793,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 format!("mem:gen:{seq}")
             };
             let cold_mgen = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
-            let mutable_data_validator = format!("{base_validator}#mgen:{cold_mgen}");
+            let mutable_data_validator = data_generation_scope(&base_validator, cold_mgen);
             let scoped_adapter = adapter.with_cache_scope(&mutable_data_validator);
             let open_res =
                 Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store)).await;
@@ -1302,8 +1305,15 @@ mod tests {
             .unwrap()
             .expect("sharding config");
         let index_cache = ShardIndexCache::new();
+        // Warm the shard index at v1 so the subsequent inner-chunk payload read issues an
+        // `If-Match: "shard-v1"` range request rather than satisfying the tiny shard in 1 RTT
+        // from `get_shard_index_tail`'s speculative tail buffer.
+        let _ = index_cache
+            .get_or_fetch(&adapter, "c/0/0", &cfg)
+            .await
+            .expect("warm v1 shard index");
 
-        // Reading inner chunk [0, 0] fetches v1 index (ETag "shard-v1"), then payload read
+        // Reading inner chunk [0, 0] uses the cached v1 index (ETag "shard-v1"), then payload read
         // triggers shard swap to v2 -> server returns 412 -> adapter evicts stale shard index ->
         // sharding retries once -> returns consistent v2_c0!
         let got = cogzilla_zarr::sharding::read_sharded_inner_chunk(

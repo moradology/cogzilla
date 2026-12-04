@@ -503,9 +503,12 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
         q: &'a CatalogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>> {
         Box::pin(async move {
-            let (west, south) = mercator_to_lonlat_deg(q.bbox_3857[0], q.bbox_3857[1]);
-            let (east, north) = mercator_to_lonlat_deg(q.bbox_3857[2], q.bbox_3857[3]);
-            self.query_scenes_wgs84_with_opts([west, south, east, north], q.grid, q)
+            let wgs84_bbox = q.wgs84_bbox.unwrap_or_else(|| {
+                let (west, south) = mercator_to_lonlat_deg(q.bbox_3857[0], q.bbox_3857[1]);
+                let (east, north) = mercator_to_lonlat_deg(q.bbox_3857[2], q.bbox_3857[3]);
+                [west, south, east, north]
+            });
+            self.query_scenes_wgs84_with_opts(wgs84_bbox, q.grid, q)
                 .await
         })
     }
@@ -958,5 +961,92 @@ mod unit_tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert!(filtered[0].contains("jul_"));
+    }
+
+    #[tokio::test]
+    async fn query_scenes_3857_async_honors_wgs84_bbox_for_polar_scenes_1884() {
+        let (pfile, _) = build_custom_stac_geoparquet(&[
+            ([-20.0, 86.0, 20.0, 88.0], "https://cdn.example/north_polar.tif"),
+            ([-20.0, -88.0, 20.0, -86.0], "https://cdn.example/south_polar.tif"),
+            ([-10.0, 40.0, 10.0, 45.0], "https://cdn.example/mid_lat.tif"),
+        ]);
+        let store = Arc::new(MemoryByteStore::new());
+        store.insert("mem://polar/items.parquet", pfile);
+
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&store),
+            "mem://polar/items.parquet",
+            GeoparquetOptions {
+                assets: vec!["visual".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Without wgs84_bbox, Web Mercator clamping at ±85.051129° misses polar scenes.
+        let clamped_north = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857: wgs84_bbox_to_3857([0.0, 87.0, 0.0, 87.0]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(clamped_north.is_empty());
+
+        // With wgs84_bbox set, north and south polar point & bbox queries hit cleanly.
+        let north_pt = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857: wgs84_bbox_to_3857([0.0, 87.0, 0.0, 87.0]),
+                wgs84_bbox: Some([0.0, 87.0, 0.0, 87.0]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(north_pt.len(), 1);
+        assert_eq!(
+            north_pt[0].assets.get("visual").map(String::as_str),
+            Some("https://cdn.example/north_polar.tif")
+        );
+
+        let south_box = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857: wgs84_bbox_to_3857([-10.0, -87.5, 10.0, -86.5]),
+                wgs84_bbox: Some([-10.0, -87.5, 10.0, -86.5]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(south_box.len(), 1);
+        assert_eq!(
+            south_box[0].assets.get("visual").map(String::as_str),
+            Some("https://cdn.example/south_polar.tif")
+        );
+
+        // Mid-latitude control
+        let mid = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857: wgs84_bbox_to_3857([0.0, 42.0, 0.0, 42.0]),
+                wgs84_bbox: Some([0.0, 42.0, 0.0, 42.0]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(mid.len(), 1);
+        assert_eq!(
+            mid[0].assets.get("visual").map(String::as_str),
+            Some("https://cdn.example/mid_lat.tif")
+        );
+
+        // Non-intersecting polar query returns empty.
+        let miss = cat
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857: wgs84_bbox_to_3857([50.0, 86.5, 60.0, 87.5]),
+                wgs84_bbox: Some([50.0, 86.5, 60.0, 87.5]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(miss.is_empty());
     }
 }

@@ -512,6 +512,7 @@ version = "0.14.0"
 dependencies = [
  "ahash",
  "bytes",
+ "cogzilla-catalog",
  "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-tiler",

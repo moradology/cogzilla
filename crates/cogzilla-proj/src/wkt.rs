@@ -6,7 +6,7 @@
 //! definition in `cogzilla-proj` rather than silently trusting the code alone.
 
 use crate::crs::CrsModel;
-use crate::ellipsoid::{Ellipsoid, HelmertTransform};
+use crate::ellipsoid::{Ellipsoid, Geostationary, HelmertTransform, Mollweide, SweepAxis};
 use crate::epsg_def::{Method, unit_metres};
 
 /// Explicit CRS parameters extracted from a WKT1, WKT2, or PROJJSON definition
@@ -28,6 +28,8 @@ pub struct DeclaredCrsParams {
     pub ellipsoid_name: Option<String>,
     /// WKT1 `TOWGS84` translation components `(dx, dy, dz)` in metres.
     pub towgs84_xyz: Option<(f64, f64, f64)>,
+    /// WKT1 `TOWGS84` rotation and scale components `(rx, ry, rz, ds)` (arc-seconds & ppm) when non-zero.
+    pub towgs84_rot_scale: Option<(f64, f64, f64, f64)>,
     /// Prime meridian longitude in degrees (e.g. `0.0` for Greenwich).
     pub prime_meridian_deg: Option<f64>,
     /// Projection method name (WKT1 `PROJECTION[...]` or WKT2 `CONVERSION[..., METHOD[...]]`).
@@ -48,6 +50,10 @@ pub struct DeclaredCrsParams {
     pub false_northing_m: Option<f64>,
     /// Projected CRS linear unit in metres (`1.0` for metre, `0.3048` for foot, etc.).
     pub linear_unit_m: Option<f64>,
+    /// Geostationary perspective point / satellite height above ellipsoid equator in metres.
+    pub satellite_height_m: Option<f64>,
+    /// Geostationary scan sweep axis (`X` or `Y`), when explicitly declared by method name or `EXTENSION["PROJ4", ...]`.
+    pub sweep_axis: Option<SweepAxis>,
 }
 
 /// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against `EPSG:<code>` and
@@ -244,6 +250,14 @@ fn validate_crs_params_against_expected(
             "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift contradicts WGS84-like {target}"
         ));
     }
+    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
+        && expected.datum == ExpectedDatum::Wgs84Like
+        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
+    {
+        return Err(format!(
+            "non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] contradicts WGS84-like {target}"
+        ));
+    }
 
     // 6. Prime meridian
     if let Some(pm_deg) = params.prime_meridian_deg
@@ -364,6 +378,22 @@ fn validate_crs_params_against_expected(
         ));
     }
 
+    // 14. Geostationary satellite height & sweep axis
+    if let (Some(wkt_h), Some(exp_h)) = (params.satellite_height_m, expected.satellite_height_m)
+        && (wkt_h - exp_h).abs() > 1.0
+    {
+        return Err(format!(
+            "satellite height {wkt_h} m contradicts {target} (expected {exp_h} m)"
+        ));
+    }
+    if let (Some(wkt_sweep), Some(exp_sweep)) = (params.sweep_axis, expected.sweep_axis)
+        && wkt_sweep != exp_sweep
+    {
+        return Err(format!(
+            "geostationary sweep axis {wkt_sweep:?} contradicts {target} (expected {exp_sweep:?})"
+        ));
+    }
+
     Ok(())
 }
 
@@ -454,6 +484,7 @@ enum ExpectedMethod {
     Sinusoidal,
     CylindricalEqualArea,
     EqualEarth,
+    Mollweide,
     Equirectangular,
     ObliqueStereographic,
     SwissObliqueMercator,
@@ -475,6 +506,7 @@ impl ExpectedMethod {
             Self::Sinusoidal => "Sinusoidal",
             Self::CylindricalEqualArea => "Cylindrical Equal Area",
             Self::EqualEarth => "Equal Earth",
+            Self::Mollweide => "Mollweide",
             Self::Equirectangular => "Equirectangular",
             Self::ObliqueStereographic => "Oblique Stereographic",
             Self::SwissObliqueMercator => "Swiss Oblique Cylindrical",
@@ -505,6 +537,7 @@ impl ExpectedMethod {
                     DeclaredMethod::CylindricalEqualArea
                 )
                 | (Self::EqualEarth, DeclaredMethod::EqualEarth)
+                | (Self::Mollweide, DeclaredMethod::Mollweide)
                 | (Self::Equirectangular, DeclaredMethod::Equirectangular)
                 | (
                     Self::ObliqueStereographic,
@@ -536,6 +569,7 @@ enum DeclaredMethod {
     Sinusoidal,
     CylindricalEqualArea,
     EqualEarth,
+    Mollweide,
     Equirectangular,
     ObliqueStereographic,
     SwissObliqueMercator,
@@ -561,6 +595,8 @@ struct ExpectedEpsgParams {
     false_easting_m: Option<f64>,
     false_northing_m: Option<f64>,
     linear_unit_m: Option<f64>,
+    satellite_height_m: Option<f64>,
+    sweep_axis: Option<SweepAxis>,
 }
 
 fn datum_from_model(code: u16, model: &CrsModel) -> ExpectedDatum {
@@ -620,6 +656,7 @@ impl ExpectedEpsgParams {
             CrsModel::Sinusoidal(_) => Some(ExpectedMethod::Sinusoidal),
             CrsModel::CylindricalEqualArea(_) => Some(ExpectedMethod::CylindricalEqualArea),
             CrsModel::EqualEarth(_) => Some(ExpectedMethod::EqualEarth),
+            CrsModel::Mollweide(_) => Some(ExpectedMethod::Mollweide),
             CrsModel::Equirectangular(_) => Some(ExpectedMethod::Equirectangular),
             CrsModel::ObliqueStereographic(_) => Some(ExpectedMethod::ObliqueStereographic),
             CrsModel::SwissObliqueMercator(_) => Some(ExpectedMethod::SwissObliqueMercator),
@@ -703,6 +740,8 @@ impl ExpectedEpsgParams {
                 false_easting_m: fe,
                 false_northing_m: fn_,
                 linear_unit_m,
+                satellite_height_m: None,
+                sweep_axis: None,
             };
         }
 
@@ -782,6 +821,8 @@ impl ExpectedEpsgParams {
                 false_easting_m: fe,
                 false_northing_m: fn_,
                 linear_unit_m,
+                satellite_height_m: None,
+                sweep_axis: None,
             };
         }
 
@@ -791,21 +832,51 @@ impl ExpectedEpsgParams {
             CrsModel::Geographic | CrsModel::WorldMercator | CrsModel::Epsg3857 => {
                 Some(ellipsoid_to_a_rf(Ellipsoid::WGS84))
             }
+            CrsModel::Mollweide(m) => Some(if (m.a - Ellipsoid::WGS84.a).abs() <= 1.0 {
+                ellipsoid_to_a_rf(Ellipsoid::WGS84)
+            } else {
+                (m.a, 0.0)
+            }),
+            CrsModel::Geostationary(g) => Some(if (g.a - g.b).abs() < 1e-6 {
+                (g.a, 0.0)
+            } else {
+                (g.a, g.a / (g.a - g.b))
+            }),
             _ if code != 0 => Some(ellipsoid_to_a_rf(Ellipsoid::WGS84)),
             _ => None,
         };
-        let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857);
+        let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857 | CrsModel::Mollweide(_));
 
-        let (lon0_deg, lat0_deg, k0, fe, fn_) = match model.unshifted() {
+        let (lon0_deg, lat0_deg, k0, fe, fn_, satellite_height_m, sweep_axis) = match model.unshifted() {
             CrsModel::Epsg3857 | CrsModel::WorldMercator => {
-                (Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0))
+                (Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), None, None)
             }
+            CrsModel::Mollweide(m) => (
+                Some(m.lon0.to_degrees()),
+                None,
+                None,
+                Some(m.false_easting * m.unit),
+                Some(m.false_northing * m.unit),
+                None,
+                None,
+            ),
+            CrsModel::Geostationary(g) => (
+                Some(g.lon0.to_degrees()),
+                None,
+                None,
+                Some(g.false_easting * g.unit),
+                Some(g.false_northing * g.unit),
+                Some(g.h),
+                Some(g.sweep),
+            ),
             CrsModel::TransverseMercator(tm) => (
                 Some(tm.lon0.to_degrees()),
                 None,
                 Some(tm.k0),
                 Some(tm.false_easting * tm.unit),
                 Some(tm.false_northing * tm.unit),
+                None,
+                None,
             ),
             CrsModel::Mercator(m) => (
                 Some(m.lon0.to_degrees()),
@@ -813,6 +884,8 @@ impl ExpectedEpsgParams {
                 None,
                 Some(m.false_easting * m.unit),
                 Some(m.false_northing * m.unit),
+                None,
+                None,
             ),
             CrsModel::Equirectangular(eq) => (
                 Some(eq.lon0.to_degrees()),
@@ -820,6 +893,8 @@ impl ExpectedEpsgParams {
                 None,
                 Some(eq.false_easting * eq.unit),
                 Some(eq.false_northing * eq.unit),
+                None,
+                None,
             ),
             CrsModel::ObliqueStereographic(os) => (
                 Some(os.lon0.to_degrees()),
@@ -827,6 +902,8 @@ impl ExpectedEpsgParams {
                 Some(os.k0),
                 Some(os.false_easting * os.unit),
                 Some(os.false_northing * os.unit),
+                None,
+                None,
             ),
             CrsModel::SwissObliqueMercator(som) => (
                 Some(som.lon0.to_degrees()),
@@ -834,6 +911,8 @@ impl ExpectedEpsgParams {
                 None,
                 Some(som.false_easting * som.unit),
                 Some(som.false_northing * som.unit),
+                None,
+                None,
             ),
             CrsModel::HotineObliqueMercator(hom) => (
                 Some(hom.lon0.to_degrees()),
@@ -841,8 +920,10 @@ impl ExpectedEpsgParams {
                 None,
                 Some(hom.false_easting * hom.unit),
                 Some(hom.false_northing * hom.unit),
+                None,
+                None,
             ),
-            _ => (None, None, None, None, None),
+            _ => (None, None, None, None, None, None, None),
         };
 
         Self {
@@ -860,6 +941,8 @@ impl ExpectedEpsgParams {
             false_easting_m: fe,
             false_northing_m: fn_,
             linear_unit_m,
+            satellite_height_m,
+            sweep_axis,
         }
     }
 
@@ -1128,6 +1211,8 @@ fn classify_projection_method(name: &str) -> DeclaredMethod {
         DeclaredMethod::CylindricalEqualArea
     } else if norm.contains("equal earth") {
         DeclaredMethod::EqualEarth
+    } else if norm.contains("mollweide") || norm == "moll" {
+        DeclaredMethod::Mollweide
     } else if norm.contains("equirectangular")
         || norm.contains("equidistant cylindrical")
         || norm.contains("plate carree")
@@ -1214,6 +1299,14 @@ impl<'a> WktNode<'a> {
     }
 
     pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
+        self.top_level_authority_code("EPSG")
+    }
+
+    pub(crate) fn top_level_esri_code(&self) -> Option<u16> {
+        self.top_level_authority_code("ESRI")
+    }
+
+    fn top_level_authority_code(&self, authority: &str) -> Option<u16> {
         let mut last = None;
         for child in self.children() {
             if child.keyword.eq_ignore_ascii_case("AUTHORITY")
@@ -1222,7 +1315,7 @@ impl<'a> WktNode<'a> {
                 let Some(auth) = child.first_str() else {
                     continue;
                 };
-                if !auth.eq_ignore_ascii_case("EPSG") {
+                if !auth.eq_ignore_ascii_case(authority) {
                     continue;
                 }
                 let code = match child.args.get(1) {
@@ -1236,6 +1329,398 @@ impl<'a> WktNode<'a> {
             }
         }
         last
+    }
+}
+
+/// Extract geostationary scan sweep axis from a WKT projection/method name
+/// (e.g. `"Geostationary Satellite (Sweep X)"` or `"Geostationary_Satellite (Sweep Y)"`).
+fn sweep_from_method_name(name: &str) -> Option<SweepAxis> {
+    let norm = normalize_label(name);
+    if norm.contains("sweep x") {
+        Some(SweepAxis::X)
+    } else if norm.contains("sweep y") {
+        Some(SweepAxis::Y)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Proj4ExtensionHints {
+    proj: Option<String>,
+    sweep: Option<SweepAxis>,
+    h_m: Option<f64>,
+    lon0_deg: Option<f64>,
+    x0_m: Option<f64>,
+    y0_m: Option<f64>,
+}
+
+/// Inspect `EXTENSION["PROJ4", "..."]` children of a WKT1 `PROJCS` node for geostationary
+/// parameters that WKT1 lacks standard parameter names for (notably `+sweep=x|y`), and
+/// cross-check `+proj`, `+h`, `+lon_0`, `+x_0`, `+y_0` for contradictions.
+fn parse_proj4_extension(root: &WktNode<'_>) -> Result<Proj4ExtensionHints, String> {
+    let mut hints = Proj4ExtensionHints::default();
+    let set_num = |slot: &mut Option<f64>,
+                   key: &str,
+                   val: &str,
+                   diff: fn(f64, f64) -> f64,
+                   tol: f64|
+     -> Result<(), String> {
+        let v = val
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid '+{key}={val}' in EXTENSION[\"PROJ4\"]"))?;
+        if let Some(prev) = *slot
+            && diff(prev, v) > tol
+        {
+            return Err(format!(
+                "conflicting +{key} parameters in EXTENSION[\"PROJ4\"]"
+            ));
+        }
+        *slot = Some(v);
+        Ok(())
+    };
+    let abs_diff = |a: f64, b: f64| (a - b).abs();
+
+    for child in root.children() {
+        if !child.keyword.eq_ignore_ascii_case("EXTENSION")
+            || !child
+                .first_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("PROJ4"))
+        {
+            continue;
+        }
+        let Some(WktArg::Str(proj4)) = child.args.get(1) else {
+            continue;
+        };
+        let lower = proj4.to_ascii_lowercase();
+        for tok in crate::parse::iter_proj_tokens(&lower) {
+            let Some((key, val)) = tok.split_once('=') else {
+                continue;
+            };
+            match key {
+                "proj" => {
+                    if hints.proj.as_deref().is_some_and(|prev| prev != val) {
+                        return Err(
+                            "conflicting +proj parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.proj = Some(val.to_string());
+                }
+                "sweep" => {
+                    let parsed = crate::parse::parse_proj_sweep(val).ok_or_else(|| {
+                        format!(
+                            "unsupported '+sweep={val}' in EXTENSION[\"PROJ4\"] (expected 'x' or 'y')"
+                        )
+                    })?;
+                    if hints.sweep.is_some_and(|prev| prev != parsed) {
+                        return Err(
+                            "conflicting +sweep parameters in EXTENSION[\"PROJ4\"]".to_string()
+                        );
+                    }
+                    hints.sweep = Some(parsed);
+                }
+                "h" => set_num(&mut hints.h_m, "h", val, abs_diff, 1.0)?,
+                "lon_0" => set_num(&mut hints.lon0_deg, "lon_0", val, angular_diff_deg, 1e-3)?,
+                "x_0" => set_num(&mut hints.x0_m, "x_0", val, abs_diff, 1.0)?,
+                "y_0" => set_num(&mut hints.y0_m, "y_0", val, abs_diff, 1.0)?,
+                _ => {}
+            }
+        }
+    }
+    Ok(hints)
+}
+
+/// Parse ESRI Geostationary `PARAMETER["Option", 0|1]` (`0` => sweep Y, `1` => sweep X).
+fn parse_esri_geostationary_option(root: &WktNode<'_>) -> Result<Option<SweepAxis>, String> {
+    let mut opt_sweep: Option<SweepAxis> = None;
+    let check_param = |child: &WktNode<'_>, opt_sweep: &mut Option<SweepAxis>| -> Result<(), String> {
+        if !child.keyword.eq_ignore_ascii_case("PARAMETER") {
+            return Ok(());
+        }
+        let Some(name) = child.first_str() else {
+            return Ok(());
+        };
+        if normalize_label(name) != "option" {
+            return Ok(());
+        }
+        let Some(raw) = child.arg_f64(1) else {
+            return Err("invalid non-numeric Geostationary Option parameter".to_string());
+        };
+        let parsed = if raw.abs() < 1e-9 {
+            SweepAxis::Y
+        } else if (raw - 1.0).abs() < 1e-9 {
+            SweepAxis::X
+        } else {
+            return Err(format!(
+                "unsupported ESRI Geostationary Option={raw} (expected 0 for sweep=y or 1 for sweep=x)"
+            ));
+        };
+        if let Some(prev) = *opt_sweep
+            && prev != parsed
+        {
+            return Err("conflicting Geostationary Option parameters".to_string());
+        }
+        *opt_sweep = Some(parsed);
+        Ok(())
+    };
+    for child in root.children() {
+        check_param(child, &mut opt_sweep)?;
+    }
+    if let Some(conv) = root.find_child(&["CONVERSION"]) {
+        for child in conv.children() {
+            check_param(child, &mut opt_sweep)?;
+        }
+    }
+    Ok(opt_sweep)
+}
+
+/// Validate that an authority-free WKT projected CRS (such as Mollweide or Geostationary)
+/// uses a WGS84-compatible ellipsoid/datum with no non-zero 7-parameter `TOWGS84` shift
+/// and a Greenwich prime meridian.
+fn validate_wgs84_compatible_wkt_params(
+    params: &DeclaredCrsParams,
+    proj_label: &str,
+) -> Result<Ellipsoid, String> {
+    // Resolve ellipsoid (WGS84/GRS80 or Earth-radius sphere).
+    let is_sphere = matches!(params.ellipsoid, Some((_, rf)) if rf == 0.0);
+    let ellip = if let Some((a, rf)) = params.ellipsoid {
+        if !a.is_finite() || a <= 0.0 || !rf.is_finite() || rf < 0.0 {
+            return Err(format!("invalid ellipsoid (a={a}, 1/f={rf})"));
+        }
+        if rf == 0.0 {
+            if !(6.35e6..=6.40e6).contains(&a) {
+                return Err(format!("sphere radius {a} m is outside Earth range"));
+            }
+            Ellipsoid::sphere(a)
+        } else if (a - Ellipsoid::WGS84.a).abs() <= 1.0 && (rf - 298.257_223_563).abs() <= 0.01 {
+            Ellipsoid::new(a, rf)
+        } else {
+            return Err(format!(
+                "unsupported ellipsoid (a={a}, 1/f={rf}) for {proj_label} projection"
+            ));
+        }
+    } else {
+        Ellipsoid::WGS84
+    };
+
+    // Validate positive datum compatibility with WGS84: any named datum must be recognized as
+    // WGS84-compatible, except explicit `"unknown"`/`"unnamed"` datums (or GDAL's writer-generated
+    // `"Unknown based on WGS 84 ellipsoid"` / `"Unknown based on GRS 1980 ellipsoid"`) whose
+    // ellipsoid has already been verified above as WGS84/GRS80 or an Earth-radius sphere.
+    if let Some(ref datum_name) = params.datum_name {
+        let norm = normalize_label(datum_name);
+        let allow_unknown_compatible = matches!(
+            norm.as_str(),
+            "unknown"
+                | "unnamed"
+                | ""
+                | "unknown based on wgs 84 ellipsoid"
+                | "unknown based on wgs84 ellipsoid"
+                | "unknown based on grs 1980 ellipsoid"
+                | "unknown based on grs80 ellipsoid"
+        ) && (is_sphere || params.ellipsoid.is_some());
+        if !allow_unknown_compatible {
+            match classify_datum_name(datum_name) {
+                Some(declared_datum) if declared_datum.matches(ExpectedDatum::Wgs84Like) => {}
+                Some(declared_datum) => {
+                    return Err(format!(
+                        "unsupported non-WGS84 datum '{}' ({}) for {proj_label} projection",
+                        datum_name,
+                        declared_datum.label()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unrecognized datum '{}' cannot be treated as WGS84 for {proj_label} projection",
+                        datum_name
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(datum_epsg) = params.datum_epsg {
+        let wgs84_like = classify_datum_epsg(datum_epsg)
+            .is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like))
+            || crate::epsg_table::WGS84_LIKE_DATUM
+                .binary_search(&datum_epsg)
+                .is_ok();
+        if !wgs84_like {
+            return Err(format!(
+                "unsupported non-WGS84 datum EPSG:{datum_epsg} for {proj_label} projection"
+            ));
+        }
+    }
+    if let Some(base_geog) = params.base_geog_epsg {
+        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
+            Some(DeclaredDatum::from_expected(datum_from_model(
+                base_geog,
+                &geog_model,
+            )))
+        } else {
+            classify_geog_epsg(base_geog)
+        };
+        if !declared_datum.is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like)) {
+            return Err(format!(
+                "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
+            ));
+        }
+    }
+    if let Some((dx, dy, dz)) = params.towgs84_xyz
+        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
+    {
+        return Err(format!(
+            "unsupported non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift for {proj_label} projection"
+        ));
+    }
+    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
+        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
+    {
+        return Err(format!(
+            "unsupported non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] for {proj_label} projection"
+        ));
+    }
+    if let Some(pm_deg) = params.prime_meridian_deg
+        && pm_deg.abs() > 1e-4
+    {
+        return Err(format!(
+            "unsupported non-Greenwich prime meridian ({pm_deg}°) for {proj_label} projection"
+        ));
+    }
+
+    Ok(ellip)
+}
+
+/// Construct a [`CrsModel`] directly from a parsed WKT node for projection methods
+/// that commonly appear without an EPSG authority code (such as `PROJECTION["Mollweide"]`
+/// / `METHOD["Mollweide"]` and `PROJECTION["Geostationary_Satellite"]` /
+/// `METHOD["Geostationary Satellite (Sweep X|Y)"]` in GDAL's `ESRI PE String` or WKT1/WKT2).
+///
+/// Returns `Ok(None)` if the WKT is not a supported authority-free projection method,
+/// `Err(reason)` if it is a recognized method (e.g. Mollweide or Geostationary) with invalid or
+/// unsupported datum/ellipsoid/prime-meridian/unit/sweep parameters.
+pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel, u16)>, String> {
+    let params = extract_params_from_wkt_node(root);
+    if params.is_geographic != Some(false) {
+        return Ok(None);
+    }
+    let Some(method_name) = params.projection_method.as_deref() else {
+        return Ok(None);
+    };
+    match classify_projection_method(method_name) {
+        DeclaredMethod::Mollweide => {
+            let ellip = validate_wgs84_compatible_wkt_params(&params, "Mollweide")?;
+
+            let unit = params.linear_unit_m.unwrap_or(1.0);
+            if !unit.is_finite() || unit <= 0.0 {
+                return Err(format!("invalid linear unit ({unit} m)"));
+            }
+
+            let lon0 = params.lon0_deg.unwrap_or(0.0);
+            let fe_m = params.false_easting_m.unwrap_or(0.0);
+            let fn_m = params.false_northing_m.unwrap_or(0.0);
+            if !lon0.is_finite() || !fe_m.is_finite() || !fn_m.is_finite() {
+                return Err("non-finite Mollweide projection parameter".to_string());
+            }
+
+            let mut m = Mollweide::new(ellip, lon0, fe_m / unit, fn_m / unit);
+            m.unit = unit;
+            let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
+                && lon0.abs() <= 1e-9
+                && fe_m.abs() <= 1e-6
+                && fn_m.abs() <= 1e-6
+                && (unit - 1.0).abs() <= 1e-9;
+            let code = if is_world_mollweide { 54009 } else { 0 };
+            Ok(Some((CrsModel::Mollweide(m), code)))
+        }
+        DeclaredMethod::Geostationary => {
+            let ellip = validate_wgs84_compatible_wkt_params(&params, "Geostationary")?;
+            let ext = parse_proj4_extension(root)?;
+            if let Some(ref ext_proj) = ext.proj
+                && ext_proj != "geos"
+            {
+                return Err(format!(
+                    "conflicting '+proj={ext_proj}' in EXTENSION[\"PROJ4\"] for Geostationary projection"
+                ));
+            }
+            let option_sweep = parse_esri_geostationary_option(root)?;
+
+            let method_sweep = sweep_from_method_name(method_name);
+            let mut sweep_opt = method_sweep;
+            for (source, candidate) in [
+                ("EXTENSION[\"PROJ4\"]", ext.sweep),
+                ("PARAMETER[\"Option\"]", option_sweep),
+            ] {
+                if let Some(cand) = candidate {
+                    if let Some(prev) = sweep_opt
+                        && prev != cand
+                    {
+                        return Err(format!(
+                            "conflicting sweep axis ({prev:?}) and {source} ({cand:?}) for Geostationary projection"
+                        ));
+                    }
+                    sweep_opt = Some(cand);
+                }
+            }
+            let sweep = sweep_opt.unwrap_or(SweepAxis::Y);
+
+            if let (Some(wh), Some(eh)) = (params.satellite_height_m, ext.h_m)
+                && (wh - eh).abs() > 1.0
+            {
+                return Err(format!(
+                    "conflicting satellite_height ({wh} m) and EXTENSION[\"PROJ4\"] +h={eh}"
+                ));
+            }
+            if let (Some(wlon), Some(elon)) = (params.lon0_deg, ext.lon0_deg)
+                && angular_diff_deg(wlon, elon) > 1e-3
+            {
+                return Err(format!(
+                    "conflicting central meridian ({wlon}°) and EXTENSION[\"PROJ4\"] +lon_0={elon}"
+                ));
+            }
+            if let (Some(wfe), Some(efe)) = (params.false_easting_m, ext.x0_m)
+                && (wfe - efe).abs() > 1.0
+            {
+                return Err(format!(
+                    "conflicting false_easting ({wfe} m) and EXTENSION[\"PROJ4\"] +x_0={efe}"
+                ));
+            }
+            if let (Some(wfn), Some(efn)) = (params.false_northing_m, ext.y0_m)
+                && (wfn - efn).abs() > 1.0
+            {
+                return Err(format!(
+                    "conflicting false_northing ({wfn} m) and EXTENSION[\"PROJ4\"] +y_0={efn}"
+                ));
+            }
+
+            let h = params
+                .satellite_height_m
+                .or(ext.h_m)
+                .ok_or_else(|| "missing satellite_height parameter for Geostationary projection".to_string())?;
+            if !h.is_finite() || h <= 0.0 {
+                return Err(format!(
+                    "invalid satellite_height ({h} m) for Geostationary projection (must be finite and > 0)"
+                ));
+            }
+
+            let unit = params.linear_unit_m.unwrap_or(1.0);
+            if !unit.is_finite() || unit <= 0.0 {
+                return Err(format!("invalid linear unit ({unit} m)"));
+            }
+
+            let lon0 = params.lon0_deg.or(ext.lon0_deg).unwrap_or(0.0);
+            let fe_m = params.false_easting_m.or(ext.x0_m).unwrap_or(0.0);
+            let fn_m = params.false_northing_m.or(ext.y0_m).unwrap_or(0.0);
+            if !lon0.is_finite() || !fe_m.is_finite() || !fn_m.is_finite() {
+                return Err("non-finite Geostationary projection parameter".to_string());
+            }
+
+            let mut g = Geostationary::new(ellip, h, lon0, sweep, fe_m / unit, fn_m / unit);
+            g.unit = unit;
+            Ok(Some((CrsModel::Geostationary(g), 0)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1499,6 +1984,13 @@ fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
                 && let (Some(dx), Some(dy), Some(dz)) = (tw.arg_f64(0), tw.arg_f64(1), tw.arg_f64(2))
             {
                 out.towgs84_xyz = Some((dx, dy, dz));
+                let rx = tw.arg_f64(3).unwrap_or(0.0);
+                let ry = tw.arg_f64(4).unwrap_or(0.0);
+                let rz = tw.arg_f64(5).unwrap_or(0.0);
+                let ds = tw.arg_f64(6).unwrap_or(0.0);
+                if rx != 0.0 || ry != 0.0 || rz != 0.0 || ds != 0.0 {
+                    out.towgs84_rot_scale = Some((rx, ry, rz, ds));
+                }
             }
         }
         if let Some(pm) = geog.find_child(&["PRIMEM"])
@@ -1557,6 +2049,23 @@ fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
             }
         }
     }
+
+    // Geostationary sweep axis from WKT2 method name, WKT1 EXTENSION["PROJ4", ...], or ESRI Option
+    let method_sweep = out
+        .projection_method
+        .as_deref()
+        .and_then(sweep_from_method_name);
+    let ext_sweep = parse_proj4_extension(root).ok().and_then(|h| h.sweep);
+    let opt_sweep = if out
+        .projection_method
+        .as_deref()
+        .is_some_and(|m| classify_projection_method(m) == DeclaredMethod::Geostationary)
+    {
+        parse_esri_geostationary_option(root).ok().flatten()
+    } else {
+        None
+    };
+    out.sweep_axis = method_sweep.or(ext_sweep).or(opt_sweep);
 
     out
 }
@@ -1623,6 +2132,9 @@ fn apply_wkt_parameter(
         | "northing at false origin"
         | "northing at projection centre"
         | "northing at projection center" => out.false_northing_m = Some(len_m()),
+        "satellite height" | "perspective point height" | "height" => {
+            out.satellite_height_m = Some(len_m());
+        }
         _ => {}
     }
 }
@@ -2679,6 +3191,10 @@ mod tests {
         );
         assert_eq!(
             classify_projection_method("Mollweide"),
+            DeclaredMethod::Mollweide
+        );
+        assert_eq!(
+            classify_projection_method("Robinson"),
             DeclaredMethod::Other
         );
     }

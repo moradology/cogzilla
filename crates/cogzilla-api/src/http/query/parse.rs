@@ -3,7 +3,7 @@ use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
-use crate::http::query::push_sel_spec;
+use crate::http::query::{ZarrParams, apply_zarr_param, push_sel_spec};
 use crate::http::query::parse_ext::parse_extended_param;
 use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
@@ -177,13 +177,28 @@ fn apply_algorithm_params_obj(
 }
 
 pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
+    parse_query_inner(q, None)
+}
+
+pub(super) fn parse_query_with_zarr(q: Option<&str>, zarr: &mut ZarrParams) -> ParsedQuery {
+    parse_query_inner(q, Some(zarr))
+}
+
+fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
     let mut pq_errors: Vec<QueryParseError> = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
-        let Some((k, v)) = pair.split_once('=') else { continue };
+        let kv = pair.split_once('=');
+        let (k, v) = kv.unwrap_or((pair, ""));
         let k = query_key(k);
         let k = k.as_ref();
+        if let Some(zp) = zarr.as_deref_mut() {
+            apply_zarr_param(zp, k, v);
+        }
+        if kv.is_none() {
+            continue;
+        }
         pq.keys.push(k.to_string());
         let mut bad = |what: &str| {
             pq_errors.push(QueryParseError::invalid_value(
@@ -287,14 +302,7 @@ pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "multidirectional" => set_bool(&mut pq.multidirectional, v, &mut bad),
             "normalize" => set_bool(&mut pq.dem_normalize, v, &mut bad),
             "cast_shadows" => set_bool(&mut pq.cast_shadows, v, &mut bad),
-            "format" | "f" => {
-                let fmt = percent_decode(v).trim().to_ascii_lowercase();
-                pq.format_param = Some(match fmt.as_str() {
-                    "geotiff" => "tif".to_string(),
-                    "raw_f32" => "f32".to_string(),
-                    _ => fmt,
-                });
-            }
+            "format" | "f" => pq.format_param = Some(super::types::decode_format_alias(v)),
             "bbox" => match parse_bbox4(&percent_decode(v)) {
                 Some((b, None)) => pq.bbox_param = Some(b),
                 _ => bad("expected bbox=minx,miny,maxx,maxy"),
@@ -384,10 +392,23 @@ pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
             },
             "bidx" | "indexes" => {
                 for part in percent_decode(v).split(',') {
+                    let wide = part
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from));
                     match parse_u16_like(part) {
                         Some(0) => bad("band indices are 1-based (>= 1)"),
-                        Some(b) => pq.bidx.push(b),
-                        None => bad("expected band numbers"),
+                        Some(b) => {
+                            pq.bidx.push(b);
+                            if let Some(zp) = zarr.as_deref_mut() {
+                                zp.bidx.push(u64::from(b));
+                            }
+                        }
+                        None => match (zarr.as_deref_mut(), wide) {
+                            (Some(zp), Some(b)) if b >= 1 => zp.bidx.push(b),
+                            _ => bad("expected band numbers"),
+                        },
                     }
                 }
             }

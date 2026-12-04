@@ -28,6 +28,20 @@
 //!   budget with sampled cold-first eviction and a two-pass thundering-herd bound, shared across block, disk,
 //!   and metadata caches.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Read byte ranges portably (in-memory, WASM, or native) | [`ByteStore`], [`MemoryByteStore`], [`ByteRange`], [`RangeResponse`], `FetchByteStore` *(on `wasm32`)* |
+//! | Configure a cached native HTTP/S3/GCS/Azure/mmap store | `CogStore`, `CogStoreBuilder`, `CogSource` *(requires `native-io`)* |
+//! | Open a COG and fetch decoded/raw blocks over any store | [`OpenedCog`], [`OpenedCog::block_indices_for_window`], [`open_cog_with_store`], [`fetch_cog_blocks_with_store`], [`ConditionalBytes`] |
+//! | Coalesce adjacent byte ranges and classify conditional reads | [`coalesce_ranges`], [`CoalescedSpan`], [`TileByteReq`], [`classify_read`], [`ReadDecision`], [`ReadSpec`], [`PinPolicy`], [`RemoteValidator`], [`UriFreshness`] |
+//! | Cache decoded/raw blocks in RAM or on disk with singleflight | [`SingleflightBlockCache`], [`RawBlockCache`], [`BlockKey`], [`ByteBudget`], [`SingleflightLruCache`], `DiskBlockCache`, `DiskCacheStats` *(requires `native-io`)* |
+//! | Enforce SSRF URL allowlists and normalize local `file://` URIs | [`UrlAllowlist`], [`check_uri_allowed`], [`check_child_uri_allowed`], [`strip_file_uri_prefix`], [`is_remote_uri`], [`redact_http_url`] |
+//! | Configure S3, GCS, and Azure Blob auth & URI parsing | `S3Config`, `GcsConfig`, `AzureConfig`, `parse_s3_uri`, `parse_gcs_uri`, `parse_azure_uri` *(requires `native-io`)* |
+//! | Limit upstream concurrency, coalesce flights, and track wait time | `AimdLimiter`, `OriginLimiterPool`, `UpstreamWaitTracker`, `coalescer`, `retry` *(requires `native-io`)* |
+//! | Inspect I/O errors and telemetry | [`IoError`], [`ErrorKind`], [`IoMetrics`], [`SyncMap`] |
+//!
 //! ## Runtime & Feature Gates
 //!
 //! With the default `native-io` feature enabled, async storage backends (`CogStore`, HTTP/S3/GCS/Azure
@@ -126,6 +140,8 @@ mod fork_safe;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
 #[forbid(unsafe_code)]
+pub mod range_classify;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod retry;
 #[forbid(unsafe_code)]
@@ -157,10 +173,16 @@ pub use backend::{
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
 pub use error::UriFreshness;
+pub use range_classify::{
+    PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
+    matches_revalidation,
+};
 pub use budget::{
     ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
-    SingleflightLruCache,
+    SingleflightLruCache, StampedMapEvictTarget,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
 pub use byte_store::{ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore};
@@ -185,14 +207,15 @@ pub use limiter::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use store::{CogStore, CogStoreBuilder, ConditionalBytes, InvalidatedSource, InvalidationDelta};
+pub use store::{CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta};
 pub use store::{
-    CoarseBlockSample, OpenedCog, fetch_cog_blocks_with_store, heavy_lane_permits,
+    CoarseBlockSample, ConditionalBytes, OpenedCog, fetch_cog_blocks_with_store, heavy_lane_permits,
     ifd_has_alpha_or_mask, next_dataset_id, open_cog_with_store, pick_strided_coords,
 };
 pub use sync_map::SyncMap;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use upstream_wait::{
-    UpstreamWaitGuard, UpstreamWaitTracker, current_upstream_wait_tracker,
-    maybe_scope_upstream_wait, scope_upstream_wait, track_upstream_wait,
+    UpstreamWaitGuard, UpstreamWaitObserver, UpstreamWaitTracker, current_upstream_wait_tracker,
+    lock_tracking_upstream_wait, maybe_scope_upstream_wait, scope_upstream_wait,
+    track_upstream_wait,
 };

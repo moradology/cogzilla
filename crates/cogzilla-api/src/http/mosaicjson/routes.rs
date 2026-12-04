@@ -1400,4 +1400,460 @@ mod tests {
         assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(hdrs.get(hyper::header::ALLOW).unwrap(), "GET, HEAD");
     }
+
+    #[tokio::test]
+    async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
+        use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
+        use cogzilla_tiler::deps::raster::SampleType;
+        use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-polar-mosaic-1884-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_tif = |path: &std::path::Path, bbox: [f64; 4], fill: f64| {
+            let vals = vec![fill; 16 * 16];
+            let bytes = write_geotiff_typed_f64(
+                &vals,
+                1,
+                SampleType::Uint8,
+                GeoTiffGridSpec::uncompressed(16, 16, bbox, 4326, false),
+            );
+            std::fs::write(path, bytes).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+
+        let north_tif = make_tif(&dir.join("north.tif"), [-20.0, 86.0, 20.0, 88.0], 117.0);
+        let south_tif = make_tif(&dir.join("south.tif"), [-20.0, -88.0, 20.0, -86.0], 42.0);
+        let mid_tif = make_tif(&dir.join("mid.tif"), [-10.0, 40.0, 10.0, 45.0], 77.0);
+        let dl_east_tif = make_tif(&dir.join("dl_east.tif"), [172.0, 86.0, 179.0, 88.0], 91.0);
+        let dl_west_tif = make_tif(&dir.join("dl_west.tif"), [-179.0, 86.0, -172.0, 88.0], 92.0);
+
+        let (gp_bytes, _) = build_custom_stac_geoparquet(&[
+            ([-20.0, 86.0, 20.0, 88.0], north_tif.as_str()),
+            ([-20.0, -88.0, 20.0, -86.0], south_tif.as_str()),
+            ([-10.0, 40.0, 10.0, 45.0], mid_tif.as_str()),
+            ([172.0, 86.0, 179.0, 88.0], dl_east_tif.as_str()),
+            ([-179.0, 86.0, -172.0, 88.0], dl_west_tif.as_str()),
+        ]);
+        let gp_path = dir.join("polar.parquet");
+        std::fs::write(&gp_path, gp_bytes).unwrap();
+
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let reg_body = Bytes::from(
+            serde_json::json!({
+                "name": "polar",
+                "geoparquet_url": gp_path.to_str().unwrap(),
+                "assets": ["visual"],
+            })
+            .to_string(),
+        );
+        let (st, _, body) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            reg_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "register failed: {}", String::from_utf8_lossy(&body));
+
+        // 1. North polar point sample -> 200, sample 117 (exact #1884 repro)
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/point/0,87?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "north point failed: {}", String::from_utf8_lossy(&body));
+        let pt_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_json["assets"][0]["values"][0], serde_json::json!(117.0));
+
+        // 2. North polar point/assets -> 200, contains north TIFF href
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/point/0,87/assets?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pt_assets: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_assets, serde_json::json!([north_tif]));
+
+        // 3. North polar bbox/assets -> 200, contains north TIFF href
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/bbox/-10,86.5,10,87.5/assets?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bbox_assets: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(bbox_assets, serde_json::json!([north_tif]));
+
+        // 4. North polar bbox .npy -> 200, 64 samples of 117 + full valid mask
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/bbox/-10,86.5,10,87.5.npy?assets=visual&width=8&height=8",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "north bbox npy failed: {}", String::from_utf8_lossy(&body));
+        assert!(body.starts_with(b"\x93NUMPY"), "expected NPY magic header");
+        // Parse header length for NPY v1.0 (magic 6B + ver 2B + hdr_len u16 LE)
+        let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+        let payload = &body[10 + hdr_len..];
+        // Data plane (1x8x8 UInt8 = 64 bytes) + validity mask plane (1x8x8 UInt8 = 64 bytes)
+        assert_eq!(payload.len(), 128, "expected 64 data + 64 mask bytes, got {}", payload.len());
+        assert!(
+            payload[..64].iter().all(|&v| v == 117),
+            "all 64 north polar samples should equal 117, got {:?}",
+            &payload[..64]
+        );
+        assert!(
+            payload[64..128].iter().all(|&m| m == 255),
+            "all 64 north polar mask pixels should be valid (255), got {:?}",
+            &payload[64..128]
+        );
+
+        // 5. South polar point & bbox/assets -> 200, value 42 & south TIFF href
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/point/0,-87?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "south point failed: {}", String::from_utf8_lossy(&body));
+        let south_pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(south_pt["assets"][0]["values"][0], serde_json::json!(42.0));
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/bbox/-10,-87.5,10,-86.5/assets?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!([south_tif])
+        );
+
+        // 6. Mid-latitude control -> 200, value 77
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/point/0,42?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mid_pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mid_pt["assets"][0]["values"][0], serde_json::json!(77.0));
+
+        // 7. Non-intersecting polar queries return 204 / [] / 404
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/point/50,87?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/bbox/50,86.5,60,87.5/assets?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!([])
+        );
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/bbox/50,86.5,60,87.5.npy?assets=visual&width=8&height=8",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 8. Dateline-crossing polar bboxes (`e > 180` and `w > e`) return both dateline scenes
+        for dl_bbox in ["170,86.5,190,87.5", "170,86.5,-170,87.5"] {
+            let (st, _, body) = send_req(
+                &engine,
+                Method::GET,
+                &format!("/mosaic/polar/bbox/{dl_bbox}/assets?assets=visual"),
+                &[],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "dateline bbox {dl_bbox} failed");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!([dl_east_tif, dl_west_tif]),
+                "dateline bbox {dl_bbox}"
+            );
+        }
+
+        // 9. Polar TMS tile asset lookup (`UPSArcticWGS84Quad`)
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/polar/tiles/UPSArcticWGS84Quad/0/0/0/assets?assets=visual",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let tms_assets: Vec<String> = serde_json::from_slice(&body).unwrap();
+        assert!(
+            tms_assets.contains(&north_tif),
+            "UPSArcticWGS84Quad/0/0/0/assets must contain north polar TIFF, got {tms_assets:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883() {
+        use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
+        use cogzilla_tiler::deps::codec::decode_png_rgba;
+        use cogzilla_tiler::deps::raster::SampleType;
+        use cogzilla_tiler::deps::tiff::geotiff::{
+            GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-first-return-mask-1883-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bbox = [-2.0, -2.0, 48.0, 44.0];
+        let write_scene = |path: &std::path::Path, kind: SampleType, vals: &[f64]| {
+            let bytes = write_geotiff_typed_f64_with_nodata_and_options(
+                vals,
+                1,
+                kind,
+                Some(0.0),
+                GeoTiffGridSpec::uncompressed(256, 256, bbox, 4326, false),
+            );
+            std::fs::write(path, bytes).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+
+        // Top half = 17, bottom half = nodata (NaN -> encoded as 0 with GDAL_NODATA=0).
+        let mut half_vals = vec![17.0f64; 256 * 256];
+        for v in &mut half_vals[128 * 256..] {
+            *v = f64::NAN;
+        }
+        let full_a_vals = vec![17.0f64; 256 * 256];
+        let rear_b_vals = vec![93.0f64; 256 * 256];
+
+        // 1. Float32 catalog: A (half nodata) over B (all 93), one scene per row group.
+        let f32_a = write_scene(&dir.join("f32_a.tif"), SampleType::Float32, &half_vals);
+        let f32_b = write_scene(&dir.join("f32_b.tif"), SampleType::Float32, &rear_b_vals);
+        let (gp_f32_bytes, _) =
+            build_custom_stac_geoparquet(&[(bbox, f32_a.as_str()), (bbox, f32_b.as_str())]);
+        let gp_f32_path = dir.join("f32.parquet");
+        std::fs::write(&gp_f32_path, gp_f32_bytes).unwrap();
+
+        // 2. UInt32 catalog: A (half nodata) over B (all 93), one scene per row group.
+        let u32_a = write_scene(&dir.join("u32_a.tif"), SampleType::Uint32, &half_vals);
+        let u32_b = write_scene(&dir.join("u32_b.tif"), SampleType::Uint32, &rear_b_vals);
+        let (gp_u32_bytes, _) =
+            build_custom_stac_geoparquet(&[(bbox, u32_a.as_str()), (bbox, u32_b.as_str())]);
+        let gp_u32_path = dir.join("u32.parquet");
+        std::fs::write(&gp_u32_path, gp_u32_bytes).unwrap();
+
+        // 3. Positive controls: fully valid front scene A (all 17) over rear scene B (all 93).
+        let f32_full_a = write_scene(&dir.join("f32_full_a.tif"), SampleType::Float32, &full_a_vals);
+        let (gp_f32_full_bytes, _) =
+            build_custom_stac_geoparquet(&[(bbox, f32_full_a.as_str()), (bbox, f32_b.as_str())]);
+        let gp_f32_full_path = dir.join("f32_full.parquet");
+        std::fs::write(&gp_f32_full_path, gp_f32_full_bytes).unwrap();
+
+        let u32_full_a = write_scene(&dir.join("u32_full_a.tif"), SampleType::Uint32, &full_a_vals);
+        let (gp_u32_full_bytes, _) =
+            build_custom_stac_geoparquet(&[(bbox, u32_full_a.as_str()), (bbox, u32_b.as_str())]);
+        let gp_u32_full_path = dir.join("u32_full.parquet");
+        std::fs::write(&gp_u32_full_path, gp_u32_full_bytes).unwrap();
+
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        for (name, gp_path) in [
+            ("f32_1883", &gp_f32_path),
+            ("u32_1883", &gp_u32_path),
+            ("f32_full_1883", &gp_f32_full_path),
+            ("u32_full_1883", &gp_u32_full_path),
+        ] {
+            let reg_body = Bytes::from(
+                serde_json::json!({
+                    "name": name,
+                    "geoparquet_url": gp_path.to_str().unwrap(),
+                    "assets": ["visual"],
+                })
+                .to_string(),
+            );
+            let (st, _, body) = send_req(
+                &engine,
+                Method::POST,
+                "/mosaic/register",
+                &[("content-type", "application/json")],
+                reg_body,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "register {name} failed: {}", String::from_utf8_lossy(&body));
+        }
+
+        let parse_x_assets = |hdrs: &hyper::HeaderMap| -> Vec<String> {
+            hdrs.get("x-assets")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default()
+        };
+
+        let parse_npy_u32 = |body: &[u8]| -> (String, Vec<u32>) {
+            assert!(body.starts_with(b"\x93NUMPY"), "expected NPY magic header");
+            let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+            let hdr = std::str::from_utf8(&body[10..10 + hdr_len]).unwrap().to_string();
+            let payload = &body[10 + hdr_len..];
+            assert_eq!(payload.len() % 4, 0);
+            let vals: Vec<u32> = payload
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            (hdr, vals)
+        };
+
+        // --- Case 1: Float32 PNG with return_mask=true AND return_mask=false ---
+        for return_mask in [true, false] {
+            let uri = format!(
+                "/mosaic/f32_1883/tiles/WebMercatorQuad/3/4/3.png?assets=visual&pixel_selection=first&resampling=nearest&rescale=0,255&return_mask={return_mask}"
+            );
+            let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "f32 PNG return_mask={return_mask} failed");
+            let assets = parse_x_assets(&hdrs);
+            assert!(
+                assets.contains(&f32_a) && assets.contains(&f32_b),
+                "f32 PNG return_mask={return_mask} X-Assets must contain both A and B, got {assets:?}"
+            );
+            let (w, h, rgba) = decode_png_rgba(&body).expect("valid PNG");
+            assert_eq!((w, h), (256, 256));
+            let count_17 = rgba.chunks_exact(4).filter(|p| p[0] == 17 && p[1] == 17 && p[2] == 17).count();
+            let count_93 = rgba.chunks_exact(4).filter(|p| p[0] == 93 && p[1] == 93 && p[2] == 93).count();
+            assert!(count_17 > 0 && count_93 > 0, "return_mask={return_mask}: expected both 17 and 93 pixels, got 17={count_17}, 93={count_93}");
+            assert_eq!(
+                count_17 + count_93,
+                256 * 256,
+                "return_mask={return_mask}: no black/nodata pixels should remain (17={count_17}, 93={count_93})"
+            );
+        }
+
+        // --- Case 2: UInt32 NPY with return_mask=true AND return_mask=false ---
+        for return_mask in [true, false] {
+            let uri = format!(
+                "/mosaic/u32_1883/tiles/WebMercatorQuad/3/4/3.npy?assets=visual&pixel_selection=first&resampling=nearest&return_mask={return_mask}"
+            );
+            let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "u32 NPY return_mask={return_mask} failed");
+            let assets = parse_x_assets(&hdrs);
+            assert!(
+                assets.contains(&u32_a) && assets.contains(&u32_b),
+                "u32 NPY return_mask={return_mask} X-Assets must contain both A and B, got {assets:?}"
+            );
+            let (hdr, vals) = parse_npy_u32(&body);
+            assert!(hdr.contains("<u4"), "expected <u4 dtype, got {hdr}");
+            let expected_planes = if return_mask { 2 } else { 1 };
+            assert_eq!(
+                vals.len(),
+                expected_planes * 256 * 256,
+                "return_mask={return_mask}: unexpected NPY length for header {hdr}"
+            );
+            let data = &vals[..256 * 256];
+            let count_17 = data.iter().filter(|&&v| v == 17).count();
+            let count_93 = data.iter().filter(|&&v| v == 93).count();
+            assert!(count_17 > 0 && count_93 > 0, "return_mask={return_mask}: expected both 17 and 93 values, got 17={count_17}, 93={count_93}");
+            assert_eq!(
+                count_17 + count_93,
+                256 * 256,
+                "return_mask={return_mask}: no 0/nodata values should remain (17={count_17}, 93={count_93})"
+            );
+            if return_mask {
+                assert!(vals[256 * 256..].iter().all(|&m| m == u32::MAX), "all mask values should be valid");
+            }
+        }
+
+        // --- Case 3: Positive control — fully valid front scene A avoids reading rear scene B ---
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/f32_full_1883/tiles/WebMercatorQuad/3/4/3.png?assets=visual&pixel_selection=first&resampling=nearest&rescale=0,255&return_mask=false",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let assets = parse_x_assets(&hdrs);
+        assert_eq!(
+            assets,
+            vec![f32_full_a.clone()],
+            "fully valid front scene (PNG, return_mask=false) must NOT read rear scene B"
+        );
+        let (_, _, rgba) = decode_png_rgba(&body).expect("valid PNG");
+        assert!(rgba.chunks_exact(4).all(|p| p[0] == 17 && p[1] == 17 && p[2] == 17));
+
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/u32_full_1883/tiles/WebMercatorQuad/3/4/3.npy?assets=visual&pixel_selection=first&resampling=nearest&return_mask=false",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let assets = parse_x_assets(&hdrs);
+        assert_eq!(
+            assets,
+            vec![u32_full_a.clone()],
+            "fully valid front scene (NPY, return_mask=false) must NOT read rear scene B"
+        );
+        let (hdr, vals) = parse_npy_u32(&body);
+        assert!(hdr.contains("<u4"), "expected <u4 dtype, got {hdr}");
+        assert_eq!(vals.len(), 256 * 256);
+        assert!(vals.iter().all(|&v| v == 17));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

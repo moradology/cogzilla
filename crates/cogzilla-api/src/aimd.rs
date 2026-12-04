@@ -22,6 +22,9 @@
 //! - When a class is idle (`in_flight == 0`) with `limit < initial_limit`, gently recovers
 //!   `limit` back toward `initial_limit` over idle windows instead of remaining pinned at the
 //!   floor indefinitely.
+//! - A tile or metadata request that is only waiting on an origin gives its slot up until its data
+//!   arrives, so a cold burst is not shed while the CPU is idle. How many may wait is bounded, and
+//!   the room for them closes as running requests fill the window.
 //! - Excess requests beyond `limit` are immediately shed with HTTP `429 Too Many Requests`
 //!   (`Retry-After: 1`) instead of queueing into multi-second latency collapse or Tokio worker
 //!   starvation.
@@ -30,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cogzilla_tiler::deps::io::UpstreamWaitTracker;
+use cogzilla_tiler::deps::io::{UpstreamWaitObserver, UpstreamWaitTracker};
 use cogzilla_tiler::deps::raster::telemetry::{AtomicHistogram, HistogramSnapshot};
 
 /// Shared inclusive upper bounds (in microseconds) for HTTP handler, probe, and AIMD
@@ -42,6 +45,11 @@ pub(crate) const HTTP_DURATION_US_BOUNDS: [u64; 20] = [
 
 /// Default idle window between gentle recovery steps toward `initial_limit` when `in_flight == 0`.
 const DEFAULT_IDLE_RECOVERY_INTERVAL_MS: i64 = 1_000;
+
+/// How many tile or metadata requests may wait on origins beyond the class limit, per idle slot.
+/// With the CPU-only default of 8 slots per core, a full set (32 per core) of heavy 20 ms tiles
+/// whose data arrives together clears in about 0.6 s, less than the 1 s `Retry-After` of a 429.
+const EXTRA_WAITING_PER_IDLE_SLOT: usize = 3;
 
 /// Request workload class for isolated AIMD admission control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -200,25 +208,60 @@ impl WorkloadClass {
 #[derive(Debug, Clone, Copy)]
 pub struct AimdSnapshot {
     pub enabled: bool,
+    /// All admitted requests, including `waiting`.
     pub in_flight: usize,
+    /// Admitted requests that are only waiting on an origin or on another request's fetch.
+    pub waiting: usize,
     pub limit: usize,
     pub admitted: u64,
     pub rejected_429: u64,
+}
+
+/// Requests of one class: running here, or waiting on an origin. Both counts share one word so
+/// admission can check them with a single CAS and a request can move between them atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slots {
+    running: usize,
+    waiting: usize,
+}
+
+const ONE_RUNNING: u64 = 1;
+const ONE_WAITING: u64 = 1 << 32;
+
+impl Slots {
+    #[inline]
+    fn unpack(word: u64) -> Self {
+        Self {
+            running: (word & 0xFFFF_FFFF) as usize,
+            waiting: (word >> 32) as usize,
+        }
+    }
+
+    #[inline]
+    fn total(self) -> usize {
+        self.running + self.waiting
+    }
 }
 
 /// Cache-line-aligned per-class AIMD state to eliminate cross-class false sharing under load.
 #[repr(align(64))]
 #[derive(Debug)]
 struct ClassWindow {
-    in_flight: AtomicUsize,
+    slots: AtomicU64,
     limit: AtomicUsize,
     initial_limit: usize,
     min_limit: usize,
     max_limit: usize,
+    /// Requests allowed to wait on origins beyond `limit`, per idle slot (see [`Self::admits`]).
+    extra_waiting: usize,
     target_us: u64,
     last_inc_ms: AtomicI64,
     last_dec_ms: AtomicI64,
     last_activity_ms: AtomicI64,
+    /// Single-atomic packed `(total: u32, slow: u32)` rolling sample window for outlier-resistant
+    /// multiplicative decrease. Rolls by sample count (every 20 completions, or on idle > 1 s /
+    /// backoff) so sparse multi-second slow completions still accumulate and trigger backoff.
+    stats_window: AtomicU64,
     idle_recovery_interval_ms: i64,
     admitted: AtomicU64,
     rejected_429: AtomicU64,
@@ -231,15 +274,17 @@ impl ClassWindow {
         let max_limit = max_limit.max(min_limit);
         let init = initial_limit.clamp(min_limit, max_limit);
         Self {
-            in_flight: AtomicUsize::new(0),
+            slots: AtomicU64::new(0),
             limit: AtomicUsize::new(init),
             initial_limit: init,
             min_limit,
             max_limit,
+            extra_waiting: EXTRA_WAITING_PER_IDLE_SLOT,
             target_us: target_ms.max(1) * 1000,
             last_inc_ms: AtomicI64::new(-1000),
             last_dec_ms: AtomicI64::new(-1000),
             last_activity_ms: AtomicI64::new(0),
+            stats_window: AtomicU64::new(0),
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
             admitted: AtomicU64::new(0),
             rejected_429: AtomicU64::new(0),
@@ -247,19 +292,31 @@ impl ClassWindow {
         }
     }
 
+    /// Whether one more request fits. At most `limit` requests may run here at once. Requests
+    /// waiting on an origin use no CPU now but will when their data arrives, so they get room
+    /// beyond `limit` only while little is running: that room is gone once running requests reach
+    /// half the limit, and then every request counts, waiting or not.
+    #[inline]
+    fn admits(&self, slots: Slots, limit: usize) -> bool {
+        let idle = limit
+            .min(self.initial_limit)
+            .saturating_sub(2 * slots.running);
+        slots.running < limit && slots.total() < limit + self.extra_waiting * idle
+    }
+
     /// Attempt to reserve a class slot using bounded CAS without committing admission metrics yet.
     #[inline]
     fn try_reserve(&self, epoch: Instant) -> bool {
         self.maybe_recover_idle(epoch);
-        let mut cur = self.in_flight.load(Ordering::Acquire);
+        let mut cur = self.slots.load(Ordering::Acquire);
         loop {
             let limit = self.limit.load(Ordering::Acquire);
-            if cur >= limit {
+            if !self.admits(Slots::unpack(cur), limit) {
                 return false;
             }
-            match self.in_flight.compare_exchange_weak(
+            match self.slots.compare_exchange_weak(
                 cur,
-                cur + 1,
+                cur + ONE_RUNNING,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -278,27 +335,65 @@ impl ClassWindow {
 
     #[inline]
     fn abort_reserve(&self) {
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.slots.fetch_sub(ONE_RUNNING, Ordering::AcqRel);
     }
 
     fn release(&self, epoch: Instant, local_work: Duration, record_rtt: bool) {
         let now_ms = epoch.elapsed().as_millis() as i64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
-        let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let prev_act_ms = self.last_activity_ms.swap(now_ms, Ordering::AcqRel);
+        let prev = Slots::unpack(self.slots.fetch_sub(ONE_RUNNING, Ordering::AcqRel));
+        let prev_in_flight = prev.total();
         if !record_rtt {
             return;
         }
         let work_us = local_work.as_micros() as u64;
-        if work_us > self.target_us {
-            // Only treat elevated local latency as concurrency contention when multiple requests
-            // were concurrently in flight. A single uncontended slow request (e.g. a heavy
-            // single-tile render) cannot be sped up by shrinking the concurrency limit, and
-            // decreasing on `prev_in_flight == 1` would ratchet `limit` down to `min_limit`
-            // under sequential traffic.
-            if prev_in_flight > 1 {
-                self.decrease_limit(epoch);
+        let is_slow = work_us > self.target_us;
+        // Only treat a gap > idle_recovery_interval_ms as idle when no other requests remain in
+        // flight (`prev_in_flight <= 1`); when work is still in flight, preserve accumulated
+        // samples so sparse multi-second slow completions still trigger backoff.
+        let reset_idle = prev_in_flight <= 1
+            && now_ms.saturating_sub(prev_act_ms) > self.idle_recovery_interval_ms;
+        // Atomically accumulate `(total: u32, slow: u32)` until the window reaches 100 samples
+        // (requiring >= 5 slow completions for >= 5% p95 so isolated 0.3% tail jitter never
+        // ratchets the limit down) or triggers an acute >= 50%-slow burst of >= 4 slow samples.
+        const WINDOW_SAMPLES: u32 = 100;
+        let mut cur = self.stats_window.load(Ordering::Relaxed);
+        let (total_cnt, slow_cnt) = loop {
+            let (base_total, base_slow) = if reset_idle {
+                (0u32, 0u32)
+            } else {
+                ((cur >> 32) as u32, (cur & 0xFFFF_FFFF) as u32)
+            };
+            let next_total = base_total.saturating_add(1);
+            let next_slow = base_slow.saturating_add(u32::from(is_slow));
+            let window_full = next_total >= WINDOW_SAMPLES;
+            let acute_burst = next_slow >= 4 && next_slow.saturating_mul(2) >= next_total;
+            let stored = if window_full || acute_burst {
+                0u64
+            } else {
+                ((next_total as u64) << 32) | (next_slow as u64)
+            };
+            match self.stats_window.compare_exchange_weak(
+                cur,
+                stored,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break (next_total, next_slow),
+                Err(actual) => cur = actual,
             }
-        } else {
+        };
+        // Shrinking the limit only helps when several requests were competing for this server.
+        if prev.running > 1 {
+            let high_conc_backoff = (total_cnt >= WINDOW_SAMPLES
+                && slow_cnt.saturating_mul(20) >= total_cnt)
+                || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
+            if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
+                self.decrease_limit(epoch);
+            } else if !is_slow {
+                self.increase_limit(epoch, prev_in_flight);
+            }
+        } else if !is_slow {
             self.increase_limit(epoch, prev_in_flight);
         }
         self.local_work.observe(&HTTP_DURATION_US_BOUNDS, work_us);
@@ -308,7 +403,7 @@ impl ClassWindow {
         if self.limit.load(Ordering::Relaxed) >= self.initial_limit {
             return;
         }
-        if self.in_flight.load(Ordering::Acquire) != 0 {
+        if self.slots.load(Ordering::Acquire) != 0 {
             return;
         }
         let now_ms = epoch.elapsed().as_millis() as i64;
@@ -320,7 +415,7 @@ impl ClassWindow {
         let steps = (idle_ms / self.idle_recovery_interval_ms) as usize;
         let next_act =
             last_act.saturating_add((steps as i64).saturating_mul(self.idle_recovery_interval_ms));
-        if self.in_flight.load(Ordering::Acquire) != 0 {
+        if self.slots.load(Ordering::Acquire) != 0 {
             return;
         }
         if self
@@ -415,13 +510,27 @@ impl ClassWindow {
         if enabled {
             self.maybe_recover_idle(epoch);
         }
+        let slots = Slots::unpack(self.slots.load(Ordering::Relaxed));
         AimdSnapshot {
             enabled,
-            in_flight: self.in_flight.load(Ordering::Relaxed),
+            in_flight: slots.total(),
+            waiting: slots.waiting,
             limit: self.limit.load(Ordering::Relaxed),
             admitted: self.admitted.load(Ordering::Relaxed),
             rejected_429: self.rejected_429.load(Ordering::Relaxed),
         }
+    }
+}
+
+impl UpstreamWaitObserver for ClassWindow {
+    fn wait_started(&self) {
+        self.slots
+            .fetch_add(ONE_WAITING - ONE_RUNNING, Ordering::AcqRel);
+    }
+
+    fn wait_ended(&self) {
+        self.slots
+            .fetch_sub(ONE_WAITING - ONE_RUNNING, Ordering::AcqRel);
     }
 }
 
@@ -432,9 +541,9 @@ pub struct AimdLimiter {
     epoch: Instant,
     hard_max_limit: usize,
     total_in_flight: AtomicUsize,
-    metadata: ClassWindow,
-    tile: ClassWindow,
-    heavy: ClassWindow,
+    metadata: Arc<ClassWindow>,
+    tile: Arc<ClassWindow>,
+    heavy: Arc<ClassWindow>,
 }
 
 /// RAII permit acquired from [`AimdLimiter::try_acquire`] or [`AimdLimiter::try_acquire_class`].
@@ -473,7 +582,7 @@ impl Drop for OwnedAimdPermit {
         let tracked = self
             .upstream_wait_tracker
             .as_ref()
-            .map_or(Duration::ZERO, |t| t.elapsed());
+            .map_or(Duration::ZERO, |t| t.finish());
         let local_work = rtt
             .saturating_sub(self.upstream_wait_extra)
             .saturating_sub(tracked);
@@ -493,6 +602,19 @@ impl<'a> AimdPermit<'a> {
     #[inline]
     pub fn class(&self) -> WorkloadClass {
         self.class
+    }
+
+    /// Create and attach the [`UpstreamWaitTracker`] of this request. While the tracker has a wait
+    /// open, the request does not count against its class's concurrency limit.
+    pub fn track_upstream_waits(&mut self) -> Arc<UpstreamWaitTracker> {
+        let tracker = Arc::new(if self.limiter.enabled {
+            let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.class));
+            UpstreamWaitTracker::with_observer(window)
+        } else {
+            UpstreamWaitTracker::new()
+        });
+        self.upstream_wait_tracker = Some(Arc::clone(&tracker));
+        tracker
     }
 
     /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
@@ -526,7 +648,7 @@ impl Drop for AimdPermit<'_> {
             let tracked = self
                 .upstream_wait_tracker
                 .as_ref()
-                .map_or(Duration::ZERO, |t| t.elapsed());
+                .map_or(Duration::ZERO, |t| t.finish());
             let local_work = rtt
                 .saturating_sub(self.upstream_wait_extra)
                 .saturating_sub(tracked);
@@ -601,30 +723,34 @@ impl AimdLimiter {
         let heavy_min = (min_limit / 2).max(1).min(heavy_max);
         let heavy_init = (initial_limit / 2).clamp(heavy_min, heavy_max);
         let heavy_target = target_ms.saturating_mul(4).max(500);
-        let heavy = ClassWindow::new(heavy_init, heavy_min, heavy_max, heavy_target);
+        let mut heavy = ClassWindow::new(heavy_init, heavy_min, heavy_max, heavy_target);
+        // A heavy request holds decoded data between fetches, so it keeps its slot while waiting.
+        heavy.extra_waiting = 0;
 
         Self {
             enabled,
             epoch: Instant::now(),
             hard_max_limit: max_limit,
             total_in_flight: AtomicUsize::new(0),
-            metadata,
-            tile,
-            heavy,
+            metadata: Arc::new(metadata),
+            tile: Arc::new(tile),
+            heavy: Arc::new(heavy),
         }
     }
 
     /// Override the idle recovery step interval across all workload classes (default `1 s`).
     pub fn with_idle_recovery_interval(mut self, interval: Duration) -> Self {
         let ms = (interval.as_millis() as i64).max(1);
-        self.metadata.idle_recovery_interval_ms = ms;
-        self.tile.idle_recovery_interval_ms = ms;
-        self.heavy.idle_recovery_interval_ms = ms;
+        for window in [&mut self.metadata, &mut self.tile, &mut self.heavy] {
+            if let Some(window) = Arc::get_mut(window) {
+                window.idle_recovery_interval_ms = ms;
+            }
+        }
         self
     }
 
     #[inline]
-    fn window(&self, class: WorkloadClass) -> &ClassWindow {
+    fn window(&self, class: WorkloadClass) -> &Arc<ClassWindow> {
         match class {
             WorkloadClass::Metadata => &self.metadata,
             WorkloadClass::Tile => &self.tile,
@@ -754,6 +880,7 @@ impl AimdLimiter {
         AimdSnapshot {
             enabled: self.enabled,
             in_flight: m.in_flight + t.in_flight + h.in_flight,
+            waiting: m.waiting + t.waiting + h.waiting,
             limit: t.limit,
             admitted: m.admitted + t.admitted + h.admitted,
             rejected_429: m.rejected_429 + t.rejected_429 + h.rejected_429,
@@ -778,6 +905,27 @@ mod tests {
         drop((p1, p2, p3, p4));
         assert_eq!(lim.snapshot().in_flight, 0);
         assert!(lim.try_acquire().is_some());
+    }
+
+    #[test]
+    fn requests_waiting_on_an_origin_free_their_slot_within_a_bound() {
+        let lim = AimdLimiter::new(true, 16, 4, 4096, 100);
+        let mut parked = Vec::new();
+        while let Some(mut permit) = lim.try_acquire() {
+            let tracker = permit.track_upstream_waits();
+            tracker.enter();
+            parked.push((permit, tracker));
+        }
+        assert_eq!(parked.len(), 64);
+
+        // Their data arrives together: they all need the CPU now, so nothing new gets in.
+        parked.iter().for_each(|(_, tracker)| tracker.exit());
+        assert!(lim.try_acquire().is_none());
+
+        // A request cancelled mid-wait leaves no slot behind.
+        parked[0].1.enter();
+        drop(parked);
+        assert_eq!(lim.snapshot().in_flight, 0);
     }
 
     #[test]
@@ -1187,5 +1335,74 @@ mod tests {
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("immediate re-admission after saturating drops");
+    }
+
+    #[test]
+    fn aimd_high_rps_isolated_p997_outlier_does_not_ratchet_limit() {
+        // Saturated 20,000 RPS trace with 0.3% isolated slow samples must hold at max limit
+        // (256) instead of ratcheting down on single-sample jitter.
+        let jitter = ClassWindow::new(256, 32, 256, 150);
+        for completion in 0..100_000u64 {
+            let now_ms = completion / 20;
+            let epoch = Instant::now() - Duration::from_millis(now_ms);
+            while Slots::unpack(jitter.slots.load(Ordering::Relaxed)).running
+                < jitter.limit.load(Ordering::Relaxed)
+            {
+                assert!(jitter.try_reserve(epoch));
+                jitter.commit_admitted(epoch);
+            }
+            let is_slow = matches!(completion % 1000, 350 | 550 | 750);
+            jitter.release(
+                epoch,
+                Duration::from_micros(if is_slow { 200_000 } else { 500 }),
+                true,
+            );
+        }
+        assert_eq!(
+            jitter.limit.load(Ordering::Relaxed),
+            256,
+            "0.3% isolated tail jitter at 20k RPS must not shrink Tile limit"
+        );
+
+        // Reaching >= 5% slow completions in a 100-sample window MUST decrease limit.
+        let lim = AimdLimiter::new(true, 128, 32, 256, 150);
+        let held: Vec<_> = (0..24)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
+            .collect();
+        let before = lim.current_limit_for(WorkloadClass::Tile);
+        for i in 0..100 {
+            let dur = if i % 20 == 0 {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_micros(500)
+            };
+            lim.tile.release(lim.epoch, dur, true);
+            lim.tile.slots.fetch_add(ONE_RUNNING, Ordering::AcqRel);
+        }
+        assert!(
+            lim.current_limit_for(WorkloadClass::Tile) < before,
+            ">= 5% slow completions in 100-sample window must trigger multiplicative decrease"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn aimd_high_concurrency_sparse_slow_completions_still_back_off() {
+        // 8 slow completions spaced 2 seconds apart while 24 requests remain in flight must NOT
+        // treat the 2s gap as idle and must back off the limit.
+        let sparse = ClassWindow::new(128, 32, 128, 150);
+        for _ in 0..32 {
+            let epoch = Instant::now();
+            assert!(sparse.try_reserve(epoch));
+            sparse.commit_admitted(epoch);
+        }
+        for completion in 1..=8u64 {
+            let epoch = Instant::now() - Duration::from_secs(completion * 2);
+            sparse.release(epoch, Duration::from_secs(2), true);
+        }
+        assert!(
+            sparse.limit.load(Ordering::Relaxed) < 128,
+            "sparse slow completions 2s apart with 24 requests still in flight must back off"
+        );
     }
 }

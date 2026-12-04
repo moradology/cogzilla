@@ -3,7 +3,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
+use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
@@ -12,11 +12,10 @@ use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_poi
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, cache_control_header, etag_matches};
+use crate::http::responses::{attach_tile_geo_headers, cache_control_header, tagged_binary_response};
 use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
-use http_body_util::Full;
-use hyper::{Method, Response, StatusCode};
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
+use hyper::{Method, StatusCode};
+use hyper::header::HeaderValue;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -306,16 +305,31 @@ async fn handle_point(
     else {
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };
-    let sample = sample_pmtiles_point_elevation(
+    let sample = sample_pmtiles_point(
         io, pmtiles, url, px, py, norm_lon, lat, pp.z, pp.terrain_encoding, pq.nodata,
     )
     .await?;
-    let val_json = if sample.elevation.is_finite() { json!(sample.elevation) } else { Value::Null };
+    let (values_json, band_names, band_descriptions): (Vec<Value>, Vec<String>, Vec<String>) =
+        match sample.values {
+            PmTilesPointValues::Elevation(elev) => (
+                vec![if elev.is_finite() { json!(elev) } else { Value::Null }],
+                vec!["b1".to_owned()],
+                vec!["elevation_m".to_owned()],
+            ),
+            PmTilesPointValues::Raster(vals) => {
+                let names: Vec<String> = (1..=vals.len()).map(|i| format!("b{i}")).collect();
+                let values = vals
+                    .into_iter()
+                    .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+                    .collect();
+                (values, names.clone(), names)
+            }
+        };
     let mut pt = json!({
         "coordinates": [px, py],
-        "values": [val_json],
-        "band_names": ["b1"],
-        "band_descriptions": ["elevation_m"],
+        "values": values_json,
+        "band_names": band_names,
+        "band_descriptions": band_descriptions,
         "zoom": sample.zoom,
     });
     apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
@@ -379,7 +393,7 @@ fn finish_cached_tile(
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
             let etag = crate::tile_cache::compute_tile_etag(Some(meta.validator), &cached.bytes);
-            let mut resp = cached_resp_with_etag(engine, cached.bytes, cached.content_type, etag, meta.if_none_match);
+            let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag, meta.if_none_match);
             attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
             Ok(resp)
         }
@@ -388,28 +402,13 @@ fn finish_cached_tile(
 }
 
 fn cached_resp_with_etag(
-    engine: &TileEngine,
     bytes: Bytes,
     content_type: &'static str,
     etag_hv: HeaderValue,
     if_none_match: Option<&str>,
 ) -> super::super::Resp {
-    let cc = cache_control_header().clone();
-    if let Some(inm) = if_none_match && etag_hv.to_str().is_ok_and(|s| etag_matches(inm, s)) {
-        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
-        let mut resp = Response::new(super::super::RespBody::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        resp.headers_mut().insert(ETAG, etag_hv);
-        resp.headers_mut().insert(CACHE_CONTROL, cc);
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        return resp;
-    }
-    let mut resp = Response::new(super::super::RespBody::Full(Full::new(bytes)));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ETAG, etag_hv);
-    resp.headers_mut().insert(CACHE_CONTROL, cc);
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    resp
+    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
+        .map(super::super::RespBody::Full)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -471,13 +470,13 @@ async fn handle_tile(
 
         // 1. Zero-decode pass-through fast path (re-evaluated per archive on retry so format
         //    changes such as PNG -> JPEG on a .png request fall back to decoded re-encoding).
-        if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
+        let rendered = if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
             let ct = archive
                 .header
                 .tile_type
                 .content_type()
                 .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
-            let rendered = engine
+            engine
                 .tile_cache
                 .get_or_render(cache_key, || {
                     let arch = Arc::clone(&archive);
@@ -487,137 +486,114 @@ async fn handle_tile(
                         Ok((bytes, ct))
                     }
                 })
-                .await;
-            if let Err(ref e) = rendered
-                && attempt == 0
-                && is_source_changed(e)
-            {
-                pmtiles
-                    .archive_cache
-                    .remove_if_same(engine.store.store_id(), url.trim(), &archive);
-                continue;
-            }
-            return finish_cached_tile(
-                engine,
-                rendered,
-                &PmTileCacheMeta {
-                    validator: &archive.validator,
-                    tms_id,
-                    z,
-                    x,
-                    y,
-                    scale_opt,
-                    if_none_match,
+                .await
+        } else {
+            // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
+            let _ = tile_type_image_hint(archive.header.tile_type)?;
+            let terrain_encoding = match pp.terrain_encoding {
+                Some(enc) => Some(enc),
+                None => match archive.metadata(pmtiles).await {
+                    Ok(m) => m.terrain_encoding,
+                    Err(ref e) if attempt == 0 && is_source_changed(e) => {
+                        pmtiles
+                            .archive_cache
+                            .remove_if_same(engine.store.store_id(), url.trim(), &archive);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 },
-                pq,
-            );
-        }
+            };
+            if let Some(ref alg_name) = pq.algorithm
+                && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
+                && def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
+                && terrain_encoding.is_none()
+            {
+                return Err(TilerError::BadRequest(format!(
+                    "algorithm '{alg_name}' requires terrain PMTiles encoding ('terrarium' or 'terrainrgb' in archive metadata or ?terrain_encoding=)"
+                )));
+            }
 
-        // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
-        let _ = tile_type_image_hint(archive.header.tile_type)?;
-        let terrain_encoding = match pp.terrain_encoding {
-            Some(enc) => Some(enc),
-            None => match archive.metadata(pmtiles).await {
-                Ok(m) => m.terrain_encoding,
-                Err(ref e) if attempt == 0 && is_source_changed(e) => {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(engine.store.store_id(), url.trim(), &archive);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            },
-        };
-        if let Some(ref alg_name) = pq.algorithm
-            && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
-            && def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
-            && terrain_encoding.is_none()
-        {
-            return Err(TilerError::BadRequest(format!(
-                "algorithm '{alg_name}' requires terrain PMTiles encoding ('terrarium' or 'terrainrgb' in archive metadata or ?terrain_encoding=)"
-            )));
-        }
+            let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let (base_fmt, content_type) =
+                parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
+            let use_terrain_decode = terrain_encoding.is_some()
+                && (pq.algorithm.is_some()
+                    || !pq.rescale.is_empty()
+                    || pq.colormap_explicit
+                    || pq.custom_colormap_json.is_some()
+                    || pq.expr_raw.is_some()
+                    || matches!(base_fmt, OutputFormat::RawF32 | OutputFormat::Npy)
+                    || content_type == GEOTIFF_CONTENT_TYPE);
 
-        let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-        let (base_fmt, content_type) =
-            parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
-        let use_terrain_decode = terrain_encoding.is_some()
-            && (pq.algorithm.is_some()
-                || !pq.rescale.is_empty()
-                || pq.colormap_explicit
-                || pq.custom_colormap_json.is_some()
-                || pq.expr_raw.is_some()
-                || matches!(base_fmt, OutputFormat::RawF32 | OutputFormat::Npy)
-                || content_type == GEOTIFF_CONTENT_TYPE);
+            let render_params = PmTilesRenderParams {
+                z, x, y, scale_opt,
+                has_explicit_ts: has_explicit_tilesize(pq),
+                requested_tile_size: pq.tile_size,
+                max_ts: crate::config::Config::global().max_tilesize,
+                buffer: pq.buffer,
+                resample: pq.resample,
+                nodata: pq.nodata,
+                return_mask: pq.return_mask,
+                algorithm: pq.algorithm.as_deref(),
+                expr_raw: pq.expr_raw.as_deref(),
+                terrain_encoding,
+                use_terrain_decode,
+                color_formula: color_formula.as_ref(),
+                custom_cmap: custom_cmap.as_ref(),
+            };
 
-        let render_params = PmTilesRenderParams {
-            z, x, y, scale_opt,
-            has_explicit_ts: has_explicit_tilesize(pq),
-            requested_tile_size: pq.tile_size,
-            max_ts: crate::config::Config::global().max_tilesize,
-            buffer: pq.buffer,
-            resample: pq.resample,
-            nodata: pq.nodata,
-            return_mask: pq.return_mask,
-            algorithm: pq.algorithm.as_deref(),
-            expr_raw: pq.expr_raw.as_deref(),
-            terrain_encoding,
-            use_terrain_decode,
-            color_formula: color_formula.as_ref(),
-            custom_cmap: custom_cmap.as_ref(),
-        };
-
-        let rendered = engine
-            .tile_cache
-            .get_or_render(cache_key, || {
-                let arch = Arc::clone(&archive);
-                let params = &render_params;
-                async move {
-                    let out = render_pmtiles_decoded(
-                        pmtiles,
-                        engine.gpu.as_deref(),
-                        &engine.stats,
-                        engine.tiler.cpu_render_semaphore(),
-                        &arch,
-                        params,
-                        |data_bands, sample_type| {
-                            let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
-                            let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
-                            if !matches!(
-                                eff_fmt,
-                                OutputFormat::RawF32
-                                    | OutputFormat::RawF64
-                                    | OutputFormat::Npy
-                                    | OutputFormat::NpyF64
-                            ) {
-                                match style {
-                                    cogzilla_tiler::RenderStyle::MultiBand { .. } => {
-                                        return Err(TilerError::BadRequest(
-                                            "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
-                                                .into(),
-                                        ));
+            engine
+                .tile_cache
+                .get_or_render(cache_key, || {
+                    let arch = Arc::clone(&archive);
+                    let params = &render_params;
+                    async move {
+                        let out = render_pmtiles_decoded(
+                            pmtiles,
+                            engine.gpu.as_deref(),
+                            &engine.stats,
+                            engine.tiler.cpu_render_semaphore(),
+                            &arch,
+                            params,
+                            |data_bands, sample_type| {
+                                let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
+                                let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
+                                if !matches!(
+                                    eff_fmt,
+                                    OutputFormat::RawF32
+                                        | OutputFormat::RawF64
+                                        | OutputFormat::Npy
+                                        | OutputFormat::NpyF64
+                                ) {
+                                    match style {
+                                        cogzilla_tiler::RenderStyle::MultiBand { .. } => {
+                                            return Err(TilerError::BadRequest(
+                                                "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        cogzilla_tiler::RenderStyle::ExprMulti { .. } => {
+                                            return Err(TilerError::BadRequest(
+                                                "multi-expression output (2 or 4..=15 expressions) is only supported for numeric .tif, .npy, or .f32 output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        _ => {}
                                     }
-                                    cogzilla_tiler::RenderStyle::ExprMulti { .. } => {
-                                        return Err(TilerError::BadRequest(
-                                            "multi-expression output (2 or 4..=15 expressions) is only supported for numeric .tif, .npy, or .f32 output"
-                                                .into(),
-                                        ));
-                                    }
-                                    _ => {}
                                 }
-                            }
-                            let bands = crate::http::band_request::build_band_request_from_style(&style)?;
-                            Ok((bands, eff_fmt))
-                        },
-                    )
-                    .await?;
-                    let final_bytes = finalize_pmtiles_output(
-                        out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
-                    );
-                    Ok((final_bytes, content_type))
-                }
-            })
-            .await;
+                                let bands = crate::http::band_request::build_band_request_from_style(&style)?;
+                                Ok((bands, eff_fmt))
+                            },
+                        )
+                        .await?;
+                        let final_bytes = finalize_pmtiles_output(
+                            out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
+                        );
+                        Ok((final_bytes, content_type))
+                    }
+                })
+                .await
+        };
 
         if let Err(ref e) = rendered
             && attempt == 0
@@ -655,8 +631,9 @@ mod tests {
     use crate::tile_cache::CachedTile;
     use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
     use cogzilla_tiler::encode::encode_rgba_output;
-    use http_body_util::BodyExt;
+    use http_body_util::{BodyExt, Full};
     use hyper::Request;
+    use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG};
     use hyper::header::ALLOW;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -902,7 +879,6 @@ mod tests {
         let body_200 = resp_200.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_200, payload);
         assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 1);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 0);
 
         // Matching If-None-Match -> 304 Not Modified with empty body
         let meta_304 = PmTileCacheMeta { if_none_match: Some(&etag), ..meta_200 };
@@ -913,13 +889,11 @@ mod tests {
         let body_304 = resp_304.into_body().collect().await.unwrap().to_bytes();
         assert!(body_304.is_empty());
         assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 2);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
 
-        // Non-matching If-None-Match -> 200 OK without incrementing 304 counter
+        // Non-matching If-None-Match -> 200 OK
         let meta_miss = PmTileCacheMeta { if_none_match: Some("\"different\""), ..meta_200 };
         let resp_miss = finish_cached_tile(&engine, Ok(make_cached(payload)), &meta_miss, &pq).unwrap();
         assert_eq!(resp_miss.status(), StatusCode::OK);
-        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
 
         // Error propagates without incrementing tiles_served
         let before = engine.stats.tiles_served.load(Ordering::Relaxed);
@@ -1222,5 +1196,179 @@ mod tests {
         assert_eq!(pt["zoom"], json!(1));
         let elev = pt["values"][0].as_f64().expect("finite elevation");
         assert!((elev - 100.0).abs() < 1e-3, "expected ~100.0m, got {elev}");
+    }
+
+    #[tokio::test]
+    async fn handle_tile_serves_z30_tile_with_tight_e7_bounds() {
+        let tile_png = solid_rgba_png(4, [42, 84, 126, 255]);
+        let mut builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "z30-tight-bounds-test"
+        }));
+        let (z, x, y) = (30u8, 536_870_912u32, 536_870_912u32);
+        builder.add_tile(z, x, y, tile_png.clone()).unwrap();
+        let file = TempPmTiles::write("routes_tile_z30_tight_bounds", &builder.build().unwrap());
+        let url = file.url();
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Stored z30 tile with tight E7-rounded bounds must return 200 OK with exact bytes.
+        let (status, headers, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/{z}/{x}/{y}.png?url={url}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(body.as_ref(), tile_png.as_slice());
+
+        // Adjacent boundary-touching z30 neighbor must still return 404 Not Found.
+        let (status, _, _) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/{z}/{}/{y}.png?url={url}", x - 1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handle_point_rgb_rgba_mvt_and_filters_issue_1875() {
+        // 1. Exact #1875 repro: 3-channel RGB PNG with [100, 150, 200] at 1/1/0, no terrain encoding.
+        let mut rgb_px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rgb_px.extend_from_slice(&[100, 150, 200, 255]);
+        }
+        let rgb_png = encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        let mut rgb_builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "ordinary-rgb"
+        }));
+        rgb_builder.add_tile(1, 1, 0, rgb_png).unwrap();
+        let rgb_file = TempPmTiles::write("routes_point_rgb_1875", &rgb_builder.build().unwrap());
+        let rgb_url = rgb_file.url();
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Plain RGB point query -> 200 OK with [100, 150, 200]
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/45,30?url={rgb_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt["coordinates"], json!([45.0, 30.0]));
+        assert_eq!(pt["values"], json!([100.0, 150.0, 200.0]));
+        assert_eq!(pt["band_names"], json!(["b1", "b2", "b3"]));
+        assert_eq!(pt["band_descriptions"], json!(["b1", "b2", "b3"]));
+        assert_eq!(pt["zoom"], json!(1));
+
+        // bidx filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&bidx=3&bidx=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_bidx: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_bidx["values"], json!([200.0, 100.0]));
+        assert_eq!(pt_bidx["band_names"], json!(["b3", "b1"]));
+        assert_eq!(pt_bidx["band_descriptions"], json!(["b3", "b1"]));
+
+        // expression filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&expression=(b1%2Bb2%2Bb3)/3"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_expr: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_expr["values"], json!([150.0]));
+        assert_eq!(pt_expr["band_names"], json!(["b1"]));
+        assert_eq!(pt_expr["band_descriptions"], json!(["(b1+b2+b3)/3"]));
+
+        // nodata filtering on RGB point
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&nodata=150"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_nd: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_nd["values"], json!([100.0, null, 200.0]));
+
+        // Control: terrain_encoding=terrarium still returns elevation in meters
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/point/45,30?url={rgb_url}&terrain_encoding=terrarium"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_terr: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_terr["band_names"], json!(["b1"]));
+        assert_eq!(pt_terr["band_descriptions"], json!(["elevation_m"]));
+        let elev = pt_terr["values"][0].as_f64().expect("finite elevation");
+        assert!((elev - (-7017.21875)).abs() < 1e-3, "expected ~-7017.21875, got {elev}");
+
+        // Point outside single-tile archive bounds -> 404 Not Found
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,45?url={rgb_url}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Interior sparse hole (1/0/0 absent inside bounds spanning 1/1/0 and 1/0/1) -> 204 No Content
+        let mut sparse_builder = PmTilesBuilder::new(TileType::Png);
+        let sparse_png = encode_rgba_output(4, 4, &rgb_px, OutputFormat::Png, false).to_vec();
+        sparse_builder.add_tile(1, 1, 0, sparse_png.clone()).unwrap();
+        sparse_builder.add_tile(1, 0, 1, sparse_png).unwrap();
+        let sparse_file = TempPmTiles::write("routes_point_rgb_sparse_1875", &sparse_builder.build().unwrap());
+        let sparse_url = sparse_file.url();
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,45?url={sparse_url}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // 2. RGBA PNG with opaque left half and transparent right half
+        let mut rgba_px = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 255]);
+                } else {
+                    rgba_px.extend_from_slice(&[10, 20, 30, 0]);
+                }
+            }
+        }
+        let rgba_png = encode_rgba_output(4, 4, &rgba_px, OutputFormat::Png, true).to_vec();
+        let mut rgba_builder = PmTilesBuilder::new(TileType::Png);
+        rgba_builder.add_tile(0, 0, 0, rgba_png).unwrap();
+        let rgba_file = TempPmTiles::write("routes_point_rgba_1875", &rgba_builder.build().unwrap());
+        let rgba_url = rgba_file.url();
+
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,0?url={rgba_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_opaque: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_opaque["values"], json!([10.0, 20.0, 30.0]));
+        assert_eq!(pt_opaque["band_names"], json!(["b1", "b2", "b3"]));
+
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/90,0?url={rgba_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt_trans: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt_trans["values"], json!([null, null, null]));
+        assert_eq!(pt_trans["band_names"], json!(["b1", "b2", "b3"]));
+
+        // 3. MVT vector archive -> 400 Bad Request
+        let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt);
+        mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        let mvt_file = TempPmTiles::write("routes_point_mvt_1875", &mvt_builder.build().unwrap());
+        let mvt_url = mvt_file.url();
+        let (status, _, _) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/0,0?url={mvt_url}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

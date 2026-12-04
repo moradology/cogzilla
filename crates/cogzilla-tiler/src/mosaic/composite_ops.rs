@@ -19,19 +19,17 @@ use crate::array_type::wider_type;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::encode::encode_rgba_output;
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldF64Params, RawSceneFoldParams, SceneCrsBboxParams,
+    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams,
     SceneRenderStep, classify_scene_render_result, default_raw_band_count,
     push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold, reads_whole_numbers,
     render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
-
-const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
@@ -399,9 +397,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             if !push_raw_f64_scene_to_fold(
                 &mut fold_f64,
                 &mut taken,
-                &RawSceneFoldF64Params {
+                bands.output_bands().max(1),
+                &RawSceneFoldParams {
                     raw: &raw,
-                    expected_nb: bands.output_bands().max(1),
+                    score_raw: None,
                     n_px: total_px,
                     method,
                     integer,
@@ -465,6 +464,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldParams {
                     raw: &raw,
+                    score_raw: None,
                     n_px: total_px,
                     method,
                     integer,
@@ -1041,9 +1041,10 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             if !push_raw_f64_scene_to_fold(
                 &mut fold_f64,
                 &mut taken,
-                &RawSceneFoldF64Params {
+                bands.output_bands().max(1),
+                &RawSceneFoldParams {
                     raw: &raw,
-                    expected_nb: bands.output_bands().max(1),
+                    score_raw: None,
                     n_px: total_px,
                     method,
                     integer,
@@ -1066,6 +1067,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             &mut taken,
             &RawSceneFoldParams {
                 raw: &raw,
+                score_raw: None,
                 n_px: total_px,
                 method,
                 integer,
@@ -1265,9 +1267,10 @@ fn resolve_mosaic_stats_bands(
     } else {
         for &b in opts.bidx {
             if b == 0 || b > data_bands {
-                return Err(TilerError::BadRequest(format!(
-                    "band index b{b} out of range (dataset has {data_bands} bands)"
-                )));
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b),
+                    usize::from(data_bands),
+                ));
             }
         }
         opts.bidx.to_vec()

@@ -31,7 +31,8 @@ use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
-    GpuTileBatcher, GpuWeightedStatsReducer, OwnedCoordPlan, PolicyOverride,
+    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, OwnedCoordPlan, PolicyOverride,
+    StatsPipeline,
 };
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
@@ -313,6 +314,32 @@ impl GpuBackend {
         decision.use_gpu
     }
 
+    /// Deterministic policy gate for operations whose GPU vs CPU outputs differ in
+    /// representation (1024-bin GPU statistics approximation, GPU vs CPU JPEG bytes/ETags):
+    /// - `PolicyOverride::Never` -> record `PolicyForcedCpu` decline and return `false`.
+    /// - `PolicyOverride::Always` -> return `true` (hard shader caps must already be checked).
+    /// - `PolicyOverride::Auto` -> deterministic `pixels >= min_pixels` cutoff alone, so
+    ///   dynamic `DispatchPolicy` calibration, cache state, and concurrent load cannot flip results.
+    #[inline]
+    pub(super) fn allow_deterministic_gpu(&self, pixels: usize, min_pixels: usize) -> bool {
+        match self.policy.override_mode {
+            PolicyOverride::Never => {
+                self.policy_declines[GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => {
+                if pixels < min_pixels {
+                    self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn map_gpu_result<T>(&self, res: Result<T, GpuError>) -> Option<T> {
         match res {
@@ -339,6 +366,276 @@ impl GpuBackend {
     }
 }
 
+pub(crate) enum PreparedGpuBboxPost {
+    RawF32,
+    Rgba {
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    StyledIndexed {
+        dst_w: usize,
+        dst_h: usize,
+        rgb_lut: Box<[[u8; 3]; 256]>,
+    },
+}
+
+/// Owned GPU bbox job prepared under CPU permits so the caller can drop CPU/heavy permits
+/// before asynchronously awaiting the coalescer result.
+pub(crate) struct PreparedGpuBboxJob {
+    pub(super) job: CoalescedJob,
+    pub(super) post: PreparedGpuBboxPost,
+}
+
+pub(crate) enum CompletedGpuBboxPost {
+    RawF32,
+    PreEncodedNpy,
+    Rgba {
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    StyledIndexed {
+        dst_w: usize,
+        dst_h: usize,
+        rgb_lut: Box<[[u8; 3]; 256]>,
+    },
+    JpegCoeffs {
+        dst_w: usize,
+        dst_h: usize,
+        quality: u8,
+    },
+}
+
+/// Readback payload returned by [`GpuBackend::await_prepared_bbox_job`], ready for CPU encoding.
+pub(crate) struct CompletedGpuBboxJob {
+    pub(super) raw: Vec<u8>,
+    pub(super) post: CompletedGpuBboxPost,
+}
+
+impl CompletedGpuBboxJob {
+    #[inline]
+    pub(crate) fn is_pre_encoded_npy(&self) -> bool {
+        matches!(self.post, CompletedGpuBboxPost::PreEncodedNpy)
+    }
+}
+
+struct PooledNpyEntry {
+    buf: Vec<u8>,
+    _lease: cogzilla_raster::WorkingMemoryLease,
+    returned_at: std::time::Instant,
+}
+
+/// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations.
+/// Each retained buffer is charged to the owning [`cogzilla_raster::WorkingMemoryBudget`] via a
+/// `WorkingMemoryLease`, expires after 5 s idle, and uses LRU eviction so odd sizes never wedge
+/// the pool or cause OOM in tight containers.
+fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<PooledNpyEntry>>> {
+    static POOL: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+}
+
+fn bulk_npy_pool_max_cached() -> usize {
+    static MAX_CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_CACHED.get_or_init(|| {
+        std::env::var("COGZILLA_BULK_BUF_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+    })
+}
+
+const MAX_POOLED_NPY_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+const POOLED_NPY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Immediately drop all idle pooled `.npy` buffers (releasing their `WorkingMemoryLease`s)
+/// when an unrelated request encounters working-memory pressure. Returns bytes freed.
+fn drain_bulk_npy_pool() -> usize {
+    let mut freed = 0usize;
+    if let Ok(mut pool) = bulk_npy_pool().lock() {
+        for entry in pool.drain(..) {
+            freed = freed.saturating_add(entry.buf.capacity());
+        }
+    }
+    freed
+}
+
+fn bulk_npy_pool_reclaimer() -> &'static Arc<dyn Fn() -> usize + Send + Sync> {
+    static RECLAIMER: std::sync::OnceLock<Arc<dyn Fn() -> usize + Send + Sync>> =
+        std::sync::OnceLock::new();
+    RECLAIMER.get_or_init(|| Arc::new(drain_bulk_npy_pool))
+}
+
+/// Wake the single lazy OS-thread reaper so idle pooled `.npy` buffers and their
+/// `WorkingMemoryLease`s are released promptly after [`POOLED_NPY_IDLE_TTL`], regardless of
+/// whether the response was dropped inside a Tokio runtime or on a plain OS thread.
+fn notify_npy_pool_reaper() {
+    static REAPER: std::sync::OnceLock<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>> =
+        std::sync::OnceLock::new();
+    let signal = REAPER.get_or_init(|| {
+        let pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let bg_pair = Arc::clone(&pair);
+        let bg_pool = Arc::clone(bulk_npy_pool());
+        let _ = std::thread::Builder::new()
+            .name("cogzilla-npy-reaper".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg_pair;
+                loop {
+                    let next_wait = {
+                        let mut g = match bg_pool.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        let now = std::time::Instant::now();
+                        purge_expired_pool_entries(&mut g, now);
+                        g.iter()
+                            .map(|e| {
+                                POOLED_NPY_IDLE_TTL
+                                    .saturating_sub(now.saturating_duration_since(e.returned_at))
+                            })
+                            .min()
+                    };
+                    let mut pending = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if *pending {
+                        *pending = false;
+                        continue;
+                    }
+                    match next_wait {
+                        Some(dur) => {
+                            let (guard, _) = cvar
+                                .wait_timeout(
+                                    pending,
+                                    dur.max(std::time::Duration::from_millis(10)),
+                                )
+                                .unwrap_or_else(|e| e.into_inner());
+                            drop(guard);
+                        }
+                        None => {
+                            let guard = cvar.wait(pending).unwrap_or_else(|e| e.into_inner());
+                            drop(guard);
+                        }
+                    }
+                }
+            });
+        pair
+    });
+    if let Ok(mut pending) = signal.0.lock() {
+        *pending = true;
+        signal.1.notify_one();
+    }
+}
+
+fn purge_expired_pool_entries(pool: &mut Vec<PooledNpyEntry>, now: std::time::Instant) {
+    pool.retain(|e| now.saturating_duration_since(e.returned_at) < POOLED_NPY_IDLE_TTL);
+}
+
+fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
+    let popped = if bulk_npy_pool_max_cached() > 0
+        && out_len >= 64 * 1024 * 1024
+        && let Ok(mut pool) = bulk_npy_pool().lock()
+    {
+        let now = std::time::Instant::now();
+        purge_expired_pool_entries(&mut pool, now);
+        // Match within a bounded size class (+25% max slack) so a 64 MiB request never checks out
+        // and retains a 256 MiB backing allocation.
+        let max_cap = out_len.saturating_add(out_len / 4);
+        pool.iter()
+            .position(|e| e.buf.capacity() >= out_len && e.buf.capacity() <= max_cap)
+            .map(|pos| pool.swap_remove(pos).buf)
+    } else {
+        None
+    };
+    // Resize outside the pool mutex so zero-filling never blocks other checkouts/returns.
+    if let Some(mut buf) = popped {
+        if buf.len() != out_len {
+            buf.resize(out_len, 0);
+        }
+        return buf;
+    }
+    vec![0u8; out_len]
+}
+
+struct PooledNpyBytes {
+    buf: Vec<u8>,
+    pool: Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>,
+    working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    max_cached: usize,
+}
+
+impl AsRef<[u8]> for PooledNpyBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledNpyBytes {
+    fn drop(&mut self) {
+        if self.max_cached == 0 {
+            return;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        let cap = buf.capacity();
+        // Only retain if within size bounds AND the working-memory budget can comfortably hold
+        // the idle buffer (at most 1/4 of a finite budget) — charging its lease while pooled.
+        let budget_limit = self.working_mem.limit_bytes();
+        let fits_budget = budget_limit == u64::MAX || (cap as u64) <= budget_limit / 4;
+        if !(64 * 1024 * 1024..=MAX_POOLED_NPY_TOTAL_BYTES).contains(&cap) || !fits_budget {
+            return;
+        }
+        let Some(lease) = self.working_mem.try_acquire_optional(cap as u64) else {
+            return;
+        };
+        if let Ok(mut pool) = self.pool.lock() {
+            let now = std::time::Instant::now();
+            purge_expired_pool_entries(&mut pool, now);
+            // LRU eviction: drop oldest entries until count and total-byte caps fit.
+            while pool.len() >= self.max_cached
+                || pool
+                    .iter()
+                    .map(|e| e.buf.capacity())
+                    .sum::<usize>()
+                    .saturating_add(cap)
+                    > MAX_POOLED_NPY_TOTAL_BYTES
+            {
+                if let Some((oldest_idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.returned_at)
+                {
+                    pool.swap_remove(oldest_idx);
+                } else {
+                    break;
+                }
+            }
+            if pool.len() < self.max_cached
+                && pool
+                    .iter()
+                    .map(|e| e.buf.capacity())
+                    .sum::<usize>()
+                    .saturating_add(cap)
+                    <= MAX_POOLED_NPY_TOTAL_BYTES
+            {
+                pool.push(PooledNpyEntry {
+                    buf,
+                    _lease: lease,
+                    returned_at: now,
+                });
+                drop(pool);
+                self.working_mem
+                    .register_reclaimer(Arc::clone(bulk_npy_pool_reclaimer()));
+                notify_npy_pool_reaper();
+            }
+        }
+    }
+}
+
 struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
@@ -359,7 +656,7 @@ fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
 /// Maximum post-overview GDAL kernel scale eligible for widened GPU shading (up to 24 taps per
 /// axis for Lanczos3, fitting in the shader's precomputed 32-tap 1D horizontal weight buffer).
 /// Larger shrink ratios stay on the CPU path.
-const MAX_GPU_WIDEN_SCALE: f32 = 4.0;
+const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
 
 /// [`map_resample`] for pipelines whose WGSL shaders implement GDAL widened convolution
 /// (`Colormap`, `Rgb`, `Expr`). Removes the GPU-to-CPU cliff for downsampling `1.05 < scale <= 4.0`.
@@ -916,11 +1213,19 @@ impl GpuBackend {
             "cogzilla GPU backend initialized"
         );
         let coalesce_us = if ctx.info.unified_memory { 400 } else { 250 };
-        let coalescer = GpuCoalescer::new(&ctx, 32, coalesce_us);
+        let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
+        let stats_pipeline = Arc::new(StatsPipeline::new(&ctx.device));
+        let coalescer = GpuCoalescer::with_shared_pipelines(
+            &ctx,
+            32,
+            coalesce_us,
+            Arc::clone(&jpeg_pipeline),
+            Arc::clone(&stats_pipeline),
+        );
         let mosaic = Mutex::new(GpuMosaicCompositor::new(&ctx));
         let batcher = Mutex::new(GpuTileBatcher::new(&ctx));
-        let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
-        let stats = Mutex::new(GpuStatsReducer::new(&ctx));
+        let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
+        let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
         Some(Arc::new(Self {
@@ -1117,6 +1422,12 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
+        // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
+        // `PolicyOverride::Always` cannot dispatch unsupported band counts.
+        if srcs.is_empty() || srcs.len() > 8 {
+            self.record_fallback(GpuFallbackReason::Unsupported);
+            return None;
+        }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
         let band_upload_bytes: usize = if warm_slab.is_some() {
             0
@@ -1138,7 +1449,10 @@ impl GpuBackend {
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
     }
 
-    pub(super) fn submit_coalesced_sync(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+    pub(super) fn submit_coalesced_sync(
+        &self,
+        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+    ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -1146,7 +1460,337 @@ impl GpuBackend {
         self.map_gpu_result(self.coalescer.submit(job))
     }
 
-    async fn submit_coalesced_async(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+    pub(crate) async fn await_prepared_bbox_job(
+        &self,
+        prepared: PreparedGpuBboxJob,
+        direct_npy_mask: Option<bool>,
+    ) -> Option<CompletedGpuBboxJob> {
+        let (_active, _guard) = self.enter_in_flight();
+        match prepared.post {
+            PreparedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => {
+                if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
+                    let coeffs = self
+                        .submit_coalesced_async(prepared.job.with_jpeg(quality))
+                        .await?;
+                    return Some(CompletedGpuBboxJob {
+                        raw: coeffs,
+                        post: CompletedGpuBboxPost::JpegCoeffs {
+                            dst_w,
+                            dst_h,
+                            quality,
+                        },
+                    });
+                }
+                let raw = self.submit_coalesced_async(prepared.job).await?;
+                Some(CompletedGpuBboxJob {
+                    raw,
+                    post: CompletedGpuBboxPost::Rgba {
+                        dst_w,
+                        dst_h,
+                        format,
+                        return_mask,
+                    },
+                })
+            }
+            PreparedGpuBboxPost::StyledIndexed {
+                dst_w,
+                dst_h,
+                rgb_lut,
+            } => {
+                let raw = self.submit_coalesced_async(prepared.job).await?;
+                Some(CompletedGpuBboxJob {
+                    raw,
+                    post: CompletedGpuBboxPost::StyledIndexed {
+                        dst_w,
+                        dst_h,
+                        rgb_lut,
+                    },
+                })
+            }
+            PreparedGpuBboxPost::RawF32 => {
+                const BULK_STRIP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+                const DEFAULT_BULK_STRIP_ROWS: usize = 256;
+                match prepared.job {
+                    CoalescedJob::MultiBandF32 { slab, plan, mode } => {
+                        let (dst_w, dst_h) = plan.dst_dims();
+                        let nb = slab.num_bands as usize;
+                        let plane_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                        let total_bytes = plane_bytes.saturating_mul(nb);
+                        let strip_rows = match &plan {
+                            OwnedCoordPlan::Grid2D { .. }
+                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
+                            {
+                                dst_h / 16
+                            }
+                            _ => DEFAULT_BULK_STRIP_ROWS,
+                        };
+                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
+                            && dst_h > strip_rows
+                            && plan.all_strips_unwidened(mode, strip_rows)
+                        {
+                            let row_bytes = dst_w * 4;
+                            if let Some(return_mask) = direct_npy_mask {
+                                let out_bands = if return_mask { nb + 1 } else { nb };
+                                let hdr = cogzilla_kernel::encode_npy_f32_header(
+                                    out_bands,
+                                    dst_h as u32,
+                                    dst_w as u32,
+                                );
+                                let hdr_len = hdr.len();
+                                let out_len = hdr_len + out_bands * plane_bytes;
+                                // Checkout a pre-faulted buffer from the bulk pool (or allocate on
+                                // a blocking thread) so 65k page faults never stall Tokio workers.
+                                let mut out = tokio::task::spawn_blocking(move || {
+                                    let mut buf = checkout_bulk_npy_buf(out_len);
+                                    buf[..hdr_len].copy_from_slice(&hdr);
+                                    buf
+                                })
+                                .await
+                                .ok()?;
+                                let mut y0 = 0usize;
+                                while y0 < dst_h {
+                                    let y1 = (y0 + strip_rows).min(dst_h);
+                                    let strip_h = y1 - y0;
+                                    let strip_plan = plan.slice_rows(y0, y1)?;
+                                    let strip_raw = self
+                                        .submit_coalesced_async(CoalescedJob::MultiBandF32 {
+                                            slab: Arc::clone(&slab),
+                                            plan: strip_plan,
+                                            mode,
+                                        })
+                                        .await?;
+                                    let strip_plane_bytes = strip_h * row_bytes;
+                                    if strip_raw.len() != strip_plane_bytes * nb {
+                                        return None;
+                                    }
+                                    // Scatter bands + compute cache-hot mask on a blocking thread
+                                    // so Tokio async workers stay 100% non-blocking for tiles.
+                                    out = tokio::task::spawn_blocking(move || {
+                                        let valid_le = 255.0f32.to_le_bytes();
+                                        let zero_le = 0.0f32.to_le_bytes();
+                                        for b in 0..nb {
+                                            let src_off = b * strip_plane_bytes;
+                                            let dst_off =
+                                                hdr_len + b * plane_bytes + y0 * row_bytes;
+                                            out[dst_off..dst_off + strip_plane_bytes]
+                                                .copy_from_slice(
+                                                    &strip_raw[src_off..src_off + strip_plane_bytes],
+                                                );
+                                        }
+                                        if return_mask {
+                                            let mask_dst_off =
+                                                hdr_len + nb * plane_bytes + y0 * row_bytes;
+                                            let mask_slice = &mut out
+                                                [mask_dst_off..mask_dst_off + strip_plane_bytes];
+                                            for (px, dst_slot) in
+                                                mask_slice.chunks_exact_mut(4).enumerate()
+                                            {
+                                                let px_off = px * 4;
+                                                let mut any_valid = false;
+                                                for b in 0..nb {
+                                                    let off = b * strip_plane_bytes + px_off;
+                                                    let bits = u32::from_le_bytes([
+                                                        strip_raw[off],
+                                                        strip_raw[off + 1],
+                                                        strip_raw[off + 2],
+                                                        strip_raw[off + 3],
+                                                    ]);
+                                                    if (bits & 0x7f80_0000) != 0x7f80_0000 {
+                                                        any_valid = true;
+                                                        break;
+                                                    }
+                                                }
+                                                dst_slot.copy_from_slice(if any_valid {
+                                                    &valid_le
+                                                } else {
+                                                    &zero_le
+                                                });
+                                            }
+                                        }
+                                        out
+                                    })
+                                    .await
+                                    .ok()?;
+                                    y0 = y1;
+                                }
+                                return Some(CompletedGpuBboxJob {
+                                    raw: out,
+                                    post: CompletedGpuBboxPost::PreEncodedNpy,
+                                });
+                            }
+                            let mut full_raw = vec![0u8; total_bytes];
+                            let mut y0 = 0usize;
+                            while y0 < dst_h {
+                                let y1 = (y0 + strip_rows).min(dst_h);
+                                let strip_h = y1 - y0;
+                                let strip_plan = plan.slice_rows(y0, y1)?;
+                                let strip_raw = self
+                                    .submit_coalesced_async(CoalescedJob::MultiBandF32 {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                    })
+                                    .await?;
+                                let strip_plane_bytes = strip_h * row_bytes;
+                                if strip_raw.len() != strip_plane_bytes * nb {
+                                    return None;
+                                }
+                                for b in 0..nb {
+                                    let src_off = b * strip_plane_bytes;
+                                    let dst_off = b * plane_bytes + y0 * row_bytes;
+                                    full_raw[dst_off..dst_off + strip_plane_bytes].copy_from_slice(
+                                        &strip_raw[src_off..src_off + strip_plane_bytes],
+                                    );
+                                }
+                                y0 = y1;
+                            }
+                            return Some(CompletedGpuBboxJob {
+                                raw: full_raw,
+                                post: CompletedGpuBboxPost::RawF32,
+                            });
+                        }
+                        let raw = self
+                            .submit_coalesced_async(CoalescedJob::MultiBandF32 { slab, plan, mode })
+                            .await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                    CoalescedJob::Colormap {
+                        slab,
+                        plan,
+                        mode,
+                        rescale_min,
+                        rescale_max,
+                        lut_u32,
+                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                    } => {
+                        let (dst_w, dst_h) = plan.dst_dims();
+                        let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                        let strip_rows = match &plan {
+                            OwnedCoordPlan::Grid2D { .. }
+                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
+                            {
+                                dst_h / 16
+                            }
+                            _ => DEFAULT_BULK_STRIP_ROWS,
+                        };
+                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
+                            && dst_h > strip_rows
+                            && plan.all_strips_unwidened(mode, strip_rows)
+                        {
+                            let mut full_raw = Vec::with_capacity(total_bytes);
+                            let mut y0 = 0usize;
+                            while y0 < dst_h {
+                                let y1 = (y0 + strip_rows).min(dst_h);
+                                let strip_plan = plan.slice_rows(y0, y1)?;
+                                let strip_raw = self
+                                    .submit_coalesced_async(CoalescedJob::Colormap {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                        rescale_min,
+                                        rescale_max,
+                                        lut_u32,
+                                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                                    })
+                                    .await?;
+                                full_raw.extend_from_slice(&strip_raw);
+                                y0 = y1;
+                            }
+                            return Some(CompletedGpuBboxJob {
+                                raw: full_raw,
+                                post: CompletedGpuBboxPost::RawF32,
+                            });
+                        }
+                        let raw = self
+                            .submit_coalesced_async(CoalescedJob::Colormap {
+                                slab,
+                                plan,
+                                mode,
+                                rescale_min,
+                                rescale_max,
+                                lut_u32,
+                                output: cogzilla_gpu::CoalescedOutput::RawF32,
+                            })
+                            .await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                    other => {
+                        let raw = self.submit_coalesced_async(other).await?;
+                        Some(CompletedGpuBboxJob {
+                            raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_prepared_bbox_job(
+        &self,
+        completed: CompletedGpuBboxJob,
+        working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Bytes {
+        match completed.post {
+            CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
+            CompletedGpuBboxPost::PreEncodedNpy => {
+                let max_cached = bulk_npy_pool_max_cached();
+                if max_cached > 0 && completed.raw.capacity() >= 64 * 1024 * 1024 {
+                    Bytes::from_owner(PooledNpyBytes {
+                        buf: completed.raw,
+                        pool: Arc::clone(bulk_npy_pool()),
+                        working_mem: Arc::clone(working_mem),
+                        max_cached,
+                    })
+                } else {
+                    Bytes::from(completed.raw)
+                }
+            }
+            CompletedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => {
+                if format == OutputFormat::RawRgba {
+                    Bytes::from(completed.raw)
+                } else {
+                    self.encode_rgba_output(dst_w, dst_h, &completed.raw, format, return_mask)
+                }
+            }
+            CompletedGpuBboxPost::StyledIndexed {
+                dst_w,
+                dst_h,
+                rgb_lut,
+            } => encode_indexed_u8_png(&completed.raw, dst_w as u32, dst_h as u32, &rgb_lut),
+            CompletedGpuBboxPost::JpegCoeffs {
+                dst_w,
+                dst_h,
+                quality,
+            } => Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
+                &completed.raw,
+                dst_w as u32,
+                dst_h as u32,
+                quality,
+            )),
+        }
+    }
+
+    async fn submit_coalesced_async(
+        &self,
+        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+    ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -1219,11 +1863,21 @@ impl GpuBackend {
         }
     }
 
-    /// Encode an RGBA8 image buffer, automatically routing large `.jpg` outputs through
-    /// `GpuJpegEncoder` (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) above the
-    /// adapter-calibrated pixel crossover:
-    /// - Discrete / Vulkan (`!unified_memory`): `>= 512×512` (`262_144` px, 2.12×–3.23× faster)
-    /// - Unified / Metal (`unified_memory`): `>= 1024×1024` (`1_048_576` px, 1.01×–2.48× faster)
+    /// Deterministic `Auto` minimum pixel cutoff for GPU JPEG encoding (`1024×1024` on unified
+    /// memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always produce
+    /// identical JPEG bytes/ETags across both fused and standalone paths.
+    #[inline]
+    fn jpeg_auto_min_pixels(&self) -> usize {
+        if self.ctx.info.unified_memory {
+            1024 * 1024
+        } else {
+            512 * 512
+        }
+    }
+
+    /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`
+    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) via deterministic size cutoffs under
+    /// `Auto` (or `Always`/`Never` overrides).
     pub fn encode_rgba_output(
         &self,
         dst_w: usize,
@@ -1232,31 +1886,53 @@ impl GpuBackend {
         format: OutputFormat,
         return_mask: bool,
     ) -> Bytes {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px
-                && let Ok(mut enc) = self.jpeg.lock()
-                    && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality) {
-                        return Bytes::from(jpg);
-                    }
+        if let OutputFormat::Jpeg { quality } = format
+            && self.ctx.is_healthy()
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.jpeg_auto_min_pixels(),
+            )
+            && let Ok(mut enc) = self.jpeg.lock()
+            && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
+        {
+            return Bytes::from(jpg);
         }
         crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }
 
+    /// Non-recording query used when estimating readback bytes before the primary dispatch gate.
+    fn would_use_fused_jpeg(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> bool {
+        if !matches!(format, OutputFormat::Jpeg { .. })
+            || dst_w == 0
+            || dst_h == 0
+            || dst_w > 65535
+            || dst_h > 65535
+        {
+            return false;
+        }
+        match self.policy.override_mode {
+            PolicyOverride::Never => false,
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => dst_w.saturating_mul(dst_h) >= self.jpeg_auto_min_pixels(),
+        }
+    }
+
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px {
-                return Some(quality);
-            }
+        if let OutputFormat::Jpeg { quality } = format
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.jpeg_auto_min_pixels(),
+            )
+        {
+            return Some(quality);
         }
         None
     }
@@ -1270,10 +1946,7 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self.submit_coalesced_sync(CoalescedJob::WithJpeg {
-                inner: Box::new(job),
-                quality,
-            })?;
+            let coeffs = self.submit_coalesced_sync(job.with_jpeg(quality))?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,
@@ -1299,10 +1972,7 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
             let coeffs = self
-                .submit_coalesced_async(CoalescedJob::WithJpeg {
-                    inner: Box::new(job),
-                    quality,
-                })
+                .submit_coalesced_async(job.with_jpeg(quality))
                 .await?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,

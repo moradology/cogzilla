@@ -92,6 +92,35 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
 /// so large JSON/GeoJSON/SVG/HTML/TIFF responses never stall async worker threads.
 const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
+/// Payloads at or above this byte size acquire a nonblocking bulk-compression slot so concurrent
+/// large-body compressions cannot saturate `heavy_cpu_sem` or blow host RSS.
+const LARGE_COMPRESS_THRESHOLD: usize = 1024 * 1024;
+
+/// Maximum uncompressed response body size eligible for in-memory HTTP gzip/Brotli compression.
+/// Defaults to 16 MiB (overridable via `COGZILLA_MAX_COMPRESS_BYTES`; `0` disables the cap).
+/// Larger binary arrays (e.g. 256 MiB 4096² `.npy` exports) are served identity with `Vary`.
+fn max_compress_body_bytes() -> usize {
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        std::env::var("COGZILLA_MAX_COMPRESS_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16 * 1024 * 1024)
+    })
+}
+
+fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::env::var("COGZILLA_MAX_BULK_COMPRESS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
 fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
     match enc {
         PreferredEncoding::Brotli => cogzilla_tiler::deps::codec::compress_brotli(raw).ok().map(|b| (b, "br")),
@@ -106,15 +135,16 @@ async fn compress_body(
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     lease: Option<cogzilla_tiler::deps::raster::WorkingMemoryLease>,
+    large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit and
-        // working-memory lease into `spawn_blocking`) so cancelled HTTP requests cannot accumulate
-        // unbounded background compression work (#1666) or release memory credit early (#1755),
-        // while holding the AIMD slot across compression (#1691).
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
+        // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
+        // HTTP requests cannot release permits or memory credit while compression is still running.
         store
             .run_heavy_cpu(move || {
                 let _permit = permit;
+                let _large_comp_permit = large_comp_permit;
                 let res = compress_body_sync(&raw, enc);
                 res.map(|(buf, name)| {
                     let b = match lease {
@@ -129,6 +159,7 @@ async fn compress_body(
             .flatten()
     } else {
         let _permit = permit;
+        let _large_comp_permit = large_comp_permit;
         compress_body_sync(&raw, enc).map(|(buf, name)| {
             let b = match lease {
                 Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
@@ -139,7 +170,7 @@ async fn compress_body(
     }
 }
 
-fn is_compressible_content_type(ct: &str) -> bool {
+pub(in crate::http) fn is_compressible_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or("").trim();
     media.starts_with("text/") || COMPRESSIBLE_TYPES.iter().any(|t| media.eq_ignore_ascii_case(t))
 }
@@ -180,7 +211,7 @@ fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
     HeaderValue::from_bytes(&buf).unwrap_or_else(|_| HeaderValue::from_static("00000000-000000000000"))
 }
 
-fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
+pub(in crate::http) fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
     if let Some(existing) = headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
         if !existing.to_ascii_lowercase().contains("accept-encoding")
             && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
@@ -257,11 +288,9 @@ where
             }
         }
     };
-    let upstream_wait = aimd_permit.as_mut().map(|permit| {
-        let tracker = Arc::new(cogzilla_tiler::deps::io::UpstreamWaitTracker::new());
-        permit.set_upstream_wait_tracker(Arc::clone(&tracker));
-        tracker
-    });
+    let upstream_wait = aimd_permit
+        .as_mut()
+        .map(crate::aimd::AimdPermit::track_upstream_waits);
     let preferred_enc = negotiate_encoding(
         req.headers().get_all(hyper::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()),
     );
@@ -291,10 +320,10 @@ where
     let mut resp = match upstream_wait.clone() {
         Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
             t,
-            handle_request_inner(engine.clone(), req, is_head),
+            handle_request_inner(&engine, req, is_head),
         ))
         .await?,
-        None => Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?,
+        None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
     };
     if resp.headers_mut().remove("x-cogzilla-retry").is_some()
         && let Some(saved_headers) = retry_headers
@@ -311,10 +340,10 @@ where
         resp = match upstream_wait {
             Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
                 t,
-                handle_request_inner(engine.clone(), retry_req, is_head),
+                handle_request_inner(&engine, retry_req, is_head),
             ))
             .await?,
-            None => Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?,
+            None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
         };
         resp.headers_mut().remove("x-cogzilla-retry");
     }
@@ -368,10 +397,13 @@ where
     log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
     resp.headers_mut().insert(X_REQUEST_ID, req_id);
     if !resp.headers().contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS) {
-        let exposed = if resp.headers().contains_key(hyper::header::RETRY_AFTER) {
-            HeaderValue::from_static("X-Request-Id, Retry-After")
-        } else {
-            HeaderValue::from_static("X-Request-Id")
+        let has_etag = !is_post && resp.headers().contains_key(ETAG);
+        let has_retry_after = resp.headers().contains_key(hyper::header::RETRY_AFTER);
+        let exposed = match (has_etag, has_retry_after) {
+            (true, true) => HeaderValue::from_static("X-Request-Id, ETag, Retry-After"),
+            (true, false) => HeaderValue::from_static("X-Request-Id, ETag"),
+            (false, true) => HeaderValue::from_static("X-Request-Id, Retry-After"),
+            (false, false) => HeaderValue::from_static("X-Request-Id"),
         };
         resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
@@ -404,6 +436,14 @@ where
     let ct_str = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     if resp.status() == StatusCode::OK && ct_str.is_some_and(is_compressible_content_type) {
         let is_tiff = ct_str.is_some_and(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/tiff"));
+        let is_text_like = ct_str.is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.starts_with("text/")
+                || media.eq_ignore_ascii_case("application/json")
+                || media.eq_ignore_ascii_case("application/geo+json")
+                || media.eq_ignore_ascii_case("application/xml")
+                || media.eq_ignore_ascii_case("image/svg+xml")
+        });
         if preferred_enc != PreferredEncoding::None
             && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
@@ -411,10 +451,29 @@ where
             let (mut parts, body) = resp.into_parts();
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
-            let compressed = if !already_compressed_tiff && raw.len() >= 500 {
+            let max_comp = max_compress_body_bytes();
+            let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
+            let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
+                // Nonblocking bulkhead for >= 1 MiB bodies so large-body compression never
+                // saturates `heavy_cpu_sem` or piles up duplicate multi-megabyte buffers.
+                let large_comp_permit = if raw.len() >= LARGE_COMPRESS_THRESHOLD {
+                    let p = Arc::clone(large_compress_sem()).try_acquire_owned().ok();
+                    if p.is_none() {
+                        engine
+                            .http_telemetry
+                            .record_compression_denial(crate::engine::OptionalDenialReason::Busy);
+                    }
+                    p
+                } else {
+                    None
+                };
+                let large_comp_allowed =
+                    raw.len() < LARGE_COMPRESS_THRESHOLD || large_comp_permit.is_some();
                 // Best-effort transient working-memory reservation for large compression buffers;
                 // skips compression gracefully on pressure without inflating 503/413 counters (#1755).
-                let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
+                let comp_lease = if !large_comp_allowed {
+                    None
+                } else if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
                     let lease = engine.tiler.working_mem.try_acquire_optional(raw.len() as u64);
                     if lease.is_none() {
                         let reason = if (raw.len() as u64) > engine.tiler.working_mem.limit_bytes() {
@@ -435,7 +494,15 @@ where
                         p.ignore_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
-                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit, Some(lease)).await
+                    compress_body(
+                        &engine.store,
+                        raw.clone(),
+                        preferred_enc,
+                        owned_permit,
+                        Some(lease),
+                        large_comp_permit,
+                    )
+                    .await
                 } else {
                     None
                 }
@@ -470,6 +537,9 @@ where
             parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
         }
         resp = Response::from_parts(parts, RespBody::empty());
+    }
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
     }
     if matches!(req_uri.path(), "/healthz" | "/readyz") {
         engine.http_telemetry.observe_probe(t0.elapsed());
@@ -678,12 +748,12 @@ mod tests {
         let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None, None).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None, None).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }
@@ -1088,6 +1158,13 @@ mod tests {
         assert_eq!(png_resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
         assert!(png_resp.headers().get(CONTENT_ENCODING).is_none());
         assert!(png_resp.body().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("X-Request-Id, ETag")
+        );
         let etag = png_resp.headers().get(ETAG).expect("binary colormap PNG should have ETag").to_str().unwrap().to_string();
 
         // 3. Re-requesting with matching If-None-Match yields 304 without body; HEAD 304 omits Content-Length.
@@ -1104,6 +1181,13 @@ mod tests {
         .await;
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
         assert!(not_mod.body().is_empty());
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("X-Request-Id, ETag")
+        );
 
         let head_not_mod = handle_bytes_request(
             Arc::clone(&engine),

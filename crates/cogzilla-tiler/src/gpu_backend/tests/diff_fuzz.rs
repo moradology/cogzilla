@@ -1084,10 +1084,10 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             })
             .and_then(MosaicCompositeResult::into_f32)
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
-        let mut fold = Fold::<f32>::new(cpu_sel, 1, npix, false);
+        let mut fold = Fold::<f32>::try_new(cpu_sel, 1, npix, None).expect("valid fold");
         for s in &scenes {
             let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-            fold.add_le_bytes(&bytes);
+            fold.add_le_bytes(&bytes, false);
         }
         let cpu_vals = fold.finish().expect("fold finish").values;
         let tol = match gpu_sel {
