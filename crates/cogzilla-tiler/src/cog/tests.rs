@@ -1153,3 +1153,357 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
         &vals[..4]
     );
 }
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_cpu_render_with_semaphore_enforces_concurrency_cap() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let (entered1_tx, entered1_rx) = tokio::sync::oneshot::channel();
+    let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+
+    let t1 = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        async move {
+            run_heavy_cpu_render_with_semaphore(&sem, move || {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                let _ = entered1_tx.send(());
+                release1_rx.recv().expect("release task 1");
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                1u32
+            })
+            .await
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered1_rx)
+        .await
+        .expect("task 1 should enter render closure")
+        .expect("task 1 entry channel");
+    assert_eq!(sem.available_permits(), 0);
+    assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+    let (entered2_tx, mut entered2_rx) = tokio::sync::oneshot::channel();
+    let t2 = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        async move {
+            run_heavy_cpu_render_with_semaphore(&sem, move || {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                let _ = entered2_tx.send(());
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                2u32
+            })
+            .await
+        }
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut entered2_rx)
+            .await
+            .is_err(),
+        "task 2 must wait while task 1 holds the sole semaphore permit"
+    );
+    assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+    release1_tx.send(()).expect("signal task 1 release");
+
+    tokio::time::timeout(Duration::from_secs(5), entered2_rx)
+        .await
+        .expect("task 2 should enter after task 1 releases permit")
+        .expect("task 2 entry channel");
+
+    assert_eq!(t1.await.expect("join task 1"), 1);
+    assert_eq!(t2.await.expect("join task 2"), 2);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(sem.available_permits(), 1);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_cpu_render_with_semaphore_offloads_blocking_work_off_tokio_workers() {
+    use std::time::Duration;
+
+    // With `worker_threads = 2` and 2 concurrent synchronously-blocking heavy renders,
+    // failing to offload via `block_in_place` would wedge all Tokio worker threads and
+    // starve both this test task and any concurrent lightweight async task.
+    let sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+
+    let t1 = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        let entered_tx = entered_tx.clone();
+        async move {
+            run_heavy_cpu_render_with_semaphore(&sem, move || {
+                let _ = entered_tx.send(1);
+                release1_rx.recv().expect("release heavy task 1");
+                101u32
+            })
+            .await
+        }
+    });
+    let t2 = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        async move {
+            run_heavy_cpu_render_with_semaphore(&sem, move || {
+                let _ = entered_tx.send(2);
+                release2_rx.recv().expect("release heavy task 2");
+                202u32
+            })
+            .await
+        }
+    });
+
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("heavy render should start without deadlocking runtime")
+            .expect("entered channel open");
+    }
+    assert_eq!(sem.available_permits(), 0);
+    assert!(!t1.is_finished());
+    assert!(!t2.is_finished());
+
+    // A lightweight async task on the same 2-worker runtime must complete immediately
+    // while both heavy synchronous renders remain blocked.
+    let fast_result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::spawn(async {
+            tokio::task::yield_now().await;
+            "healthy"
+        }),
+    )
+    .await
+    .expect("lightweight async task must not be starved while heavy renders block")
+    .expect("join lightweight task");
+    assert_eq!(fast_result, "healthy");
+    assert!(!t1.is_finished());
+    assert!(!t2.is_finished());
+
+    release1_tx.send(()).expect("unblock heavy task 1");
+    release2_tx.send(()).expect("unblock heavy task 2");
+
+    assert_eq!(t1.await.expect("join heavy task 1"), 101);
+    assert_eq!(t2.await.expect("join heavy task 2"), 202);
+    assert_eq!(sem.available_permits(), 2);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders() {
+    use std::time::Duration;
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = Arc::clone(&sem)
+        .acquire_owned()
+        .await
+        .expect("acquire sole permit");
+    assert_eq!(sem.available_permits(), 0);
+
+    // Lightweight renders (<=256 with Nearest or Bilinear) bypass the semaphore even with 0 permits.
+    let nearest_val = tokio::time::timeout(
+        Duration::from_secs(1),
+        run_cpu_render_with_semaphore(&sem, 256, ResampleMode::Nearest, || 11u32),
+    )
+    .await
+    .expect("256 Nearest render must bypass semaphore");
+    assert_eq!(nearest_val, 11);
+
+    let bilinear_val = tokio::time::timeout(
+        Duration::from_secs(1),
+        run_cpu_render_with_semaphore(&sem, 256, ResampleMode::Bilinear, || 22u32),
+    )
+    .await
+    .expect("256 Bilinear render must bypass semaphore");
+    assert_eq!(bilinear_val, 22);
+
+    // Heavy renders (size > 256, non-Nearest/Bilinear resample, or unconditional heavy render)
+    // must wait for a permit.
+    let (done_512_tx, mut done_512_rx) = tokio::sync::oneshot::channel();
+    let t_512 = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        async move {
+            let v = run_cpu_render_with_semaphore(&sem, 512, ResampleMode::Nearest, || 512u32).await;
+            let _ = done_512_tx.send(v);
+        }
+    });
+
+    let (done_cubic_tx, mut done_cubic_rx) = tokio::sync::oneshot::channel();
+    let t_cubic = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        async move {
+            let v = run_cpu_render_with_semaphore(&sem, 256, ResampleMode::Cubic, || 33u32).await;
+            let _ = done_cubic_tx.send(v);
+        }
+    });
+
+    let (done_heavy_tx, mut done_heavy_rx) = tokio::sync::oneshot::channel();
+    let t_heavy = tokio::spawn({
+        let sem = Arc::clone(&sem);
+        async move {
+            let v = run_heavy_cpu_render_with_semaphore(&sem, || 99u32).await;
+            let _ = done_heavy_tx.send(v);
+        }
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut done_512_rx)
+            .await
+            .is_err(),
+        "512 Nearest render must wait for semaphore permit"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut done_cubic_rx)
+            .await
+            .is_err(),
+        "256 Cubic render must wait for semaphore permit"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut done_heavy_rx)
+            .await
+            .is_err(),
+        "unconditional heavy render must wait for semaphore permit"
+    );
+
+    drop(held);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), done_512_rx)
+            .await
+            .expect("512 render completes after permit release")
+            .expect("512 channel"),
+        512
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), done_cubic_rx)
+            .await
+            .expect("Cubic render completes after permit release")
+            .expect("Cubic channel"),
+        33
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), done_heavy_rx)
+            .await
+            .expect("heavy render completes after permit release")
+            .expect("heavy channel"),
+        99
+    );
+
+    t_512.await.expect("join 512 task");
+    t_cubic.await.expect("join cubic task");
+    t_heavy.await.expect("join heavy task");
+    assert_eq!(sem.available_permits(), 1);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
+    use std::time::Duration;
+
+    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let ifd = make_aligned_ifd(tile, Compression::None, 256, 2, 2);
+    let geo_keys = cogzilla_tiff::GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(3857),
+        ..cogzilla_tiff::GeoKeys::default()
+    };
+    let index = cogzilla_tiff::CogIndex {
+        byte_order: cogzilla_tiff::ByteOrder::Little,
+        is_bigtiff: false,
+        is_georeferenced: true,
+        has_geo_transform: true,
+        has_rpc: false,
+        rpc: None,
+        main_ifd_offset: 8,
+        ifd_offsets: vec![8],
+        gcp_residual_px: None,
+        geo_keys,
+        nodata: None,
+        nodata_f64: None,
+        nodata_i64: None,
+        nodata_u64: None,
+        nodata_raw: None,
+        scales: vec![1.0; 3],
+        offsets: vec![0.0; 3],
+        scales_f64: vec![1.0; 3],
+        offsets_f64: vec![0.0; 3],
+        band_metadata: vec![Vec::new(); 3],
+        band_descriptions: vec![String::new(); 3],
+        color_map: None,
+        ifds: vec![ifd].into(),
+    };
+    let store = cogzilla_io::MemoryByteStore::new();
+    let cog = Arc::new(OpenedCog::from_index(1546, "mem://expr_vm_gate.tif", index));
+
+    let mut engine = TilerContext::new(store, 8 * 1024 * 1024).with_cpu_render_permits(1);
+    engine.gpu = None;
+    let engine = Arc::new(engine);
+
+    let held = Arc::clone(engine.cpu_render_semaphore())
+        .acquire_owned()
+        .await
+        .expect("acquire sole cpu render permit");
+    assert_eq!(engine.cpu_render_semaphore().available_permits(), 0);
+
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let render_task = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let cog = Arc::clone(&cog);
+        async move {
+            let prog = cogzilla_kernel::ExprProgram::compile("42.0").expect("compile const expr");
+            let style = crate::plan::RenderStyle::ExprVm {
+                prog,
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let req = TileDispatch {
+                tile,
+                tile_size: 256,
+                style: &style,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+                unscale: false,
+            };
+            let res = engine
+                .render_tile_style_with_ortho_and_path(
+                    &cog,
+                    req,
+                    &crate::ortho::OrthoOptions::default(),
+                )
+                .await;
+            let _ = done_tx.send(res);
+        }
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut done_rx)
+            .await
+            .is_err(),
+        "256x256 Nearest expr_vm render must wait for cpu_render_semaphore permit"
+    );
+
+    drop(held);
+
+    let (bytes, path) = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("expr_vm render completes after permit release")
+        .expect("render channel")
+        .expect("expr_vm render succeeds");
+    assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+    assert_eq!(bytes.len(), 256 * 256 * 4);
+    render_task.await.expect("join render task");
+    assert_eq!(engine.cpu_render_semaphore().available_permits(), 1);
+}
