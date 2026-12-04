@@ -12,7 +12,8 @@ use cogzilla_raster::SampleType;
 use crate::array_type::DtypeRule;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{
-    composite_float_first, composite_rgba_first, fill_unfilled_planes, is_skippable_scene_error,
+    composite_float_first, composite_float_first_with, composite_rgba_first, fill_unfilled_planes,
+    is_skippable_scene_error,
 };
 use crate::plan::RenderStyle;
 
@@ -38,6 +39,7 @@ pub(crate) enum MosaicLoopOutcome {
 /// Tracks scene-level success, out-of-bounds, and tolerated-failure state across mosaic loops.
 #[derive(Default)]
 pub(crate) struct SceneErrorTracker {
+    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
     used_assets: Vec<String>,
     failed_assets: Vec<String>,
     rendered_any: bool,
@@ -52,6 +54,7 @@ impl SceneErrorTracker {
     }
 
     /// Record a scene that rendered pixels and append its asset URIs to `used_assets`.
+    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
     #[inline]
     pub(crate) fn record_used(&mut self, scene: &[String]) {
         self.rendered_any = true;
@@ -149,6 +152,7 @@ impl SceneErrorTracker {
     }
 
     /// `true` if at least one scene rendered pixels.
+    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
     #[inline]
     pub(crate) fn rendered_any(&self) -> bool {
         self.rendered_any
@@ -161,6 +165,7 @@ impl SceneErrorTracker {
     }
 
     /// Take the last recorded skippable error, if any.
+    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
     #[inline]
     pub(crate) fn take_last_err(&mut self) -> Option<TilerError> {
         self.last_err.take()
@@ -319,6 +324,7 @@ impl FirstAccumulator {
     }
 
     /// Record a scene's [`SampleType`] into the associative [`DtypeRule`] (for `F64` outputs).
+    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
     #[inline]
     pub(crate) fn record_sample_type(&mut self, st: SampleType) {
         if let Self::F64 { dtype_rule, .. } = self {
@@ -353,6 +359,16 @@ impl FirstAccumulator {
     /// Composite one CHW `f32` scene onto an `F32` accumulator, lazily sizing band count on
     /// the first valid scene and skipping scenes with mismatched band counts.
     pub(crate) fn push_f32(&mut self, src: &[u8]) {
+        self.push_f32_with(src, |v| !v.is_nan());
+    }
+
+    /// Composite one CHW `f32` scene onto an `F32` accumulator, claiming a pixel only when at
+    /// least one band is finite (`v.is_finite()`, excluding both `NaN` and `±Inf`).
+    pub(crate) fn push_f32_finite(&mut self, src: &[u8]) {
+        self.push_f32_with(src, f32::is_finite);
+    }
+
+    fn push_f32_with(&mut self, src: &[u8], is_valid: impl Fn(f32) -> bool) {
         let Self::F32 {
             bands,
             buf,
@@ -377,7 +393,7 @@ impl FirstAccumulator {
         if acc_nb != nb {
             return;
         }
-        composite_float_first::<f32, f32>(buf, filled_mask, src, nb, *n_px, filled);
+        composite_float_first_with::<f32, f32>(buf, filled_mask, src, nb, *n_px, filled, is_valid);
     }
 
     /// Validate and composite one CHW `f64` scene onto an `F64` accumulator, lazily sizing band
@@ -498,16 +514,41 @@ impl FirstAccumulator {
         }
     }
 
-    /// Apply a terrain encoding's `nodata_height` fill to unclaimed float pixels.
+    /// Apply a terrain encoding's `nodata_height` fill to unclaimed float pixels, materializing
+    /// lazy-band buffers with `default_bands` when no scene has populated the buffer yet (e.g.
+    /// all-out-of-bounds tiles).
     #[inline]
-    pub(crate) fn fill_unfilled_planes(&mut self, style: &RenderStyle) {
+    pub(crate) fn fill_unfilled_planes(&mut self, style: &RenderStyle, default_bands: usize) {
+        if style.terrain_nodata_fill().is_none() {
+            return;
+        }
         match self {
             Self::F32 {
-                buf, filled_mask, ..
-            } => fill_unfilled_planes(buf, filled_mask, style),
+                bands,
+                buf,
+                filled_mask,
+                n_px,
+                ..
+            } => {
+                if bands.is_none() {
+                    *bands = Some(default_bands);
+                    buf.resize(default_bands.saturating_mul(*n_px), f32::NAN);
+                }
+                fill_unfilled_planes(buf, filled_mask, style);
+            }
             Self::F64 {
-                buf, filled_mask, ..
-            } => fill_unfilled_planes(buf, filled_mask, style),
+                bands,
+                buf,
+                filled_mask,
+                n_px,
+                ..
+            } => {
+                if bands.is_none() {
+                    *bands = Some(default_bands);
+                    buf.resize(default_bands.saturating_mul(*n_px), f64::NAN);
+                }
+                fill_unfilled_planes(buf, filled_mask, style);
+            }
             Self::Rgba { .. } => {}
         }
     }
@@ -645,6 +686,46 @@ mod tests {
         assert_eq!(vals[1], 7.0);
         assert_eq!(vals[2], 5.0);
         assert_eq!(vals[3], 8.0);
+    }
+
+    #[test]
+    fn first_accumulator_f32_finite_skips_inf_and_fills_terrain_nodata_on_unfilled() {
+        use cogzilla_kernel::DemAlgorithm;
+
+        // 1. +Inf in front scene does NOT claim the pixel; rear scene's 7.0 wins.
+        let mut acc = FirstAccumulator::f32(2);
+        let front: Vec<u8> = [f32::INFINITY, 3.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        acc.push_f32_finite(&front);
+        assert_eq!(acc.filled(), 1);
+        assert!(!acc.is_complete());
+
+        let rear: Vec<u8> = [7.0f32, 99.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        acc.push_f32_finite(&rear);
+        assert!(acc.is_complete());
+        let (nb, vals) = acc.into_f32_or_default(1);
+        assert_eq!(nb, 1);
+        assert_eq!(vals, vec![7.0, 3.0]);
+
+        // 2. Terrain nodata_height fills lazy all-unfilled (all-OOB) float planes.
+        let terrain_style = RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: DemAlgorithm::Terrarium {
+                nodata_height: Some(0.0),
+            },
+            math: None,
+        };
+        let mut oob_acc = FirstAccumulator::f32(2);
+        oob_acc.fill_unfilled_planes(&terrain_style, 3);
+        let (nb, vals) = oob_acc.into_f32_or_default(3);
+        assert_eq!(nb, 3);
+        // Terrarium 0.0m -> RGB (128, 0, 0).
+        assert_eq!(vals, vec![128.0, 128.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]

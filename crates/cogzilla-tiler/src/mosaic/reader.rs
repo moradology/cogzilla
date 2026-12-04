@@ -1131,7 +1131,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     FirstAccumulator::F64 { .. } => {
                         acc.push_f64(&scene_bytes, scene_style.output_bands().max(1), w, h)?;
                     }
-                    FirstAccumulator::F32 { .. } => acc.push_f32(&scene_bytes),
+                    FirstAccumulator::F32 { .. } => acc.push_f32_finite(&scene_bytes),
                     FirstAccumulator::Rgba { .. } => acc.push_rgba(&scene_bytes),
                 }
                 if acc.is_complete() {
@@ -1167,8 +1167,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         tracker.finish()?;
 
         if is_f64_out {
-            let (nb, vals, out_kind_f64) =
-                acc.into_f64_or_default(plan.style.output_bands().max(1));
+            let default_nb = plan.style.output_bands().max(1);
+            if tracker.opened_any() {
+                acc.fill_unfilled_planes(&plan.style, default_nb);
+            }
+            let (nb, vals, out_kind_f64) = acc.into_f64_or_default(default_nb);
             return match &plan.format {
                 TilerOutputFormat::Raster(OutputFormat::NpyF64) => Ok(EncodedOutput {
                     bytes: cogzilla_kernel::encode_npy_typed_f64(
@@ -1202,7 +1205,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         }
 
         if is_f32_out {
-            let (nb, vals) = acc.into_f32_or_default(plan.style.output_bands().max(1));
+            let default_nb = plan.style.output_bands().max(1);
+            if tracker.opened_any() {
+                acc.fill_unfilled_planes(&plan.style, default_nb);
+            }
+            let (nb, vals) = acc.into_f32_or_default(default_nb);
             return match &plan.format {
                 #[cfg(target_arch = "wasm32")]
                 TilerOutputFormat::GeoTiff(_) => Err(TilerError::NotImplemented(
@@ -1262,6 +1269,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             };
         }
 
+        let known_opaque = acc.is_opaque();
         let mut acc_rgba = acc.into_rgba();
         let (bytes, out_fmt) = encode_mosaic_rgba_for_plan(
             &plan.style,
@@ -1270,6 +1278,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             &mut acc_rgba,
             &plan.format,
             plan.return_mask,
+            known_opaque,
         );
         Ok(EncodedOutput {
             bytes,
@@ -1412,24 +1421,23 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             };
             if self.query.pixel_selection == Selection::First
                 && self.query.quality_expr.is_none()
+                && plan.buffer_px == 0
+                && plan.nodata_override.is_none()
+                && plan.custom_colormap.is_none()
                 && plan.color_formula.is_none()
+                && plan.return_mask
                 && !plan.ortho.is_explicitly_requested()
                 && let Some(fmt) = raster_fmt
-                && (crate::plan::XyzFastPathCheck {
-                    style: &plan.style,
-                    format: fmt,
-                    resample: plan.resample,
-                    unscale: plan.unscale,
-                    tile_size: target_geobox.width,
-                    has_buffer: plan.buffer_px != 0,
-                    has_nodata_override: plan.nodata_override.is_some(),
-                    has_custom_colormap: plan.custom_colormap.is_some(),
-                    has_color_formula: false,
-                    return_mask: plan.return_mask,
-                    mosaic_mode: true,
-                })
-                .can_use_fast_path()
+                && !(plan.unscale && matches!(fmt, OutputFormat::RawF64 | OutputFormat::NpyF64))
                 && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&target_geobox)
+                && !matches!(
+                    plan.style,
+                    RenderStyle::ExprRgb { .. }
+                        | RenderStyle::ExprMulti { .. }
+                        | RenderStyle::Pansharpen { .. }
+                        | RenderStyle::MultiBand { .. }
+                        | RenderStyle::Vector { .. }
+                )
             {
                 // Query unpruned candidates here: `render_mosaic_scenes_style_with_path`
                 // streams scenes lazily (`ahead = 1`) and stops as soon as all pixels are
@@ -2408,6 +2416,7 @@ fn encode_mosaic_composited_buffer(
         &mut rgba,
         &plan.format,
         plan.return_mask,
+        false,
     );
     Ok(EncodedOutput {
         bytes,
@@ -4056,6 +4065,7 @@ mod tests {
             &mut mixed_rgba,
             &TilerOutputFormat::Auto,
             true,
+            false,
         );
         assert_eq!(fmt, OutputFormat::Png);
         let (mw, mh, mdec) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
@@ -4072,6 +4082,7 @@ mod tests {
             &mut opaque_rgba,
             &TilerOutputFormat::Auto,
             true,
+            false,
         );
         assert_eq!(fmt_filled, OutputFormat::Jpeg { quality: 85 });
 
@@ -4082,6 +4093,7 @@ mod tests {
             1,
             &mut solid_rgba,
             &TilerOutputFormat::Auto,
+            true,
             true,
         );
         assert_eq!(fmt_solid, OutputFormat::Jpeg { quality: 85 });

@@ -134,17 +134,16 @@ impl FloatPixel for f64 {
 }
 
 /// Composite one CHW float scene (`f32` or `f64`) onto `canvas` using `Selection::First`
-/// semantics: a pixel is claimed by the first scene where **any** band at that pixel is
-/// non-NaN (masking a pixel only when **all** bands are nodata/NaN, matching `/cog`,
-/// RGBA/GeoTIFF mosaics, and rasterio), tracked via `filled_mask` so `filled` can never
-/// double-count or exit early.
-pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
+/// semantics: a pixel is claimed by the first scene where **any** band at that pixel satisfies
+/// `is_valid`, tracked via `filled_mask` so `filled` can never double-count or exit early.
+pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
     canvas: &mut [Dst],
     filled_mask: &mut [bool],
     src: &[u8],
     bands: usize,
     total_pixels: usize,
     filled: &mut usize,
+    is_valid: impl Fn(Src) -> bool,
 ) {
     if src.len() != bands * total_pixels * Src::BYTES {
         return;
@@ -155,7 +154,7 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
         }
         let mut any_valid = false;
         for b in 0..bands {
-            if !Src::read_le(src, b * total_pixels + i).is_nan() {
+            if is_valid(Src::read_le(src, b * total_pixels + i)) {
                 any_valid = true;
                 break;
             }
@@ -168,6 +167,24 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
             *filled += 1;
         }
     }
+}
+
+/// Composite one CHW float scene (`f32` or `f64`) onto `canvas` using `Selection::First`
+/// semantics: a pixel is claimed by the first scene where **any** band at that pixel is
+/// non-NaN (masking a pixel only when **all** bands are nodata/NaN, matching `/cog`,
+/// RGBA/GeoTIFF mosaics, and rasterio), tracked via `filled_mask` so `filled` can never
+/// double-count or exit early.
+pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
+    canvas: &mut [Dst],
+    filled_mask: &mut [bool],
+    src: &[u8],
+    bands: usize,
+    total_pixels: usize,
+    filled: &mut usize,
+) {
+    composite_float_first_with(canvas, filled_mask, src, bands, total_pixels, filled, |v| {
+        !v.is_nan()
+    });
 }
 
 /// Write a terrain encoding's `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) into the
@@ -710,7 +727,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 tracker.finish()?;
             }
             if tracker.opened_any() {
-                acc.fill_unfilled_planes(req.style);
+                acc.fill_unfilled_planes(req.style, f32_bands);
             }
             let (_, canvas, sample_type) = acc.into_f64_or_default(f32_bands);
             let failed_assets = tracker.into_failed_assets();
@@ -772,7 +789,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
             let nodata_fill = req.style.terrain_nodata_fill().filter(|_| tracker.opened_any());
             if nodata_fill.is_some() {
-                acc.fill_unfilled_planes(req.style);
+                acc.fill_unfilled_planes(req.style, f32_bands);
             } else if acc.filled() == 0 {
                 tracker.finish()?;
                 let raw = empty_tile_bytes(req.tile_size, OutputFormat::RawF32, f32_bands);

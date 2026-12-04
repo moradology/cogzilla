@@ -146,7 +146,7 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
 /// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
 /// asked for a `nodata_height` has it written into the clear pixels first
 /// ([`fill_clear_pixels`]).
-#[cfg(any(feature = "mosaic", test))]
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
@@ -179,16 +179,19 @@ pub(crate) fn encode_mosaic_rgba_for_plan(
     rgba: &mut [u8],
     format: &crate::plan::TilerOutputFormat,
     return_mask: bool,
+    known_opaque: bool,
 ) -> (Bytes, OutputFormat) {
     let len = w.saturating_mul(h).saturating_mul(4).min(rgba.len());
     let rgba = &mut rgba[..len];
-    if let Some(fill) = style.terrain_nodata_fill() {
+    if !known_opaque
+        && let Some(fill) = style.terrain_nodata_fill()
+    {
         fill_clear_pixels(rgba, fill);
     }
     let out_fmt = match format {
         crate::plan::TilerOutputFormat::Raster(f) => *f,
         crate::plan::TilerOutputFormat::Auto => {
-            let has_transparent = rgba.chunks_exact(4).any(|p| p[3] < 255);
+            let has_transparent = !known_opaque && rgba.chunks_exact(4).any(|p| p[3] < 255);
             if return_mask && has_transparent {
                 OutputFormat::Png
             } else {
