@@ -196,8 +196,9 @@ impl ByteStore for PyByteStore {
     }
 }
 
-/// Explicitly overrides ALL six [`CogBlockStore`] methods so [`PyByteStore::Native`] hits
-/// `CogStore`'s tuned native mmap / coalescer / disk-cache / singleflight-LRU fast paths.
+/// Explicitly overrides [`CogBlockStore`] methods (including `with_nodata`) so
+/// [`PyByteStore::Native`] hits `CogStore`'s tuned native mmap / coalescer / disk-cache /
+/// singleflight-LRU / handle-preserving view paths.
 impl CogBlockStore for PyByteStore {
     fn caches_opened_cogs(&self) -> bool {
         matches!(self, Self::Native(_))
@@ -374,6 +375,13 @@ impl CogBlockStore for PyByteStore {
                 )
                 .await
             }
+        }
+    }
+
+    fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        match self {
+            Self::Native(s) => <CogStore as CogBlockStore>::with_nodata(s.as_ref(), cog, nodata),
+            Self::Memory(m) => <MemoryByteStore as CogBlockStore>::with_nodata(m, cog, nodata),
         }
     }
 }
@@ -1255,6 +1263,141 @@ mod tests {
                 .expect("fresh validator must succeed");
             assert_eq!(ok_multi[0].as_ref(), &v2[0..32]);
             assert_eq!(ok_multi[1].as_ref(), &v2[64..112]);
+        });
+    }
+
+    /// Build a minimal uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
+    fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
+        let pixel_data = vec![fill; (width * height) as usize];
+        let ifd_offset: u32 = 8;
+        let scale_offset: u32 = 176;
+        let tie_offset: u32 = 200;
+        let geokey_offset: u32 = 248;
+        let strip_offset: u32 = 272;
+
+        let entries: [(u16, u16, u32, u32); 13] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, strip_offset),
+            (277, 3, 1, 1),
+            (278, 4, 1, height),
+            (279, 4, 1, pixel_data.len() as u32),
+            (339, 3, 1, 1),
+            (33550, 12, 3, scale_offset),
+            (33922, 12, 6, tie_offset),
+            (34735, 3, 8, geokey_offset),
+        ];
+
+        let mut buf = Vec::with_capacity(strip_offset as usize + pixel_data.len());
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&ifd_offset.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.resize(scale_offset as usize, 0);
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, 0.0, height as f64, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.resize(strip_offset as usize, 0);
+        buf.extend_from_slice(&pixel_data);
+        buf
+    }
+
+    /// Regression test for #1996: `PyByteStore::Native::with_nodata` must forward to
+    /// `CogStore::with_nodata` so the open local file handle and view memoization are preserved.
+    ///
+    /// Failure mode without the fix: opening local TIFF A, atomically replacing its path on disk
+    /// with same-layout TIFF B, calling `with_nodata`, and reading a cold block would reopen the
+    /// path on disk and read TIFF B's pixels using TIFF A's offsets.
+    #[test]
+    fn py_byte_store_native_with_nodata_preserves_open_file_handle_after_atomic_replace() {
+        let tmp = TempDir::new("with_nodata_1996");
+        let path_a = tmp.path().join("scene.tif");
+        let path_b = tmp.path().join("scene_replacement.tif");
+
+        let tif_a = make_minimal_geotiff(16, 16, 42);
+        let tif_b = make_minimal_geotiff(16, 16, 99);
+        assert_eq!(tif_a.len(), tif_b.len(), "TIFF A and B must share layout");
+        std::fs::write(&path_a, &tif_a).expect("write TIFF A");
+        std::fs::write(&path_b, &tif_b).expect("write TIFF B");
+
+        let cog_store = Arc::new(CogStore::builder().cache_mb(4).raw_cache_mb(2).build());
+        let store = PyByteStore::native(cog_store);
+        let uri = path_a.to_str().expect("utf8 path").to_string();
+        let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
+        let raw_cache = Arc::new(RawBlockCache::new(1024 * 1024));
+
+        block_on(async move {
+            // 1. Open TIFF A (header/IFD only; block 0 is still cold).
+            let cog = store.open_cog(&uri, 1).await.expect("open TIFF A");
+
+            // 2. Atomically replace `scene.tif` on disk with same-layout TIFF B (pixel value 99).
+            std::fs::rename(&path_b, &path_a).expect("atomic rename B over A");
+
+            // 3. Create a nodata view via `PyByteStore::with_nodata` and verify memoization.
+            let view1 = store.with_nodata(&cog, Some(255.0));
+            let view2 = store.with_nodata(&cog, Some(255.0));
+            assert!(
+                Arc::ptr_eq(&view1, &view2),
+                "PyByteStore::Native::with_nodata must memoize views via CogStore::with_nodata"
+            );
+            assert_eq!(view1.index.nodata_f64, Some(255.0));
+
+            // 4. Read the cold block through `view1`: must read TIFF A's bytes (42) from the
+            //    preserved open handle, NOT TIFF B's bytes (99) from the replaced path.
+            let blocks = store
+                .get_blocks(&cache, &raw_cache, &view1, 0, &[Some(0)])
+                .await
+                .expect("read cold block from nodata view");
+            let tile = blocks[0].as_ref().expect("block 0 present");
+            let sample = tile.bands[0].data.sample(0).expect("pixel 0 present");
+            assert!(sample.valid, "pixel 42 should be valid with nodata=255");
+            assert_eq!(
+                tile.bands[0].data.get_f64(0),
+                42.0,
+                "cold block read via nodata view must read TIFF A's preserved open handle (42), not replaced TIFF B (99)"
+            );
+        });
+    }
+
+    #[test]
+    fn py_byte_store_memory_with_nodata_overrides_nodata() {
+        let uri = "memory://with_nodata_1996/scene.tif";
+        let tif = make_minimal_geotiff(16, 16, 42);
+        let store = PyByteStore::from_memory_bytes(uri, Bytes::from(tif));
+        let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
+        let raw_cache = Arc::new(RawBlockCache::new(1024 * 1024));
+
+        block_on(async move {
+            let cog = store.open_cog(uri, 1).await.expect("open memory TIFF");
+            let view = store.with_nodata(&cog, Some(42.0));
+            assert_eq!(view.index.nodata_f64, Some(42.0));
+
+            let blocks = store
+                .get_blocks(&cache, &raw_cache, &view, 0, &[Some(0)])
+                .await
+                .expect("read block from memory nodata view");
+            let tile = blocks[0].as_ref().expect("block 0 present");
+            let sample = tile.bands[0].data.sample(0).expect("pixel 0 present");
+            assert!(
+                !sample.valid,
+                "pixel 42 must be marked invalid when nodata override is 42.0"
+            );
         });
     }
 }
