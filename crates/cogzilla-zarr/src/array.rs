@@ -8,12 +8,11 @@ use cogzilla_raster::{PixelWindow, Sample, SampleType, SampleValue, Size};
 
 use crate::geo::read_coord_1d_values_with_caps;
 use crate::reader::{
-    ChunkWindow, ExactInt64NodataList, RawChunkPlanesRequest,
-    read_raw_chunk_planes_with_slices_and_caps,
-    resolve_exact_int64_nodata,
+    ChunkWindow, ExactInt64NodataList, RawChunkPlanesRequest, ValidRangeFilter,
+    read_raw_chunk_planes_with_slices_and_caps, resolve_exact_int64_nodata,
 };
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
-use crate::select::{ArrangedDims, ExactValidBound, arrange_dims, exact_valid_min_max};
+use crate::select::{ArrangedDims, arrange_dims};
 use crate::store::ZarrStore;
 use crate::{ArrayMeta, ShardingConfig, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
 
@@ -654,18 +653,18 @@ impl<'a> ZarrArray<'a> {
         let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta);
         let nodata_values = self.meta.nodata_values();
         let complex_nodata = self.meta.complex_nodata_values();
-        let (valid_min, valid_max) = exact_valid_min_max(&self.meta);
+        let valid_range = ValidRangeFilter::from_meta(&self.meta);
         let scale_offset = self.meta.scale_offset_f64();
 
         let len = raw.len();
         let mut valid = vec![true; len];
         compute_cf_validity(
+            raw.dtype,
             &raw.data,
             &nodata_values,
             &complex_nodata,
             exact_int64_nodata.as_ref(),
-            valid_min,
-            valid_max,
+            valid_range,
             &mut valid,
         );
 
@@ -892,7 +891,7 @@ fn assemble_window_data(
             Ok(ZarrWindowData::I64(out))
         }
         SampleType::Float16 => {
-            let fill = fv as f32;
+            let fill = half::f16::from_f64(fv).to_f32();
             let mut out = vec![fill; total];
             copy_into(&mut |dst_idx, bytes| {
                 for (i, c) in bytes.chunks_exact(2).enumerate() {
@@ -977,59 +976,54 @@ fn assemble_window_data(
 }
 
 #[inline]
-fn is_f64_valid(v: f64, nodata: &[f64], valid_min: Option<f64>, valid_max: Option<f64>) -> bool {
+fn is_f64_valid(v: f64, nodata: &[f64], valid_range: ValidRangeFilter) -> bool {
     if v.is_nan() {
         return false;
     }
     if nodata.iter().any(|&nd| !nd.is_nan() && v == nd) {
         return false;
     }
-    if valid_min.is_some_and(|lo| v < lo) || valid_max.is_some_and(|hi| v > hi) {
-        return false;
-    }
-    true
+    !valid_range.rejects_f64(v)
 }
 
 fn compute_cf_validity(
+    dtype: SampleType,
     data: &ZarrWindowData,
     nodata_values: &[f64],
     complex_nodata: &[(f64, f64)],
     exact_int64_nodata: Option<&ExactInt64NodataList>,
-    valid_min: Option<ExactValidBound>,
-    valid_max: Option<ExactValidBound>,
+    valid_range: ValidRangeFilter,
     valid: &mut [bool],
 ) {
-    let valid_min_f64 = valid_min.map(ExactValidBound::as_f64);
-    let valid_max_f64 = valid_max.map(ExactValidBound::as_f64);
     match data {
         ZarrWindowData::U8(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::I8(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::U16(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::I16(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::U32(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::I32(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
             }
         }
         ZarrWindowData::I64(vals) => {
@@ -1038,13 +1032,7 @@ fn compute_cf_validity(
                 _ => &[],
             };
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                if exact.contains(v) {
-                    *ok = false;
-                } else {
-                    let iv = i128::from(*v);
-                    *ok = !valid_min.is_some_and(|lo| lo.int_is_below(iv))
-                        && !valid_max.is_some_and(|hi| hi.int_is_above(iv));
-                }
+                *ok = !exact.contains(v) && !valid_range.rejects_i64(*v);
             }
         }
         ZarrWindowData::U64(vals) => {
@@ -1053,23 +1041,33 @@ fn compute_cf_validity(
                 _ => &[],
             };
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                if exact.contains(v) {
-                    *ok = false;
-                } else {
-                    let iv = i128::from(*v);
-                    *ok = !valid_min.is_some_and(|lo| lo.int_is_below(iv))
-                        && !valid_max.is_some_and(|hi| hi.int_is_above(iv));
-                }
+                *ok = !exact.contains(v) && !valid_range.rejects_u64(*v);
             }
         }
         ZarrWindowData::F32(vals) => {
+            // Quantize CF nodata sentinels to packed sample precision so e.g. `0.1_f32` or
+            // `half::f16::from_f64(0.1)` matches `_FillValue: 0.1` / `missing_value: 0.1` (#1882).
+            let nd_f32s: Vec<f32> = match dtype {
+                SampleType::Float16 => nodata_values
+                    .iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|&v| half::f16::from_f64(v).to_f32())
+                    .collect(),
+                _ => nodata_values
+                    .iter()
+                    .filter(|v| !v.is_nan())
+                    .map(|&v| v as f32)
+                    .collect(),
+            };
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
+                *ok = !v.is_nan()
+                    && !nd_f32s.contains(v)
+                    && !valid_range.rejects_f64(f64::from(*v));
             }
         }
         ZarrWindowData::F64(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(*v, nodata_values, valid_min_f64, valid_max_f64);
+                *ok = is_f64_valid(*v, nodata_values, valid_range);
             }
         }
         ZarrWindowData::ComplexF32(vals) => {
@@ -1273,12 +1271,17 @@ mod tests {
 
     #[test]
     fn cf_validity_and_scaling_handle_nodata_valid_range_exact_int64_and_complex() {
-        assert!(!is_f64_valid(f64::NAN, &[], None, None));
-        assert!(!is_f64_valid(-9999.0, &[-9999.0, f64::NAN], None, None));
-        assert!(is_f64_valid(0.0, &[f64::NAN], Some(0.0), Some(10.0)));
-        assert!(is_f64_valid(10.0, &[], Some(0.0), Some(10.0)));
-        assert!(!is_f64_valid(-0.1, &[], Some(0.0), Some(10.0)));
-        assert!(!is_f64_valid(10.1, &[], Some(0.0), Some(10.0)));
+        let none_range = ValidRangeFilter::default();
+        let range_0_10 = ValidRangeFilter {
+            min: Some(crate::select::ExactValidBound::Float(0.0)),
+            max: Some(crate::select::ExactValidBound::Float(10.0)),
+        };
+        assert!(!is_f64_valid(f64::NAN, &[], none_range));
+        assert!(!is_f64_valid(-9999.0, &[-9999.0, f64::NAN], none_range));
+        assert!(is_f64_valid(0.0, &[f64::NAN], range_0_10));
+        assert!(is_f64_valid(10.0, &[], range_0_10));
+        assert!(!is_f64_valid(-0.1, &[], range_0_10));
+        assert!(!is_f64_valid(10.1, &[], range_0_10));
 
         // Exact i64 nodata distinguishes values above 2^53
         let big_nd: i64 = (1_i64 << 55) + 1;
@@ -1286,12 +1289,12 @@ mod tests {
         let data_i64 = ZarrWindowData::I64(vec![big_nd, big_ok]);
         let mut valid_i64 = vec![true; 2];
         compute_cf_validity(
+            SampleType::Int64,
             &data_i64,
             &[],
             &[],
             Some(&ExactInt64NodataList::I64(vec![big_nd])),
-            None,
-            None,
+            none_range,
             &mut valid_i64,
         );
         assert_eq!(valid_i64, vec![false, true]);
@@ -1302,12 +1305,12 @@ mod tests {
         let data_u64 = ZarrWindowData::U64(vec![ubig_nd, ubig_ok]);
         let mut valid_u64 = vec![true; 2];
         compute_cf_validity(
+            SampleType::Uint64,
             &data_u64,
             &[],
             &[],
             Some(&ExactInt64NodataList::U64(vec![ubig_nd])),
-            None,
-            None,
+            none_range,
             &mut valid_u64,
         );
         assert_eq!(valid_u64, vec![false, true]);
@@ -1315,7 +1318,15 @@ mod tests {
         // Complex validity checks finiteness and scaling uses hypot magnitude
         let data_c = ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
         let mut valid_c = vec![true; 3];
-        compute_cf_validity(&data_c, &[], &[], None, None, None, &mut valid_c);
+        compute_cf_validity(
+            SampleType::CFloat32,
+            &data_c,
+            &[],
+            &[],
+            None,
+            none_range,
+            &mut valid_c,
+        );
         assert_eq!(valid_c, vec![true, false, false]);
         let scaled_c = scale_window_to_f64(&data_c, &valid_c, 2.0, 1.0);
         assert_eq!(scaled_c[0], 11.0);
@@ -1478,5 +1489,204 @@ mod tests {
         let cf = arr.read_cf_window(win).await.unwrap();
         assert_eq!(cf.dtype(), SampleType::Float32);
         assert_eq!(cf.validity(), Some(&[true, false, false, true][..]));
+    }
+
+    #[tokio::test]
+    async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
+        let make_store = |attrs: serde_json::Value, row: [f32; 4]| {
+            let mut store = MemoryStore::new();
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+            });
+            let elev = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "fill_value": 0,
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            });
+            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
+            let chunk: Vec<u8> = row
+                .into_iter()
+                .chain(row)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            store.insert("elev/c/0/0", chunk);
+            store
+        };
+
+        let row = [0.1_f32, 0.1_f32.next_up(), 0.05_f32, 0.09_f32];
+        let win = PixelWindow::new(0..4, 0..2).unwrap();
+
+        // Issue #1882 reproducer: inclusive valid_max = 0.1 accepts 0.1_f32 and rejects next_up()
+        let store = make_store(serde_json::json!({"valid_max": 0.1}), row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let raw = arr.read_window(win.clone()).await.unwrap();
+        assert_eq!(raw.dtype(), SampleType::Float32);
+        assert_eq!(raw.validity(), None);
+        assert_eq!(
+            raw.as_f32_slice(),
+            Some(&[row[0], row[1], row[2], row[3], row[0], row[1], row[2], row[3]][..])
+        );
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(cf.dtype(), SampleType::Float32);
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, false, true, true, true, false, true, true][..])
+        );
+
+        // Issue #1882 reproducer: _FillValue = 0.1 masks 0.1_f32 and keeps next_up()
+        let store = make_store(serde_json::json!({"_FillValue": 0.1}), row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[false, true, true, true, false, true, true, true][..])
+        );
+
+        // missing_value = 0.1 also matches in packed f32 precision
+        let store = make_store(serde_json::json!({"missing_value": 0.1}), row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[false, true, true, true, false, true, true, true][..])
+        );
+
+        // Inclusive valid_min = 0.1 accepts 0.1_f32 and rejects next_down()
+        let min_row = [0.1_f32, 0.1_f32.next_up(), 0.1_f32.next_down(), 0.2_f32];
+        let store = make_store(serde_json::json!({"valid_min": 0.1}), min_row);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, true, false, true, true, true, false, true][..])
+        );
+
+        // Bounds & sentinels are evaluated in packed f32 precision BEFORE scale_factor / add_offset
+        let store = make_store(
+            serde_json::json!({
+                "valid_max": 0.1,
+                "_FillValue": 0.05,
+                "scale_factor": 10.0,
+                "add_offset": 1.0
+            }),
+            row,
+        );
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win).await.unwrap();
+        assert_eq!(cf.dtype(), SampleType::Float64);
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, false, false, true, true, false, false, true][..])
+        );
+        let vals = cf.as_f64_slice().unwrap();
+        assert_eq!(vals[0], f64::from(0.1_f32) * 10.0 + 1.0);
+        assert!(vals[1].is_nan());
+        assert!(vals[2].is_nan());
+        assert_eq!(vals[3], f64::from(0.09_f32) * 10.0 + 1.0);
+    }
+
+    #[tokio::test]
+    async fn read_cf_window_float16_packed_precision_bounds_and_sentinels_1882() {
+        let make_store = |attrs: serde_json::Value, row: [half::f16; 4]| {
+            let mut store = MemoryStore::new();
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+            });
+            let elev = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": "float16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "fill_value": 0,
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            });
+            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
+            let chunk: Vec<u8> = row
+                .into_iter()
+                .chain(row)
+                .flat_map(half::f16::to_le_bytes)
+                .collect();
+            store.insert("elev/c/0/0", chunk);
+            store
+        };
+
+        let win = PixelWindow::new(0..4, 0..2).unwrap();
+
+        // 0.3 rounds UP in f16 (0.300048828125 > 0.3), exercising the valid_max boundary
+        let f16_03 = half::f16::from_f64(0.3);
+        let f16_03_above = half::f16::from_bits(f16_03.to_bits() + 1);
+        let f16_03_below = half::f16::from_bits(f16_03.to_bits() - 1);
+        let f16_01 = half::f16::from_f64(0.1);
+        let row_03 = [f16_03, f16_03_above, f16_03_below, f16_01];
+
+        let store = make_store(serde_json::json!({"valid_max": 0.3}), row_03);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let raw = arr.read_window(win.clone()).await.unwrap();
+        assert_eq!(raw.dtype(), SampleType::Float16);
+        assert_eq!(raw.validity(), None);
+        let expected_raw: Vec<f32> = row_03
+            .into_iter()
+            .chain(row_03)
+            .map(half::f16::to_f32)
+            .collect();
+        assert_eq!(raw.as_f32_slice(), Some(expected_raw.as_slice()));
+
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(cf.dtype(), SampleType::Float16);
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, false, true, true, true, false, true, true][..])
+        );
+
+        let store = make_store(serde_json::json!({"_FillValue": 0.3}), row_03);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[false, true, true, true, false, true, true, true][..])
+        );
+
+        let store = make_store(serde_json::json!({"missing_value": 0.3}), row_03);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[false, true, true, true, false, true, true, true][..])
+        );
+
+        // 0.1 rounds DOWN in f16 (0.0999755859375 < 0.1), exercising the valid_min boundary
+        let f16_01_above = half::f16::from_bits(f16_01.to_bits() + 1);
+        let f16_01_below = half::f16::from_bits(f16_01.to_bits() - 1);
+        let row_01 = [f16_01, f16_01_above, f16_01_below, f16_03];
+
+        let store = make_store(serde_json::json!({"valid_min": 0.1}), row_01);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win.clone()).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, true, false, true, true, true, false, true][..])
+        );
+
+        // valid_max = 0.1 also accepts f16(0.1) and rejects immediately-above f16_01_above
+        let store = make_store(serde_json::json!({"valid_max": 0.1}), row_01);
+        let arr = ZarrArray::open(&store, "elev").await.unwrap();
+        let cf = arr.read_cf_window(win).await.unwrap();
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, false, true, false, true, false, true, false][..])
+        );
     }
 }
