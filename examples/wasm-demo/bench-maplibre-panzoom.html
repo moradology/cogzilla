@@ -56,6 +56,8 @@
           <th>MiB Med</th>
           <th>Pruned</th>
           <th>Aborted</th>
+          <th>Mid-Drag Tiles</th>
+          <th>1st Tile</th>
           <th>Settle Mean/Med</th>
           <th>Total Mean/Med</th>
           <th>vs M0</th>
@@ -157,12 +159,18 @@
     ];
 
     const activeConfigs = new Map();
+    let gestureWindow = null;
     maplibregl.addProtocol('cogzilla', async (params, abortController) => {
       const parts = params.url.replace('cogzilla://', '').split('/');
       const cfg = activeConfigs.get(parts[0]);
       if (!cfg) throw new Error('unknown config');
       const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
       const data = await engine.renderTileBitmap(cfg.url, z, x, y, cfg.handle, abortController?.signal);
+      if (gestureWindow) {
+        const now = performance.now();
+        if (gestureWindow.firstTileMs == null) gestureWindow.firstTileMs = now - gestureWindow.t0;
+        if (gestureWindow.active) gestureWindow.midDragTiles += 1;
+      }
       return { data };
     });
 
@@ -200,7 +208,7 @@
     function renderSummary(trials) {
       const tbody = $('tbody');
       tbody.innerHTML = '';
-      for (const gesture of ['pan_drag_4step', 'zoom_in_3lvl']) {
+      for (const gesture of ['pan_slow_1s', 'pan_drag_4step', 'zoom_in_3lvl']) {
         const m0 = trials.filter((t) => t.gesture === gesture && t.strategy === 'M0_base_off');
         const m0Med = m0.length ? median(m0.map((x) => x.totalMs)) : 0;
         for (const st of STRATEGIES) {
@@ -214,6 +222,9 @@
           const medMib = median(rows.map((x) => x.egressMib));
           const medPruned = median(rows.map((x) => x.pruned));
           const medAborts = median(rows.map((x) => x.aborts));
+          const medMidDrag = median(rows.map((x) => x.midDragTiles));
+          const firsts = rows.map((x) => x.firstTileMs).filter((v) => v != null);
+          const medFirst = firsts.length ? Math.round(median(firsts)) + ' ms' : '–';
           const speedup = m0Med > 0 ? m0Med / Math.max(1, medTot) : 1;
           const tr = document.createElement('tr');
           if (st.name === 'M2_motion_40_80' || st.name === 'M3_motion_80_160') tr.className = 'best';
@@ -225,6 +236,8 @@
             <td>${medMib.toFixed(1)}</td>
             <td>${medPruned.toFixed(0)}</td>
             <td>${medAborts.toFixed(0)}</td>
+            <td>${medMidDrag.toFixed(0)}</td>
+            <td>${medFirst}</td>
             <td>${Math.round(meanSettle)} / ${Math.round(medSettle)} ms</td>
             <td>${Math.round(meanTot)} / ${Math.round(medTot)} ms</td>
             <td>${speedup.toFixed(2)}×</td>
@@ -243,7 +256,7 @@
 
       for (let r = 1; r <= rounds; r++) {
         const rot = STRATEGIES.slice((r - 1) % STRATEGIES.length).concat(STRATEGIES.slice(0, (r - 1) % STRATEGIES.length));
-        for (const gesture of ['pan_drag_4step', 'zoom_in_3lvl']) {
+        for (const gesture of ['pan_slow_1s', 'pan_drag_4step', 'zoom_in_3lvl']) {
           for (const st of rot) {
             $('status').textContent = `round ${r}/${rounds} · ${gesture} · ${st.name}`;
             if (map.getLayer('cog-layer')) map.removeLayer('cog-layer');
@@ -259,7 +272,7 @@
             activeConfigs.set(cfgId, { url: cbUrl, handle });
 
             // Position & settle initial view BEFORE starting the gesture
-            if (gesture === 'pan_drag_4step') {
+            if (gesture === 'pan_drag_4step' || gesture === 'pan_slow_1s') {
               map.jumpTo({ center: [-121.62, 46.55], zoom: 11.2 });
             } else {
               map.jumpTo({ center: [-121.50, 46.55], zoom: 9.5 });
@@ -272,8 +285,11 @@
             resetNetStats();
             const fsBefore = engine.fetchStats();
             const t0 = performance.now();
+            gestureWindow = { t0, active: true, midDragTiles: 0, firstTileMs: null };
 
-            if (gesture === 'pan_drag_4step') {
+            if (gesture === 'pan_slow_1s') {
+              map.easeTo({ center: [-121.44, 46.55], duration: 1000, easing: (t) => t });
+            } else if (gesture === 'pan_drag_4step') {
               // 4 rapid pan drag steps 110ms apart
               const stops = [[-121.56, 46.55], [-121.50, 46.55], [-121.44, 46.55], [-121.38, 46.55]];
               for (let i = 0; i < stops.length; i++) {
@@ -291,9 +307,12 @@
 
             // Wait for final moveend, then measure post-moveend settle time to idle!
             await new Promise((res) => map.once('moveend', res));
+            gestureWindow.active = false;
             const tMoveEnd = performance.now();
             await waitIdle();
             const tIdle = performance.now();
+            const gw = gestureWindow;
+            gestureWindow = null;
 
             const fsAfter = engine.fetchStats();
             const rec = {
@@ -304,11 +323,13 @@
               egressMib: netStats.bytes / (1024 * 1024),
               pruned: (fsAfter.prunedBeforeDispatch || 0) - (fsBefore.prunedBeforeDispatch || 0),
               aborts: netStats.aborts + ((fsAfter.abortedOriginFetches || 0) - (fsBefore.abortedOriginFetches || 0)),
+              midDragTiles: gw.midDragTiles,
+              firstTileMs: gw.firstTileMs,
               settleMs: tIdle - tMoveEnd,
               totalMs: tIdle - t0,
             };
             trials.push(rec);
-            logLine(`[r${r}/${rounds}] ${gesture} | ${st.name} | gets=${rec.gets} ${rec.egressMib.toFixed(1)}MiB pruned=${rec.pruned} aborts=${rec.aborts} settle=${Math.round(rec.settleMs)}ms total=${Math.round(rec.totalMs)}ms`);
+            logLine(`[r${r}/${rounds}] ${gesture} | ${st.name} | gets=${rec.gets} ${rec.egressMib.toFixed(1)}MiB midDrag=${rec.midDragTiles} 1st=${rec.firstTileMs != null ? Math.round(rec.firstTileMs) : '–'}ms settle=${Math.round(rec.settleMs)}ms total=${Math.round(rec.totalMs)}ms`);
             renderSummary(trials);
             await engine.dropOptions(handle);
             await sleep(200);
