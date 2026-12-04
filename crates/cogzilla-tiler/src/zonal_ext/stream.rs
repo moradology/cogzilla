@@ -1032,6 +1032,7 @@ mod unit_tests {
         assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("SRID")));
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn process_zone_batch_retries_busy_zones_sequentially_preserving_order_1904() {
         use std::sync::atomic::{AtomicUsize, Ordering};

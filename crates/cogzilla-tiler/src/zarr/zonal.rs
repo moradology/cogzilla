@@ -59,6 +59,26 @@ pub struct PreparedZarrZone {
     pub geom: PreparedZonalGeom,
 }
 
+/// Acquire or grow `lease` up to `target_bytes` against `working_mem` when `target_bytes`
+/// meets [`crate::context::WORKING_MEM_RESERVE_THRESHOLD`].
+pub(crate) fn ensure_zarr_lease(
+    working_mem: &std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>,
+    lease: &mut cogzilla_raster::WorkingMemoryLease,
+    target_bytes: u64,
+) -> Result<(), ZarrError> {
+    if target_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        if lease.bytes() == 0 {
+            *lease = working_mem.try_acquire_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                target_bytes,
+            )?;
+        } else {
+            lease.try_grow_to(target_bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Estimate peak transient working memory (bytes) for [`PreparedZarrZone`] rasterization:
 /// `24 * win_w * win_h + 8 * win_h` bytes (`rasterize_exact_coverage` output + scanline scratch).
 pub(crate) fn estimate_zarr_zone_prepare_bytes(win_w: usize, win_h: usize) -> Option<u64> {
@@ -91,6 +111,34 @@ impl PreparedZarrZone {
         empty_if_outside: bool,
         working_mem: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
     ) -> Result<Option<(Self, cogzilla_raster::WorkingMemoryLease)>, ZarrError> {
+        let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        let zone = Self::prepare_into_lease(
+            var_meta,
+            dims,
+            geo,
+            mask,
+            empty_if_outside,
+            working_mem,
+            &mut work_lease,
+            0,
+        )?;
+        Ok(zone.map(|z| (z, work_lease)))
+    }
+
+    /// Like [`Self::prepare_with_working_mem`], but grows a caller-owned request-level `work_lease`
+    /// above `base_retained_bytes` so multi-feature requests never self-contend into `Busy` (503)
+    /// and cleanly report `TooLarge` (413) when the cumulative footprint exceeds the budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_into_lease(
+        var_meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        geo: &ZarrGeo,
+        mask: &PolygonMask,
+        empty_if_outside: bool,
+        working_mem: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+        work_lease: &mut cogzilla_raster::WorkingMemoryLease,
+        base_retained_bytes: u64,
+    ) -> Result<Option<Self>, ZarrError> {
         if mask.is_empty() {
             return Ok(None);
         }
@@ -179,21 +227,17 @@ impl PreparedZarrZone {
         let win_w = c1.saturating_sub(c0).max(1);
         let win_h = r1.saturating_sub(r0).max(1);
 
-        let mut work_lease = if let Some(budget) = working_mem {
-            let prep_bytes = estimate_zarr_zone_prepare_bytes(win_w, win_h).ok_or_else(|| {
-                ZarrError::Work(budget.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::NativeZonal,
-                    u64::MAX,
-                ))
-            })?;
-            if prep_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                budget.try_acquire_at(cogzilla_raster::WorkingMemorySite::NativeZonal, prep_bytes)?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            }
-        } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
-        };
+        if let Some(budget) = working_mem {
+            let prep_bytes = estimate_zarr_zone_prepare_bytes(win_w, win_h)
+                .and_then(|b| base_retained_bytes.checked_add(b))
+                .ok_or_else(|| {
+                    ZarrError::Work(budget.reject_too_large_at(
+                        cogzilla_raster::WorkingMemorySite::NativeZonal,
+                        u64::MAX,
+                    ))
+                })?;
+            ensure_zarr_lease(budget, work_lease, prep_bytes)?;
+        }
 
         let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
         let geom = if !px_polys.is_empty() {
@@ -228,8 +272,8 @@ impl PreparedZarrZone {
             cov,
             geom,
         };
-        work_lease.shrink_to(zone.retained_bytes());
-        Ok(Some((zone, work_lease)))
+        work_lease.shrink_to(base_retained_bytes.saturating_add(zone.retained_bytes()));
+        Ok(Some(zone))
     }
 
     /// Retained heap bytes held by `self.cov` and any geometry area/length buffer.
@@ -253,19 +297,20 @@ impl PreparedZarrZone {
         cov_bytes.saturating_add(geom_bytes)
     }
 
-    /// Estimated CPU weighted-stats scratch bytes (`values + weights + sort` buffers sized to
-    /// covered pixels `cov > COV_EPS`: 24 bytes/covered pixel when area/length weighting allocates
-    /// `(key, cov, weight)` triples, or 16 bytes/covered pixel otherwise).
+    /// Estimated CPU weighted-stats scratch bytes (`values + weights` plus radix-sort ping-pong
+    /// buffer sized to covered pixels `cov > COV_EPS`: `2 * 24 = 48` bytes/covered pixel when
+    /// area/length weighting allocates `(key, cov, weight)` triples, or `2 * 16 = 32` bytes/covered
+    /// pixel otherwise).
     pub(crate) fn cpu_stats_scratch_bytes(&self, area_weighted: bool) -> Option<u64> {
         let covered = self.cov.iter().filter(|&&c| c > COV_EPS).count();
         let bytes_per_covered = match &self.geom {
             PreparedZonalGeom::Polygon { area_model, .. }
                 if area_weighted && !area_model.is_constant() =>
             {
-                24
+                48
             }
-            PreparedZonalGeom::Line { .. } if area_weighted => 24,
-            _ => 16,
+            PreparedZonalGeom::Line { .. } if area_weighted => 48,
+            _ => 32,
         };
         cogzilla_raster::checked_working_bytes(&[covered, bytes_per_covered])
     }
@@ -461,42 +506,38 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     let win_len = zone.win_w * zone.win_h;
 
     if let Some(exprs) = compiled_exprs {
-        let runs_cpu_stats =
-            gpu_backend.is_none() || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
-        let cpu_scratch = if runs_cpu_stats {
-            zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
-                ZarrError::Work(caches.working_mem.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::NativeZonal,
-                    u64::MAX,
-                ))
-            })?
-        } else {
-            0
-        };
-        let expr_planes_bytes = cogzilla_raster::checked_working_bytes(&[
+        let expr_base_bytes = cogzilla_raster::checked_working_bytes(&[
             win_len,
             bands.len().saturating_add(1),
             4,
         ])
         .and_then(|b| zone.retained_bytes().checked_add(b))
-        .and_then(|b| b.checked_add(cpu_scratch))
         .ok_or_else(|| {
             ZarrError::Work(caches.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::NativeZonal,
                 u64::MAX,
             ))
         })?;
-        if expr_planes_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            if zone_lease.bytes() == 0 {
-                zone_lease = caches.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::NativeZonal,
-                    expr_planes_bytes,
-                )?;
-            } else {
-                zone_lease.try_grow_to(expr_planes_bytes)?;
-            }
-        }
-        let _zone_lease = zone_lease;
+        let cpu_scratch = zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
+            ZarrError::Work(caches.working_mem.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                u64::MAX,
+            ))
+        })?;
+        let expr_with_cpu_bytes = expr_base_bytes.checked_add(cpu_scratch).ok_or_else(|| {
+            ZarrError::Work(caches.working_mem.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                u64::MAX,
+            ))
+        })?;
+        let runs_cpu_upfront =
+            gpu_backend.is_none() || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+        let init_target = if runs_cpu_upfront {
+            expr_with_cpu_bytes
+        } else {
+            expr_base_bytes
+        };
+        ensure_zarr_lease(&caches.working_mem, &mut zone_lease, init_target)?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
             let wb = read_zarr_window(&ZarrWindowReadParams {
@@ -554,6 +595,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
+                    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, expr_with_cpu_bytes)?;
                     compute_typed_weighted_band_stats(
                         &eval_pixels,
                         &zone.weighted_params(area_weighted, expr_name, &expr_opts),
@@ -573,42 +615,38 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     let mut out = serde_json::Map::with_capacity(bands.len());
     let is_wide_f64 = var_meta.dtype.needs_f64()
         || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some());
-    let runs_cpu_stats = is_wide_f64
-        || gpu_backend.is_none()
-        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
-    let cpu_scratch = if runs_cpu_stats {
-        zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
-            ZarrError::Work(caches.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
-        })?
-    } else {
-        0
-    };
-    let total_plane_bytes = cogzilla_raster::checked_working_bytes(&[
+    let plane_base_bytes = cogzilla_raster::checked_working_bytes(&[
         win_len,
         if is_wide_f64 { 8 } else { 4 },
     ])
     .and_then(|b| zone.retained_bytes().checked_add(b))
-    .and_then(|b| b.checked_add(cpu_scratch))
     .ok_or_else(|| {
         ZarrError::Work(caches.working_mem.reject_too_large_at(
             cogzilla_raster::WorkingMemorySite::NativeZonal,
             u64::MAX,
         ))
     })?;
-    if total_plane_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        if zone_lease.bytes() == 0 {
-            zone_lease = caches.working_mem.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                total_plane_bytes,
-            )?;
-        } else {
-            zone_lease.try_grow_to(total_plane_bytes)?;
-        }
-    }
-    let _zone_lease = zone_lease;
+    let cpu_scratch = zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
+        ZarrError::Work(caches.working_mem.reject_too_large_at(
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            u64::MAX,
+        ))
+    })?;
+    let plane_with_cpu_bytes = plane_base_bytes.checked_add(cpu_scratch).ok_or_else(|| {
+        ZarrError::Work(caches.working_mem.reject_too_large_at(
+            cogzilla_raster::WorkingMemorySite::NativeZonal,
+            u64::MAX,
+        ))
+    })?;
+    let runs_cpu_upfront = is_wide_f64
+        || gpu_backend.is_none()
+        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+    let init_target = if runs_cpu_upfront {
+        plane_with_cpu_bytes
+    } else {
+        plane_base_bytes
+    };
+    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, init_target)?;
     for (label, selection) in bands {
         let wb = read_zarr_window(&ZarrWindowReadParams {
             store,
@@ -686,6 +724,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
+                    ensure_zarr_lease(&caches.working_mem, &mut zone_lease, plane_with_cpu_bytes)?;
                     compute_typed_weighted_band_stats(
                         &pixels,
                         &zone.weighted_params(area_weighted, var_name, opts),
@@ -1641,8 +1680,8 @@ mod tests {
         // - prepare peak: 24 * 1_048_576 + 8 * 1024 = 24 MiB + 8 KiB
         // - retained zone: 8 MiB (+ 8 KiB PerRow)
         // - pixel plane: 4 MiB
-        // - CPU weighted-stats scratch (area_weighted=false): 16 * 1_048_576 = 16 MiB
-        // - total CPU stats reservation: 28 MiB + 8 KiB
+        // - CPU weighted-stats scratch incl. radix-sort ping-pong (area_weighted=false): 32 * 1_048_576 = 32 MiB
+        // - total CPU stats reservation: 44 MiB + 8 KiB
         let (w, h) = (1024usize, 1024usize);
         let mut zstore = MemoryStore::new();
         let raw_bytes: Vec<u8> = vec![7.0f32; w * h]
@@ -1730,14 +1769,14 @@ mod tests {
         );
         assert_eq!(budget_16m.snapshot().live_bytes, 0);
 
-        // 2. 26 MiB fits 24 MiB prepare and 12 MiB retained+plane, but NOT 28 MiB with CPU stats scratch.
-        let budget_26m = Arc::new(WorkingMemoryBudget::new(26 * 1024 * 1024));
-        let ctx_26m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
-            .with_working_mem(Arc::clone(&budget_26m));
+        // 2. 40 MiB fits 24 MiB prepare and 12 MiB retained+plane, but NOT 44 MiB with CPU stats ping-pong scratch.
+        let budget_40m = Arc::new(WorkingMemoryBudget::new(40 * 1024 * 1024));
+        let ctx_40m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_40m));
         let err_cpu = compute_zarr_mask_stats(&ZarrMaskStatsParams {
             gpu_backend: None,
             stats: None,
-            caches: &ctx_26m.zarr_caches,
+            caches: &ctx_40m.zarr_caches,
             store: &zstore,
             sel_var: &sel_var,
             geo: &geo,
@@ -1756,16 +1795,16 @@ mod tests {
             matches!(err_cpu, ZarrError::Work(WorkError::TooLarge { .. })),
             "expected TooLarge for CPU weighted-stats scratch reservation, got {err_cpu:?}"
         );
-        assert_eq!(budget_26m.snapshot().live_bytes, 0);
+        assert_eq!(budget_40m.snapshot().live_bytes, 0);
 
-        // 3. 48 MiB budget succeeds end-to-end and releases its lease.
-        let budget_48m = Arc::new(WorkingMemoryBudget::new(48 * 1024 * 1024));
-        let ctx_48m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
-            .with_working_mem(Arc::clone(&budget_48m));
+        // 3. 64 MiB budget succeeds end-to-end and releases its lease.
+        let budget_64m = Arc::new(WorkingMemoryBudget::new(64 * 1024 * 1024));
+        let ctx_64m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_64m));
         let ok = compute_zarr_mask_stats(&ZarrMaskStatsParams {
             gpu_backend: None,
             stats: None,
-            caches: &ctx_48m.zarr_caches,
+            caches: &ctx_64m.zarr_caches,
             store: &zstore,
             sel_var: &sel_var,
             geo: &geo,
@@ -1781,6 +1820,6 @@ mod tests {
         .await
         .unwrap();
         assert!((ok["b1"]["mean"].as_f64().unwrap() - 7.0).abs() < 1e-4);
-        assert_eq!(budget_48m.snapshot().live_bytes, 0);
+        assert_eq!(budget_64m.snapshot().live_bytes, 0);
     }
 }
