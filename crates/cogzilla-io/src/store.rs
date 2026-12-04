@@ -5904,7 +5904,14 @@ impl CogStore {
                 | (1u64 << 63);
             let mut results = self
                 .range_coalescer
-                .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                .fetch_ranges_with_mode(
+                    key,
+                    source,
+                    None,
+                    &[(start, len as u32)],
+                    None,
+                    crate::coalescer::RangeSliceMode::EofAware,
+                )
                 .await;
             return results
                 .pop()
@@ -6008,7 +6015,14 @@ impl CogStore {
                     | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_ranges(key, source, validator.cloned(), &[(offset, len as u32)], None)
+                    .fetch_ranges_with_mode(
+                        key,
+                        source,
+                        validator.cloned(),
+                        &[(offset, len as u32)],
+                        None,
+                        crate::coalescer::RangeSliceMode::EofAware,
+                    )
                     .await;
                 let res = results
                     .pop()

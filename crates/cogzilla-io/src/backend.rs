@@ -431,6 +431,19 @@ impl CogSource {
         }
     }
 
+    /// Best-effort redacted URI label for diagnostics and error messages.
+    pub(crate) fn redacted_uri(&self) -> String {
+        match self {
+            Self::LocalFile { .. } => "local-file".to_string(),
+            Self::RemoteHttp { url, .. } => redact_http_url(url),
+            Self::RemoteS3 { bucket, key, .. } => format!("s3://{bucket}/{key}"),
+            Self::RemoteGcs { bucket, key, .. } => format!("gs://{bucket}/{key}"),
+            Self::RemoteAzure { target, .. } => {
+                format!("az://{}/{}/{}", target.account, target.container, target.blob)
+            }
+        }
+    }
+
     /// Fetch a byte range `[start, end)` (exclusive end) from a remote source.
     pub async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
         if start >= end {
