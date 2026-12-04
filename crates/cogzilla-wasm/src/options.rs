@@ -76,7 +76,7 @@ where
 ///
 /// Note: in JS, `JSON.stringify({ nodata: NaN })` and `Infinity` serialize to `null` (no
 /// override); pass `"nan"` / `"inf"` / `"-inf"` strings instead.
-fn deserialize_opt_nodata<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+pub(crate) fn deserialize_opt_nodata<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

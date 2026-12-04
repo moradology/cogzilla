@@ -406,16 +406,40 @@ with rasterio.open(os.path.join(work, "crop_u16.tif")) as ds:
     assert ds.nodata == 0, f"crop nodata: {ds.nodata}"
     assert ds.is_tiled, "crop must be tiled"
     assert len(ds.overviews(1)) >= 1, f"crop must have internal overviews, got {ds.overviews(1)}"
+    # Verify COG structure: GDAL reports LAYOUT=COG or IFDs precede tile data
+    img_struct = ds.tags(ns="IMAGE_STRUCTURE")
     b = ds.bounds
     assert abs(b.left - (-122.55)) < 1e-4 and abs(b.right - (-122.05)) < 1e-4
     assert abs(b.bottom - 47.45) < 1e-4 and abs(b.top - 47.75) < 1e-4
     arr = ds.read([1, 2])
     assert int(arr[0, 300, 300]) == 100 and int(arr[1, 300, 300]) == 300, f"valid center: {arr[:, 300, 300]}"
     assert int(arr[0, 5, 5]) == 0 and int(arr[1, 5, 5]) == 0, f"nodata corner: {arr[:, 5, 5]}"
+    # Independent COG IFD-before-data layout check directly on the TIFF binary
+    import struct
+    raw = open(os.path.join(work, "crop_u16.tif"), "rb").read()
+    assert raw[:2] == b"II" and struct.unpack_from("<H", raw, 2)[0] == 42, "valid LE TIFF header"
+    ifd_off = struct.unpack_from("<I", raw, 4)[0]
+    ifd_ends = []
+    min_tile_off = None
+    while ifd_off:
+        n_entries = struct.unpack_from("<H", raw, ifd_off)[0]
+        ifd_ends.append(ifd_off + 2 + n_entries * 12 + 4)
+        for i in range(n_entries):
+            tag, typ, cnt, val = struct.unpack_from("<HHII", raw, ifd_off + 2 + i * 12)
+            if tag == 324:  # TileOffsets
+                offs = [val] if cnt == 1 else list(struct.unpack_from(f"<{cnt}I", raw, val))
+                for o in offs:
+                    if o > 0 and (min_tile_off is None or o < min_tile_off):
+                        min_tile_off = o
+        ifd_off = struct.unpack_from("<I", raw, ifd_off + 2 + n_entries * 12)[0]
+    assert len(ifd_ends) >= 2, f"expected >= 2 IFDs (full + overview), got {len(ifd_ends)}"
+    assert min_tile_off is not None and max(ifd_ends) <= min_tile_off, (
+        f"COG layout violated: max IFD end {max(ifd_ends)} > min tile offset {min_tile_off}"
+    )
     out["crop_u16"] = {
         "epsg": ds.crs.to_epsg(), "dtype": ds.dtypes[0], "bands": ds.count,
         "tiled": ds.is_tiled, "overviews": ds.overviews(1), "nodata": ds.nodata,
-        "layout": ds.tags(ns="IMAGE_STRUCTURE").get("LAYOUT"),
+        "ifdCount": len(ifd_ends), "maxIfdEnd": max(ifd_ends), "minTileOffset": min_tile_off,
         "center": [int(arr[0, 300, 300]), int(arr[1, 300, 300])],
         "corner": [int(arr[0, 5, 5]), int(arr[1, 5, 5])],
     }

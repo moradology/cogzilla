@@ -751,7 +751,8 @@ $('export-btn').addEventListener('click', () => {
 });
 
 async function exportCurrentView({ download = true, overrides = {} } = {}) {
-  if (!activeDemo || activeDemo.kind === 'zarr') {
+  const sourceDemo = activeDemo;
+  if (!sourceDemo || sourceDemo.kind === 'zarr') {
     throw new Error('COG export is available for COG, derived, and mosaic layers');
   }
   if (exportAbort) exportAbort.abort();
@@ -763,7 +764,7 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
   const mode = $('ex-mode').value || 'product';
   const b = map.getBounds();
   const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
-  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...(activeDemo.opts || {}) };
+  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...(sourceDemo.opts || {}) };
   const request = {
     bounds,
     bounds_crs: 'EPSG:4326',
@@ -779,13 +780,13 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
   $('ex-cancel').disabled = false;
   $('export-status').textContent = 'Exporting COG in worker…';
   try {
-    const res = await engine.exportCog(activeDemo.url, request, {
+    const res = await engine.exportCog(sourceDemo.url, request, {
       signal: ac.signal,
       onProgress: ({ stage, fraction }) => {
         $('export-status').textContent = `Exporting (${stage} · ${Math.round(fraction * 100)}%)…`;
       },
     });
-    const filename = `cogzilla-${(activeDemo.id || 'export').replace(/[^a-z0-9_-]+/gi, '_')}-${request.width}x${request.height}.tif`;
+    const filename = `cogzilla-${(sourceDemo.id || 'export').replace(/[^a-z0-9_-]+/gi, '_')}-${request.width}x${request.height}.tif`;
     lastExport = { ...res, filename, request };
     $('ex-reopen').disabled = false;
     $('export-status').textContent = `Ready: ${filename} (${fmtBytes(res.bytes.byteLength)})`;

@@ -117,10 +117,14 @@ class WorkerClient {
       this.pending.delete(id);
       if (ok) entry.resolve(result);
       else {
-        const err = name === 'AbortError'
-          ? new DOMException(error || 'Aborted', 'AbortError')
-          : new Error(error || 'Worker error');
-        if (code) err.code = code;
+        let err;
+        if (name === 'AbortError') {
+          err = new DOMException(error || 'Aborted', 'AbortError');
+        } else {
+          err = new Error(error || 'Worker error');
+          if (code) err.code = code;
+          if (name) err.name = name;
+        }
         entry.reject(err);
       }
     };
@@ -851,14 +855,16 @@ export class CogzillaWorkerPool {
    */
   async encodeCog(data, spec, { mask = null } = {}) {
     const client = this._firstReadyClient();
+    // Always copy into an ordinary ArrayBuffer so SharedArrayBuffer-backed TypedArrays
+    // can be transferred safely via postMessage.
     const rawBuf = ArrayBuffer.isView(data)
-      ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-      : data.slice(0);
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer
+      : new Uint8Array(data).slice().buffer;
     const maskBuf = mask == null
       ? null
       : ArrayBuffer.isView(mask)
-        ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength)
-        : mask.slice(0);
+        ? new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength).slice().buffer
+        : new Uint8Array(mask).slice().buffer;
     const transfer = maskBuf ? [rawBuf, maskBuf] : [rawBuf];
     const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
     const outBuf = await client.call(
@@ -1054,15 +1060,39 @@ export async function createCogzillaEngine(opts = {}) {
     exportCog: async (url, request = {}, { signal, onProgress } = {}) => {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
-      const u8 =
-        typeof mod.export_cog_cancelable === 'function'
-          ? await mod.export_cog_cancelable(
-              Math.floor(Math.random() * 0x7fffffff) + 1,
-              url,
-              requestJson,
-              onProgress ? (stage, fraction) => onProgress({ stage, fraction }) : undefined,
-            )
-          : await mod.export_cog(url, requestJson);
+      let u8;
+      if (typeof mod.export_cog_cancelable === 'function') {
+        const reqId = (Math.floor(Math.random() * 0x7ffffffe) + 1) >>> 0;
+        const p = mod.export_cog_cancelable(
+          reqId,
+          url,
+          requestJson,
+          onProgress ? (stage, fraction) => onProgress({ stage, fraction }) : undefined,
+        );
+        if (!signal) {
+          u8 = await p;
+        } else {
+          u8 = await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              if (typeof mod.cancel_render === 'function') mod.cancel_render(reqId);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            p.then(
+              (res) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(res);
+              },
+              (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+              },
+            );
+          });
+        }
+      } else {
+        u8 = await mod.export_cog(url, requestJson);
+      }
       const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
       const blob = typeof Blob !== 'undefined'
         ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
