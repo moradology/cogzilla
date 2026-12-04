@@ -61,12 +61,7 @@ impl ResolvedMosaic {
     }
 
     pub fn effective_bounds_wgs84(&self) -> [f64; 4] {
-        self.bounds_wgs84().unwrap_or([
-            -180.0,
-            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-            180.0,
-            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-        ])
+        self.bounds_wgs84().unwrap_or([-180.0, -90.0, 180.0, 90.0])
     }
 
     pub fn minzoom(&self) -> u8 {
@@ -123,6 +118,7 @@ impl CatalogFilterParams {
     pub fn to_catalog_query(&self, bbox_3857: [f64; 4], grid: Option<SampleGrid>) -> CatalogQuery {
         CatalogQuery {
             bbox_3857,
+            wgs84_bbox: None,
             grid: self.allow_coverage_pruning.then_some(grid).flatten(),
             assets: self.assets.clone(),
             datetime: self.datetime.clone(),
@@ -133,6 +129,17 @@ impl CatalogFilterParams {
             sort_by_datetime: self.sort_by_datetime,
             allow_coverage_pruning: self.allow_coverage_pruning && grid.is_some(),
         }
+    }
+
+    pub fn to_catalog_query_with_wgs84(
+        &self,
+        bbox_3857: [f64; 4],
+        wgs84_bbox: [f64; 4],
+        grid: Option<SampleGrid>,
+    ) -> CatalogQuery {
+        let mut q = self.to_catalog_query(bbox_3857, grid);
+        q.wgs84_bbox = Some(wgs84_bbox);
+        q
     }
 }
 
@@ -158,20 +165,34 @@ pub async fn query_scenes_wgs84(
     let catalog = mosaic.as_catalog();
     let allow_flat_fallback = !mosaic.supports_named_assets();
     let [w, s, e, n] = wgs_bbox;
+    let (s_min, n_max) = (s.min(n), s.max(n));
 
-    let mut scenes = if e > 180.0 || w > e {
-        let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-        let (mx0, my0) = lonlat_deg_to_mercator(w.clamp(-180.0, 180.0), s);
-        let (mx1, my1) = lonlat_deg_to_mercator(180.0, n);
-        let q1 = params.to_catalog_query([mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)], grid);
+    let mut scenes = if e > 180.0 || w > e || w < -180.0 {
+        let (w1, e2) = if e > 180.0 || w > e {
+            let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
+            (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
+        } else {
+            ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
+        };
+        let (mx0, my0) = lonlat_deg_to_mercator(w1, s_min);
+        let (mx1, my1) = lonlat_deg_to_mercator(180.0, n_max);
+        let q1 = params.to_catalog_query_with_wgs84(
+            [mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)],
+            [w1, s_min, 180.0, n_max],
+            grid,
+        );
         let mut out = catalog
             .query_scenes_3857_async(&q1)
             .await
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
 
-        let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s);
-        let (wx1, wy1) = lonlat_deg_to_mercator(e_wrapped.clamp(-180.0, 180.0), n);
-        let q2 = params.to_catalog_query([wx0.min(wx1), wy0.min(wy1), wx0.max(wx1), wy0.max(wy1)], grid);
+        let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s_min);
+        let (wx1, wy1) = lonlat_deg_to_mercator(e2, n_max);
+        let q2 = params.to_catalog_query_with_wgs84(
+            [wx0.min(wx1), wy0.min(wy1), wx0.max(wx1), wy0.max(wy1)],
+            [-180.0, s_min, e2, n_max],
+            grid,
+        );
         for sc in catalog
             .query_scenes_3857_async(&q2)
             .await
@@ -183,9 +204,15 @@ pub async fn query_scenes_wgs84(
         }
         out
     } else {
-        let (mx0, my0) = lonlat_deg_to_mercator(w.clamp(-180.0, 180.0), s);
-        let (mx1, my1) = lonlat_deg_to_mercator(e.clamp(-180.0, 180.0), n);
-        let q = params.to_catalog_query([mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)], grid);
+        let w_clamped = w.clamp(-180.0, 180.0);
+        let e_clamped = e.clamp(-180.0, 180.0);
+        let (mx0, my0) = lonlat_deg_to_mercator(w_clamped, s_min);
+        let (mx1, my1) = lonlat_deg_to_mercator(e_clamped, n_max);
+        let q = params.to_catalog_query_with_wgs84(
+            [mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)],
+            [w_clamped.min(e_clamped), s_min, w_clamped.max(e_clamped), n_max],
+            grid,
+        );
         catalog
             .query_scenes_3857_async(&q)
             .await
@@ -479,7 +506,28 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
     } = *p;
     let mut point_params = params.clone();
     point_params.allow_coverage_pruning = false;
-    let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], &point_params, None).await?;
+    let catalog = mosaic.as_catalog();
+    let allow_flat_fallback = !mosaic.supports_named_assets();
+    let q = point_params.to_catalog_query_with_wgs84(
+        [mx, my, mx, my],
+        [lon, lat, lon, lat],
+        None,
+    );
+    let mut scenes = catalog
+        .query_scenes_3857_async(&q)
+        .await
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+    let mut grouped = Vec::with_capacity(scenes.len());
+    scenes.retain(|sc| {
+        if let Some(hrefs) = sc.resolve_hrefs(&point_params.assets, allow_flat_fallback)
+            && !hrefs.is_empty()
+        {
+            grouped.push(hrefs);
+            true
+        } else {
+            false
+        }
+    });
     let mut assets_out = Vec::new();
     let mut opened_any = false;
     let mut last_open_err: Option<TilerError> = None;
@@ -784,7 +832,7 @@ pub fn build_mosaic_bounds_json(
     })
 }
 
-/// Query flattened scene asset hrefs intersecting a point `(lon, lat)` in WebMercator.
+/// Query flattened scene asset hrefs intersecting a point `(lon, lat)`.
 pub async fn query_mosaic_point_assets(
     mosaic: &ResolvedMosaic,
     lon: f64,
@@ -794,9 +842,24 @@ pub async fn query_mosaic_point_assets(
     let (mx, my) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
     let mut list_params = params.clone();
     list_params.allow_coverage_pruning = false;
-    let (_, grouped) =
-        query_scenes_3857(mosaic, [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6], &list_params, None)
-            .await?;
+    let catalog = mosaic.as_catalog();
+    let allow_flat_fallback = !mosaic.supports_named_assets();
+    let q = list_params.to_catalog_query_with_wgs84(
+        [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6],
+        [lon, lat, lon, lat],
+        None,
+    );
+    let scenes = catalog
+        .query_scenes_3857_async(&q)
+        .await
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+    let grouped: Vec<Vec<String>> = scenes
+        .into_iter()
+        .filter_map(|sc| {
+            sc.resolve_hrefs(&list_params.assets, allow_flat_fallback)
+                .filter(|hrefs| !hrefs.is_empty())
+        })
+        .collect();
     Ok(flatten_grouped_hrefs(&grouped))
 }
 
@@ -1096,5 +1159,169 @@ mod tests {
         assert_eq!(cat3.partition_count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn geoparquet_polar_and_dateline_geographic_queries_1884() {
+        use std::collections::BTreeMap;
+
+        struct Wgs84Catalog(Vec<([f64; 4], &'static str)>);
+
+        impl SceneCatalog for Wgs84Catalog {
+            fn query_bbox_3857(&self, _: f64, _: f64, _: f64, _: f64) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn query_scenes_3857_async<'a>(
+                &'a self,
+                q: &'a CatalogQuery,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<CatalogScene>, cogzilla_catalog::CatalogError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    let q_wgs = q
+                        .wgs84_bbox
+                        .expect("geographic query must populate CatalogQuery::wgs84_bbox");
+                    let out = self
+                        .0
+                        .iter()
+                        .filter(|(bb, _)| {
+                            bb[0] <= q_wgs[2]
+                                && bb[2] >= q_wgs[0]
+                                && bb[1] <= q_wgs[3]
+                                && bb[3] >= q_wgs[1]
+                        })
+                        .map(|(bb, href)| {
+                            let mut assets = BTreeMap::new();
+                            assets.insert("visual".to_string(), (*href).to_string());
+                            CatalogScene {
+                                id: None,
+                                collection: None,
+                                bbox_wgs84: Some(*bb),
+                                assets,
+                            }
+                        })
+                        .collect();
+                    Ok(out)
+                })
+            }
+
+            fn supports_named_assets(&self) -> bool {
+                true
+            }
+
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        let cat = Arc::new(Wgs84Catalog(vec![
+            ([-20.0, 86.0, 20.0, 88.0], "https://example.com/north_polar.tif"),
+            ([-20.0, -88.0, 20.0, -86.0], "https://example.com/south_polar.tif"),
+            ([-10.0, 40.0, 10.0, 45.0], "https://example.com/mid_lat.tif"),
+            ([172.0, 86.0, 179.0, 88.0], "https://example.com/dateline_east_polar.tif"),
+            ([-179.0, 86.0, -172.0, 88.0], "https://example.com/dateline_west_polar.tif"),
+        ]));
+        let mosaic = ResolvedMosaic::Catalog {
+            catalog: cat as Arc<dyn SceneCatalog>,
+        };
+        let params = CatalogFilterParams {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        };
+
+        // North polar bbox & point
+        let (_, north_grouped) = query_scenes_wgs84(&mosaic, [-10.0, 86.5, 10.0, 87.5], &params, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            flatten_grouped_hrefs(&north_grouped),
+            vec!["https://example.com/north_polar.tif"]
+        );
+        assert_eq!(
+            query_mosaic_point_assets(&mosaic, 0.0, 87.0, &params)
+                .await
+                .unwrap(),
+            vec!["https://example.com/north_polar.tif"]
+        );
+
+        // South polar bbox & point
+        let (_, south_grouped) = query_scenes_wgs84(&mosaic, [-10.0, -87.5, 10.0, -86.5], &params, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            flatten_grouped_hrefs(&south_grouped),
+            vec!["https://example.com/south_polar.tif"]
+        );
+        assert_eq!(
+            query_mosaic_point_assets(&mosaic, 0.0, -87.0, &params)
+                .await
+                .unwrap(),
+            vec!["https://example.com/south_polar.tif"]
+        );
+
+        // Ordinary mid-latitude geographic control
+        let (_, mid_grouped) = query_scenes_wgs84(&mosaic, [-5.0, 41.0, 5.0, 44.0], &params, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            flatten_grouped_hrefs(&mid_grouped),
+            vec!["https://example.com/mid_lat.tif"]
+        );
+
+        // Dateline-crossing polar bbox (e > 180, w > e, and w < -180 forms)
+        for dl_bbox in [
+            [170.0, 86.5, 190.0, 87.5],
+            [170.0, 86.5, -170.0, 87.5],
+            [-190.0, 86.5, -170.0, 87.5],
+        ] {
+            let (_, dl_grouped) = query_scenes_wgs84(&mosaic, dl_bbox, &params, None)
+                .await
+                .unwrap();
+            let hrefs = flatten_grouped_hrefs(&dl_grouped);
+            assert_eq!(
+                hrefs,
+                vec![
+                    "https://example.com/dateline_east_polar.tif",
+                    "https://example.com/dateline_west_polar.tif",
+                ],
+                "dateline bbox {dl_bbox:?}"
+            );
+        }
+
+        // Non-intersecting polar point & bbox return empty
+        let (_, miss_grouped) = query_scenes_wgs84(&mosaic, [50.0, 86.5, 60.0, 87.5], &params, None)
+            .await
+            .unwrap();
+        assert!(miss_grouped.is_empty());
+        assert!(
+            query_mosaic_point_assets(&mosaic, 50.0, 87.0, &params)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Polar TileMatrixSets (`WGS1984Quad` and `UPSArcticWGS84Quad`) find the north polar scene
+        let wgs_tile_assets =
+            query_mosaic_tile_assets(&mosaic, "WGS1984Quad", 0, 0, 0, 0.0, 256, &params)
+                .await
+                .unwrap();
+        assert!(
+            wgs_tile_assets.contains(&"https://example.com/north_polar.tif".to_string()),
+            "WGS1984Quad/0/0/0 should include north polar scene, got {wgs_tile_assets:?}"
+        );
+        let ups_tile_assets =
+            query_mosaic_tile_assets(&mosaic, "UPSArcticWGS84Quad", 0, 0, 0, 0.0, 256, &params)
+                .await
+                .unwrap();
+        assert!(
+            ups_tile_assets.contains(&"https://example.com/north_polar.tif".to_string()),
+            "UPSArcticWGS84Quad/0/0/0 should include north polar scene, got {ups_tile_assets:?}"
+        );
     }
 }

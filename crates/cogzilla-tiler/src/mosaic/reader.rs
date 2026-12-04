@@ -290,15 +290,27 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
     async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
         let wgs = geobox.bounds_wgs84();
-        let bbox_3857 = wgs84_bbox_to_3857(wgs);
-        let allow_coverage_pruning = self.query.pixel_selection == Selection::First;
-        let grid = if allow_coverage_pruning {
-            cogzilla_catalog::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
+        let [w, s, e, n] = wgs;
+        let (s_min, n_max) = (s.min(n), s.max(n));
+        let is_dateline_split = e > 180.0 || w > e || w < -180.0;
+        let mercator_rows = matches!(geobox.crs, CrsModel::Epsg3857);
+        let grid_crs_supported = matches!(geobox.crs, CrsModel::Epsg3857 | CrsModel::Geographic);
+        let grid = if self.query.pixel_selection == Selection::First
+            && grid_crs_supported
+            && !is_dateline_split
+        {
+            cogzilla_catalog::coverage::SampleGrid::for_image(
+                geobox.width,
+                geobox.height,
+                mercator_rows,
+            )
         } else {
             None
         };
-        let cq = CatalogQuery {
-            bbox_3857,
+        let allow_coverage_pruning = grid.is_some();
+        let make_query = |sub_wgs: [f64; 4]| CatalogQuery {
+            bbox_3857: wgs84_bbox_to_3857(sub_wgs),
+            wgs84_bbox: Some(sub_wgs),
             grid,
             assets: self.query.assets.clone(),
             datetime: self.query.datetime.clone(),
@@ -309,11 +321,38 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning,
         };
-        let scenes = self
-            .catalog
-            .query_scenes_3857_async(&cq)
-            .await
-            .map_err(catalog_err_to_tiler)?;
+        let scenes = if is_dateline_split {
+            let (w1, e2) = if e > 180.0 || w > e {
+                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
+                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
+            } else {
+                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
+            };
+            let q1 = make_query([w1, s_min, 180.0, n_max]);
+            let mut out = self
+                .catalog
+                .query_scenes_3857_async(&q1)
+                .await
+                .map_err(catalog_err_to_tiler)?;
+            let q2 = make_query([-180.0, s_min, e2, n_max]);
+            for sc in self
+                .catalog
+                .query_scenes_3857_async(&q2)
+                .await
+                .map_err(catalog_err_to_tiler)?
+            {
+                if !out.contains(&sc) {
+                    out.push(sc);
+                }
+            }
+            out
+        } else {
+            let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
+            self.catalog
+                .query_scenes_3857_async(&cq)
+                .await
+                .map_err(catalog_err_to_tiler)?
+        };
 
         Ok(scenes
             .iter()
@@ -766,6 +805,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     ) -> Result<Vec<MosaicAssetPoint>, TilerError> {
         let cq = CatalogQuery {
             bbox_3857: [mx, my, mx, my],
+            wgs84_bbox: Some([lon, lat, lon, lat]),
             grid: None,
             assets: self.query.assets.clone(),
             datetime: self.query.datetime.clone(),

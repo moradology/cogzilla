@@ -385,7 +385,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         } else {
             cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat)
         };
-        let q = build_query([mx, my, mx, my]);
+        let mut q = build_query([mx, my, mx, my]);
+        q.wgs84_bbox = Some([lon, lat, lon, lat]);
         let scenes = catalog.query_scenes_3857_async(&q).await.map_err(|err| match err {
             cogzilla_catalog::CatalogError::Io(e) => TilerError::Io(e),
             cogzilla_catalog::CatalogError::NotFound(m) => TilerError::NotFound(m),
@@ -948,6 +949,7 @@ mod tests {
 
         let make_query = |bbox_3857: [f64; 4]| CatalogQuery {
             bbox_3857,
+            wgs84_bbox: None,
             grid: None,
             assets: Vec::new(),
             datetime: None,
