@@ -86,19 +86,6 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
         "threshold" => {
             zp.threshold_explicit = percent_decode(v).trim().parse::<f64>().ok().filter(|t| t.is_finite());
         }
-        "bidx" | "indexes" => {
-            for part in percent_decode(v).split(',') {
-                if let Some(b) = part
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
-                    && b >= 1
-                {
-                    zp.bidx.push(b);
-                }
-            }
-        }
         "resample" | "resampling" | "reproject" => {
             if let Some(m) = parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
                 zp.resample = m;
