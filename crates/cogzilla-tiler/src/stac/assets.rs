@@ -180,11 +180,8 @@ async fn load_rpb_sidecar_cached<S: CogBlockStore>(
     rpb_href: &str,
 ) -> Option<Arc<cogzilla_tiff::RpcCoeffs>> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((hit, validator)) = ctx.catalog_caches.rpb_cache.get_with_validator(rpb_href) {
-        if validator.is_some_and(|v| v.is_fresh(rpb_href)) {
-            return Some(hit);
-        }
-        ctx.catalog_caches.rpb_cache.remove(rpb_href);
+    if let Some(hit) = ctx.catalog_caches.rpb_cache.get_fresh(rpb_href, rpb_href) {
+        return Some(hit);
     }
     #[cfg(target_arch = "wasm32")]
     if let Some(hit) = ctx.catalog_caches.rpb_cache.get(rpb_href) {

@@ -10,6 +10,7 @@ use cogzilla_zonal::{HistDtype, StatsOptions};
 use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
+use crate::dispatch::{ExecutionReceipt, GpuDecision};
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
@@ -22,7 +23,7 @@ use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
 
 pub(super) enum BboxRenderOutput {
-    Bytes(Bytes, crate::plan::RenderPath),
+    Bytes(Bytes, ExecutionReceipt),
     Stats(serde_json::Value),
 }
 
@@ -407,6 +408,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 OutputFormat::NpyF64 => OutputFormat::Npy,
                 other => other,
             };
+            let mut gpu_decision = GpuDecision::NotAttempted;
             if let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx {
                 let dispatcher = GpuBboxDispatcher {
                     gpu,
@@ -421,6 +423,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     return_mask,
                     custom_lut,
                     color_formula,
+                    attempted: std::cell::Cell::new(false),
                 };
                 if matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64)
                     && let Some((sopts, desc)) = fused_stats
@@ -461,9 +464,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             continuous_alpha.as_deref(),
                             return_mask,
                         )?,
-                        crate::plan::RenderPath::Gpu,
+                        ExecutionReceipt::gpu(),
                     ));
                 }
+                gpu_decision = dispatcher.fallback_decision();
             }
             let raw = render_cpu_raw_f32(&sampler, bands, custom_lut);
             return Ok(BboxRenderOutput::Bytes(
@@ -476,12 +480,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     continuous_alpha.as_deref(),
                     return_mask,
                 )?,
-                crate::plan::RenderPath::FusedCpu,
+                ExecutionReceipt::fused_cpu(gpu_decision),
             ));
         }
 
         let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
 
+        let mut gpu_decision = GpuDecision::NotAttempted;
         if continuous_alpha.is_none()
             && matches!(
                 format,
@@ -505,13 +510,15 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 return_mask,
                 custom_lut,
                 color_formula,
+                attempted: std::cell::Cell::new(false),
             };
             if let Some(bytes) = dispatcher.try_rgba(&visual_bands) {
                 stats
                     .gpu_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(BboxRenderOutput::Bytes(bytes, crate::plan::RenderPath::Gpu));
+                return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::gpu()));
             }
+            gpu_decision = dispatcher.fallback_decision();
         }
 
         Ok(BboxRenderOutput::Bytes(
@@ -524,7 +531,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 color_formula,
                 continuous_alpha.as_deref(),
             ),
-            crate::plan::RenderPath::FusedCpu,
+            ExecutionReceipt::fused_cpu(gpu_decision),
         ))
     };
 
@@ -632,6 +639,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 return_mask,
                                 custom_lut: lut_p1.as_ref(),
                                 color_formula: cf_p1.as_ref(),
+                                attempted: std::cell::Cell::new(false),
                             };
                             dispatcher.try_prepare_f32(&bands_p1)
                         } else if is_rgba_out && continuous_alpha.is_none() {
@@ -648,6 +656,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 return_mask,
                                 custom_lut: lut_p1.as_ref(),
                                 color_formula: cf_p1.as_ref(),
+                                attempted: std::cell::Cell::new(false),
                             };
                             dispatcher.try_prepare_rgba(&visual_p1)
                         } else {
@@ -718,7 +727,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 };
                                 return Ok(BboxRenderOutput::Bytes(
                                     bytes,
-                                    crate::plan::RenderPath::Gpu,
+                                    ExecutionReceipt::gpu(),
                                 ));
                             }
                             let apply_source_unscale = unscale
@@ -771,7 +780,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         continuous_alpha.as_deref(),
                                         return_mask,
                                     )?,
-                                    crate::plan::RenderPath::FusedCpu,
+                                    ExecutionReceipt::fused_cpu(GpuDecision::Declined),
                                 ))
                             } else {
                                 Ok(BboxRenderOutput::Bytes(
@@ -784,7 +793,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         cf_owned.as_ref(),
                                         continuous_alpha.as_deref(),
                                     ),
-                                    crate::plan::RenderPath::FusedCpu,
+                                    ExecutionReceipt::fused_cpu(GpuDecision::Declined),
                                 ))
                             }
                         })
@@ -1132,10 +1141,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let BboxRenderOutput::Bytes(bytes, path) = out else {
+        let BboxRenderOutput::Bytes(bytes, receipt) = out else {
             panic!("expected Bytes output");
         };
-        assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
+        assert!(matches!(receipt.to_render_path(), RenderPath::FusedCpu | RenderPath::Gpu));
         assert_eq!(bytes_to_f32s(&bytes), vals);
 
         // 2. Npy (without and with return_mask)
@@ -1184,7 +1193,7 @@ mod tests {
             return_mask: true,
             ..req_f32
         };
-        let BboxRenderOutput::Bytes(rgba, path_rgba) = render_bbox_with_geom(
+        let BboxRenderOutput::Bytes(rgba, receipt_rgba) = render_bbox_with_geom(
             &ctx,
             &cogs,
             &req_rgba,
@@ -1196,7 +1205,7 @@ mod tests {
         else {
             panic!("expected Bytes");
         };
-        assert!(matches!(path_rgba, RenderPath::FusedCpu | RenderPath::Gpu));
+        assert!(matches!(receipt_rgba.to_render_path(), RenderPath::FusedCpu | RenderPath::Gpu));
         assert_eq!(rgba.len(), 16 * 4);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
         assert_eq!(&rgba[15 * 4..16 * 4], &[255, 255, 255, 255]);

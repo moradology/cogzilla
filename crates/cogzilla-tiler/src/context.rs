@@ -175,6 +175,8 @@ struct CachedValidatedEntry<V> {
     value: Arc<V>,
     #[cfg(not(target_arch = "wasm32"))]
     validator: Option<CacheValidator>,
+    #[cfg(not(target_arch = "wasm32"))]
+    insert_id: u64,
     stamp: AtomicU64,
 }
 
@@ -232,13 +234,37 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Arc<V>, Option<CacheValidator>)> {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            (Arc::clone(&entry.value), entry.validator.clone())
-        })
+    pub(crate) fn get_fresh(&self, key: &str, source_uri: &str) -> Option<Arc<V>> {
+        self.get_fresh_with(key, |v| v.is_fresh(source_uri))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_fresh_with(
+        &self,
+        key: &str,
+        mut is_fresh: impl FnMut(&CacheValidator) -> bool,
+    ) -> Option<Arc<V>> {
+        loop {
+            let (value, validator, insert_id) = self.map.with_value(key, |entry| {
+                let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                entry.stamp.store(ts, Ordering::Relaxed);
+                (
+                    Arc::clone(&entry.value),
+                    entry.validator.clone(),
+                    entry.insert_id,
+                )
+            })?;
+            if validator.as_ref().is_some_and(&mut is_fresh) {
+                return Some(value);
+            }
+            if self
+                .map
+                .remove_if(key, |_, entry| entry.insert_id == insert_id)
+                .is_some()
+            {
+                return None;
+            }
+        }
     }
 
     fn evict_if_full(&self, incoming_key: &str) {
@@ -262,6 +288,8 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
                 value,
                 #[cfg(not(target_arch = "wasm32"))]
                 validator: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                insert_id: ts,
                 stamp: AtomicU64::new(ts),
             },
         );
@@ -281,6 +309,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
             CachedValidatedEntry {
                 value,
                 validator: Some(validator),
+                insert_id: ts,
                 stamp: AtomicU64::new(ts),
             },
         );
@@ -1204,5 +1233,39 @@ mod runtime_tests {
         assert_eq!(budget.live_bytes(), 512, "charge stays live while clone exists");
         drop(clone);
         assert_eq!(budget.live_bytes(), 0, "charge releases when last clone drops");
+    }
+
+    #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+    #[test]
+    fn validated_cache_get_fresh_preserves_and_returns_concurrent_replacement() {
+        let cache: BoundedValidatedCache<&'static str, 8> = BoundedValidatedCache::new(8);
+        let stale = CacheValidator::Local(LocalStamp::AlwaysStale);
+        let fresh = CacheValidator::Remote {
+            fetched_at: std::time::Instant::now(),
+        };
+
+        // Uncontested stale entry is evicted and misses.
+        cache.insert_with_validator("k".into(), Arc::new("v0"), stale.clone());
+        assert!(cache.get_fresh("k", "https://example.invalid/k").is_none());
+        assert!(!cache.contains_key("k"));
+
+        // Stale reader racing with a concurrent fresh replacement must neither evict the
+        // winner nor force a reload: it retries and returns the fresh replacement.
+        cache.insert_with_validator("k".into(), Arc::new("v1-stale"), stale);
+        let mut checks = 0usize;
+        let hit = cache.get_fresh_with("k", |v| {
+            checks += 1;
+            if checks == 1 {
+                // Runs after `with_value` released the shard lock; simulate concurrent refresh.
+                cache.insert_with_validator("k".into(), Arc::new("v2-fresh"), fresh.clone());
+            }
+            v.is_fresh("https://example.invalid/k")
+        });
+        assert_eq!(hit.as_deref(), Some(&"v2-fresh"));
+        assert_eq!(checks, 2);
+        assert_eq!(
+            cache.get_fresh("k", "https://example.invalid/k").as_deref(),
+            Some(&"v2-fresh")
+        );
     }
 }

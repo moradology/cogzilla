@@ -76,9 +76,34 @@ impl GpuBackend {
             mcu_w.saturating_mul(mcu_h).saturating_mul(192 * 4)
         };
 
-        // 1. Validate shape + hard caps (`2..=32` scenes) BEFORE `decide_gpu` so even
-        //    `PolicyOverride::Always` cannot dispatch unsupported scene counts.
-        let (num_scenes, dst_pixels, upload_bytes, readback_bytes, batch_size, styled_out_kind) =
+        enum MosaicDispatchPlan<'a> {
+            SingleF32 {
+                planes: &'a [&'a [f32]],
+            },
+            BandsF32 {
+                bands: &'a [Vec<&'a [f32]>],
+            },
+            SingleStyled {
+                planes: &'a [&'a [f32]],
+                rescale: (f32, f32),
+                colormap: ColormapName,
+                format: OutputFormat,
+                return_mask: bool,
+                out_kind: GpuPixelOutput,
+            },
+            RgbStyled {
+                planes: &'a [&'a [&'a [f32]]; 3],
+                rescale_min: [f32; 3],
+                rescale_max: [f32; 3],
+                format: OutputFormat,
+                return_mask: bool,
+            },
+        }
+
+        // 1. Validate shape + hard caps (`2..=32` scenes) and build the dispatch plan ONCE
+        //    BEFORE `decide_gpu` so even `PolicyOverride::Always` cannot dispatch unsupported
+        //    scene counts or mismatched input/output pairs.
+        let (num_scenes, dst_pixels, upload_bytes, readback_bytes, batch_size, plan) =
             match (&req.input, &req.output) {
                 (MosaicCompositeInput::Single(planes), MosaicCompositeOutput::F32) => {
                     if !(2..=32).contains(&planes.len()) {
@@ -91,7 +116,7 @@ impl GpuBackend {
                         planes.len().saturating_mul(pixels).saturating_mul(4),
                         pixels.saturating_mul(4),
                         1,
-                        None,
+                        MosaicDispatchPlan::SingleF32 { planes },
                     )
                 }
                 (MosaicCompositeInput::Bands(band_planes), MosaicCompositeOutput::F32) => {
@@ -111,15 +136,16 @@ impl GpuBackend {
                         nb.saturating_mul(ns).saturating_mul(pixels).saturating_mul(4),
                         nb.saturating_mul(pixels).saturating_mul(4),
                         nb,
-                        None,
+                        MosaicDispatchPlan::BandsF32 { bands: band_planes },
                     )
                 }
                 (
                     MosaicCompositeInput::Single(planes),
                     MosaicCompositeOutput::Styled {
+                        rescale,
+                        colormap,
                         format,
                         return_mask,
-                        ..
                     },
                 ) => {
                     if !(2..=32).contains(&planes.len()) {
@@ -150,12 +176,24 @@ impl GpuBackend {
                         planes.len().saturating_mul(pixels).saturating_mul(4),
                         rb,
                         1,
-                        Some(out_kind),
+                        MosaicDispatchPlan::SingleStyled {
+                            planes,
+                            rescale: *rescale,
+                            colormap: *colormap,
+                            format: *format,
+                            return_mask: *return_mask,
+                            out_kind,
+                        },
                     )
                 }
                 (
                     MosaicCompositeInput::Rgb(rgb_planes),
-                    MosaicCompositeOutput::RgbStyled { format, .. },
+                    MosaicCompositeOutput::RgbStyled {
+                        rescale_min,
+                        rescale_max,
+                        format,
+                        return_mask,
+                    },
                 ) => {
                     let ns = rgb_planes[0].len();
                     if !(2..=32).contains(&ns)
@@ -188,7 +226,13 @@ impl GpuBackend {
                             .saturating_mul(4),
                         rb,
                         3,
-                        None,
+                        MosaicDispatchPlan::RgbStyled {
+                            planes: rgb_planes,
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            format: *format,
+                            return_mask: *return_mask,
+                        },
                     )
                 }
                 // Unfilled combinations fall back to CPU cleanly.
@@ -212,9 +256,9 @@ impl GpuBackend {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         let _guard = InFlightGuard(&self.in_flight);
 
-        // 2. Dispatch through the single `GpuMosaicCompositor::composite` entry point.
-        match (&req.input, &req.output) {
-            (MosaicCompositeInput::Single(planes), MosaicCompositeOutput::F32) => {
+        // 2. Dispatch exhaustively through `GpuMosaicCompositor::composite`.
+        match plan {
+            MosaicDispatchPlan::SingleF32 { planes } => {
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
                 match self.map_gpu_result(mosaic_guard.composite(
                     MosaicUpload::Direct {
@@ -229,11 +273,11 @@ impl GpuBackend {
                     _ => None,
                 }
             }
-            (MosaicCompositeInput::Bands(band_planes), MosaicCompositeOutput::F32) => {
+            MosaicDispatchPlan::BandsF32 { bands } => {
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
                 match self.map_gpu_result(mosaic_guard.composite(
                     MosaicUpload::DirectBands {
-                        bands: band_planes,
+                        bands,
                         width,
                         height,
                     },
@@ -244,21 +288,19 @@ impl GpuBackend {
                     _ => None,
                 }
             }
-            (
-                MosaicCompositeInput::Single(planes),
-                MosaicCompositeOutput::Styled {
-                    rescale,
-                    colormap,
-                    format,
-                    return_mask,
-                },
-            ) => {
-                let out_kind = styled_out_kind?;
+            MosaicDispatchPlan::SingleStyled {
+                planes,
+                rescale,
+                colormap,
+                format,
+                return_mask,
+                out_kind,
+            } => {
                 let lut = colormap.lut();
                 let lut_u32 = pack_rgb_lut(&lut.rgb);
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
 
-                if let OutputFormat::Jpeg { quality } = *format
+                if let OutputFormat::Jpeg { quality } = format
                     && let Ok(mut jpeg_guard) = self.jpeg.lock()
                     && let Ok(GpuMosaicResult::Bytes(jpg)) = mosaic_guard.composite(
                         MosaicUpload::Direct {
@@ -271,7 +313,7 @@ impl GpuBackend {
                             lut: &lut_u32,
                             jpeg: &mut jpeg_guard,
                             quality,
-                            rescale: *rescale,
+                            rescale,
                         },
                     )
                 {
@@ -288,7 +330,7 @@ impl GpuBackend {
                     MosaicOutput::Styled {
                         lut: &lut_u32,
                         out: out_kind,
-                        rescale: *rescale,
+                        rescale,
                     },
                 ))?
                 else {
@@ -301,36 +343,34 @@ impl GpuBackend {
                         encode_indexed_u8_png(&raw, width, height, &lut.rgb)
                     }
                     GpuPixelOutput::Rgba8 => {
-                        if *format == OutputFormat::RawRgba {
+                        if format == OutputFormat::RawRgba {
                             Bytes::from(raw)
                         } else {
                             crate::encode::encode_rgba_output(
                                 width as usize,
                                 height as usize,
                                 &raw,
-                                *format,
-                                *return_mask,
+                                format,
+                                return_mask,
                             )
                         }
                     }
                 };
                 Some(MosaicCompositeResult::Bytes(bytes))
             }
-            (
-                MosaicCompositeInput::Rgb(rgb_planes),
-                MosaicCompositeOutput::RgbStyled {
-                    rescale_min,
-                    rescale_max,
-                    format,
-                    return_mask,
-                },
-            ) => {
+            MosaicDispatchPlan::RgbStyled {
+                planes,
+                rescale_min,
+                rescale_max,
+                format,
+                return_mask,
+            } => {
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
-                if let OutputFormat::Jpeg { quality } = *format
+                if let OutputFormat::Jpeg { quality } = format
                     && let Ok(mut jpeg_guard) = self.jpeg.lock()
                     && let Ok(GpuMosaicResult::Bytes(jpg)) = mosaic_guard.composite(
                         MosaicUpload::DirectRgb {
-                            planes: rgb_planes,
+                            planes,
                             width,
                             height,
                         },
@@ -338,8 +378,8 @@ impl GpuBackend {
                         MosaicOutput::RgbStyledJpeg {
                             jpeg: &mut jpeg_guard,
                             quality,
-                            rescale_min: *rescale_min,
-                            rescale_max: *rescale_max,
+                            rescale_min,
+                            rescale_max,
                         },
                     )
                 {
@@ -347,14 +387,14 @@ impl GpuBackend {
                 }
                 let GpuMosaicResult::Bytes(rgba) = self.map_gpu_result(mosaic_guard.composite(
                     MosaicUpload::DirectRgb {
-                        planes: rgb_planes,
+                        planes,
                         width,
                         height,
                     },
                     method,
                     MosaicOutput::RgbStyled {
-                        rescale_min: *rescale_min,
-                        rescale_max: *rescale_max,
+                        rescale_min,
+                        rescale_max,
                     },
                 ))?
                 else {
@@ -362,20 +402,19 @@ impl GpuBackend {
                 };
                 drop(mosaic_guard);
 
-                let bytes = if *format == OutputFormat::RawRgba {
+                let bytes = if format == OutputFormat::RawRgba {
                     Bytes::from(rgba)
                 } else {
                     crate::encode::encode_rgba_output(
                         width as usize,
                         height as usize,
                         &rgba,
-                        *format,
-                        *return_mask,
+                        format,
+                        return_mask,
                     )
                 };
                 Some(MosaicCompositeResult::Bytes(bytes))
             }
-            _ => None,
         }
     }
 

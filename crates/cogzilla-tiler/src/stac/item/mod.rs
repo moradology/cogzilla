@@ -490,11 +490,8 @@ pub async fn load_stac_item_with_cache<S: cogzilla_io::ByteStore>(
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((hit, validator)) = cache.get_with_validator(uri) {
-        if validator.is_some_and(|v| v.is_fresh(uri)) {
-            return Ok(hit);
-        }
-        cache.remove(uri);
+    if let Some(hit) = cache.get_fresh(uri, uri) {
+        return Ok(hit);
     }
     #[cfg(target_arch = "wasm32")]
     if let Some(hit) = cache.get(uri) {

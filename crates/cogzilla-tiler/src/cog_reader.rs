@@ -129,7 +129,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     crate::reader::check_geotiff_render_dims(&geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                     let envelope = grid.envelope();
-                    let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+                    let (raw, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &self.ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
@@ -187,12 +187,11 @@ impl<S: CogBlockStore> CogReader<S> {
                         [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
                     )
                     .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
-                    let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
                     return Ok((
                         EncodedOutput {
                             bytes: tif_bytes,
                             content_type: "image/tiff; application=geotiff",
-                            path,
+                            path: receipt.to_render_path(),
                         },
                         receipt,
                     ));
@@ -257,7 +256,7 @@ impl<S: CogBlockStore> CogReader<S> {
         }
 
         // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-        let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+        let (bytes, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
             &self.ctx,
             std::slice::from_ref(&cog),
             &crate::bbox::BboxRenderRequest {
@@ -280,12 +279,11 @@ impl<S: CogBlockStore> CogReader<S> {
             grid.general_affine(),
         )
         .await?;
-        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
         Ok((
             EncodedOutput {
                 bytes,
                 content_type: raster_content_type(raster_fmt),
-                path,
+                path: receipt.to_render_path(),
             },
             receipt,
         ))
@@ -2834,5 +2832,90 @@ mod tests {
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn render_with_receipt_reports_non_xyz_bbox_gpu_decisions() {
+        use crate::dispatch::{ExecutionReceipt, GpuDecision};
+        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+
+        let store = MemoryByteStore::new();
+        let cog_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
+            &(0..16 * 16)
+                .flat_map(|i| (i as f32).to_le_bytes())
+                .collect::<Vec<u8>>(),
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: [0.0, 0.0, 4.0, 4.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        );
+        store.insert("mem://receipt_bbox.tif", cog_bytes.to_vec());
+
+        let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 16, 16).unwrap();
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let plans = [
+            RenderPlan::new(style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+            RenderPlan::new(
+                style,
+                TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+            ),
+        ];
+
+        // 1. Absent GPU backend -> FusedCpu / NotAttempted.
+        let mut ctx_no_gpu = TilerContext::new(store.clone(), 1024 * 1024);
+        ctx_no_gpu.gpu = None;
+        let reader_no_gpu = CogReader::open(Arc::new(ctx_no_gpu), "mem://receipt_bbox.tif")
+            .await
+            .unwrap();
+        for plan in &plans {
+            let (out, receipt) = reader_no_gpu.render_with_receipt(&geobox, plan).await.unwrap();
+            assert_eq!(receipt, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted));
+            assert_eq!(out.path, RenderPath::FusedCpu);
+        }
+
+        // 2. Initialized GPU backend: PolicyOverride::Never -> Declined; PolicyOverride::Always -> Gpu.
+        #[cfg(feature = "gpu")]
+        if let Some(gpu_arc) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+            let mut gpu = Arc::try_unwrap(gpu_arc).expect("fresh unique GpuBackend");
+            gpu.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
+            let mut ctx_never = TilerContext::new(store.clone(), 1024 * 1024);
+            ctx_never.gpu = Some(Arc::new(gpu));
+            let reader_never = CogReader::open(Arc::new(ctx_never), "mem://receipt_bbox.tif")
+                .await
+                .unwrap();
+            for plan in &plans {
+                let (out, receipt) = reader_never.render_with_receipt(&geobox, plan).await.unwrap();
+                assert_eq!(receipt, ExecutionReceipt::fused_cpu(GpuDecision::Declined));
+                assert_eq!(out.path, RenderPath::FusedCpu);
+            }
+
+            let mut gpu = Arc::try_unwrap(
+                crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"),
+            )
+            .expect("fresh unique GpuBackend");
+            gpu.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            let mut ctx_always = TilerContext::new(store, 1024 * 1024);
+            ctx_always.gpu = Some(Arc::new(gpu));
+            let reader_always = CogReader::open(Arc::new(ctx_always), "mem://receipt_bbox.tif")
+                .await
+                .unwrap();
+            for plan in &plans {
+                let (out, receipt) = reader_always.render_with_receipt(&geobox, plan).await.unwrap();
+                assert_eq!(receipt, ExecutionReceipt::gpu());
+                assert_eq!(out.path, RenderPath::Gpu);
+            }
+        }
     }
 }
