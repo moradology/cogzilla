@@ -143,6 +143,7 @@ pub struct GpuStatsReducer {
     var_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     shrink_tracker: IdleShrinkTracker,
+    used_oversized_src_this_job: bool,
 }
 
 impl std::fmt::Debug for GpuStatsReducer {
@@ -232,6 +233,7 @@ impl GpuStatsReducer {
             var_buf,
             staging_buf,
             shrink_tracker: IdleShrinkTracker::new(),
+            used_oversized_src_this_job: false,
         }
     }
 
@@ -285,15 +287,11 @@ impl GpuStatsReducer {
             )?;
             self.src_cap_elems = next_cap;
         }
+        self.used_oversized_src_this_job = pixels.len() > MAX_RETAINED_SRC_ELEMS;
         self.queue
             .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(pixels));
         let src_buf = self.src_buf.clone();
-        let res =
-            self.reduce_buffer(&src_buf, pixels.len(), nodata, num_bins, hist_range, percentiles);
-        if res.is_ok() {
-            self.maybe_shrink_oversized(pixels.len() > MAX_RETAINED_SRC_ELEMS);
-        }
-        res
+        self.reduce_buffer(&src_buf, pixels.len(), nodata, num_bins, hist_range, percentiles)
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
@@ -458,12 +456,17 @@ impl GpuStatsReducer {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        crate::wgpu_util::readback_staging_sync(
+        let res = crate::wgpu_util::readback_staging_sync(
             &self.poller,
             &mut self.staging_buf,
             total_readback,
             |mapped| decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles),
-        )
+        );
+        let used_oversized = std::mem::take(&mut self.used_oversized_src_this_job);
+        if res.is_ok() {
+            self.maybe_shrink_oversized(used_oversized);
+        }
+        res
     }
 }
 

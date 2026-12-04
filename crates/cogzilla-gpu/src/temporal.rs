@@ -109,6 +109,7 @@ pub struct GpuTemporalReducer {
     staging_cap_elems: usize,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_job: bool,
+    grid_active: bool,
 }
 
 impl std::fmt::Debug for GpuTemporalReducer {
@@ -209,6 +210,7 @@ impl GpuTemporalReducer {
             staging_cap_elems,
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_this_job: false,
+            grid_active: false,
         }
     }
 
@@ -509,6 +511,7 @@ impl GpuTemporalReducer {
             Some((total_state_elems * WELFORD_STATE_BYTES) as u64),
         );
         self.queue.submit(Some(encoder.finish()));
+        self.grid_active = true;
         Ok(())
     }
 
@@ -735,9 +738,12 @@ impl GpuTemporalReducer {
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        // Never replace reducer-owned `state_buf` while a `begin_grid` session is still open;
+        // doing so would wipe the live Welford accumulator to NaN.
+        let can_shrink_state = !self.grid_active;
         let is_oversized = self.cube_cap_elems > MAX_RETAINED_CUBE_ELEMS
             || self.meta_cap_elems > MAX_RETAINED_META_ELEMS
-            || self.state_cap_elems > MAX_RETAINED_STATE_ELEMS
+            || (can_shrink_state && self.state_cap_elems > MAX_RETAINED_STATE_ELEMS)
             || self.partials_cap_elems > MAX_RETAINED_PARTIALS_ELEMS
             || self.out_cap_elems > MAX_RETAINED_OUT_ELEMS
             || self.staging_cap_elems > MAX_RETAINED_STAGING_ELEMS;
@@ -777,7 +783,8 @@ impl GpuTemporalReducer {
             self.meta_buf = buf;
             self.meta_cap_elems = MAX_RETAINED_META_ELEMS;
         }
-        if self.state_cap_elems > MAX_RETAINED_STATE_ELEMS
+        if can_shrink_state
+            && self.state_cap_elems > MAX_RETAINED_STATE_ELEMS
             && let Ok(buf) = create_buffer_checked(
                 &self.device,
                 &wgpu::BufferDescriptor {
@@ -863,6 +870,7 @@ impl GpuTemporalReducer {
         if res.is_err() {
             self.staging_buf = staging_buf;
         }
+        self.grid_active = false;
         let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
@@ -1743,5 +1751,67 @@ mod tests {
         let out_b = reducer.finish_grid_buf(&grid_b, TemporalOp::Mean, 2).unwrap();
         assert_eq!(out_a, vec![20.0, 30.0, 40.0, 50.0]);
         assert_eq!(out_b, vec![100.0, 200.0, 300.0, 400.0]);
+    }
+
+    #[test]
+    fn small_create_grid_completions_do_not_wipe_open_oversized_begin_grid() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "small_create_grid_completions_do_not_wipe_open_oversized_begin_grid",
+        ) else {
+            return;
+        };
+        let mut reducer = GpuTemporalReducer::new(&ctx);
+        // Open an oversized reducer-owned grid (> MAX_RETAINED_STATE_ELEMS = 512*512).
+        let big_w = 512u32;
+        let big_h = 513u32;
+        let big_elems = (big_w * big_h) as usize;
+        assert!(big_elems > MAX_RETAINED_STATE_ELEMS);
+        reducer.begin_grid(big_elems).unwrap();
+        // Push one small 2x2 slot into the live oversized reducer-owned state_buf.
+        let big_slices = [10.0f32, 20.0, 30.0, 40.0, 30.0, 40.0, 50.0, 60.0];
+        reducer
+            .push_slot_batch(TemporalSlotBatch {
+                state_base: 0,
+                state_row_stride: big_w,
+                width: 2,
+                height: 2,
+                slices_f32: &big_slices,
+                t_vals: &[0.0, 1.0],
+                is_last: &[false, true],
+                merge: false,
+            })
+            .unwrap();
+
+        // Complete 65 small per-request create_grid/finish_grid_buf cycles while begin_grid is open.
+        let small_slices = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        for _ in 0..65 {
+            let grid = reducer.create_grid(4).unwrap();
+            reducer
+                .push_grid_batch(
+                    &grid,
+                    TemporalSlotBatch {
+                        state_base: 0,
+                        state_row_stride: 2,
+                        width: 2,
+                        height: 2,
+                        slices_f32: &small_slices,
+                        t_vals: &[0.0, 1.0],
+                        is_last: &[false, true],
+                        merge: false,
+                    },
+                )
+                .unwrap();
+            let out = reducer.finish_grid_buf(&grid, TemporalOp::Mean, 2).unwrap();
+            assert_eq!(out, vec![3.0, 4.0, 5.0, 6.0]);
+        }
+
+        // The live oversized begin_grid state must still be intact (not wiped to NaN).
+        let out_big = reducer
+            .finish_grid(TemporalOp::Mean, &[(0, big_w, big_w, big_h)], big_elems)
+            .unwrap();
+        assert_eq!(out_big[0], 20.0);
+        assert_eq!(out_big[1], 30.0);
+        assert_eq!(out_big[big_w as usize], 40.0);
+        assert_eq!(out_big[big_w as usize + 1], 50.0);
     }
 }

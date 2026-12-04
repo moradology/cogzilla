@@ -1799,18 +1799,24 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     let gpu = Arc::new(backend);
 
     let decline_idx = GpuPolicyDeclineReason::CpuFasterOrBelowMargin.index();
+    let below_idx = GpuFallbackReason::BelowSizeThreshold.index();
     let before = gpu.fallback_snapshot().policy_declines[decline_idx];
+    let before_below = gpu.fallback_snapshot().fallbacks[below_idx];
 
-    // 1. Tiny f32 stats -> declined by DispatchPolicy(GpuOp::Stats).
-    let tiny_px = vec![1.0f32; 64];
+    // 1. 256×256 f32 ramp stays on CPU under Auto (preserving exact `unique` count > 1024 CDF bins).
+    let ramp_256: Vec<f32> = (0..(256 * 256)).map(|i| i as f32).collect();
     assert!(
-        gpu.try_reduce_f32_stats(&tiny_px, None, 10, None, &[50.0])
+        gpu.try_reduce_f32_stats(&ramp_256, None, 10, None, &[50.0])
             .is_none()
     );
-    let after_stats = gpu.fallback_snapshot().policy_declines[decline_idx];
-    assert_eq!(after_stats, before + 1, "GpuOp::Stats decline must be recorded");
+    assert_eq!(
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 1,
+        "256x256 stats under Auto must stay on CPU via BelowSizeThreshold"
+    );
 
     // 2. Tiny weighted zonal stats -> declined by DispatchPolicy(GpuOp::WeightedStats).
+    let tiny_px = vec![1.0f32; 64];
     let covs = vec![1.0f32; 64];
     let row_areas = vec![1.0f32; 8];
     let cfg = WeightedZonalConfig {
@@ -1831,7 +1837,7 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     let after_wstats = gpu.fallback_snapshot().policy_declines[decline_idx];
     assert_eq!(
         after_wstats,
-        after_stats + 1,
+        before + 1,
         "GpuOp::WeightedStats decline must be recorded"
     );
 
@@ -1855,15 +1861,43 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         "GpuOp::MosaicSimple decline must be recorded"
     );
 
-    // 4. Tiny JPEG encode -> declined by DispatchPolicy(GpuOp::Jpeg) and falls back to CPU JPEG.
-    let tiny_rgba = vec![128u8; 8 * 8 * 4];
-    let jpg = gpu.encode_rgba_output(8, 8, &tiny_rgba, OutputFormat::Jpeg { quality: 85 }, false);
-    assert!(jpg.starts_with(&[0xff, 0xd8]), "CPU JPEG fallback must still return valid JFIF");
+    // 4. Tiny fused JPEG -> declined by DispatchPolicy(GpuOp::Jpeg).
+    assert!(gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }).is_none());
     let after_jpeg = gpu.fallback_snapshot().policy_declines[decline_idx];
     assert_eq!(
         after_jpeg,
         after_mosaic + 1,
         "GpuOp::Jpeg decline must be recorded"
+    );
+
+    // 5. PolicyOverride::Never observes policy decline on Stats and standalone Jpeg too.
+    let mut never_backend = Arc::try_unwrap(gpu).expect("unique backend");
+    never_backend.policy.override_mode = PolicyOverride::Never;
+    let forced_cpu_idx = GpuPolicyDeclineReason::PolicyForcedCpu.index();
+    let before_never = never_backend.fallback_snapshot().policy_declines[forced_cpu_idx];
+    assert!(
+        never_backend
+            .try_reduce_f32_stats(&tiny_px, None, 10, None, &[50.0])
+            .is_none()
+    );
+    assert_eq!(
+        never_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 1,
+        "GpuOp::Stats must route through decide_gpu"
+    );
+    let tiny_rgba = vec![128u8; 8 * 8 * 4];
+    let jpg = never_backend.encode_rgba_output(
+        8,
+        8,
+        &tiny_rgba,
+        OutputFormat::Jpeg { quality: 85 },
+        false,
+    );
+    assert!(jpg.starts_with(&[0xff, 0xd8]), "CPU JPEG fallback must still return valid JFIF");
+    assert_eq!(
+        never_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 2,
+        "standalone GpuOp::Jpeg must route through decide_gpu"
     );
 }
 

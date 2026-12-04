@@ -12,6 +12,17 @@ use super::*;
 const STATS_READBACK_BYTES: usize = 12 * 1024;
 
 impl GpuBackend {
+    /// Measured `Auto` minimum pixel cutoff for GPU band statistics so small rasters (e.g.
+    /// 256×256 `f32` ramps) stay on CPU, preserving exact `unique` counts (> 1024 CDF bins).
+    #[inline]
+    fn stats_auto_min_pixels(&self) -> usize {
+        if self.ctx.info.unified_memory {
+            512 * 1024
+        } else {
+            512 * 512
+        }
+    }
+
     pub(super) fn submit_fused_stats(
         &self,
         inner: CoalescedJob,
@@ -51,6 +62,12 @@ impl GpuBackend {
         }
         if pixels.is_empty() {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if self.policy.override_mode == PolicyOverride::Auto
+            && pixels.len() < self.stats_auto_min_pixels()
+        {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let nodata_f32 = match nodata {
@@ -102,7 +119,8 @@ impl GpuBackend {
             dst_pixels: cfg.covs.len().saturating_mul(nb),
             upload_bytes: cfg.covs.len().saturating_mul(nb + 1).saturating_mul(4),
             readback_bytes: nb.saturating_mul(STATS_READBACK_BYTES),
-            batch_size: nb,
+            // Single full submission floor for the entire multi-band weighted request.
+            batch_size: 1,
             in_flight: self.in_flight(),
         }) {
             return None;
@@ -155,7 +173,8 @@ impl GpuBackend {
                 .saturating_mul(raw_bands.len() + 1)
                 .saturating_mul(4),
             readback_bytes: ne.saturating_mul(STATS_READBACK_BYTES),
-            batch_size: ne,
+            // Single full submission floor for the entire multi-expression weighted request.
+            batch_size: 1,
             in_flight: self.in_flight(),
         }) {
             return None;
@@ -191,6 +210,12 @@ impl GpuBackend {
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if self.policy.override_mode == PolicyOverride::Auto
+            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let (active, _guard) = self.enter_in_flight();
@@ -267,6 +292,12 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
+        if self.policy.override_mode == PolicyOverride::Auto
+            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+            return None;
+        }
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
@@ -319,6 +350,12 @@ impl GpuBackend {
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if self.policy.override_mode == PolicyOverride::Auto
+            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let (active, _guard) = self.enter_in_flight();
@@ -379,6 +416,12 @@ impl GpuBackend {
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        if self.policy.override_mode == PolicyOverride::Auto
+            && dst_w.saturating_mul(dst_h) < self.stats_auto_min_pixels()
+        {
+            self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
             return None;
         }
         let (active, _guard) = self.enter_in_flight();

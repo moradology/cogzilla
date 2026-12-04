@@ -1234,19 +1234,37 @@ impl GpuBackend {
         }
     }
 
+    /// Measured `Auto` minimum pixel cutoff for standalone GPU JPEG encoding (`1024×1024` on
+    /// unified memory / Metal, `512×512` on discrete / Vulkan) so small tiles stay on CPU.
+    #[inline]
+    fn standalone_jpeg_auto_min_pixels(&self) -> usize {
+        if self.ctx.info.unified_memory {
+            1024 * 1024
+        } else {
+            512 * 512
+        }
+    }
+
     fn jpeg_dispatch_request(&self, dst_w: usize, dst_h: usize, fused_vram: bool) -> DispatchRequest {
         let pixels = dst_w.saturating_mul(dst_h);
         let mcu_bytes = dst_w
             .div_ceil(16)
             .saturating_mul(dst_h.div_ceil(16))
             .saturating_mul(192 * 4);
+        let active = self.in_flight();
+        let (batch_size, in_flight) = if fused_vram {
+            let eff = active.max(1);
+            (eff.min(32), (eff - 1) / 32)
+        } else {
+            (1, active)
+        };
         DispatchRequest {
             op: GpuOp::Jpeg,
             dst_pixels: pixels,
             upload_bytes: if fused_vram { 0 } else { pixels.saturating_mul(4) },
             readback_bytes: mcu_bytes,
-            batch_size: 1,
-            in_flight: self.in_flight(),
+            batch_size,
+            in_flight,
         }
     }
 
@@ -1267,11 +1285,16 @@ impl GpuBackend {
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
-            && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, false))
-            && let Ok(mut enc) = self.jpeg.lock()
-            && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
         {
-            return Bytes::from(jpg);
+            let below_auto_cutoff = self.policy.override_mode == PolicyOverride::Auto
+                && dst_w.saturating_mul(dst_h) < self.standalone_jpeg_auto_min_pixels();
+            if !below_auto_cutoff
+                && self.decide_gpu(&self.jpeg_dispatch_request(dst_w, dst_h, false))
+                && let Ok(mut enc) = self.jpeg.lock()
+                && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
+            {
+                return Bytes::from(jpg);
+            }
         }
         crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }

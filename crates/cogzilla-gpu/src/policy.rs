@@ -322,8 +322,7 @@ impl DispatchPolicy {
     /// Estimated GPU shader execution time in microseconds per pixel (excluding dispatch/transfer).
     fn gpu_compute_us_per_pixel(op: GpuOp) -> f64 {
         match op {
-            GpuOp::ResampleBilinear | GpuOp::FusedColormapBilinear => 0.00008,
-            GpuOp::MosaicSimple => 0.00010,
+            GpuOp::ResampleBilinear | GpuOp::FusedColormapBilinear | GpuOp::MosaicSimple => 0.00008,
             GpuOp::Stats => 0.00015,
             GpuOp::ResampleCubic
             | GpuOp::FusedColormapCubic

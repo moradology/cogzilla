@@ -909,7 +909,7 @@ impl GpuMosaicCompositor {
                     return Ok(MosaicCompositeResult::F32Bands(Vec::new()));
                 }
                 if stacks.len() == 1 {
-                    let MosaicCompositeResult::F32(single) = self.composite(
+                    let MosaicCompositeResult::F32(single) = self.composite_inner(
                         MosaicUpload::Staged(stacks[0]),
                         selection,
                         MosaicOutput::F32,
@@ -973,7 +973,7 @@ impl GpuMosaicCompositor {
                     return Ok(MosaicCompositeResult::F32Bands(Vec::new()));
                 }
                 if band_planes.len() == 1 {
-                    let MosaicCompositeResult::F32(single) = self.composite(
+                    let MosaicCompositeResult::F32(single) = self.composite_inner(
                         MosaicUpload::Direct {
                             planes: &band_planes[0],
                             width,
