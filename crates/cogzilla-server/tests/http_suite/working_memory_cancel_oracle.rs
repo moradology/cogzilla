@@ -296,9 +296,10 @@ async fn working_memory_cancel_impl() {
             }
         }
     }
-    assert!(
-        ok_count > 0,
-        "at least some non-cancelled renders must succeed (ok={ok_count}, busy={busy_count})"
+    assert_eq!(
+        ok_count + busy_count,
+        12,
+        "every non-cancelled render must either succeed (200) or return clean backpressure (503/429) (ok={ok_count}, busy={busy_count})"
     );
 
     for _ in 0..50 {
