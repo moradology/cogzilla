@@ -385,10 +385,11 @@ impl WorkingMemoryBudget {
                 _ => {
                     if !reclaimed {
                         reclaimed = true;
-                        if self.run_reclaimers() > 0 {
-                            cur = self.live_bytes.load(Ordering::Acquire);
-                            continue;
-                        }
+                        let _ = self.run_reclaimers();
+                        // Always reload `live_bytes` after reclamation even if our own call
+                        // freed 0 bytes: a concurrent caller may have already drained the pool.
+                        cur = self.live_bytes.load(Ordering::Acquire);
+                        continue;
                     }
                     self.rejected_busy.fetch_add(1, Ordering::Relaxed);
                     self.site_denials[site.index()]
