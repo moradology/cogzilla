@@ -165,6 +165,42 @@ pub(crate) fn encode_mosaic_rgba_output(
     }
 }
 
+/// Resolve [`crate::plan::TilerOutputFormat::Auto`] and encode a mosaic RGBA buffer after
+/// applying any [`RenderStyle::terrain_nodata_fill`].
+///
+/// Effective opacity is measured *after* painting (so palette/colormap alpha such as `128` stays
+/// PNG) and *after* terrain nodata fill (which only replaces `alpha == 0` pixels, leaving
+/// partially transparent pixels at `alpha < 255` as PNG).
+#[cfg(any(feature = "mosaic", test))]
+pub(crate) fn encode_mosaic_rgba_for_plan(
+    style: &RenderStyle,
+    w: usize,
+    h: usize,
+    rgba: &mut [u8],
+    format: &crate::plan::TilerOutputFormat,
+    return_mask: bool,
+) -> (Bytes, OutputFormat) {
+    let len = w.saturating_mul(h).saturating_mul(4).min(rgba.len());
+    let rgba = &mut rgba[..len];
+    if let Some(fill) = style.terrain_nodata_fill() {
+        fill_clear_pixels(rgba, fill);
+    }
+    let out_fmt = match format {
+        crate::plan::TilerOutputFormat::Raster(f) => *f,
+        crate::plan::TilerOutputFormat::Auto => {
+            let has_transparent = rgba.chunks_exact(4).any(|p| p[3] < 255);
+            if return_mask && has_transparent {
+                OutputFormat::Png
+            } else {
+                OutputFormat::Jpeg { quality: 85 }
+            }
+        }
+        _ => OutputFormat::Png,
+    };
+    let bytes = encode_rgba_output(w, h, rgba, out_fmt, return_mask);
+    (bytes, out_fmt)
+}
+
 /// Encode a grayscale PNG (1 channel, or 2 with `alpha`) from an RGBA buffer using the red channel.
 pub fn grey_png(rgba: &[u8], width: usize, height: usize, alpha: bool) -> Bytes {
     encode_png_rgba_impl(width, height, rgba, true, alpha)
