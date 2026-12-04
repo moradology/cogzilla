@@ -155,6 +155,9 @@ pub(in crate::http) fn tagged_binary_response(
         resp.headers_mut().insert(ETAG, etag);
         resp.headers_mut().insert(CACHE_CONTROL, cache_control);
         resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        if crate::http::router::is_compressible_content_type(content_type) {
+            crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+        }
         return resp;
     }
     let mut resp = Response::new(Full::new(body));
@@ -212,6 +215,9 @@ fn binary_or_plain_response(
             let mut resp = Response::new(RespBody::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            if crate::http::router::is_compressible_content_type(content_type) {
+                crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+            }
             return resp;
         }
         return plain_resp(StatusCode::OK, bytes, content_type);
@@ -551,5 +557,56 @@ mod tests {
             busy.headers().get(hyper::header::RETRY_AFTER).unwrap(),
             "1"
         );
+    }
+
+    #[test]
+    fn tagged_binary_response_304_sets_vary_accept_encoding_for_compressible_types_only() {
+        let etag = HeaderValue::from_static("\"abc123\"");
+        let cc = HeaderValue::from_static("public, max-age=60");
+
+        let resp_bin = tagged_binary_response(
+            Bytes::from_static(b"raw-bytes"),
+            "application/octet-stream",
+            etag.clone(),
+            cc.clone(),
+            Some("\"abc123\""),
+        );
+        assert_eq!(resp_bin.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_bin.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+
+        let resp_png = tagged_binary_response(
+            Bytes::from_static(b"png-bytes"),
+            "image/png",
+            etag,
+            cc,
+            Some("\"abc123\""),
+        );
+        assert_eq!(resp_png.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_png.headers().get(hyper::header::VARY).is_none());
+
+        // Wildcard If-None-Match: * without ETag also emits Vary: Accept-Encoding only for compressible types.
+        let resp_wild_json = binary_or_plain_response(
+            Bytes::from_static(b"{}"),
+            "application/json",
+            None,
+            Some("*"),
+        );
+        assert_eq!(resp_wild_json.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_wild_json.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+
+        let resp_wild_png = binary_or_plain_response(
+            Bytes::from_static(b"png-bytes"),
+            "image/png",
+            None,
+            Some("*"),
+        );
+        assert_eq!(resp_wild_png.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_wild_png.headers().get(hyper::header::VARY).is_none());
     }
 }

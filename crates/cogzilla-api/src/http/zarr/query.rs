@@ -88,7 +88,7 @@ impl ZarrQuery {
         }
     }
     pub(super) fn validate_single_band_bidx(&self) -> Result<(), ZarrError> {
-        if self.common.bidx.len() > 1 {
+        if self.zp.bidx.len() > 1 {
             return Err(ZarrError::InvalidSelection {
                 detail: "multiple bidx values are not supported on single-band Zarr rendering routes"
                     .into(),
@@ -107,12 +107,7 @@ impl ZarrQuery {
             self.zp.branch.as_deref(),
             self.zp.tag.as_deref(),
         )?;
-        let first_bidx = self
-            .common
-            .bidx
-            .first()
-            .map(|&b| u64::from(b - 1))
-            .or(self.zp.bidx);
+        let first_bidx = self.zp.bidx.first().map(|&b| b - 1);
         Ok(ZarrOpenOpts {
             icechunk_ref,
             sel: if require_pinned { self.common.zarr_sel.clone() } else { Vec::new() },
@@ -136,9 +131,9 @@ pub(super) fn resolve_zarr_band_selections(
     q: &ZarrQuery,
 ) -> Result<Vec<(String, ZarrBandSelection)>, ZarrError> {
     let sel_var = reader.asset.selected_variable();
-    if !q.common.bidx.is_empty() {
+    if !q.zp.bidx.is_empty() {
         if reader.selection.is_temporal() {
-            if q.common.bidx.len() > 1 || q.common.bidx[0] != 1 {
+            if q.zp.bidx.len() > 1 || q.zp.bidx[0] != 1 {
                 return Err(ZarrError::InvalidSelection {
                     detail: "bidx > 1 or multiple bidx values are not supported with temporal_op"
                         .into(),
@@ -148,7 +143,7 @@ pub(super) fn resolve_zarr_band_selections(
         }
         if sel_var.dims.non_spatial.len() == 1 {
             if !q.common.zarr_sel.is_empty() {
-                if q.common.bidx.len() > 1 || q.common.bidx[0] != 1 {
+                if q.zp.bidx.len() > 1 || q.zp.bidx[0] != 1 {
                     return Err(ZarrError::InvalidSelection {
                         detail: "cannot combine sel= with multiple or >1 bidx on a single non-spatial dimension"
                             .into(),
@@ -158,14 +153,14 @@ pub(super) fn resolve_zarr_band_selections(
             }
             let axis = sel_var.dims.non_spatial[0].axis;
             return Ok(q
-                .common
+                .zp
                 .bidx
                 .iter()
-                .map(|&b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, u64::from(b - 1))])))
+                .map(|&b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, b - 1)])))
                 .collect());
         }
         return Ok(q
-            .common
+            .zp
             .bidx
             .iter()
             .map(|&b| (format!("b{b}"), reader.selection.clone()))
@@ -318,7 +313,7 @@ pub(super) async fn open_store_and_hierarchy(
 }
 
 fn validate_bidx_for_reader(reader: &ServerZarrReader, q: &ZarrQuery) -> Result<(), ZarrError> {
-    if q.common.bidx.is_empty() && q.zp.bidx.is_none() {
+    if q.zp.bidx.is_empty() {
         return Ok(());
     }
     let sel_var = reader.asset.selected_variable();
@@ -328,8 +323,8 @@ fn validate_bidx_for_reader(reader: &ServerZarrReader, q: &ZarrQuery) -> Result<
         1
     };
     let noun = if band_count == 1 { "band" } else { "bands" };
-    for &b in &q.common.bidx {
-        if u64::from(b) > band_count {
+    for &b in &q.zp.bidx {
+        if b > band_count {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
                     "band index {b} out of range (variable {:?} has {band_count} {noun})",
@@ -337,17 +332,6 @@ fn validate_bidx_for_reader(reader: &ServerZarrReader, q: &ZarrQuery) -> Result<
                 ),
             });
         }
-    }
-    if let Some(b0) = q.zp.bidx
-        && b0 >= band_count
-    {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "band index {} out of range (variable {:?} has {band_count} {noun})",
-                b0 + 1,
-                sel_var.name
-            ),
-        });
     }
     Ok(())
 }
@@ -529,12 +513,144 @@ mod tests {
         assert!(last_wins.resample_explicit());
 
         let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
+        assert!(wide_bidx.common.errors.is_empty(), "unexpected errors: {:?}", wide_bidx.common.errors);
+        assert!(wide_bidx.common.bidx.is_empty());
+        assert_eq!(wide_bidx.zp.bidx, vec![70_001]);
+        assert!(wide_bidx.validate_single_band_bidx().is_ok());
         let open_opts = wide_bidx.to_open_opts(true, false).unwrap();
         assert_eq!(open_opts.bidx_0based, Some(70_000));
+
+        let wide_bidx_float = to_zq("url=/tmp/a.zarr&bidx=70001.0");
+        assert!(
+            wide_bidx_float.common.errors.is_empty(),
+            "unexpected errors: {:?}",
+            wide_bidx_float.common.errors
+        );
+        assert!(wide_bidx_float.common.bidx.is_empty());
+        assert_eq!(wide_bidx_float.zp.bidx, vec![70_001]);
+
+        let mixed_bidx = to_zq("url=/tmp/a.zarr&bidx=70001,1");
+        assert!(mixed_bidx.common.errors.is_empty(), "unexpected errors: {:?}", mixed_bidx.common.errors);
+        assert_eq!(mixed_bidx.zp.bidx, vec![70_001, 1]);
+        assert!(mixed_bidx.validate_single_band_bidx().is_err());
+        assert_eq!(mixed_bidx.to_open_opts(true, false).unwrap().bidx_0based, Some(70_000));
+
+        let wide_multi = to_zq("url=/tmp/a.zarr&bidx=70001,70002");
+        assert!(wide_multi.common.errors.is_empty(), "unexpected errors: {:?}", wide_multi.common.errors);
+        assert_eq!(wide_multi.zp.bidx, vec![70_001, 70_002]);
+        assert!(wide_multi.validate_single_band_bidx().is_err());
 
         let normal_bidx = to_zq("url=/tmp/a.zarr&bidx=2&sel=time=2024-01-01,level=500");
         let open_opts2 = normal_bidx.to_open_opts(true, false).unwrap();
         assert_eq!(open_opts2.bidx_0based, Some(1));
         assert_eq!(open_opts2.sel, vec!["time=2024-01-01", "level=500"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_zarr_band_selections_labels_wide_bidx_accurately() {
+        use crate::http::query::{FamilyParams, parse_zarr_request};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_wide_bidx_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::write(
+            dir.join("zarr.json"),
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("data/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [70005, 2, 2],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["band", "y", "x"],
+                "attributes": {}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("y/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["y"],
+                "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("y/c/0"),
+            [1.5f64, 0.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x/zarr.json"),
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["x"],
+                "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x/c/0"),
+            [0.5f64, 1.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+
+        let qs = format!("url={}&variable=data&bidx=70001", dir.display());
+        let req = parse_zarr_request(&qs);
+        let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+        let q = ZarrQuery::from_parts(req.common, *zp);
+        assert!(q.common.errors.is_empty(), "unexpected errors: {:?}", q.common.errors);
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let reader = open_zarr_reader(&engine, &q, true, false).await.unwrap();
+        let bands = resolve_zarr_band_selections(&reader, &q).unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].0, "b70001");
+        assert!(matches!(bands[0].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 70_000)]));
+
+        // Mixed wide + narrow multi-band preserves wire order and rejects single-band routes.
+        let qs_mixed = format!("url={}&variable=data&bidx=70001,1", dir.display());
+        let req_mixed = parse_zarr_request(&qs_mixed);
+        let FamilyParams::Zarr(zp_mixed) = req_mixed.family else { unreachable!() };
+        let q_mixed = ZarrQuery::from_parts(req_mixed.common, *zp_mixed);
+        assert!(q_mixed.common.errors.is_empty());
+        assert!(q_mixed.validate_single_band_bidx().is_err());
+        let bands_mixed = resolve_zarr_band_selections(&reader, &q_mixed).unwrap();
+        assert_eq!(bands_mixed.len(), 2);
+        assert_eq!(bands_mixed[0].0, "b70001");
+        assert!(matches!(bands_mixed[0].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 70_000)]));
+        assert_eq!(bands_mixed[1].0, "b1");
+        assert!(matches!(bands_mixed[1].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 0)]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

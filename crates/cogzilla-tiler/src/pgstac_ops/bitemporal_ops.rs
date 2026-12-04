@@ -64,11 +64,10 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
     reads_whole: impl Fn(&BandRequest, SampleType) -> bool,
 ) -> Result<(Selected, Vec<String>, Vec<String>), TilerError> {
-    if p.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    crate::mosaic::bitemporal::validate_window_quality_expr(
+        windows.iter().map(|w| w.selection),
+        p.quality_expr,
+    )?;
     let out_w = p.out_w.clamp(1, 4096);
     let out_h = p.out_h.clamp(1, 4096);
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -308,11 +307,10 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     mode: EpochFootprintMode,
     max_scenes_per_tile: usize,
 ) -> Result<CompositeWindowsPointResult, TilerError> {
-    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    crate::mosaic::bitemporal::validate_window_quality_expr(
+        windows.iter().map(|w| w.selection),
+        quality_expr,
+    )?;
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NoContent);
     };
@@ -1203,5 +1201,59 @@ mod tests {
         .await
         .expect_err("lastbandhigh with 1 band must fail");
         assert!(matches!(err_last, TilerError::BadRequest(_)));
+
+        // Empty quality_high window with quality_expr: None -> BadRequest (before NoContent).
+        let windows_empty_q = [
+            TemporalWindowScenes { selection: Selection::QualityHigh, scenes: vec![] },
+            TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
+        ];
+        let err_q_pt = composite_windows_point(
+            &tiler,
+            &windows_empty_q,
+            &assets,
+            &asset_names,
+            false,
+            "t2_b1 - t1_b1",
+            None,
+            None,
+            false,
+            11.0,
+            21.0,
+            EpochFootprintMode::Union,
+            10,
+        )
+        .await
+        .expect_err("empty quality_high window without quality_expr must fail upfront");
+        assert!(matches!(err_q_pt, TilerError::BadRequest(_)));
+
+        let crs_4326 = CrsModel::from_epsg(4326).unwrap();
+        let raster_params = TemporalRasterParams {
+            assets: &assets,
+            asset_names: &asset_names,
+            bidx: &[],
+            expr_raw: "t2_b1 - t1_b1",
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            quality_expr: None,
+            nodata: None,
+            unscale: false,
+            bbox: [10.0, 20.0, 12.0, 22.0],
+            dst_crs: &crs_4326,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            max_scenes_per_tile: 10,
+        };
+        let err_q_ras = composite_windows_raster(
+            &tiler,
+            &windows_empty_q,
+            &raster_params,
+            |_, _| {},
+            |_, _| false,
+        )
+        .await
+        .expect_err("empty quality_high window without quality_expr must fail upfront in raster");
+        assert!(matches!(err_q_ras, TilerError::BadRequest(_)));
     }
 }

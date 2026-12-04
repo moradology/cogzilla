@@ -14,7 +14,7 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::bitemporal::{
     TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
-    query_catalog_windows_with_assets_wgs84, validate_temporal_assets,
+    query_catalog_windows_with_assets_wgs84, validate_temporal_assets, validate_window_quality_expr,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -46,11 +46,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
-    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
     let eps = 1e-6;
     let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
@@ -225,11 +221,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 ) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
-    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
-        return Err(TilerError::BadRequest(
-            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
-        ));
-    }
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
     type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);
@@ -1110,5 +1102,75 @@ mod tests {
         .expect("geodesic discretization succeeds");
         assert_eq!(prof_geo.lonlat_pts.len(), 10);
         assert!(step_geo.is_some_and(|s| s > 0.0));
+    }
+
+    #[tokio::test]
+    async fn quality_high_without_quality_expr_errors_even_on_empty_windows() {
+        let store = MemoryByteStore::new();
+        let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+        let empty_cat = TemporalPointCatalog::new(vec![]);
+        let windows = vec![
+            TemporalWindow {
+                datetime: "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z".into(),
+                range: cogzilla_catalog::datetime::DatetimeRange::parse(
+                    "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z",
+                )
+                .unwrap(),
+                selection: Selection::QualityHigh,
+            },
+            TemporalWindow {
+                datetime: "2024-06-01T00:00:00Z/2024-06-30T00:00:00Z".into(),
+                range: cogzilla_catalog::datetime::DatetimeRange::parse(
+                    "2024-06-01T00:00:00Z/2024-06-30T00:00:00Z",
+                )
+                .unwrap(),
+                selection: Selection::First,
+            },
+        ];
+
+        let err_pt = query_temporal_mosaic_point_native(
+            &ctx,
+            &empty_cat,
+            &windows,
+            &[],
+            "t2_b1 - t1_b1",
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            &[],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
+        assert!(matches!(err_pt, TilerError::BadRequest(_)), "expected BadRequest, got {err_pt:?}");
+
+        let err_mat = sample_temporal_mosaic_matrix_native(
+            &ctx,
+            &empty_cat,
+            &windows,
+            &[],
+            "t2_b1 - t1_b1",
+            &[(0.0, 0.0)],
+            &[],
+            ResampleMode::Nearest,
+            false,
+            None,
+            None,
+            64,
+            None,
+        )
+        .await
+        .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
+        assert!(matches!(err_mat, TilerError::BadRequest(_)), "expected BadRequest, got {err_mat:?}");
+
+        // Whitespace-only quality_expr must also be rejected for quality_high.
+        let err_ws = validate_window_quality_expr(
+            [Selection::QualityHigh, Selection::First],
+            Some("   "),
+        )
+        .expect_err("whitespace-only quality_expr must fail");
+        assert!(matches!(err_ws, TilerError::BadRequest(_)));
     }
 }
