@@ -819,8 +819,7 @@ impl GpuMosaicCompositor {
                 ))
             }
             _ => Err(GpuError::Unsupported(
-                "single-band mosaic output requires MosaicUpload::Staged or MosaicUpload::Direct"
-                    .into(),
+                "single-band mosaic output requires a single-band scene upload".into(),
             )),
         }
     }
@@ -849,7 +848,7 @@ impl GpuMosaicCompositor {
             MosaicUpload::StagedRgb(stack) => {
                 if stack.num_bands != 3 {
                     return Err(GpuError::InvalidDimensions(
-                        "MosaicUpload::StagedRgb requires a 3-band GpuSceneStack".into(),
+                        "staged RGB mosaic upload requires a 3-band GPU scene stack".into(),
                     ));
                 }
                 Ok((
@@ -876,8 +875,7 @@ impl GpuMosaicCompositor {
                 ))
             }
             _ => Err(GpuError::Unsupported(
-                "RGB mosaic output requires MosaicUpload::StagedRgb or MosaicUpload::DirectRgb"
-                    .into(),
+                "RGB mosaic output requires a 3-band RGB scene upload".into(),
             )),
         }
     }
@@ -921,7 +919,7 @@ impl GpuMosaicCompositor {
                 }
                 if selection == GpuPixelSelection::Medoid {
                     return Err(GpuError::InvalidDimensions(
-                        "multi-band medoid requires MosaicUpload::DirectBands".into(),
+                        "multi-band medoid requires a direct multi-band scene upload".into(),
                     ));
                 }
                 let first = stacks[0];
@@ -1105,8 +1103,7 @@ impl GpuMosaicCompositor {
                 Ok(MosaicCompositeResult::F32Bands(bands))
             }
             _ => Err(GpuError::Unsupported(
-                "F32Bands mosaic output requires MosaicUpload::StagedBands or MosaicUpload::DirectBands"
-                    .into(),
+                "multi-band mosaic output requires a multi-band scene upload".into(),
             )),
         }
     }
