@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
+use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::bbox::grid::cogs_share_base_grid;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
@@ -26,8 +27,6 @@ use crate::stac::server_ops::{
     eval_post_expr_polygon_stats_native, fanout_per_asset_stats_native,
 };
 use crate::stac::server_render::preview_scaled_dims;
-
-const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Resolved rendering target for `/stac/preview`.
 #[derive(Debug)]
