@@ -700,6 +700,9 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
     let mut partitions = Vec::with_capacity(data_entries.len());
     for entry in data_entries {
+        if iceberg_entry_is_deleted(&entry) {
+            continue;
+        }
         let df = entry.get("data_file").unwrap_or(&entry);
         let Some(raw_path) = df
             .get("file_path")
@@ -848,6 +851,20 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
     }
 
     Ok(partitions)
+}
+
+/// Returns `true` when an Iceberg manifest entry has `status` equal to `DELETED` (`2` or
+/// `"DELETED"`, case-insensitive) per the Iceberg manifest schema (`0` = `EXISTING`,
+/// `1` = `ADDED`, `2` = `DELETED`). Bare-file JSON entries without a `status` field return `false`.
+fn iceberg_entry_is_deleted(entry: &Value) -> bool {
+    match entry.get("status") {
+        Some(Value::Number(n)) => n.as_i64() == Some(2),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("deleted") || trimmed == "2"
+        }
+        _ => false,
+    }
 }
 
 fn collect_iceberg_fields(
@@ -1594,6 +1611,124 @@ mod tests {
             parse_iceberg_metadata(&store, "https://cdn.example/m.json", true, &ssrf_meta).await,
             Err(CatalogError::Io(IoError::Forbidden(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn parse_iceberg_metadata_skips_deleted_manifest_entries() {
+        let store = MemoryByteStore::new();
+
+        // Manifest list -> JSON manifest with DELETED, ADDED, EXISTING (numeric & string), and bare-file entries
+        store.insert(
+            "https://cdn.example/warehouse/stac/snap-compact.json",
+            serde_json::to_vec(&json!({
+                "manifests": [{"manifest_path": "m-compact.json"}]
+            }))
+            .unwrap(),
+        );
+        store.insert(
+            "https://cdn.example/warehouse/stac/m-compact.json",
+            serde_json::to_vec(&json!({
+                "entries": [
+                    {
+                        "status": 2,
+                        "data_file": {"file_path": "data/old.parquet", "record_count": 100}
+                    },
+                    {
+                        "status": "DELETED",
+                        "data_file": {"file_path": "data/old_str.parquet", "record_count": 50}
+                    },
+                    {
+                        "status": "deleted",
+                        "data_file": {"file_path": "data/old_lower.parquet", "record_count": 25}
+                    },
+                    {
+                        "status": 1,
+                        "data_file": {"file_path": "data/replacement.parquet", "record_count": 120}
+                    },
+                    {
+                        "status": 0,
+                        "data_file": {"file_path": "data/kept.parquet", "record_count": 80}
+                    },
+                    {
+                        "status": "ADDED",
+                        "data_file": {"file_path": "data/added_str.parquet", "record_count": 10}
+                    },
+                    {
+                        "status": "EXISTING",
+                        "data_file": {"file_path": "data/existing_str.parquet", "record_count": 15}
+                    },
+                    {
+                        "file_path": "data/bare.parquet",
+                        "record_count": 3
+                    },
+                    {
+                        "data_file": {"file_path": "data/no_status.parquet", "record_count": 4}
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+
+        let meta = json!({
+            "format-version": 2,
+            "location": "https://cdn.example/warehouse/stac/",
+            "current-snapshot-id": 2,
+            "snapshots": [{"snapshot-id": 2, "manifest-list": "snap-compact.json"}]
+        });
+        let parts = parse_iceberg_metadata(
+            &store,
+            "https://cdn.example/warehouse/stac/metadata.json",
+            true,
+            &meta,
+        )
+        .await
+        .unwrap();
+
+        let uris: Vec<&str> = parts.iter().map(|p| p.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            vec![
+                "https://cdn.example/warehouse/stac/data/replacement.parquet",
+                "https://cdn.example/warehouse/stac/data/kept.parquet",
+                "https://cdn.example/warehouse/stac/data/added_str.parquet",
+                "https://cdn.example/warehouse/stac/data/existing_str.parquet",
+                "https://cdn.example/warehouse/stac/data/bare.parquet",
+                "https://cdn.example/warehouse/stac/data/no_status.parquet",
+            ]
+        );
+
+        // Inline snapshot entries with DELETED + ADDED + EXISTING
+        let inline_meta = json!({
+            "format-version": 2,
+            "location": "https://cdn.example/warehouse/stac/",
+            "current-snapshot-id": 3,
+            "snapshots": [{
+                "snapshot-id": 3,
+                "entries": [
+                    {"status": 2, "data_file": {"file_path": "data/old.parquet", "record_count": 10}},
+                    {"status": 1, "data_file": {"file_path": "data/replacement.parquet", "record_count": 12}},
+                    {"status": 0, "data_file": {"file_path": "data/kept.parquet", "record_count": 8}},
+                    {"file_path": "data/bare_inline.parquet", "record_count": 1}
+                ]
+            }]
+        });
+        let inline_parts = parse_iceberg_metadata(
+            &store,
+            "https://cdn.example/warehouse/stac/metadata.json",
+            true,
+            &inline_meta,
+        )
+        .await
+        .unwrap();
+        let inline_uris: Vec<&str> = inline_parts.iter().map(|p| p.uri.as_str()).collect();
+        assert_eq!(
+            inline_uris,
+            vec![
+                "https://cdn.example/warehouse/stac/data/replacement.parquet",
+                "https://cdn.example/warehouse/stac/data/kept.parquet",
+                "https://cdn.example/warehouse/stac/data/bare_inline.parquet",
+            ]
+        );
     }
 
     #[test]
