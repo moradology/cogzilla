@@ -1496,6 +1496,14 @@ async fn read_chunk_coords_with_slices_and_caps(
     .await
 }
 
+/// Pack decoded sharded inner-chunk bytes with an opaque revision-validator trailer for storage
+/// in the `Arc<Vec<u8>>` decoded-chunk cache under the `#sharded/...` key namespace.
+///
+/// Wire layout (treated as opaque bytes by [`ZarrStore::put_decoded_chunk_at`]):
+/// - `validator = Some(v)` with `v.len() < u32::MAX`:
+///   `[decoded_payload (expected_payload_len bytes)][v.as_bytes() (vlen bytes)][vlen: u32 LE]`
+/// - `validator = None` (or `v.len() >= u32::MAX`):
+///   `[decoded_payload (expected_payload_len bytes)][u32::MAX: u32 LE]`
 fn pack_sharded_decoded_chunk(mut decoded: Vec<u8>, validator: Option<&str>) -> Arc<Vec<u8>> {
     match validator {
         Some(v) if u32::try_from(v.len()).is_ok_and(|n| n < u32::MAX) => {
@@ -1511,6 +1519,10 @@ fn pack_sharded_decoded_chunk(mut decoded: Vec<u8>, validator: Option<&str>) -> 
     Arc::new(decoded)
 }
 
+/// Unpack a cached `#sharded/...` entry produced by [`pack_sharded_decoded_chunk`].
+///
+/// Returns `None` (treating the entry as a cache miss) if the buffer is truncated, the trailing
+/// length tag disagrees with `expected_payload_len`, or the validator bytes are not valid UTF-8.
 fn unpack_sharded_decoded_chunk(
     raw: &[u8],
     expected_payload_len: usize,
@@ -7858,5 +7870,79 @@ mod tests {
             tr_f16.blocks[0].is_none(),
             "Float16 temporal unwritten chunks with fill_value == _FillValue == 1.00048830 must stay masked"
         );
+    }
+
+    #[test]
+    fn sharded_decoded_chunk_trailer_roundtrip_and_malformed_rejection() {
+        let payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        // Valid round-trips: non-empty validator, empty validator, and None sentinel.
+        let packed_some = pack_sharded_decoded_chunk(payload.clone(), Some("etag-v1"));
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_some, payload.len()),
+            Some((payload.as_slice(), Some("etag-v1")))
+        );
+
+        let packed_empty = pack_sharded_decoded_chunk(payload.clone(), Some(""));
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_empty, payload.len()),
+            Some((payload.as_slice(), Some("")))
+        );
+
+        let packed_none = pack_sharded_decoded_chunk(payload.clone(), None);
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_none, payload.len()),
+            Some((payload.as_slice(), None))
+        );
+
+        // Truncated buffers (empty, bare payload without 4-byte tag, shorter than expected + 4).
+        assert_eq!(unpack_sharded_decoded_chunk(&[], payload.len()), None);
+        assert_eq!(unpack_sharded_decoded_chunk(&payload, payload.len()), None);
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_none[..packed_none.len() - 1], payload.len()),
+            None
+        );
+
+        // Wrong expected_payload_len.
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_some, payload.len() + 1),
+            None
+        );
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&packed_none, payload.len() - 1),
+            None
+        );
+
+        // None sentinel (u32::MAX) with unexpected extra bytes between payload and tag.
+        let mut extra_with_none = payload.clone();
+        extra_with_none.extend_from_slice(b"junk");
+        extra_with_none.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&extra_with_none, payload.len()),
+            None
+        );
+
+        // Declared vlen disagrees with actual validator length (too small and too large).
+        let mut bad_vlen_small = payload.clone();
+        bad_vlen_small.extend_from_slice(b"abcd");
+        bad_vlen_small.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&bad_vlen_small, payload.len()),
+            None
+        );
+
+        let mut bad_vlen_large = payload.clone();
+        bad_vlen_large.extend_from_slice(b"ab");
+        bad_vlen_large.extend_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            unpack_sharded_decoded_chunk(&bad_vlen_large, payload.len()),
+            None
+        );
+
+        // Invalid UTF-8 bytes in validator slice.
+        let mut bad_utf8 = payload.clone();
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(unpack_sharded_decoded_chunk(&bad_utf8, payload.len()), None);
     }
 }

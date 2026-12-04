@@ -390,6 +390,10 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
     /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
     /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
+    ///
+    /// Entries are treated as opaque byte buffers by the store: readers may append private
+    /// metadata trailers under their own cache-key namespaces (e.g. `#sharded/...` appends a
+    /// shard revision validator trailer).
     fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<Vec<u8>>> {
         None
     }

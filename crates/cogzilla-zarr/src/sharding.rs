@@ -457,105 +457,17 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
     index_cache: &ShardIndexCache,
     inner_idx: &[u64],
 ) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
-    let ndim = inner_idx.len();
-    let mut shard_idx = Vec::with_capacity(ndim);
-    let mut local_idx = Vec::with_capacity(ndim);
-    for (&idx_d, &cps) in inner_idx.iter().zip(&cfg.chunks_per_shard) {
-        shard_idx.push(idx_d / cps);
-        local_idx.push(idx_d % cps);
-    }
-
-    let rel_shard_key = meta.chunk_key(&shard_idx);
-    let prefix = array_prefix.trim_matches('/');
-    let shard_key = if prefix.is_empty() {
-        rel_shard_key
-    } else {
-        format!("{prefix}/{rel_shard_key}")
-    };
-
-    // Flat C-order index into shard index table
-    let mut flat = 0usize;
-    for (&loc, &cps) in local_idx.iter().zip(&cfg.chunks_per_shard) {
-        let cps_usize = usize::try_from(cps).map_err(|_| ZarrError::Codec {
-            codec: "sharding_indexed".into(),
-            chunk_key: shard_key.clone(),
-            detail: "shard inner chunk index overflow".into(),
-        })?;
-        let loc_usize = usize::try_from(loc).map_err(|_| ZarrError::Codec {
-            codec: "sharding_indexed".into(),
-            chunk_key: shard_key.clone(),
-            detail: "shard inner chunk index overflow".into(),
-        })?;
-        flat = flat
-            .checked_mul(cps_usize)
-            .and_then(|v| v.checked_add(loc_usize))
-            .ok_or_else(|| ZarrError::Codec {
-                codec: "sharding_indexed".into(),
-                chunk_key: shard_key.clone(),
-                detail: "shard inner chunk flat index overflow".into(),
-            })?;
-    }
-
-    for attempt in 0..2 {
-        let Some(shard_index) = index_cache
-            .get_or_fetch(store, &shard_key, cfg)
-            .await?
-        else {
-            return if meta.has_fill_value() {
-                Ok(None)
-            } else {
-                Err(ZarrError::MissingChunk {
-                    chunk_key: shard_key,
-                })
-            };
-        };
-        let shard_validator = shard_index.validator.as_deref();
-
-        let Some((offset, nbytes)) = shard_index.entries.get(flat).copied().flatten() else {
-            return if meta.has_fill_value() {
-                Ok(None)
-            } else {
-                Err(ZarrError::MissingChunk {
-                    chunk_key: format!("{shard_key}#{local_idx:?}"),
-                })
-            };
-        };
-
-        if nbytes > MAX_DECODED_CHUNK_BYTES as u64 {
-            return Err(ZarrError::ChunkTooLarge {
-                chunk_key: format!("{shard_key}#{local_idx:?}"),
-                bytes: usize::try_from(nbytes).unwrap_or(usize::MAX),
-                cap: MAX_DECODED_CHUNK_BYTES,
-            });
-        }
-        let end = offset.checked_add(nbytes).ok_or_else(|| ZarrError::Codec {
-            codec: "sharding_indexed".into(),
-            chunk_key: shard_key.clone(),
-            detail: "inner chunk byte range overflow".into(),
-        })?;
-        match store
-            .get_range_validated(&shard_key, offset, end, shard_validator)
-            .await
-        {
-            Ok(Some(raw_inner)) => {
-                return Ok(Some((raw_inner, format!("{shard_key}#{local_idx:?}"))));
-            }
-            Ok(None) => {
-                return Err(ZarrError::MissingChunk {
-                    chunk_key: shard_key,
-                });
-            }
-            Err(ZarrError::SourceChanged { .. }) if attempt == 0 => {
-                index_cache.remove(&shard_key);
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(ZarrError::SourceChanged {
-        key: shard_key,
-    })
+    let mut batch = fetch_sharded_raw_batch(
+        store,
+        array_prefix,
+        meta,
+        cfg,
+        index_cache,
+        &[inner_idx.to_vec()],
+        1,
+    )
+    .await?;
+    Ok(batch.pop().flatten())
 }
 
 /// Per-shard revision metadata observed during [`fetch_sharded_raw_batch_with_meta`].

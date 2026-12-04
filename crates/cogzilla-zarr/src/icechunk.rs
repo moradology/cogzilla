@@ -23,10 +23,17 @@ use serde_json::{Map, Value};
 use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
-use crate::{ArrayMeta, GroupMeta};
-use crate::virtual_store::{
-    ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri, virtual_target_error,
+use crate::store::{
+    RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
 };
+use crate::virtual_store::{
+    ChunkLocation, ChunkTarget, VirtualChunkResolver, check_ranges_overflow, fetch_target_get,
+    fetch_target_range, fetch_target_range_validated, fetch_target_range_with_validator,
+    fetch_target_ranges_for_key, fetch_target_ranges_for_key_validated,
+    fetch_target_shard_index_tail, fetch_target_size, fetch_target_suffix_with_size,
+    fetch_target_suffix_with_size_and_validator, is_local_or_non_remote_uri,
+};
+use crate::{ArrayMeta, GroupMeta};
 
 const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
 const IMPL_NAME_LEN: usize = 24;
@@ -1186,13 +1193,60 @@ fn parse_u32_coords(tail: &str) -> Option<Vec<u32>> {
         .collect::<Option<Vec<u32>>>()
 }
 
-fn slice_subrange(bytes: Vec<u8>, range: Option<(u64, u64)>) -> Vec<u8> {
-    let Some((start, end)) = range else {
-        return bytes;
-    };
-    let s = (start as usize).min(bytes.len());
-    let e = (end as usize).clamp(s, bytes.len());
-    bytes[s..e].to_vec()
+impl IcechunkStore {
+    async fn resolve_target(&self, key: &str) -> Result<Option<ChunkTarget>, ZarrError> {
+        let norm = key.trim_matches('/');
+        if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
+            let mut parts = rest.splitn(3, '/');
+            if let (Some(cid), Some(off_s), Some(len_s)) =
+                (parts.next(), parts.next(), parts.next())
+                && let (Ok(offset), Ok(length)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
+            {
+                return Ok(Some(ChunkTarget::StoreByteRange {
+                    key: format!("chunks/{cid}"),
+                    offset,
+                    length,
+                }));
+            }
+        }
+        if norm.ends_with("/zarr.json") || norm == "zarr.json" {
+            let node_path = norm.strip_suffix("/zarr.json").unwrap_or("");
+            if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
+                let json = node_to_v3_json(group);
+                return Ok(Some(ChunkTarget::Inline(serde_json::to_vec(&json)?)));
+            }
+            let json = self.snapshot.array_docs.get(node_path);
+            return Ok(json
+                .map(serde_json::to_vec)
+                .transpose()?
+                .map(ChunkTarget::Inline));
+        }
+        let Some(cref) = self.lookup_chunk_ref(key).await? else {
+            return Ok(None);
+        };
+        let target = match cref {
+            DecodedChunkRef::Inline(b) => ChunkTarget::Inline(b),
+            DecodedChunkRef::Native {
+                chunk_id,
+                offset,
+                length,
+            } => ChunkTarget::StoreByteRange {
+                key: format!("chunks/{chunk_id}"),
+                offset,
+                length,
+            },
+            DecodedChunkRef::Virtual {
+                location,
+                offset,
+                length,
+            } => ChunkTarget::ExternalByteRange {
+                uri: location.into(),
+                offset,
+                length,
+            },
+        };
+        Ok(Some(target))
+    }
 }
 
 impl VirtualChunkResolver for IcechunkStore {
@@ -1277,106 +1331,10 @@ impl ZarrStore for IcechunkStore {
 
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
-            let norm = key.trim_matches('/');
-            if let Some(rest) = norm.strip_prefix("__icechunk_native__/") {
-                let mut parts = rest.splitn(3, '/');
-                if let (Some(cid), Some(off_s), Some(len_s)) = (parts.next(), parts.next(), parts.next())
-                    && let (Ok(off), Ok(len)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
-                {
-                    if len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let end = off.checked_add(len).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{cid}");
-                    return match self.backing.get_range(&target, off, end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(norm, &target, None)),
-                        Err(err) => Err(virtual_target_error(norm, &target, Some(err))),
-                    };
-                }
-            }
-            if norm.ends_with("/zarr.json") || norm == "zarr.json" {
-                let node_path = norm
-                    .strip_suffix("/zarr.json")
-                    .unwrap_or("");
-                if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
-                    let json = node_to_v3_json(group);
-                    return Ok(Some(serde_json::to_vec(&json)?));
-                }
-                let json = self.snapshot.array_docs.get(node_path);
-                return Ok(json.map(serde_json::to_vec).transpose()?);
-            }
-            let Some(cref) = self.lookup_chunk_ref(key).await? else {
+            let Some(target) = self.resolve_target(key).await? else {
                 return Ok(None);
             };
-            match cref {
-                DecodedChunkRef::Inline(b) => Ok(Some(b)),
-                DecodedChunkRef::Native {
-                    chunk_id,
-                    offset,
-                    length,
-                } => {
-                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let end = offset.checked_add(length).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{chunk_id}");
-                    match self.backing.get_range(&target, offset, end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(key, &target, None)),
-                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
-                    }
-                }
-                DecodedChunkRef::Virtual {
-                    location,
-                    offset,
-                    length,
-                } => {
-                    self.authorize_external_uri(&location)?;
-                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    if offset.checked_add(length).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "icechunk".into(),
-                            chunk_key: key.to_string(),
-                            detail: "virtual chunk range overflow".into(),
-                        });
-                    }
-                    let mut res = match self
-                        .backing
-                        .get_external_ranges(&location, &[(offset, length)])
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
-                    };
-                    match res.pop().flatten() {
-                        Some(raw) => Ok(Some(raw)),
-                        None => Err(virtual_target_error(key, &location, None)),
-                    }
-                }
-            }
+            fetch_target_get(self, self.backing.as_ref(), key, target).await
         })
     }
 
@@ -1387,88 +1345,155 @@ impl ZarrStore for IcechunkStore {
         end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
-            if start >= end {
-                return Ok(Some(Vec::new()));
-            }
-            let Some(cref) = self.lookup_chunk_ref(key).await? else {
+            let Some(target) = self.resolve_target(key).await? else {
                 return Ok(None);
             };
-            match cref {
-                DecodedChunkRef::Inline(b) => Ok(Some(slice_subrange(b, Some((start, end))))),
-                DecodedChunkRef::Native {
-                    chunk_id,
-                    offset,
-                    length,
-                } => {
-                    let s = start.min(length);
-                    let e = end.clamp(s, length);
-                    let req_len = e - s;
-                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let abs_end = offset.checked_add(e).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "native chunk range overflow".into(),
-                    })?;
-                    let target = format!("chunks/{chunk_id}");
-                    match self.backing.get_range(&target, abs_start, abs_end).await {
-                        Ok(Some(raw)) => Ok(Some(raw)),
-                        Ok(None) => Err(virtual_target_error(key, &target, None)),
-                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
-                    }
-                }
-                DecodedChunkRef::Virtual {
-                    location,
-                    offset,
-                    length,
-                } => {
-                    self.authorize_external_uri(&location)?;
-                    let s = start.min(length);
-                    let e = end.clamp(s, length);
-                    let req_len = e - s;
-                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: key.to_string(),
-                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
-                        codec: "icechunk".into(),
-                        chunk_key: key.to_string(),
-                        detail: "virtual chunk range overflow".into(),
-                    })?;
-                    if abs_start.checked_add(req_len).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "icechunk".into(),
-                            chunk_key: key.to_string(),
-                            detail: "virtual chunk range overflow".into(),
-                        });
-                    }
-                    let mut res = match self
-                        .backing
-                        .get_external_ranges(&location, &[(abs_start, req_len)])
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
-                    };
-                    match res.pop().flatten() {
-                        Some(raw) => Ok(Some(raw)),
-                        None => Err(virtual_target_error(key, &location, None)),
-                    }
-                }
-            }
+            fetch_target_range(self, self.backing.as_ref(), key, target, start, end).await
+        })
+    }
+
+    fn get_range_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_range_with_validator(self, self.backing.as_ref(), key, target, start, end)
+                .await
+        })
+    }
+
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_range_validated(
+                self,
+                self.backing.as_ref(),
+                key,
+                target,
+                start,
+                end,
+                validator,
+            )
+            .await
+        })
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_size(self, self.backing.as_ref(), key, target).await
+        })
+    }
+
+    fn get_suffix_with_size<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_suffix_with_size(self, self.backing.as_ref(), key, target, suffix_bytes)
+                .await
+        })
+    }
+
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_suffix_with_size_and_validator(
+                self,
+                self.backing.as_ref(),
+                key,
+                target,
+                suffix_bytes,
+            )
+            .await
+        })
+    }
+
+    fn get_shard_index_tail<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        demanded_chunks: usize,
+        total_inner_chunks: usize,
+        uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                return Ok(None);
+            };
+            fetch_target_shard_index_tail(
+                self,
+                self.backing.as_ref(),
+                key,
+                target,
+                index_bytes,
+                demanded_chunks,
+                total_inner_chunks,
+                uncompressed_shard_bytes,
+            )
+            .await
+        })
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                check_ranges_overflow(key, ranges)?;
+                return Ok(vec![None; ranges.len()]);
+            };
+            fetch_target_ranges_for_key(self, self.backing.as_ref(), key, target, ranges).await
+        })
+    }
+
+    fn get_ranges_for_key_validated<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        Box::pin(async move {
+            let Some(target) = self.resolve_target(key).await? else {
+                check_ranges_overflow(key, ranges)?;
+                return Ok(vec![None; ranges.len()]);
+            };
+            fetch_target_ranges_for_key_validated(
+                self,
+                self.backing.as_ref(),
+                key,
+                target,
+                ranges,
+                validator,
+            )
+            .await
         })
     }
 
@@ -1508,6 +1533,17 @@ impl ZarrStore for IcechunkStore {
                 }
             }
             self.backing.get_external_ranges(uri, ranges).await
+        })
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            self.authorize_external_uri(uri)?;
+            self.backing.get_external_object(uri, max_bytes).await
         })
     }
 }
