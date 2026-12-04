@@ -300,6 +300,8 @@ pub enum ZarrError {
         computed: usize,
         cap: usize,
     },
+    #[error("{0}")]
+    Work(#[from] cogzilla_raster::WorkError),
 }
 
 impl ZarrError {
@@ -313,7 +315,9 @@ impl ZarrError {
             Self::OutOfBounds { .. } | Self::SelOutOfRange { .. } => ZarrErrorKind::OutOfBounds,
             Self::Forbidden(_) | Self::UpstreamRefused { .. } => ZarrErrorKind::Forbidden,
             Self::UpstreamTimeout { .. } => ZarrErrorKind::Timeout,
-            Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } => ZarrErrorKind::LimitExceeded,
+            Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } | Self::Work(_) => {
+                ZarrErrorKind::LimitExceeded
+            }
             Self::UnsupportedVersion(_)
             | Self::UnsupportedSampleType(_)
             | Self::UnsupportedRank(_)

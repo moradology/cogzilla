@@ -352,6 +352,10 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
 }
 
 impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         let poly = self.assets.as_polymorphic();
         compute_assets_info(&self.ctx, &poly, &self.asset_names, self.item.bbox, EpochFootprintMode::Union)
@@ -847,6 +851,10 @@ fn apply_multi_epoch_expr_info(mut info: DatasetInfo, rewritten_expr: Option<&st
 }
 
 impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         let info = compute_assets_info(
             &self.ctx,

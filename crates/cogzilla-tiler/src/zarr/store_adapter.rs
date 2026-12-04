@@ -687,6 +687,7 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
         ZarrError::SourceChanged { key } => TilerError::Io(IoError::SourceChanged {
             url: cogzilla_io::redact_http_url(&key),
         }),
+        ZarrError::Work(err) => TilerError::Work(err),
         ZarrError::UpstreamError { key, detail } => {
             let safe = cogzilla_io::redact_http_url(&key);
             TilerError::BadGateway(format!(

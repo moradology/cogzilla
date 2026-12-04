@@ -548,7 +548,11 @@ impl TilerContext<cogzilla_io::CogStore> {
         let shared_working_mem = Arc::clone(&store.working_mem);
         let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
         ctx.heavy_lane_sem = shared_heavy_sem;
-        ctx.working_mem = shared_working_mem;
+        ctx.working_mem = Arc::clone(&shared_working_mem);
+        #[cfg(feature = "zarr")]
+        if let Some(zc) = Arc::get_mut(&mut ctx.zarr_caches) {
+            zc.working_mem = shared_working_mem;
+        }
         ctx
     }
 }
@@ -649,6 +653,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         mut self,
         budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
     ) -> Self {
+        #[cfg(feature = "zarr")]
+        if let Some(zc) = Arc::get_mut(&mut self.zarr_caches) {
+            zc.working_mem = Arc::clone(&budget);
+        }
         self.working_mem = budget;
         self
     }

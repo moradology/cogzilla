@@ -1249,6 +1249,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
             bounds_wgs84: self
@@ -1668,6 +1672,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffReader<S, C> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
             bounds_wgs84: self

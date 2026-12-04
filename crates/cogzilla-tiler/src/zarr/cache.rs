@@ -1040,6 +1040,8 @@ pub struct ZarrCaches {
     pub decoded_chunks: ZarrDecodedChunkCache,
     pub shard_indexes: ZarrShardIndexCache,
     pub metrics: ZarrMetrics,
+    /// Shared transient working-memory budget for Zarr zonal & raster operations.
+    pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
 }
 
 impl Default for ZarrCaches {
@@ -1080,7 +1082,17 @@ impl ZarrCaches {
             decoded_chunks: ZarrDecodedChunkCache::new(decoded_chunk_bytes),
             shard_indexes: ZarrShardIndexCache::new(shard_index_bytes),
             metrics: ZarrMetrics::default(),
+            working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
         }
+    }
+
+    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] to this cache bundle.
+    pub fn with_working_mem(
+        mut self,
+        budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Self {
+        self.working_mem = budget;
+        self
     }
 
     /// Flush all cached Zarr refs, hierarchies (and their per-store `ZarrGeoCache`s),

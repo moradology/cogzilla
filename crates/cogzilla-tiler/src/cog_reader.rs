@@ -982,6 +982,10 @@ pub(crate) fn encode_vector_grid(
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         self.info_with_ortho(&OrthoOptions::default())
             .unwrap_or_else(|_| {

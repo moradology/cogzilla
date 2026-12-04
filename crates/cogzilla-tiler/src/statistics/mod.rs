@@ -36,6 +36,20 @@ use self::polygon_mask::{
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics, polygon_window_dims};
 use self::tiles::StatsTiles;
 
+/// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
+/// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
+/// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).
+pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
+    let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
+    if has_polygons {
+        let cov_and_scratch = n.checked_mul(24)?;
+        let row_scratch = (h as u64).checked_mul(8)?;
+        n.checked_add(cov_and_scratch)?.checked_add(row_scratch)
+    } else {
+        n.checked_add(n.div_ceil(8))
+    }
+}
+
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
 /// fits within `max_size` (for `POST /statistics` with a polygon, sized to the polygon's pixel
 /// window rather than the whole raster so small polygons sample at full native resolution).
@@ -369,22 +383,36 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 &grid_opts,
             )?);
         }
-        // Reserve coverage bitset before rasterizing polygon on explicit_dims path (#1755).
-        let cov_bits_bytes = ((out_w as u64).saturating_mul(out_h as u64)).div_ceil(8);
-        let _explicit_cov_lease = if cov_bits_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            engine.working_mem.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                cov_bits_bytes,
-            )?
-        } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
+        // Reserve actual rasterization peak (`N` bool mask + `24*N + 8*H` coverage & scratch)
+        // scoped strictly to the burn so the lease releases before subsequent bbox renders (#1904).
+        let feature_covered_px = {
+            let burn_bytes = estimate_all_touched_burn_bytes(
+                out_w as usize,
+                out_h as usize,
+                !pm.polygons.is_empty(),
+            )
+            .ok_or_else(|| {
+                TilerError::Work(engine.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                    u64::MAX,
+                ))
+            })?;
+            let _burn_lease = if burn_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                engine.working_mem.try_acquire_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                    burn_bytes,
+                )?
+            } else {
+                cogzilla_raster::WorkingMemoryLease::inert()
+            };
+            pm.rasterize_all_touched_bits(
+                out_w as usize,
+                out_h as usize,
+                eff_bbox,
+                &cogzilla_proj::CrsModel::Geographic,
+            )
+            .1
         };
-        let (_, feature_covered_px) = pm.rasterize_all_touched_bits(
-            out_w as usize,
-            out_h as usize,
-            eff_bbox,
-            &cogzilla_proj::CrsModel::Geographic,
-        );
         let patch_valid_percent = |mut stat: serde_json::Value| -> serde_json::Value {
             if feature_covered_px > 0
                 && let Some(obj) = stat.as_object_mut()
@@ -1387,5 +1415,113 @@ mod tests {
         assert_eq!(b1["max"].as_f64(), Some(1.0));
         assert_eq!(b1["mean"].as_f64(), Some(1.0));
         assert_eq!(b1["sum"].as_f64(), Some(16.0));
+    }
+
+    #[tokio::test]
+    async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
+        use super::estimate_all_touched_burn_bytes;
+        use cogzilla_raster::{SampleType, WorkError, WorkingMemoryBudget};
+        use cogzilla_zonal::{PolygonMask, zones::ZoneGeometry};
+
+        // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
+        // ≈ 25 MiB (previously under-charged as N/8 = 128 KiB).
+        let est = estimate_all_touched_burn_bytes(1024, 1024, true).unwrap();
+        assert_eq!(est, 25 * 1024 * 1024 + 8 * 1024);
+
+        let raw: Vec<u8> = vec![42.0f32; 16 * 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tif = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: [-10.0, 40.0, -9.0, 41.0],
+                epsg: 4326,
+                return_mask: false,
+                options: cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec();
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [-9.8, 40.2],
+            [-9.2, 40.2],
+            [-9.2, 40.8],
+            [-9.8, 40.8],
+            [-9.8, 40.2],
+        ]]);
+        let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&poly, None).unwrap();
+        let explicit_opts = StatsOptions {
+            width: Some(1024),
+            height: Some(1024),
+            ..StatsOptions::default()
+        };
+
+        // 1. Oversized (16 MiB budget < 25 MiB burn peak) -> WorkError::TooLarge.
+        let store1 = MemoryByteStore::new();
+        store1.insert("mem://burn.tif", tif.clone());
+        let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
+        let ctx1 = TilerContext::new(store1, 4 * 1024 * 1024).with_working_mem(Arc::clone(&tight));
+        let cog1 = ctx1.open_cog("mem://burn.tif").await.unwrap();
+        let err = compute_statistics_with_options(
+            &ctx1,
+            &cog1,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
+            "expected WorkError::TooLarge for 25 MiB explicit-dims burn on 16 MiB budget, got {err:?}"
+        );
+        assert_eq!(tight.snapshot().live_bytes, 0);
+
+        // 2. Contended (32 MiB budget with 12 MiB held -> 20 MiB free < 25 MiB) -> WorkError::Busy.
+        let store2 = MemoryByteStore::new();
+        store2.insert("mem://burn.tif", tif);
+        let shared = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
+        let ctx2 = TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
+        let cog2 = ctx2.open_cog("mem://burn.tif").await.unwrap();
+        let held = shared.try_acquire(12 * 1024 * 1024).unwrap();
+        let err_busy = compute_statistics_with_options(
+            &ctx2,
+            &cog2,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_busy, TilerError::Work(WorkError::Busy { .. })),
+            "expected WorkError::Busy when headroom is contended, got {err_busy:?}"
+        );
+
+        // 3. Releasing contention allows the burn to succeed and drop its scoped lease cleanly.
+        drop(held);
+        let ok = compute_statistics_with_options(
+            &ctx2,
+            &cog2,
+            1024,
+            Some(&pm),
+            false,
+            None,
+            &explicit_opts,
+        )
+        .await
+        .unwrap();
+        assert!((ok["b1"]["mean"].as_f64().unwrap() - 42.0).abs() < 1e-4);
+        assert_eq!(shared.snapshot().live_bytes, 0);
     }
 }

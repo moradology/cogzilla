@@ -107,7 +107,8 @@ pub use self::burn::{
     burn_zones_to_grid,
 };
 pub use self::coverage::{
-    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts, ZonalGeomKind,
+    COV_EPS, CoverageModel, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts,
+    ZonalGeomKind,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,

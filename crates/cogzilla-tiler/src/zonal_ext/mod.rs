@@ -13,6 +13,7 @@ pub mod zones;
 #[allow(unused_imports, dead_code, unreachable_pub)]
 pub(crate) mod zones;
 
+pub use cogzilla_zonal::CoverageModel;
 #[cfg(feature = "mosaic")]
 pub use native::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
 pub use native::{

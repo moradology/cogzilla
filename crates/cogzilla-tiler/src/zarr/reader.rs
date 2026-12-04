@@ -1236,6 +1236,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
 }
 
 impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.asset.caches.working_mem)
+    }
+
     fn info(&self) -> DatasetInfo {
         self.dataset_info()
     }
