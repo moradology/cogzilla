@@ -59,7 +59,7 @@ def _read_gdal_reference(kind: str, spec: tuple, xyz: tuple[int, int, int], fixt
         a, b = gd[0], gd[1]
         denom = a + b
         with np.errstate(divide="ignore", invalid="ignore"):
-            ndvi = np.where(np.abs(denom) < 1e-6, np.nan, (a - b) / denom).astype(np.float32)
+            ndvi = np.where(np.abs(denom) < 1e-12, np.nan, (a - b) / denom).astype(np.float32)
         return ndvi[None, :, :]
 
     if kind == "multi_rgb":

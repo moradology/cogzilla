@@ -21,6 +21,277 @@
 /// Maximum expression nesting depth accepted by the canonical parser.
 pub const MAX_PARSE_DEPTH: usize = 64;
 
+/// Maximum distinct bands / multi-band reduction arguments (`median`, `std`, `var`).
+pub const MAX_EXPR_BANDS: usize = 16;
+
+/// Execution dialect for the canonical expression front-end.
+///
+/// Both evaluators in `cogzilla-kernel` share the [`Expr`] AST and [`ExprDialect::resolve_call`]
+/// function table, while differing in explicit, documented ways:
+/// - [`ExprDialect::TileF32`] (`crate::expr_vm::ExprProgram` / WGSL): `f32` evaluation,
+///   `^` exponentiation alias, `|denom| < 1e-12` -> `NaN`, 32-bit bitwise/shift widths,
+///   and tile-only spatial/reduction functions.
+/// - [`ExprDialect::PointF64`] (`crate::point_expr::Program`): `f64` numexpr evaluation,
+///   no `^` alias, IEEE-754 division + NumPy `nan_to_num`, 64-bit integer shifts
+///   (`1 << 32 == 2^32`), and numexpr-only functions (`fmod`, `arcsinh`, `arccosh`,
+///   `arctanh`, `real`, `ones_like`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExprDialect {
+    /// Strict numexpr `f64` evaluator (`crate::point_expr::Program`).
+    PointF64,
+    /// Tile rendering `f32` stack-VM evaluator (`crate::expr_vm::ExprProgram`).
+    TileF32,
+}
+
+impl ExprDialect {
+    /// Canonical parser options for this dialect.
+    pub const fn parse_options(self) -> ParseOptions {
+        match self {
+            Self::PointF64 => ParseOptions::point_expr(),
+            Self::TileF32 => ParseOptions::expr_vm(),
+        }
+    }
+
+    /// Resolve a function call `name` (ASCII case-insensitively) and `arity` for this dialect.
+    pub fn resolve_call(self, name: &str, arity: usize) -> Result<ResolvedCall, String> {
+        let lower = name.to_ascii_lowercase();
+
+        // Spatial neighborhood operators: TileF32-only, explicit diagnostic in PointF64.
+        if let Some((spatial, has_radius)) = match lower.as_str() {
+            "focal_max" => Some((ResolvedCall::FocalMax, true)),
+            "focal_min" => Some((ResolvedCall::FocalMin, true)),
+            "focal_mean" => Some((ResolvedCall::FocalMean, true)),
+            "focal_std" => Some((ResolvedCall::FocalStd, true)),
+            "dx" => Some((ResolvedCall::Dx, false)),
+            "dy" => Some((ResolvedCall::Dy, false)),
+            "grad" => Some((ResolvedCall::Grad, false)),
+            _ => None,
+        } {
+            return match self {
+                Self::PointF64 => Err(format!(
+                    "spatial operator '{name}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
+                )),
+                Self::TileF32 => {
+                    if has_radius && arity != 2 {
+                        Err(format!("'{lower}' requires 2 arguments (expr, radius)"))
+                    } else if !has_radius && arity != 1 {
+                        Err(format!("'{lower}' takes 1 argument (expr)"))
+                    } else {
+                        Ok(spatial)
+                    }
+                }
+            };
+        }
+
+        if self == Self::PointF64 {
+            if arity > 17 {
+                return Err(format!("function '{name}' takes at most 17 arguments"));
+            }
+            if lower != "in" && arity > 3 {
+                return Err(format!("function '{name}' takes at most three arguments"));
+            }
+        }
+
+        // Variadic functions.
+        match lower.as_str() {
+            "in" => {
+                return if (2..=17).contains(&arity) {
+                    Ok(ResolvedCall::In((arity - 1) as u8))
+                } else {
+                    match self {
+                        Self::PointF64 => Err("function 'in' takes 2 to 17 arguments".into()),
+                        Self::TileF32 => {
+                            Err(format!("unknown function '{lower}' with {arity} args"))
+                        }
+                    }
+                };
+            }
+            "median" if self == Self::TileF32 => {
+                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
+                    Ok(ResolvedCall::Median(arity as u8))
+                } else {
+                    Err(format!("unknown function '{lower}' with {arity} args"))
+                };
+            }
+            "std" if self == Self::TileF32 => {
+                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
+                    Ok(ResolvedCall::Std(arity as u8))
+                } else {
+                    Err(format!("unknown function '{lower}' with {arity} args"))
+                };
+            }
+            "var" if self == Self::TileF32 => {
+                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
+                    Ok(ResolvedCall::Var(arity as u8))
+                } else {
+                    Err(format!("unknown function '{lower}' with {arity} args"))
+                };
+            }
+            _ => {}
+        }
+
+        // Fixed-arity functions (shared + dialect-specific).
+        let fixed: Option<(ResolvedCall, usize)> = match lower.as_str() {
+            // Shared unary
+            "sqrt" => Some((ResolvedCall::Sqrt, 1)),
+            "abs" => Some((ResolvedCall::Abs, 1)),
+            "exp" => Some((ResolvedCall::Exp, 1)),
+            "expm1" => Some((ResolvedCall::Expm1, 1)),
+            "log" => Some((ResolvedCall::Ln, 1)),
+            "log10" => Some((ResolvedCall::Log10, 1)),
+            "log1p" => Some((ResolvedCall::Log1p, 1)),
+            "sin" => Some((ResolvedCall::Sin, 1)),
+            "cos" => Some((ResolvedCall::Cos, 1)),
+            "tan" => Some((ResolvedCall::Tan, 1)),
+            "arcsin" => Some((ResolvedCall::Arcsin, 1)),
+            "arccos" => Some((ResolvedCall::Arccos, 1)),
+            "arctan" => Some((ResolvedCall::Arctan, 1)),
+            "sinh" => Some((ResolvedCall::Sinh, 1)),
+            "cosh" => Some((ResolvedCall::Cosh, 1)),
+            "tanh" => Some((ResolvedCall::Tanh, 1)),
+            "floor" => Some((ResolvedCall::Floor, 1)),
+            "ceil" => Some((ResolvedCall::Ceil, 1)),
+            "round" => Some((ResolvedCall::Round, 1)),
+            "isfinite" => Some((ResolvedCall::IsFinite, 1)),
+            "isnan" => Some((ResolvedCall::IsNan, 1)),
+            "isinf" => Some((ResolvedCall::IsInf, 1)),
+            "bitnot" => Some((ResolvedCall::BitNotInt, 1)),
+            // Shared binary
+            "arctan2" => Some((ResolvedCall::Arctan2, 2)),
+            "minimum" => Some((ResolvedCall::Minimum, 2)),
+            "maximum" => Some((ResolvedCall::Maximum, 2)),
+            "bitand" => Some((ResolvedCall::BitAnd, 2)),
+            "bitor" => Some((ResolvedCall::BitOr, 2)),
+            "xor" | "bitxor" => Some((ResolvedCall::BitXor, 2)),
+            "shl" => Some((ResolvedCall::Shl, 2)),
+            "shr" => Some((ResolvedCall::Shr, 2)),
+            "bit" => Some((ResolvedCall::Bit, 2)),
+            // Shared ternary
+            "where" => Some((ResolvedCall::Where, 3)),
+            // TileF32-only functions & aliases
+            "ln" if self == Self::TileF32 => Some((ResolvedCall::Ln, 1)),
+            "log2" if self == Self::TileF32 => Some((ResolvedCall::Log2, 1)),
+            "db" if self == Self::TileF32 => Some((ResolvedCall::Db, 1)),
+            "sign" if self == Self::TileF32 => Some((ResolvedCall::Sign, 1)),
+            "trunc" if self == Self::TileF32 => Some((ResolvedCall::Trunc, 1)),
+            "asin" if self == Self::TileF32 => Some((ResolvedCall::Arcsin, 1)),
+            "acos" if self == Self::TileF32 => Some((ResolvedCall::Arccos, 1)),
+            "atan" if self == Self::TileF32 => Some((ResolvedCall::Arctan, 1)),
+            "atan2" if self == Self::TileF32 => Some((ResolvedCall::Arctan2, 2)),
+            "min" if self == Self::TileF32 => Some((ResolvedCall::Minimum, 2)),
+            "max" if self == Self::TileF32 => Some((ResolvedCall::Maximum, 2)),
+            "clip" if self == Self::TileF32 => Some((ResolvedCall::Clip, 3)),
+            // PointF64-only numexpr functions
+            "fmod" if self == Self::PointF64 => Some((ResolvedCall::Fmod, 2)),
+            "arcsinh" if self == Self::PointF64 => Some((ResolvedCall::Arcsinh, 1)),
+            "arccosh" if self == Self::PointF64 => Some((ResolvedCall::Arccosh, 1)),
+            "arctanh" if self == Self::PointF64 => Some((ResolvedCall::Arctanh, 1)),
+            "real" if self == Self::PointF64 => Some((ResolvedCall::Real, 1)),
+            "ones_like" if self == Self::PointF64 => Some((ResolvedCall::OnesLike, 1)),
+            _ => None,
+        };
+
+        match fixed {
+            Some((call, expected)) if arity == expected => Ok(call),
+            Some((_, expected)) => match self {
+                Self::PointF64 => Err(format!(
+                    "function '{name}' takes {expected} argument{}",
+                    if expected == 1 { "" } else { "s" }
+                )),
+                Self::TileF32 => Err(format!("unknown function '{lower}' with {arity} args")),
+            },
+            None => match self {
+                Self::PointF64 => Err(format!("function '{name}' is not supported in expressions")),
+                Self::TileF32 => Err(format!("unknown function '{lower}' with {arity} args")),
+            },
+        }
+    }
+}
+
+/// Canonical resolved function identity shared by [`crate::expr_vm`] and [`crate::point_expr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedCall {
+    // --- Shared unary math ---
+    Sqrt,
+    Abs,
+    Exp,
+    Expm1,
+    Ln,
+    Log10,
+    Log1p,
+    Sin,
+    Cos,
+    Tan,
+    Arcsin,
+    Arccos,
+    Arctan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Floor,
+    Ceil,
+    Round,
+    // --- Shared float predicates (boolean result) ---
+    IsFinite,
+    IsNan,
+    IsInf,
+    // --- Shared binary math ---
+    Arctan2,
+    Minimum,
+    Maximum,
+    // --- Shared conditional & bitwise / QA helpers ---
+    Where,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNotInt,
+    Shl,
+    Shr,
+    Bit,
+    /// `in(x, v1, ..., vN)`: payload is the candidate count `N` (`1..=16`).
+    In(u8),
+    // --- TileF32-only scalar & multi-band reductions ---
+    Log2,
+    Db,
+    Sign,
+    Trunc,
+    Clip,
+    Median(u8),
+    Std(u8),
+    Var(u8),
+    // --- TileF32-only spatial neighborhood operators ---
+    FocalMax,
+    FocalMin,
+    FocalMean,
+    FocalStd,
+    Dx,
+    Dy,
+    Grad,
+    // --- PointF64-only numexpr functions ---
+    Fmod,
+    Arcsinh,
+    Arccosh,
+    Arctanh,
+    Real,
+    OnesLike,
+}
+
+impl ResolvedCall {
+    /// Whether this call yields a boolean (`0.0` / `1.0`) result given whether its arguments
+    /// are boolean. Shared by both lowerers so unary `~` resolves identically to logical NOT
+    /// versus bitwise integer NOT in `expr_vm` and `point_expr`.
+    pub const fn returns_bool(self, arg_bools: &[bool]) -> bool {
+        match self {
+            Self::IsFinite | Self::IsNan | Self::IsInf | Self::Bit | Self::In(_) => true,
+            Self::BitAnd | Self::BitOr | Self::BitXor => {
+                arg_bools.len() >= 2 && arg_bools[0] && arg_bools[1]
+            }
+            Self::Where => arg_bools.len() >= 3 && arg_bools[1] && arg_bools[2],
+            _ => false,
+        }
+    }
+}
+
 /// Dialect knobs for the canonical expression parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
@@ -789,6 +1060,64 @@ mod tests {
                 PointProgram::parse(bad, 2).is_err(),
                 "point_expr should reject `{bad}`"
             );
+        }
+    }
+
+    #[test]
+    fn expr_dialect_corpus_signed_zero_tiny_mod_case_and_shift_width() {
+        // 1. Signed-zero quadrants for `arctan2`: both evaluators follow IEEE-754.
+        for (y, x, expected) in [
+            (0.0_f64, -0.0_f64, std::f64::consts::PI),
+            (-0.0_f64, -0.0_f64, -std::f64::consts::PI),
+            (0.0_f64, 0.0_f64, 0.0_f64),
+            (-0.0_f64, 0.0_f64, -0.0_f64),
+        ] {
+            let (vm_val, pt_val) = eval_both("arctan2(b1, b2)", &[y, x]);
+            assert!(
+                ((vm_val as f64) - expected).abs() < 1e-5,
+                "expr_vm arctan2({y}, {x}): got {vm_val}, expected {expected}"
+            );
+            assert!(
+                (pt_val - expected).abs() < 1e-12,
+                "point_expr arctan2({y}, {x}): got {pt_val}, expected {expected}"
+            );
+            assert_eq!(vm_val.is_sign_negative(), expected.is_sign_negative());
+            assert_eq!(pt_val.is_sign_negative(), expected.is_sign_negative());
+        }
+
+        // 2. Tiny power-of-two `%` divisor (`2^-40 = 9.094947e-13 < 1e-12`):
+        // TileF32 (`expr_vm`) must apply the `< 1e-12` divisor guard and return NaN.
+        let vm_tiny = ExprProgram::compile("b1 % 9.094947e-13").unwrap();
+        assert!(vm_tiny.eval(&[1.5]).is_nan());
+
+        // 3. `1 << 32` dialect expectation:
+        // TileF32 shifts in 32-bit width (`>= 32 -> 0.0`), PointF64 shifts in 64-bit (`2^32`).
+        let (vm_shl, pt_shl) = eval_both("1 << 32", &[1.0]);
+        assert_eq!(vm_shl, 0.0);
+        assert_eq!(pt_shl, 4_294_967_296.0);
+
+        // 4. Mixed-case function calls agree across both dialects.
+        let bands = [77.0_f64, 81.0];
+        let (vm_sqrt, pt_sqrt) = eval_both("sQrT(B1)", &bands);
+        assert!(((vm_sqrt as f64) - pt_sqrt).abs() < 1e-5);
+        let (vm_min, pt_min) = eval_both("MINIMUM(b1, b2)", &bands);
+        assert_eq!(vm_min as f64, pt_min);
+        assert_eq!(pt_min, 77.0);
+        let (vm_not, pt_not) = eval_both("~ISNAN(B1)", &bands);
+        assert_eq!(vm_not as f64, pt_not);
+        assert_eq!(pt_not, 1.0);
+
+        // 5. Denominator guard boundary `1e-12 <= |d| < 1e-6` (both signs):
+        // Both `expr_vm` and `point_expr` return finite agreeing quotients; `|d| < 1e-12` -> NaN in `expr_vm`.
+        for d in [1e-9_f64, -1e-9_f64, 1e-7_f64, -1e-7_f64] {
+            let (vm_q, pt_q) = eval_both("b1 / b2", &[1.0, d]);
+            assert!(vm_q.is_finite(), "expected finite for d={d}, got {vm_q}");
+            let rel = ((vm_q as f64) - pt_q).abs() / pt_q.abs();
+            assert!(rel < 1e-5, "d={d}: vm={vm_q} vs pt={pt_q} (rel={rel})");
+        }
+        for d in [1e-13_f64, -1e-13_f64] {
+            let (vm_q, _) = eval_both("b1 / b2", &[1.0, d]);
+            assert!(vm_q.is_nan(), "expected NaN for d={d}, got {vm_q}");
         }
     }
 }

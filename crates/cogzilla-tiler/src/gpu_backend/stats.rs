@@ -207,7 +207,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         self.try_render_bbox_instrs_stats(expr.cache_key, coords, expr.srcs, instrs, stats)
     }
 
@@ -336,7 +336,7 @@ impl GpuBackend {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
             return None;

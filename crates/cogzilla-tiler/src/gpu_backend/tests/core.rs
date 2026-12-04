@@ -113,23 +113,40 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     ] {
         let p = ExprProgram::compile(expr).unwrap_or_else(|e| panic!("compile {expr}: {e}"));
         assert!(
-            GpuBackend::compile_expr_to_gpu(&p).is_some(),
+            GpuBackend::compile_expr_to_gpu(&p).is_ok(),
             "expected {expr} to compile to GPU VM"
         );
     }
 
-    // Unsupported multi-band reductions and staged focal/gradient ops must cleanly return None for CPU fallback
-    for expr in [
-        "median(b1, b2, b3)",
-        "std(b1, b2, b3)",
-        "var(b1, b2, b3)",
-        "focal_max(b1, 2)",
-        "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
-        "grad(b1)",
+    // Unsupported multi-band reductions, predicates, band-limit overflows, and staged focal/gradient
+    // ops must cleanly return structured `GpuExprFallback` reasons for CPU fallback.
+    for (expr, expected) in [
+        ("median(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Median(3))),
+        ("std(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Std(3))),
+        ("var(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Var(3))),
+        ("isfinite(b1)", GpuExprFallback::UnsupportedOp(Op::IsFinite)),
+        ("focal_max(b1, 2)", GpuExprFallback::SpatialHalo { halo_pixels: 2 }),
+        (
+            "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+            GpuExprFallback::SpatialHalo { halo_pixels: 4 },
+        ),
+        ("grad(b1)", GpuExprFallback::SpatialHalo { halo_pixels: 1 }),
+        (
+            "b1+b2+b3+b4+b5+b6+b7+b8+b9",
+            GpuExprFallback::TooManyBands { count: 9, max: 8 },
+        ),
     ] {
         let p = ExprProgram::compile(expr).unwrap();
-        assert!(GpuBackend::compile_expr_to_gpu(&p).is_none(), "expected None for {expr}");
+        assert_eq!(
+            GpuBackend::compile_expr_to_gpu(&p).err(),
+            Some(expected),
+            "expected structured fallback for {expr}"
+        );
     }
+    assert_eq!(
+        GpuBackend::compile_ops_to_gpu(&[]).err(),
+        Some(GpuExprFallback::EmptyProgram)
+    );
 }
 
 #[test]
@@ -148,9 +165,14 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         b1_vals[i] = -0.8 + (i as f32 / n as f32) * 1.6;
         b2_vals[i] = 0.25 + (i as f32 / n as f32) * 3.5;
     }
-    // Inject edge-case pixels: NaN, 0.0, -1.0, out-of-domain ±1.5, small ±1e-5.
-    let edge_b1 = [f32::NAN, 0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0];
-    let edge_b2 = [1.0, 0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0];
+    // Inject edge-case pixels: NaN, signed zeros (±0.0, ±0.0), -1.0, out-of-domain ±1.5,
+    // small ±1e-5, and single-zero `arctan2` cases (`(±0, ±1)`, `(±1, -0)`).
+    let edge_b1 = [
+        f32::NAN, 0.0, 0.0, -0.0, -0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0, -0.0, -0.0, 1.0, -1.0,
+    ];
+    let edge_b2 = [
+        1.0, 0.0, -0.0, 0.0, -0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0, -1.0, 1.0, -0.0, -0.0,
+    ];
     for (idx, (&x, &y)) in edge_b1.iter().zip(edge_b2.iter()).enumerate() {
         b1_vals[idx] = x;
         b2_vals[idx] = y;
@@ -173,6 +195,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         "b2 % 3.0",
         "b1 % 3.0",
         "b2 % 4",
+        "b1 % 9.094947e-13",
         "(floor(b2 * 10) & 7) | 1",
         "~where(b1 > 0, 1, 0)",
         "log1p(b2)",
@@ -226,10 +249,40 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 .collect();
             let cpu_v = prog.eval(&slot_vals);
             let gpu_v = gpu_f32[i];
-            if cpu_v.is_nan() {
-                assert!(gpu_v.is_nan(), "{expr} px {i}: cpu=NaN gpu={gpu_v}");
-            } else {
+            assert_eq!(
+                cpu_v.is_nan(),
+                gpu_v.is_nan(),
+                "{expr} px {i}: cpu={cpu_v} gpu={gpu_v}"
+            );
+            if !cpu_v.is_nan() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
+            }
+        }
+        // Pin exact IEEE-754 bit patterns for all double-zero (`(±0, ±0)` at 1..=4) and
+        // single-zero (`(±0, ±1)`, `(±1, -0)` at 10..=14) `arctan2` cases.
+        if expr == "arctan2(b1, b2)" {
+            let expected_bits = [
+                (1usize, 0.0f32),
+                (2, std::f32::consts::PI),
+                (3, -0.0f32),
+                (4, -std::f32::consts::PI),
+                (10, std::f32::consts::PI),
+                (11, -std::f32::consts::PI),
+                (12, -0.0f32),
+                (13, std::f32::consts::FRAC_PI_2),
+                (14, -std::f32::consts::FRAC_PI_2),
+            ];
+            for (idx, expected) in expected_bits {
+                let gpu_v = gpu_f32[idx];
+                assert_eq!(
+                    gpu_v.to_bits(),
+                    expected.to_bits(),
+                    "arctan2 signed-zero px {idx} ({}, {}): expected={expected} (0x{:08x}) gpu={gpu_v} (0x{:08x})",
+                    b1_vals[idx],
+                    b2_vals[idx],
+                    expected.to_bits(),
+                    gpu_v.to_bits()
+                );
             }
         }
         // Mesa Lavapipe's SPIR-V GLSL.std.450 Asin/Acos polynomial approximation has

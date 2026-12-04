@@ -93,8 +93,10 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub(crate) fn compile_expr_to_gpu(_prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
-        None
+    pub(crate) fn compile_expr_to_gpu(
+        _prog: &ExprProgram,
+    ) -> Result<Vec<GpuInstr>, GpuExprFallback> {
+        Err(GpuExprFallback::GpuDisabled)
     }
 
     #[inline(always)]

@@ -106,7 +106,7 @@ impl GpuBackend {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let out_kind = styled_pixel_output_for_lut(
             style.format,
             out.styled.return_mask,
@@ -276,7 +276,7 @@ impl GpuBackend {
         {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let gpu_mode = map_resample_on(style.resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
@@ -390,7 +390,7 @@ impl GpuBackend {
         {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -533,7 +533,7 @@ impl GpuBackend {
         if !algorithm.is_pointwise_terrain() || expr.srcs.is_empty() || expr.srcs.len() > 8 {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -654,7 +654,7 @@ impl GpuBackend {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;

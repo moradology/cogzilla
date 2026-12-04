@@ -41,6 +41,25 @@ pub struct SlabKey;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MultiBandSlabKey;
 
+/// Structured reason why an [`ExprProgram`] cannot be translated to GPU WGSL VM bytecode
+/// and must fall back to CPU evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GpuExprFallback {
+    /// Expression references more distinct bands than the GPU multi-band slab supports (max 8).
+    TooManyBands { count: usize, max: usize },
+    /// Expression contains spatial neighborhood stages requiring a halo (`halo_pixels() > 0`).
+    SpatialHalo { halo_pixels: usize },
+    /// Expression has no bytecode instructions.
+    EmptyProgram,
+    /// Expression exceeds the GPU VM instruction buffer limit (max 256).
+    TooManyOps { count: usize, max: usize },
+    /// Expression contains a VM opcode without a GPU WGSL implementation (e.g. `IsFinite`,
+    /// `IsNan`, `IsInf`, `Median`, `Std`, `Var`, `LoadStage`).
+    UnsupportedOp(cogzilla_kernel::expr_vm::Op),
+    /// Compiled without the `gpu` Cargo feature.
+    GpuDisabled,
+}
+
 /// Coordinate mapping passed from `stats::bbox` or `TileEngine` into `GpuBackend`.
 #[derive(Debug, Clone, Copy)]
 pub enum BboxCoordSource<'a> {

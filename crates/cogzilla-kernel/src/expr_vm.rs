@@ -1,7 +1,13 @@
 use std::cell::RefCell;
 
-use crate::expr_ast::{BinaryOp, CmpOp, Expr, ParseOptions, UnaryOp, parse_expr};
+use crate::expr_ast::{
+    BinaryOp, CmpOp, Expr, ExprDialect, MAX_EXPR_BANDS, ResolvedCall, UnaryOp, parse_expr,
+};
 use crate::expr_focal::{SpatialOp, eval_spatial_op};
+
+/// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
+/// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
+pub const DIV_EPSILON: f32 = 1e-12;
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
 /// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
@@ -238,7 +244,11 @@ pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
     let ay = y.abs();
     let max_v = ax.max(ay);
     if max_v == 0.0 {
-        return y.atan2(x);
+        return if x.is_sign_negative() {
+            core::f32::consts::PI.copysign(y)
+        } else {
+            y
+        };
     }
     let z = ax.min(ay) / max_v;
     let mut r = fast_atan_unit_f32(z);
@@ -842,7 +852,6 @@ pub struct ExprProgram {
 }
 
 const MAX_VM_STACK: usize = 32;
-const MAX_EXPR_BANDS: usize = 16;
 const MAX_STAGES: usize = 64;
 
 fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
@@ -1010,7 +1019,7 @@ impl ExprProgram {
                 input.len()
             ));
         }
-        let ast = parse_expr(input, ParseOptions::expr_vm())?;
+        let ast = parse_expr(input, ExprDialect::TileF32.parse_options())?;
         let mut p = VmCompiler {
             ops: Vec::new(),
             used_bands: Vec::new(),
@@ -1407,7 +1416,7 @@ fn eval_ops_scalar(
                 Op::Div => {
                     sp -= 1;
                     let d = stack[sp];
-                    stack[sp - 1] = if d.abs() < 1e-12 {
+                    stack[sp - 1] = if d.abs() < DIV_EPSILON {
                         f32::NAN
                     } else {
                         stack[sp - 1] / d
@@ -1421,11 +1430,17 @@ fn eval_ops_scalar(
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < 1e-12 {
+                    stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
                         f32::NAN
                     } else {
                         let r = a % b;
-                        if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                        if r == 0.0 {
+                            0.0_f32.copysign(b)
+                        } else if (r < 0.0) != (b < 0.0) {
+                            r + b
+                        } else {
+                            r
+                        }
                     };
                 }
                 Op::Pow => {
@@ -1904,7 +1919,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = r2[i];
-                        dst[i] = if d.abs() < 1e-12 { f32::NAN } else { r1[i] / d };
+                        dst[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { r1[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1940,7 +1955,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Div => {
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 _ => unreachable!(),
@@ -1984,7 +1999,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Div => {
-                    if c.abs() < 1e-12 {
+                    if c.abs() < DIV_EPSILON {
                         lhs.fill(f32::NAN);
                     } else {
                         for v in lhs.iter_mut() {
@@ -2137,7 +2152,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let rhs = &hi[0];
                     for i in 0..N {
                         let d = rhs[i];
-                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                        lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 Op::ModPow2(c) => {
@@ -2155,11 +2170,17 @@ fn eval_ops_row_with_slice<const N: usize>(
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < 1e-12 {
+                        lhs[i] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
                             f32::NAN
                         } else {
                             let r = a % b;
-                            if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+                            if r == 0.0 {
+                                0.0_f32.copysign(b)
+                            } else if (r < 0.0) != (b < 0.0) {
+                                r + b
+                            } else {
+                                r
+                            }
                         };
                     }
                 }
@@ -2765,9 +2786,15 @@ impl VmCompiler {
                         Ok(false)
                     }
                     BinaryOp::Mod => {
+                        // Only fold `% c` into `Op::ModPow2(c)` for powers of two in
+                        // `[2^-20, 1e30]`: `c >= 2^-20` covers common fractional divisors
+                        // (`0.5`, `0.25`, ...) while keeping `a / c` finite for raster
+                        // magnitudes up to `±3e32`, and `c <= 1e30` (`< 2^104`) keeps
+                        // `c * floor(a / c)` from overflowing.
+                        const MOD_POW2_MIN: f32 = 1.0 / 1_048_576.0; // 2^-20
                         match self.ops.last() {
                             Some(&Op::PushConst(c))
-                                if c > 0.0
+                                if (MOD_POW2_MIN..=1.0e30).contains(&c)
                                     && c.is_normal()
                                     && c.to_bits() & 0x007f_ffff == 0 =>
                             {
@@ -2814,17 +2841,18 @@ impl VmCompiler {
                 Ok(true)
             }
             Expr::Call { name, args } => {
-                let lower_name = name.to_ascii_lowercase();
-                if let Some((spatial_op, has_radius)) = match lower_name.as_str() {
-                    "focal_max" => Some((SpatialOp::FocalMax, true)),
-                    "focal_min" => Some((SpatialOp::FocalMin, true)),
-                    "focal_mean" => Some((SpatialOp::FocalMean, true)),
-                    "focal_std" => Some((SpatialOp::FocalStd, true)),
-                    "dx" => Some((SpatialOp::Dx, false)),
-                    "dy" => Some((SpatialOp::Dy, false)),
-                    "grad" => Some((SpatialOp::Grad, false)),
+                let resolved = ExprDialect::TileF32.resolve_call(name, args.len())?;
+                if let Some((spatial_op, has_radius)) = match resolved {
+                    ResolvedCall::FocalMax => Some((SpatialOp::FocalMax, true)),
+                    ResolvedCall::FocalMin => Some((SpatialOp::FocalMin, true)),
+                    ResolvedCall::FocalMean => Some((SpatialOp::FocalMean, true)),
+                    ResolvedCall::FocalStd => Some((SpatialOp::FocalStd, true)),
+                    ResolvedCall::Dx => Some((SpatialOp::Dx, false)),
+                    ResolvedCall::Dy => Some((SpatialOp::Dy, false)),
+                    ResolvedCall::Grad => Some((SpatialOp::Grad, false)),
                     _ => None,
                 } {
+                    let lower_name = name.to_ascii_lowercase();
                     return self.lower_spatial_call(&lower_name, spatial_op, has_radius, args);
                 }
 
@@ -2835,56 +2863,67 @@ impl VmCompiler {
                         arg_bools[i] = b;
                     }
                 }
-                let argc = args.len();
-                let (op, returns_bool) = match (lower_name.as_str(), argc) {
-                    ("log10", 1) => (Op::Log10, false),
-                    ("ln" | "log", 1) => (Op::Ln, false),
-                    ("log2", 1) => (Op::Log2, false),
-                    ("log1p", 1) => (Op::Log1p, false),
-                    ("db", 1) => (Op::Db, false),
-                    ("exp", 1) => (Op::Exp, false),
-                    ("expm1", 1) => (Op::Expm1, false),
-                    ("sqrt", 1) => (Op::Sqrt, false),
-                    ("abs", 1) => (Op::Abs, false),
-                    ("sign", 1) => (Op::Sign, false),
-                    ("sin", 1) => (Op::Sin, false),
-                    ("cos", 1) => (Op::Cos, false),
-                    ("tan", 1) => (Op::Tan, false),
-                    ("arcsin" | "asin", 1) => (Op::Arcsin, false),
-                    ("arccos" | "acos", 1) => (Op::Arccos, false),
-                    ("arctan" | "atan", 1) => (Op::Arctan, false),
-                    ("arctan2" | "atan2", 2) => (Op::Arctan2, false),
-                    ("sinh", 1) => (Op::Sinh, false),
-                    ("cosh", 1) => (Op::Cosh, false),
-                    ("tanh", 1) => (Op::Tanh, false),
-                    ("ceil", 1) => (Op::Ceil, false),
-                    ("floor", 1) => (Op::Floor, false),
-                    ("round", 1) => (Op::Round, false),
-                    ("trunc", 1) => (Op::Trunc, false),
-                    ("isfinite", 1) => (Op::IsFinite, true),
-                    ("isnan", 1) => (Op::IsNan, true),
-                    ("isinf", 1) => (Op::IsInf, true),
-                    ("min" | "minimum", 2) => (Op::Min, false),
-                    ("max" | "maximum", 2) => (Op::Max, false),
-                    ("clip", 3) => (Op::Clip, false),
-                    ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
-                    ("bitand", 2) => (Op::BitAnd, arg_bools[0] && arg_bools[1]),
-                    ("bitor", 2) => (Op::BitOr, arg_bools[0] && arg_bools[1]),
-                    ("xor" | "bitxor", 2) => (Op::BitXor, arg_bools[0] && arg_bools[1]),
-                    ("bitnot", 1) => (Op::BitNotInt, false),
-                    ("shl", 2) => (Op::Shl, false),
-                    ("shr", 2) => (Op::Shr, false),
-                    ("bit", 2) => (Op::Bit, true),
-                    ("in", n) if (2..=17).contains(&n) => (Op::In((n - 1) as u8), true),
-                    ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => {
-                        (Op::Median(n as u8), false)
+                let op = match resolved {
+                    ResolvedCall::Log10 => Op::Log10,
+                    ResolvedCall::Ln => Op::Ln,
+                    ResolvedCall::Log2 => Op::Log2,
+                    ResolvedCall::Log1p => Op::Log1p,
+                    ResolvedCall::Db => Op::Db,
+                    ResolvedCall::Exp => Op::Exp,
+                    ResolvedCall::Expm1 => Op::Expm1,
+                    ResolvedCall::Sqrt => Op::Sqrt,
+                    ResolvedCall::Abs => Op::Abs,
+                    ResolvedCall::Sign => Op::Sign,
+                    ResolvedCall::Sin => Op::Sin,
+                    ResolvedCall::Cos => Op::Cos,
+                    ResolvedCall::Tan => Op::Tan,
+                    ResolvedCall::Arcsin => Op::Arcsin,
+                    ResolvedCall::Arccos => Op::Arccos,
+                    ResolvedCall::Arctan => Op::Arctan,
+                    ResolvedCall::Arctan2 => Op::Arctan2,
+                    ResolvedCall::Sinh => Op::Sinh,
+                    ResolvedCall::Cosh => Op::Cosh,
+                    ResolvedCall::Tanh => Op::Tanh,
+                    ResolvedCall::Ceil => Op::Ceil,
+                    ResolvedCall::Floor => Op::Floor,
+                    ResolvedCall::Round => Op::Round,
+                    ResolvedCall::Trunc => Op::Trunc,
+                    ResolvedCall::IsFinite => Op::IsFinite,
+                    ResolvedCall::IsNan => Op::IsNan,
+                    ResolvedCall::IsInf => Op::IsInf,
+                    ResolvedCall::Minimum => Op::Min,
+                    ResolvedCall::Maximum => Op::Max,
+                    ResolvedCall::Clip => Op::Clip,
+                    ResolvedCall::Where => Op::Where,
+                    ResolvedCall::BitAnd => Op::BitAnd,
+                    ResolvedCall::BitOr => Op::BitOr,
+                    ResolvedCall::BitXor => Op::BitXor,
+                    ResolvedCall::BitNotInt => Op::BitNotInt,
+                    ResolvedCall::Shl => Op::Shl,
+                    ResolvedCall::Shr => Op::Shr,
+                    ResolvedCall::Bit => Op::Bit,
+                    ResolvedCall::In(n) => Op::In(n),
+                    ResolvedCall::Median(n) => Op::Median(n),
+                    ResolvedCall::Std(n) => Op::Std(n),
+                    ResolvedCall::Var(n) => Op::Var(n),
+                    ResolvedCall::FocalMax
+                    | ResolvedCall::FocalMin
+                    | ResolvedCall::FocalMean
+                    | ResolvedCall::FocalStd
+                    | ResolvedCall::Dx
+                    | ResolvedCall::Dy
+                    | ResolvedCall::Grad
+                    | ResolvedCall::Fmod
+                    | ResolvedCall::Arcsinh
+                    | ResolvedCall::Arccosh
+                    | ResolvedCall::Arctanh
+                    | ResolvedCall::Real
+                    | ResolvedCall::OnesLike => {
+                        unreachable!("handled above or rejected by ExprDialect::TileF32")
                     }
-                    ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Std(n as u8), false),
-                    ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Var(n as u8), false),
-                    _ => return Err(format!("unknown function '{lower_name}' with {argc} args")),
                 };
                 self.ops.push(op);
-                Ok(returns_bool)
+                Ok(resolved.returns_bool(&arg_bools[..args.len().min(3)]))
             }
         }
     }
@@ -2896,14 +2935,7 @@ impl VmCompiler {
         has_radius: bool,
         args: &[Expr<'_>],
     ) -> Result<bool, String> {
-        if has_radius {
-            if args.len() != 2 {
-                return Err(format!("'{name}' requires 2 arguments (expr, radius)"));
-            }
-        } else if args.len() != 1 {
-            return Err(format!("'{name}' takes 1 argument (expr)"));
-        }
-
+        // Arity already validated by `ExprDialect::TileF32::resolve_call`.
         let radius: u8 = if has_radius {
             match args[1] {
                 Expr::Num {
@@ -3763,6 +3795,92 @@ mod tests {
                 pt_val,
                 "point_expr parity mismatch for `{expr}` on {bands:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tiny_pow2_mod_does_not_bypass_div_epsilon_guard() {
+        // 2^-40 = 9.094947e-13 is a positive normal power of two, but < DIV_EPSILON (1e-12).
+        // Lowering must NOT emit Op::ModPow2 (which skips the `< 1e-12` guard).
+        let prog = ExprProgram::compile("b1 % 9.094947e-13").unwrap();
+        assert_eq!(
+            prog.ops.last(),
+            Some(&Op::Mod),
+            "tiny pow2 divisor < 1e-12 must lower to Op::Mod, got {:?}",
+            prog.ops
+        );
+        assert!(prog.eval(&[1.5]).is_nan());
+        let mut out = [0.0f32; 4];
+        let b1 = [0.0f32, 1.5, -3.25, 42.0];
+        prog.eval_row(&[b1], &mut out);
+        assert!(out.iter().all(|v| v.is_nan()), "expected all NaN, got {out:?}");
+
+        // Constant `% c` must agree bit-for-bit with dynamic `b1 % b2` on both scalar and row
+        // paths, including fractional powers of two (`0.25` via `ModPow2`, `2^-39` via `Mod`),
+        // exact multiples (`-4 % 4` must agree on `+0.0` sign bit), and extreme floats up to `±3e32`.
+        let dyn_prog = ExprProgram::compile("b1 % b2").unwrap();
+        let samples = [
+            0.0f32,
+            -0.0,
+            4.0,
+            -4.0,
+            -256.0,
+            1.5,
+            -1.5,
+            1e30,
+            -1e30,
+            3e32,
+            -3e32,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        for (expr, c, expect_pow2) in [
+            ("b1 % 4", 4.0f32, true),
+            ("b1 % 256", 256.0f32, true),
+            ("b1 % 0.25", 0.25f32, true),
+            ("b1 % 1.8189894e-12", 1.8189894e-12f32, false),
+            ("b1 % 9.094947e-13", 9.094947e-13f32, false),
+        ] {
+            let cp = ExprProgram::compile(expr).unwrap();
+            assert_eq!(
+                matches!(cp.ops.last(), Some(Op::ModPow2(_))),
+                expect_pow2,
+                "{expr}: ops={:?}",
+                cp.ops
+            );
+            let mut row_const = [0.0f32; 13];
+            let mut row_dyn = [0.0f32; 13];
+            let c_row = [c; 13];
+            cp.eval_row::<13>(&[samples], &mut row_const);
+            dyn_prog.eval_row::<13>(&[samples, c_row], &mut row_dyn);
+            for (i, &a) in samples.iter().enumerate() {
+                let sc = cp.eval(&[a]);
+                let sd = dyn_prog.eval(&[a, c]);
+                assert_eq!(sc.is_nan(), sd.is_nan(), "{expr} on {a}: const={sc} dyn={sd}");
+                assert_eq!(
+                    row_const[i].is_nan(),
+                    row_dyn[i].is_nan(),
+                    "{expr} row on {a}: const={} dyn={}",
+                    row_const[i],
+                    row_dyn[i]
+                );
+                if !sc.is_nan() {
+                    assert_eq!(
+                        sc.to_bits(),
+                        sd.to_bits(),
+                        "{expr} scalar bits on {a}: const={sc} (0x{:08x}) vs dyn={sd} (0x{:08x})",
+                        sc.to_bits(),
+                        sd.to_bits()
+                    );
+                    assert_eq!(
+                        row_const[i].to_bits(),
+                        row_dyn[i].to_bits(),
+                        "{expr} row bits on {a}: const={} vs dyn={}",
+                        row_const[i],
+                        row_dyn[i]
+                    );
+                }
+            }
         }
     }
 }
