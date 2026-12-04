@@ -444,11 +444,22 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSo
     combine: FootprintCombine,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
+    if slots.is_empty() {
+        return Err(TilerError::BadRequest(
+            "cannot resolve expression footprint with no assets".into(),
+        ));
+    }
     let slot_indices: Vec<usize> = if prog.used_bands.is_empty() {
         vec![0]
     } else {
         let mut s = Vec::new();
         for &b in &prog.used_bands {
+            if b == 0 || (b as usize) > slots.len() {
+                return Err(TilerError::BadRequest(format!(
+                    "band {b} out of range (dataset has {} assets)",
+                    slots.len()
+                )));
+            }
             let idx = (b - 1) as usize;
             if !s.contains(&idx) {
                 s.push(idx);
@@ -842,21 +853,9 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
             ctx,
             &cogs,
             &BboxRenderRequest {
-                bbox,
-                dst_crs,
-                native_preview,
                 width: w as u32,
                 height: h as u32,
-                poly_mask,
-                style: bands,
-                resample,
-                format,
-                nodata_override,
-                custom_lut,
-                color_formula,
-                return_mask,
-                unscale,
-                ortho,
+                ..*req
             },
             asset_bands,
         )
@@ -1078,12 +1077,6 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
     }
 
     let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
-    let mut single_slot_masks: Vec<(usize, Vec<bool>)> = Vec::new();
-    let mask_band = RenderStyle::ExprVm {
-        prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
     let mut expr_valid_mask: Option<Vec<bool>> = None;
     let mut expr_rgb_masks: [Option<Vec<bool>>; 3] = [None, None, None];
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
@@ -1093,7 +1086,13 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         RenderStyle::ExprMulti { progs } => progs.as_slice(),
         _ => &[],
     };
-    if !expr_progs.is_empty() {
+    if expr_progs.iter().any(prog_needs_mask) {
+        let mut single_slot_masks: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mask_band = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
         let mut resolved = Vec::with_capacity(expr_progs.len());
         let fp_params = SlotFootprintParams {
             eff_bbox,

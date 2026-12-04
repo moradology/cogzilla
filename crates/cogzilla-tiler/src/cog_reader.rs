@@ -178,6 +178,12 @@ impl<S: CogBlockStore> CogReader<S> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    if geobox.width > 4096 || geobox.height > 4096 {
+                        return Err(TilerError::BadRequest(format!(
+                            "GeoTIFF output dimensions {}x{} exceed maximum 4096x4096",
+                            geobox.width, geobox.height
+                        )));
+                    }
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                     let envelope = grid.envelope();
                     let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
@@ -203,6 +209,17 @@ impl<S: CogBlockStore> CogReader<S> {
                         grid.general_affine(),
                     )
                     .await?;
+                    let plane_bytes = (geobox.width as usize)
+                        .saturating_mul(geobox.height as usize)
+                        .saturating_mul(4);
+                    if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
+                        return Err(TilerError::BadRequest(format!(
+                            "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
+                            raw.len(),
+                            geobox.width,
+                            geobox.height
+                        )));
+                    }
                     let aff = geobox.affine;
                     let tif_bytes = write_geotiff_typed_f32_chw_affine_with_options(
                         &raw,
@@ -2692,6 +2709,13 @@ mod tests {
                 .unwrap();
             let rt_data = roundtrip.band_f32_slice(0).unwrap();
             assert!(rt_data[0].is_nan(), "{label}: pixel (0,0) should remain masked/NaN");
+            match &roundtrip.mask {
+                RasterMask::AlphaU8(alpha) => {
+                    assert_eq!(alpha[0], 0, "{label}: decoded mask bit at masked pixel (0,0) must be 0");
+                    assert_ne!(alpha[1], 0, "{label}: decoded mask bit at valid pixel (1,0) must be non-zero");
+                }
+                other => panic!("{label}: expected RasterMask::AlphaU8, got {other:?}"),
+            }
             for r in 0..4usize {
                 for c in 0..4usize {
                     if r == 0 && c == 0 {
@@ -2707,7 +2731,8 @@ mod tests {
             }
         }
 
-        // 3. Tiled + overviews + internal mask on a 32x32 rotated grid preserves overviews & mask.
+        // 3. Tiled + overviews + internal mask on a 32x32 rotated grid preserves overviews & mask
+        //    and produces accurate downsampled overview pixels.
         let rotated_32 = GeoBox::new(
             CrsModel::Geographic,
             Affine2D { a: 0.0, b: 0.125, c: 0.0, d: -0.125, e: 0.0, f: 4.0 },
@@ -2716,7 +2741,7 @@ mod tests {
         )
         .unwrap();
         let mut plan_ov = RenderPlan::new(
-            style,
+            style.clone(),
             TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
                 tile_size: Some(16),
                 overviews: true,
@@ -2738,6 +2763,32 @@ mod tests {
             reopened_ov.cog.index.ifds.len() >= 2,
             "tiled+overviews rotated GeoTIFF must preserve overview IFDs, got {} IFDs",
             reopened_ov.cog.index.ifds.len()
+        );
+        // Sample at 16x16 (selecting the 2x overview IFD) back onto the north-up extent and verify
+        // a known interior pixel value (at north-up col=10, row=10 -> source pixel (2, 2) = 22.0).
+        let north_up_16 =
+            GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 16, 16).unwrap();
+        let ov_read = reopened_ov
+            .read(
+                &north_up_16,
+                &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() },
+            )
+            .await
+            .unwrap();
+        let ov_vals = ov_read.band_f32_slice(0).unwrap();
+        let ov_px = ov_vals[10 * 16 + 10];
+        assert!(
+            (ov_px - 22.0).abs() < 1e-4,
+            "rotated GeoTIFF 2x overview pixel (10, 10): expected 22.0, got {ov_px}"
+        );
+
+        // 4. Oversized (>4096) GeoTIFF dimensions fail fast with BadRequest instead of misaligning rows.
+        let oversized =
+            GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4097, 2).unwrap();
+        let err = reader.render(&oversized, &plan).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for 4097x2 GeoTIFF, got {err:?}"
         );
     }
 }
