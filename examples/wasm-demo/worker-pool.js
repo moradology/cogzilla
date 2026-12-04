@@ -1184,7 +1184,23 @@ export class CogzillaWorkerPool {
         for (const x of run.xs) {
           this._stripSingleTiles = (this._stripSingleTiles || 0) + 1;
           const ws = byX.get(x);
-          this._dispatchRender('render_tile_bitmap', group.url, group.z, x, group.y, group.poolHandle, ws[0].signal)
+          const ac = new AbortController();
+          let rem = ws.length;
+          for (const w of ws) {
+            if (w.signal) {
+              const onSingleAbort = () => {
+                rem -= 1;
+                if (rem <= 0) ac.abort();
+              };
+              w.signal.addEventListener('abort', onSingleAbort, { once: true });
+              const prevClean = w._cleanup;
+              w._cleanup = () => {
+                prevClean?.();
+                w.signal.removeEventListener('abort', onSingleAbort);
+              };
+            }
+          }
+          this._dispatchRender('render_tile_bitmap', group.url, group.z, x, group.y, group.poolHandle, ac.signal)
             .then((bm) => {
               for (let i = 0; i < ws.length; i++) {
                 ws[i]._cleanup?.();

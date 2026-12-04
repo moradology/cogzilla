@@ -1707,13 +1707,14 @@ test('Stage 9 mid-body resume-hedging requests only remaining suffix on stall an
         });
         return new Response(stream, {
           status: 206,
-          headers: { 'content-range': 'bytes 0-1023/4096', 'content-length': '1024' },
+          headers: { 'content-range': 'bytes 0-1023/4096', 'content-length': '1024', etag: '"v1"' },
         });
       }
       assert.equal(r, 'bytes=512-1023', 'resume-hedge must request only the remaining suffix');
+      assert.equal(init.headers.get('if-match'), '"v1"', 'resume-hedge must pin strong ETag with If-Match');
       return new Response(payload.slice(512, 1024), {
         status: 206,
-        headers: { 'content-range': 'bytes 512-1023/4096', 'content-length': '512' },
+        headers: { 'content-range': 'bytes 512-1023/4096', 'content-length': '512', etag: '"v1"' },
       });
     },
   });
@@ -1782,4 +1783,46 @@ test('Stage 10 motion-aware coalescing window prunes aborted intermediate pan ti
   assert.equal((await resp.arrayBuffer()).byteLength, 1024);
   assert.equal(originCalls, 1);
   assert.ok(dt < 30, `moveend must flush immediately without waiting 60ms, got ${dt}ms`);
+});
+
+test('Stage 9 resume-hedging rejects mismatched ETag and skips validatorless responses', async () => {
+  const v1 = new Uint8Array(1024).fill(0x11);
+  const v2 = new Uint8Array(1024).fill(0x22);
+  let releasePrimary = null;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    bodyStallMs: 20,
+    bodyMinBytesPerSec: 1024 * 1024,
+    baseFetch: async (_url, init) => {
+      if (init.headers.get('range') === 'bytes=0-1023') {
+        let step = 0;
+        return new Response(
+          new ReadableStream({
+            async pull(c) {
+              if (step++ === 0) c.enqueue(v1.slice(0, 512));
+              else {
+                await new Promise((r) => (releasePrimary = r));
+                c.enqueue(v1.slice(512));
+                c.close();
+              }
+            },
+          }),
+          { status: 206, headers: { 'content-range': 'bytes 0-1023/4096', 'content-length': '1024', etag: '"v1"' } },
+        );
+      }
+      setTimeout(() => releasePrimary?.(), 10);
+      return new Response(v2.slice(512), {
+        status: 206,
+        headers: { 'content-range': 'bytes 512-1023/4096', 'content-length': '512', etag: '"v2"' },
+      });
+    },
+  });
+
+  const got = new Uint8Array(
+    await (await pool.fetch('https://cdn.example/ver.tif', { headers: { Range: 'bytes=0-1023' } })).arrayBuffer(),
+  );
+  assert.equal(got[0], 0x11);
+  assert.equal(got[512], 0x11, 'must never splice mismatched-ETag bytes');
+  assert.equal(pool.stats().hedgeWins, 0);
 });

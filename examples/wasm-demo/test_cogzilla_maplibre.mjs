@@ -5,6 +5,7 @@ import {
   parseCogzillaTileUrl,
   registerCogzillaProtocol,
 } from './cogzilla-maplibre.js';
+import { CogzillaWorkerPool } from './worker-pool.js';
 
 test('buildCogzillaTileUrl and parseCogzillaTileUrl round-trip stateless style-JSON URLs', () => {
   const tpl = buildCogzillaTileUrl('https://s3.example/B08.tif', {
@@ -168,4 +169,79 @@ test('registerCogzillaProtocol handles stateless LRU eviction, AbortSignal forwa
   assert.equal(cogzilla.stats().hedgeWins, 1);
   await cogzilla.dispose();
   assert.equal(removedProtocol, 'cogzilla');
+});
+
+test('addCogLayer.setOptions discards stale out-of-order compile results', async () => {
+  const compiles = [];
+  const dropped = [];
+  const applied = [];
+  const sources = new Map();
+  const mockEngine = {
+    compileOptions: () => {
+      const id = compiles.length + 1;
+      return new Promise((r) => compiles.push(() => r(id)));
+    },
+    dropOptions: async (h) => dropped.push(h),
+    setMotionActive() {},
+    clearCaches() {},
+  };
+  const mockMap = {
+    addSource: (id, def) => sources.set(id, { ...def, setTiles(t) { this.tiles = t; applied.push(t[0]); } }),
+    getSource: (id) => sources.get(id),
+    removeSource: (id) => sources.delete(id),
+    addLayer() {},
+    getLayer: () => null,
+    removeLayer() {},
+  };
+  const cogzilla = await registerCogzillaProtocol(
+    { addProtocol() {}, removeProtocol() {} },
+    { engine: mockEngine, preferBitmap: false },
+  );
+
+  const pAdd = cogzilla.addCogLayer(mockMap, 'dem', { url: 'https://s3.example/dem.tif', rescale: [0, 1000] });
+  compiles[0]();
+  const layer = await pAdd;
+
+  const pStale = layer.setOptions({ rescale: [0, 2000] });
+  const pLatest = layer.setOptions({ rescale: [0, 3000] });
+  compiles[2]();
+  await pLatest;
+  compiles[1]();
+  await pStale;
+
+  assert.equal(applied.length, 1, 'stale setOptions must not overwrite tiles');
+  assert.ok(dropped.includes(2), 'stale handle must be dropped');
+  await cogzilla.dispose();
+});
+
+test('_flushStripGroup single-tile fallback keeps shared tile alive if one waiter aborts', async () => {
+  let dispatchSignal = null;
+  let resolveRender = null;
+  const fakePool = {
+    _stripSingleTiles: 0,
+    _dispatchRender: (_op, _u, _z, _x, _y, _h, sig) => {
+      dispatchSignal = sig;
+      return new Promise((res) => (resolveRender = res));
+    },
+  };
+  const mk = (ac) => {
+    const w = { x: 10, signal: ac.signal, aborted: false };
+    w.promise = new Promise((res, rej) => {
+      w.resolve = res;
+      w.reject = rej;
+      ac.signal.addEventListener('abort', () => { w.aborted = true; rej(Object.assign(new Error(), { name: 'AbortError' })); }, { once: true });
+    });
+    return w;
+  };
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const w1 = mk(ac1);
+  const w2 = mk(ac2);
+  CogzillaWorkerPool.prototype._flushStripGroup.call(fakePool, { url: 'u', z: 11, y: 20, poolHandle: {}, waiters: [w1, w2] });
+
+  ac1.abort();
+  await assert.rejects(w1.promise, { name: 'AbortError' });
+  assert.equal(dispatchSignal.aborted, false);
+  resolveRender('bm');
+  assert.equal(await w2.promise, 'bm');
 });

@@ -270,6 +270,7 @@ export async function registerCogzillaProtocol(
     let currentCfgId = `${id}-${cfgSeq++}`;
     let currentHandle = await activeEngine.compileOptions('cog', JSON.stringify(currentOpts));
     let cachedMeta = null;
+    let optionsGen = 0;
     let removed = false;
 
     layerConfigs.set(currentCfgId, { url: currentUrl, handle: currentHandle });
@@ -336,20 +337,26 @@ export async function registerCogzillaProtocol(
        */
       async setOptions(nextOpts = {}, { replace = false } = {}) {
         if (removed) return;
+        const myGen = ++optionsGen;
         const { url: nextUrl, ...rest } = nextOpts;
         if (nextUrl && nextUrl !== currentUrl) {
           currentUrl = nextUrl;
           cachedMeta = null;
         }
+        const targetUrl = currentUrl;
         currentOpts = replace ? { ...rest } : { ...currentOpts, ...rest };
         const nextHandle = await activeEngine.compileOptions('cog', JSON.stringify(currentOpts));
+        if (removed || myGen !== optionsGen) {
+          activeEngine.dropOptions(nextHandle).catch(() => {});
+          return;
+        }
         const nextCfgId = `${id}-${cfgSeq++}`;
         const prevCfgId = currentCfgId;
         const prevHandle = currentHandle;
 
         currentCfgId = nextCfgId;
         currentHandle = nextHandle;
-        layerConfigs.set(nextCfgId, { url: currentUrl, handle: nextHandle });
+        layerConfigs.set(nextCfgId, { url: targetUrl, handle: nextHandle });
 
         const src = map.getSource(sourceId);
         if (src && typeof src.setTiles === 'function') {

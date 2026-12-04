@@ -1451,9 +1451,15 @@ export class SharedFetchPool {
       })();
 
       // Mid-body throughput-stall watchdog -> fires resume-hedge for remaining suffix!
+      const primaryValidator = getValidator(resp.headers);
+      const primaryEtag = resp.headers.get('etag')?.trim() || null;
+
       stallTimer = setTimeout(() => {
         stallTimer = null;
         if (settled || parentSignal?.aborted) return;
+        // Require a strong validator (ETag or Last-Modified) so a resumed suffix can never
+        // splice bytes from a newer file version into the primary response's prefix.
+        if (!primaryValidator) return;
         // Never fire a hedge when the browser's 6-socket HTTP/1.1 pool is already saturated;
         // otherwise the hedge just queues behind active flights and wastes tail bytes.
         if (this._inFlight.size >= 5) return;
@@ -1473,6 +1479,9 @@ export class SharedFetchPool {
         this._stats.hedgesFired += 1;
         const hedgeHeaders = new Headers(forwardInit.headers);
         hedgeHeaders.set('Range', `bytes=${resumeStart}-${explicitRange.end}`);
+        if (primaryEtag && !primaryEtag.startsWith('W/')) {
+          hedgeHeaders.set('If-Match', primaryEtag);
+        }
 
         (async () => {
           try {
@@ -1481,7 +1490,13 @@ export class SharedFetchPool {
               headers: hedgeHeaders,
               signal: hedgeAc.signal,
             });
-            if (settled || hResp.status !== 206 || !hResp.body) {
+            const hedgeValidator = getValidator(hResp.headers);
+            if (
+              settled ||
+              hResp.status !== 206 ||
+              !hResp.body ||
+              hedgeValidator !== primaryValidator
+            ) {
               hResp.body?.cancel?.().catch(() => {});
               return;
             }
