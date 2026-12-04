@@ -242,7 +242,6 @@ pub fn fold_within_limits<T: Sample>(
     scenes: usize,
     bands: usize,
     pixels: usize,
-    integer: bool,
     of_a_tile: bool,
 ) -> Result<Fold<T>, TilerError> {
     fold_within_limits_with_score_bands(
@@ -252,14 +251,12 @@ pub fn fold_within_limits<T: Sample>(
         bands,
         bands,
         pixels,
-        integer,
         of_a_tile,
     )
 }
 
 /// Like [`fold_within_limits`], with a distinct `score_bands` count for `quality_expr`
 /// when a top-level expression reduces or reshapes the raw input band stack.
-#[allow(clippy::too_many_arguments)]
 pub fn fold_within_limits_with_score_bands<T: Sample>(
     method: Selection,
     quality_expr: Option<&str>,
@@ -267,7 +264,6 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
     bands: usize,
     score_bands: usize,
     pixels: usize,
-    integer: bool,
     of_a_tile: bool,
 ) -> Result<Fold<T>, TilerError> {
     let name = method.name();
@@ -279,7 +275,7 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
         }));
     }
     check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
-    Fold::try_new_with_score_bands(method, bands, score_bands, pixels, integer, quality_expr)
+    Fold::try_new_with_score_bands(method, bands, score_bands, pixels, quality_expr)
         .map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 

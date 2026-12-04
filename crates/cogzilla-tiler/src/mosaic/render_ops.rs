@@ -361,7 +361,7 @@ pub(crate) fn push_raw_f32_scene_to_fold(
             )
             .map_err(catalog_err_to_tiler)?;
             fold.insert(
-                Fold::try_new_with_score_bands(method, nb, score_nb, n_px, integer, quality_expr)
+                Fold::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
                     .map_err(catalog_err_to_tiler)?
                     .absent_as(absent),
             )
@@ -369,9 +369,6 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     };
     if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
         return Ok(false);
-    }
-    if !integer {
-        f.set_non_integer();
     }
     *taken += 1;
     Fold::<f32>::check_held_limit(
@@ -393,9 +390,10 @@ pub(crate) fn push_raw_f32_scene_to_fold(
         f.add_with_score_planes(
             raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)),
             &score_vals,
+            integer,
         );
     } else {
-        f.add_le_bytes(raw);
+        f.add_le_bytes(raw, integer);
     }
     Ok(true)
 }
@@ -472,7 +470,6 @@ pub(crate) fn push_raw_f64_scene_to_fold(
                     nb,
                     score_nb,
                     n_px,
-                    integer,
                     quality_expr,
                 )
                 .map_err(catalog_err_to_tiler)?
@@ -482,9 +479,6 @@ pub(crate) fn push_raw_f64_scene_to_fold(
     };
     if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
         return Ok(false);
-    }
-    if !integer {
-        f.set_non_integer();
     }
     *taken += 1;
     Fold::<f64>::check_held_limit(
@@ -506,9 +500,10 @@ pub(crate) fn push_raw_f64_scene_to_fold(
         f.add_with_score_planes(
             raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
             &score_vals,
+            integer,
         );
     } else {
-        f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
+        f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)), integer);
     }
     Ok(true)
 }

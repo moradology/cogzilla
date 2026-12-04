@@ -366,7 +366,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                             method,
                             nb,
                             total_px,
-                            integer,
                             method.accepts_quality_expr().then_some(opts.quality_expr).flatten(),
                         )
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
@@ -376,9 +375,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             };
             if fold_ref.bands() != nb {
                 continue;
-            }
-            if !integer {
-                fold_ref.set_non_integer();
             }
             taken += 1;
             Fold::<f32>::check_held_limit(
@@ -390,7 +386,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                 "temporal window scene count, tile_size, or band count",
             )
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-            fold_ref.add_le_bytes(&raw);
+            fold_ref.add_le_bytes(&raw, integer);
             used_assets.push(format!("t{}:{u}", w_idx + 1));
             if fold_ref.is_done() {
                 break;

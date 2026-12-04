@@ -304,7 +304,6 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
-                let integer = program.as_ref().is_none_or(|p| p.kind() == Kind::Whole) && scene_whole;
                 let new = if program.is_some() && method.accepts_quality_expr() {
                     fold_within_limits_with_score_bands::<f64>(
                         method,
@@ -313,7 +312,6 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         canvas.len(),
                         program_bands,
                         width * height,
-                        integer,
                         false,
                     )?
                 } else {
@@ -323,7 +321,6 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         scene_count,
                         canvas.len(),
                         width * height,
-                        integer,
                         false,
                     )?
                 };
@@ -390,17 +387,14 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             }
         };
         if let Some(fold) = &mut fold {
-            if !scene_integer {
-                fold.set_non_integer();
-            }
             let values = bands
                 .iter()
                 .flatten()
                 .map(|v| if v.is_finite() { *v } else { f64::NAN });
             if let Some(ref score_flat) = score_planes_opt {
-                fold.add_with_score_planes(values, score_flat);
+                fold.add_with_score_planes(values, score_flat, scene_integer);
             } else {
-                fold.add(values);
+                fold.add(values, scene_integer);
             }
             used.push(name);
             continue;
