@@ -56,9 +56,6 @@ impl CrsModel {
         if digits == "900913" {
             return Ok((Self::Epsg3857, 3857));
         }
-        if digits == "4979" {
-            return Ok((Self::Geographic, 4979));
-        }
         let Ok(code) = digits.parse::<u16>() else {
             return Err(invalid("expected EPSG:<code> or CRS84".into()));
         };
@@ -1342,6 +1339,7 @@ mod tests {
             ),
             ("+init=epsg:900913", CrsModel::Epsg3857, 3857),
             ("+init=epsg:4326", CrsModel::Geographic, 4326),
+            ("+init=epsg:4979", CrsModel::Geographic, 4979),
             ("+proj=latlong", CrsModel::Geographic, 4326),
         ];
         for (input, expected_model, expected_code) in cases {
@@ -1847,5 +1845,47 @@ mod tests {
                 "should reject conflicting EXTENSION: {bad_ext}"
             );
         }
+    }
+
+    #[test]
+    fn epsg_4979_consistent_across_from_epsg_wkt2_and_proj_init() {
+        assert_eq!(CrsModel::from_epsg(4979).unwrap(), CrsModel::Geographic);
+
+        assert_eq!(
+            CrsModel::from_user_str("EPSG:4979").unwrap(),
+            (CrsModel::Geographic, 4979)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+init=epsg:4979").unwrap(),
+            (CrsModel::Geographic, 4979)
+        );
+
+        let wkt2_4979 = concat!(
+            r#"GEOGCRS["WGS 84","#,
+            r#"DATUM["World Geodetic System 1984","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"CS[ellipsoidal,3],"#,
+            r#"AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["ellipsoidal height (h)",up,ORDER[3],LENGTHUNIT["metre",1]],"#,
+            r#"ID["EPSG",4979]]"#,
+        );
+        assert_eq!(
+            CrsModel::from_wkt(wkt2_4979).unwrap(),
+            (CrsModel::Geographic, 4979)
+        );
+        assert_eq!(
+            CrsModel::from_crs(&crate::Crs::Wkt(wkt2_4979.to_string())).unwrap(),
+            CrsModel::Geographic
+        );
+        assert_eq!(
+            CrsModel::from_crs(&crate::Crs::Proj4("+init=epsg:4979".to_string())).unwrap(),
+            CrsModel::Geographic
+        );
+        assert_eq!(
+            CrsModel::from_crs(&crate::Crs::Epsg(4979)).unwrap(),
+            CrsModel::Geographic
+        );
     }
 }
