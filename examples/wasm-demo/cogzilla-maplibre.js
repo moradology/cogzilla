@@ -31,12 +31,33 @@ const NUMERIC_SCALAR_KEYS = new Set([
   'azimuth',
   'altitude',
   'z_factor',
-  'buffer',
-  'gamma',
-  'min_zoom',
-  'max_zoom',
+  'blend_intensity',
+  'ambient_svf',
+  'shadow_radius',
+  'penumbra_deg',
+  'radius',
+  'radius_m',
+  'tpi_radius_m',
+  'interval',
+  'contour_increment',
+  'contour_thickness',
+  'contour_minz',
+  'contour_maxz',
+  'nodata_height',
+  'window',
+  'speckle_window',
+  'looks',
+  'speckle_looks',
 ]);
-const BOOLEAN_KEYS = new Set(['unscale', 'return_mask']);
+const BOOLEAN_KEYS = new Set([
+  'unscale',
+  'multidirectional',
+  'cast_shadows',
+  'normalize',
+  'dem_normalize',
+  'to_db',
+  'speckle_to_db',
+]);
 
 /**
  * Build a stateless `cogzilla://cog?...&z={z}&x={x}&y={y}` tile URL template
@@ -55,7 +76,11 @@ export function buildCogzillaTileUrl(url, options = {}, { protocol = 'cogzilla' 
         if (u) params.append('extra_url', String(u));
       }
     } else if (Array.isArray(v)) {
-      params.set(k, v.join(','));
+      if (v.some((el) => el !== null && typeof el === 'object')) {
+        params.set(k, JSON.stringify(v));
+      } else {
+        params.set(k, v.join(','));
+      }
     } else if (typeof v === 'object') {
       params.set(k, JSON.stringify(v));
     } else {
@@ -118,6 +143,7 @@ export function parseCogzillaTileUrl(rawUrl, protocol = 'cogzilla') {
     } else if (NUMERIC_SCALAR_KEYS.has(k)) {
       const n = Number(rawVal);
       if (Number.isFinite(n)) opts[k] = n;
+      else if (k === 'nodata') opts[k] = rawVal;
     } else if (BOOLEAN_KEYS.has(k)) {
       opts[k] = rawVal === 'true' || rawVal === '1';
     } else if (rawVal.startsWith('{') || rawVal.startsWith('[')) {

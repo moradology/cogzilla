@@ -248,9 +248,9 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   bodyStallMs: 1200,
   bodyMinBytesPerSec: 150 * 1024,
   bodyRelativeRatio: 0.35,
-  motionInitialMs: 80,
-  motionExtendMs: 40,
-  motionMaxDeadlineMs: 160,
+  motionInitialMs: 0,
+  motionExtendMs: 0,
+  motionMaxDeadlineMs: 0,
 });
 
 const FETCH_POOL_COUNTER_KEYS = [
