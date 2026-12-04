@@ -6,7 +6,8 @@
 //! - On native host targets (unit/parity tests): wraps [`cogzilla_tiler::MemoryByteStore`] with the
 //!   same `local://` overlay and telemetry surface.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::future::Future;
 
 use bytes::Bytes;
@@ -60,6 +61,127 @@ fn check_local_capped(local: Bytes, max_bytes: usize) -> Result<Bytes, IoError> 
         });
     }
     Ok(local)
+}
+
+const MAX_RELOAD_PREFIXES: usize = 64;
+const MAX_REVALIDATED_KEYS_PER_PREFIX: usize = 4096;
+
+/// Normalize a store base URL into a path-boundary-safe prefix so `.../a.zarr` matches
+/// `.../a.zarr/...` (and `.../a.zarr?...`) and never matches `.../a.zarr2/...`.
+fn normalize_reload_prefix(base_url: &str) -> Option<String> {
+    let without_frag = base_url.split('#').next().unwrap_or(base_url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let trimmed = without_query.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn uri_matches_prefix(uri: &str, normalized_prefix: &str) -> bool {
+    let Some(rest) = uri.strip_prefix(normalized_prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+}
+
+#[derive(Default)]
+struct PrefixReloadEntry {
+    revision: u64,
+    revalidated: FxHashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl PrefixReloadEntry {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            revalidated: FxHashSet::default(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn record_revalidated(&mut self, key: &str) {
+        if self.revalidated.contains(key) {
+            return;
+        }
+        if self.revalidated.len() >= MAX_REVALIDATED_KEYS_PER_PREFIX
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.revalidated.remove(&oldest);
+        }
+        let owned = key.to_string();
+        self.revalidated.insert(owned.clone());
+        self.order.push_back(owned);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReloadTicket {
+    matched: Vec<(String, u64)>,
+}
+
+/// Bounded per-prefix reload-once tracker.
+///
+/// When a dynamic Zarr store (`latest`) rolls over to a new revision at the same URL prefix,
+/// calling [`Self::mark_prefix`] forces the next fetch of each URL under that prefix to bypass
+/// `SharedFetchPool` and browser HTTP caches via `cache: "reload"`. Once a URL succeeds, it is
+/// recorded for that prefix revision so subsequent fetches return to normal cached mode (#1888).
+#[derive(Default)]
+struct PrefixReloadState {
+    next_revision: u64,
+    prefixes: FxHashMap<String, PrefixReloadEntry>,
+}
+
+impl PrefixReloadState {
+    fn mark_prefix(&mut self, base_url: &str) {
+        let Some(prefix) = normalize_reload_prefix(base_url) else {
+            return;
+        };
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        let rev = self.next_revision;
+        self.prefixes.insert(prefix, PrefixReloadEntry::new(rev));
+        if self.prefixes.len() > MAX_RELOAD_PREFIXES
+            && let Some(oldest_key) = self
+                .prefixes
+                .iter()
+                .min_by_key(|(_, entry)| entry.revision)
+                .map(|(k, _)| k.clone())
+        {
+            self.prefixes.remove(&oldest_key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.prefixes.clear();
+    }
+
+    fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+        if self.prefixes.is_empty() {
+            return None;
+        }
+        let mut matched = Vec::new();
+        for (prefix, entry) in &self.prefixes {
+            if uri_matches_prefix(uri, prefix) && !entry.revalidated.contains(reval_key) {
+                matched.push((prefix.clone(), entry.revision));
+            }
+        }
+        if matched.is_empty() {
+            None
+        } else {
+            Some(ReloadTicket { matched })
+        }
+    }
+
+    fn mark_revalidated(&mut self, reval_key: &str, ticket: &ReloadTicket) {
+        for (prefix, rev) in &ticket.matched {
+            if let Some(entry) = self.prefixes.get_mut(prefix)
+                && entry.revision == *rev
+            {
+                entry.record_revalidated(reval_key);
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -158,6 +280,7 @@ mod imp {
         telemetry: Rc<RefCell<Telemetry>>,
         coalescer: WasmRangeCoalescer,
         cache_reload: bool,
+        reload_prefixes: Rc<RefCell<PrefixReloadState>>,
     }
 
     async fn read_blob_slice(
@@ -199,7 +322,30 @@ mod imp {
                 telemetry: Rc::clone(&self.telemetry),
                 coalescer: self.coalescer.clone(),
                 cache_reload: true,
+                reload_prefixes: Rc::clone(&self.reload_prefixes),
             }
+        }
+
+        /// Mark a store base URL prefix so the next fetch of each URL under that prefix
+        /// sends `cache: "reload"` once (refreshing `SharedFetchPool` / browser HTTP caches
+        /// after a dynamic `latest` rollover) before returning to normal cached fetches.
+        pub fn mark_prefix_needs_reload(&self, base_url: &str) {
+            self.reload_prefixes.borrow_mut().mark_prefix(base_url);
+        }
+
+        /// Clear all active per-prefix reload-once state.
+        pub fn clear_reload_prefixes(&self) {
+            self.reload_prefixes.borrow_mut().clear();
+        }
+
+        fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+            self.reload_prefixes.borrow().check_needs_reload(uri, reval_key)
+        }
+
+        fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
+            self.reload_prefixes
+                .borrow_mut()
+                .mark_revalidated(reval_key, ticket);
         }
 
         pub fn coalescer_config(&self) -> CoalescerConfig {
@@ -430,10 +576,21 @@ mod imp {
                     });
                 }
                 let inner = store.inner.clone();
-                if store.cache_reload {
-                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
+                    let reload_inner = if store.cache_reload {
+                        inner
+                    } else {
+                        inner.with_cache_reload()
+                    };
+                    store.invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
-                    let rr = inner
+                    let rr = reload_inner
                         .get_range_validated_with_signal(
                             &uri_owned,
                             offset,
@@ -445,6 +602,9 @@ mod imp {
                     let n = rr.bytes.len() as u64;
                     if n > 0 {
                         store.telemetry.borrow_mut().remote_bytes_fetched += n;
+                    }
+                    if let Some(ref ticket) = reload_ticket {
+                        store.mark_revalidated(&reval_key, ticket);
                     }
                     return Ok(rr);
                 }
@@ -652,10 +812,21 @@ mod imp {
                     }));
                 }
                 let inner = store.inner.clone();
-                if store.cache_reload {
-                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                let reval_key = format!("{uri_owned}\0s:{suffix_len}");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
+                    let reload_inner = if store.cache_reload {
+                        inner
+                    } else {
+                        inner.with_cache_reload()
+                    };
+                    store.invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
-                    let res = inner
+                    let res = reload_inner
                         .get_suffix_with_signal(&uri_owned, suffix_len, None)
                         .await?;
                     if let Some(ref rr) = res {
@@ -663,6 +834,9 @@ mod imp {
                         if n > 0 {
                             store.telemetry.borrow_mut().remote_bytes_fetched += n;
                         }
+                    }
+                    if let Some(ref ticket) = reload_ticket {
+                        store.mark_revalidated(&reval_key, ticket);
                     }
                     return Ok(res);
                 }
@@ -697,10 +871,25 @@ mod imp {
                     return Ok(Some(blob.size().max(0.0) as u64));
                 }
                 let inner = store.inner.clone();
-                if store.cache_reload {
-                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                let reval_key = format!("{uri_owned}\0size");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
+                    let reload_inner = if store.cache_reload {
+                        inner
+                    } else {
+                        inner.with_cache_reload()
+                    };
+                    store.invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
-                    return inner.get_size_with_signal(&uri_owned, None).await;
+                    let size = reload_inner.get_size_with_signal(&uri_owned, None).await?;
+                    if let Some(ref ticket) = reload_ticket {
+                        store.mark_revalidated(&reval_key, ticket);
+                    }
+                    return Ok(size);
                 }
                 let key = uri_owned.clone();
                 store
@@ -739,15 +928,28 @@ mod imp {
                     return read_blob_slice(&blob, 0, total).await;
                 }
                 let inner = store.inner.clone();
-                if store.cache_reload {
-                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &uri_owned)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
+                    let reload_inner = if store.cache_reload {
+                        inner
+                    } else {
+                        inner.with_cache_reload()
+                    };
+                    store.invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
-                    let bytes = inner
+                    let bytes = reload_inner
                         .get_bytes_capped_with_signal(&uri_owned, max_bytes, None)
                         .await?;
                     let n = bytes.len() as u64;
                     if n > 0 {
                         store.telemetry.borrow_mut().remote_bytes_fetched += n;
+                    }
+                    if let Some(ref ticket) = reload_ticket {
+                        store.mark_revalidated(&uri_owned, ticket);
                     }
                     return Ok(bytes);
                 }
@@ -795,6 +997,7 @@ mod imp {
         coalescer_config: Arc<RwLock<CoalescerConfig>>,
         cache_reload: bool,
         reload_uris: Arc<RwLock<Vec<String>>>,
+        reload_prefixes: Arc<RwLock<PrefixReloadState>>,
     }
 
     impl WasmByteStore {
@@ -806,6 +1009,7 @@ mod imp {
                 coalescer_config: Arc::new(RwLock::new(CoalescerConfig::default())),
                 cache_reload: false,
                 reload_uris: Arc::new(RwLock::new(Vec::new())),
+                reload_prefixes: Arc::new(RwLock::new(PrefixReloadState::default())),
             }
         }
 
@@ -819,7 +1023,39 @@ mod imp {
                 coalescer_config: Arc::clone(&self.coalescer_config),
                 cache_reload: true,
                 reload_uris: Arc::clone(&self.reload_uris),
+                reload_prefixes: Arc::clone(&self.reload_prefixes),
             }
+        }
+
+        /// Mark a store base URL prefix so the next fetch of each URL under that prefix
+        /// sends `cache: "reload"` once before returning to normal cached fetches.
+        pub fn mark_prefix_needs_reload(&self, base_url: &str) {
+            self.reload_prefixes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_prefix(base_url);
+        }
+
+        /// Clear all active per-prefix reload-once state.
+        pub fn clear_reload_prefixes(&self) {
+            self.reload_prefixes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+
+        fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+            self.reload_prefixes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_needs_reload(uri, reval_key)
+        }
+
+        fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
+            self.reload_prefixes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_revalidated(reval_key, ticket);
         }
 
         /// URIs fetched through a `with_cache_reload()` handle (host test helper).
@@ -930,7 +1166,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(slice_local_range(&local, offset, len));
                 }
-                if store.cache_reload {
+                let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
                     store
                         .reload_uris
                         .write()
@@ -946,6 +1188,9 @@ mod imp {
                     .telemetry
                     .remote_bytes_fetched
                     .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
+                if let Some(ref ticket) = reload_ticket {
+                    store.mark_revalidated(&reval_key, ticket);
+                }
                 Ok(rr)
             }
         }
@@ -961,7 +1206,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
-                if store.cache_reload {
+                let reval_key = format!("{uri_owned}\0s:{suffix_len}");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
                     store
                         .reload_uris
                         .write()
@@ -975,6 +1226,9 @@ mod imp {
                         .telemetry
                         .remote_bytes_fetched
                         .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
+                }
+                if let Some(ref ticket) = reload_ticket {
+                    store.mark_revalidated(&reval_key, ticket);
                 }
                 Ok(res)
             }
@@ -990,7 +1244,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(local.len() as u64));
                 }
-                if store.cache_reload {
+                let reval_key = format!("{uri_owned}\0size");
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &reval_key)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
                     store
                         .reload_uris
                         .write()
@@ -998,7 +1258,11 @@ mod imp {
                         .push(uri_owned.clone());
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                store.inner.get_size(&uri_owned).await
+                let size = store.inner.get_size(&uri_owned).await?;
+                if let Some(ref ticket) = reload_ticket {
+                    store.mark_revalidated(&reval_key, ticket);
+                }
+                Ok(size)
             }
         }
 
@@ -1013,7 +1277,12 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return check_local_capped(local, max_bytes);
                 }
-                if store.cache_reload {
+                let reload_ticket = if store.cache_reload {
+                    None
+                } else {
+                    store.check_needs_reload(&uri_owned, &uri_owned)
+                };
+                if store.cache_reload || reload_ticket.is_some() {
                     store
                         .reload_uris
                         .write()
@@ -1026,6 +1295,9 @@ mod imp {
                     .telemetry
                     .remote_bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                if let Some(ref ticket) = reload_ticket {
+                    store.mark_revalidated(&uri_owned, ticket);
+                }
                 Ok(bytes)
             }
         }
@@ -1036,3 +1308,106 @@ pub use imp::WasmByteStore;
 
 impl CogBlockStore for WasmByteStore {}
 impl ZarrByteStore for WasmByteStore {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_matching_respects_path_boundaries() {
+        let p = normalize_reload_prefix("https://example.test/a.zarr/").unwrap();
+        assert_eq!(p, "https://example.test/a.zarr");
+        assert!(uri_matches_prefix("https://example.test/a.zarr", &p));
+        assert!(uri_matches_prefix("https://example.test/a.zarr/zarr.json", &p));
+        assert!(uri_matches_prefix(
+            "https://example.test/a.zarr/temperature_2m/c/1/0/0?sig=abc",
+            &p
+        ));
+        assert!(uri_matches_prefix("https://example.test/a.zarr?sig=abc", &p));
+        assert!(!uri_matches_prefix(
+            "https://example.test/a.zarr2/temperature_2m/c/1/0/0",
+            &p
+        ));
+        assert!(!uri_matches_prefix("https://example.test/a.zarr_backup/zarr.json", &p));
+
+        // Signed base URL normalizes cleanly to its path prefix.
+        let p_signed = normalize_reload_prefix("https://example.test/a.zarr?sig=1").unwrap();
+        assert_eq!(p_signed, "https://example.test/a.zarr");
+    }
+
+    #[test]
+    fn prefix_reload_state_handles_rollover_races_and_bounds() {
+        let mut state = PrefixReloadState::default();
+        let base = "https://example.test/live.zarr";
+        let chunk = "https://example.test/live.zarr/temperature_2m/c/1/0/0";
+
+        state.mark_prefix(base);
+        let t1 = state
+            .check_needs_reload(chunk, chunk)
+            .expect("first rollover must require reload");
+
+        // Second rollover arrives before the first fetch completes.
+        state.mark_prefix(base);
+        // Completing the stale ticket must NOT suppress reload for the newer revision.
+        state.mark_revalidated(chunk, &t1);
+        let t2 = state
+            .check_needs_reload(chunk, chunk)
+            .expect("newer revision must still require reload");
+        state.mark_revalidated(chunk, &t2);
+        assert!(
+            state.check_needs_reload(chunk, chunk).is_none(),
+            "current revision must stop reloading once revalidated"
+        );
+
+        // Prefix count is strictly bounded.
+        for i in 0..(MAX_RELOAD_PREFIXES + 16) {
+            state.mark_prefix(&format!("https://example.test/store-{i}.zarr"));
+        }
+        assert!(state.prefixes.len() <= MAX_RELOAD_PREFIXES);
+    }
+
+    #[tokio::test]
+    async fn wasm_byte_store_reload_once_semantics_and_transient_error_retry() {
+        let store = WasmByteStore::new();
+        let base = "https://example.test/a.zarr";
+        let chunk = format!("{base}/temperature_2m/c/1/0/0");
+        let sibling = "https://example.test/a.zarr2/temperature_2m/c/1/0/0".to_string();
+        store.insert_remote(&sibling, Bytes::from_static(b"sibling"));
+
+        store.mark_prefix_needs_reload(base);
+
+        // Sibling prefix `a.zarr2` must NOT reload.
+        let got = store.get_bytes_capped(&sibling, 1024).await.unwrap();
+        assert_eq!(got, Bytes::from_static(b"sibling"));
+        assert!(store.reload_uris().is_empty());
+
+        // Missing chunk fails transiently -> must NOT be marked revalidated.
+        assert!(store.get_bytes_capped(&chunk, 1024).await.is_err());
+        assert_eq!(store.reload_uris(), vec![chunk.clone()]);
+        store.clear_reload_uris();
+
+        // Once the object is available, the next fetch STILL reloads once, then caches.
+        store.insert_remote(&chunk, Bytes::from_static(b"v2"));
+        let got = store.get_bytes_capped(&chunk, 1024).await.unwrap();
+        assert_eq!(got, Bytes::from_static(b"v2"));
+        assert_eq!(store.reload_uris(), vec![chunk.clone()]);
+        store.clear_reload_uris();
+
+        // Subsequent fetch in the same revision returns to normal cached mode.
+        let got2 = store.get_bytes_capped(&chunk, 1024).await.unwrap();
+        assert_eq!(got2, Bytes::from_static(b"v2"));
+        assert!(store.reload_uris().is_empty());
+
+        // Marking the prefix again triggers one more reload.
+        store.mark_prefix_needs_reload(base);
+        let _ = store.get_bytes_capped(&chunk, 1024).await.unwrap();
+        assert_eq!(store.reload_uris(), vec![chunk.clone()]);
+        store.clear_reload_uris();
+
+        // `clear_reload_prefixes` clears any pending reload state.
+        store.mark_prefix_needs_reload(base);
+        store.clear_reload_prefixes();
+        let _ = store.get_bytes_capped(&chunk, 1024).await.unwrap();
+        assert!(store.reload_uris().is_empty());
+    }
+}

@@ -1242,6 +1242,105 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
 }
 
 #[tokio::test]
+async fn zarr_v3_latest_rollover_reused_chunk_url_reloads_once_and_updates_pixels() {
+    let store = WasmByteStore::new();
+    let base = "https://example.test/rolling-gfs.zarr";
+    let sibling_base = "https://example.test/rolling-gfs.zarr2";
+    let t0 = 1_700_000_000_i64;
+    let t1 = 1_700_021_600_i64;
+    let t2 = 1_700_043_200_i64;
+    let t3 = 1_700_064_800_i64;
+
+    // Fixed-length rolling window [t0, t1] (shape [2, 4, 4]) where latest is chunk index 1 = 21.
+    seed_zarr_v3_numeric_time(&store, base, &[t0, t1], &[11.0, 21.0]);
+    seed_zarr_v3_numeric_time(&store, sibling_base, &[t0, t1], &[11.0, 55.0]);
+
+    let engine = WasmEngine::new(store.clone());
+    engine.set_zarr_latest_ttl(Duration::ZERO);
+    let render_latest = ZarrRenderOptions {
+        variable: "temperature_2m".into(),
+        sel: vec!["init_time=latest".into()],
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0.0, 255.0]),
+        reproject: Some("nearest".into()),
+        tms: None,
+        ..Default::default()
+    };
+
+    let center = (128 * 256 + 128) * 4;
+    let chunk_url = format!("{base}/temperature_2m/c/1/0/0");
+
+    // Initial render: center RGBA must reflect 21 and data chunk fetch must NOT force reload.
+    store.clear_reload_uris();
+    let rgba_v1 = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &render_latest)
+        .await
+        .unwrap();
+    assert_eq!(&rgba_v1[center..center + 4], &[21, 21, 21, 255]);
+    assert!(
+        !store.reload_uris().iter().any(|u| u == &chunk_url),
+        "initial latest render must not force cache: reload on data chunks"
+    );
+
+    // Roll the fixed-length window forward to [t1, t2], reusing `temperature_2m/c/1/0/0` with 121.
+    seed_zarr_v3_numeric_time(&store, base, &[t1, t2], &[21.0, 121.0]);
+
+    store.clear_reload_uris();
+    let rgba_v2 = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &render_latest)
+        .await
+        .unwrap();
+    assert_eq!(
+        &rgba_v2[center..center + 4],
+        &[121, 121, 121, 255],
+        "rolled-over reused chunk URL must update rendered pixels from 21 to 121"
+    );
+    let chunk_reloads = store
+        .reload_uris()
+        .into_iter()
+        .filter(|u| u == &chunk_url)
+        .count();
+    assert_eq!(
+        chunk_reloads, 1,
+        "reused chunk URL must issue cache: reload exactly once on rollover"
+    );
+
+    // Subsequent fetch of the same chunk URL in the same revision returns to normal cached mode,
+    // and an unrelated sibling prefix (`rolling-gfs.zarr2`) is unaffected.
+    store.clear_reload_uris();
+    let _ = cogzilla_tiler::ByteStore::get_bytes_capped(&store, &chunk_url, 1024 * 1024)
+        .await
+        .unwrap();
+    let sibling_chunk = format!("{sibling_base}/temperature_2m/c/1/0/0");
+    let _ = cogzilla_tiler::ByteStore::get_bytes_capped(&store, &sibling_chunk, 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        store.reload_uris().is_empty(),
+        "revalidated chunk and sibling prefix must use normal cached fetches, got {:?}",
+        store.reload_uris()
+    );
+
+    // A second rollover [t2, t3] with value 221 at the same chunk URL reloads once again.
+    seed_zarr_v3_numeric_time(&store, base, &[t2, t3], &[121.0, 221.0]);
+    store.clear_reload_uris();
+    let rgba_v3 = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &render_latest)
+        .await
+        .unwrap();
+    assert_eq!(&rgba_v3[center..center + 4], &[221, 221, 221, 255]);
+    assert_eq!(
+        store
+            .reload_uris()
+            .into_iter()
+            .filter(|u| u == &chunk_url)
+            .count(),
+        1,
+        "second rollover must reload the reused chunk URL once again"
+    );
+}
+
+#[tokio::test]
 async fn compiled_render_options_handle_lifecycle_and_parity() {
     let store = WasmByteStore::new();
     let engine = WasmEngine::new(store);
