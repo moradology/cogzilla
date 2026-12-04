@@ -130,109 +130,119 @@ function sendRange(req, res, filePath) {
   createReadStream(filePath).pipe(res);
 }
 
-const args = parseArgs(process.argv);
-if (!existsSync(args.itemsPath)) {
-  console.error(`Missing ${args.itemsPath}. Run: python3 examples/wasm-demo/stac-demo/seed_stac_demo.py`);
-  process.exit(1);
-}
-const catalog = JSON.parse(readFileSync(args.itemsPath, 'utf-8'));
+export function searchStacCatalog(catalog, spec = {}) {
+  const cols = Array.isArray(spec.collections) ? spec.collections : null;
+  const bbox = Array.isArray(spec.bbox) && spec.bbox.length === 4 ? spec.bbox.map(Number) : null;
+  const [dtStart, dtEnd] = parseDatetimeFilter(spec.datetime);
+  const cloudLte = spec?.query?.['eo:cloud_cover']?.lte;
+  const limit = Math.max(1, Math.min(100, Number(spec.limit) || 10));
 
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://127.0.0.1');
-  const p = url.pathname;
-
-  // CORS preflight for /stac/search
-  if (p === '/stac/search' && req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Accept',
-    });
-    res.end();
-    return;
-  }
-
-  // Standard STAC API POST /stac/search
-  if (p === '/stac/search' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => {
-      try {
-        const spec = JSON.parse(body || '{}');
-        const cols = Array.isArray(spec.collections) ? spec.collections : null;
-        const bbox = Array.isArray(spec.bbox) && spec.bbox.length === 4 ? spec.bbox.map(Number) : null;
-        const [dtStart, dtEnd] = parseDatetimeFilter(spec.datetime);
-        const cloudLte = spec?.query?.['eo:cloud_cover']?.lte;
-        const limit = Math.max(1, Math.min(100, Number(spec.limit) || 10));
-
-        const filtered = catalog.features
-          .filter((item) => {
-            if (cols && !cols.includes(item.collection)) return false;
-            if (bbox && item.bbox && !bboxIntersects(item.bbox, bbox)) return false;
-            const t = Date.parse(item.properties?.datetime || '');
-            if (dtStart !== null && t < dtStart) return false;
-            if (dtEnd !== null && t > dtEnd) return false;
-            if (cloudLte !== undefined && Number(item.properties?.['eo:cloud_cover']) > Number(cloudLte)) {
-              return false;
-            }
-            return true;
-          })
-          .sort((a, b) => Date.parse(b.properties?.datetime || 0) - Date.parse(a.properties?.datetime || 0));
-        const matched = filtered.slice(0, limit);
-
-        res.writeHead(200, {
-          'Content-Type': 'application/geo+json; charset=utf-8',
-          'Access-Control-Allow-Origin': '*',
-        });
-        res.end(
-          JSON.stringify({
-            type: 'FeatureCollection',
-            numberMatched: filtered.length,
-            numberReturned: matched.length,
-            features: matched,
-          }),
-        );
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-        res.end(JSON.stringify({ error: String(err.message || err) }));
+  const filtered = catalog.features
+    .filter((item) => {
+      if (cols && !cols.includes(item.collection)) return false;
+      if (bbox && item.bbox && !bboxIntersects(item.bbox, bbox)) return false;
+      const t = Date.parse(item.properties?.datetime || '');
+      if (dtStart !== null && t < dtStart) return false;
+      if (dtEnd !== null && t > dtEnd) return false;
+      if (cloudLte !== undefined && Number(item.properties?.['eo:cloud_cover']) > Number(cloudLte)) {
+        return false;
       }
-    });
-    return;
-  }
+      return true;
+    })
+    .sort((a, b) => Date.parse(b.properties?.datetime || 0) - Date.parse(a.properties?.datetime || 0));
+  const matched = filtered.slice(0, limit);
 
-  if (p.startsWith('/cogs/')) {
-    const full = resolveContainedFile(args.cogsDir, p.slice('/cogs/'.length));
+  return {
+    type: 'FeatureCollection',
+    numberMatched: filtered.length,
+    numberReturned: matched.length,
+    features: matched,
+  };
+}
+
+function startCliServer() {
+  const args = parseArgs(process.argv);
+  if (!existsSync(args.itemsPath)) {
+    console.error(`Missing ${args.itemsPath}. Run: uv run --no-project --python 3.12 --with rasterio --with numpy python examples/wasm-demo/stac-demo/seed_stac_demo.py`);
+    process.exit(1);
+  }
+  const catalog = JSON.parse(readFileSync(args.itemsPath, 'utf-8'));
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const p = url.pathname;
+
+    // CORS preflight for /stac/search
+    if (p === '/stac/search' && req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept',
+      });
+      res.end();
+      return;
+    }
+
+    // Standard STAC API POST /stac/search
+    if (p === '/stac/search' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        try {
+          const spec = JSON.parse(body || '{}');
+          const result = searchStacCatalog(catalog, spec);
+
+          res.writeHead(200, {
+            'Content-Type': 'application/geo+json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify({ error: String(err.message || err) }));
+        }
+      });
+      return;
+    }
+
+    if (p.startsWith('/cogs/')) {
+      const full = resolveContainedFile(args.cogsDir, p.slice('/cogs/'.length));
+      if (full) {
+        sendRange(req, res, full);
+        return;
+      }
+      res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+      res.end('not found');
+      return;
+    }
+
+    if (args.pkgDir && (p.startsWith('/pkg/') || p.startsWith('/pkg-scalar/'))) {
+      const rel = p.replace(/^\/pkg(?:-scalar)?\//, '');
+      const full = resolveContainedFile(args.pkgDir, rel);
+      if (full) {
+        sendRange(req, res, full);
+        return;
+      }
+    }
+
+    const relPath = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
+    const full = resolveContainedFile(DEMO_DIR, relPath);
     if (full) {
       sendRange(req, res, full);
       return;
     }
-    res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+
+    res.writeHead(404);
     res.end('not found');
-    return;
-  }
+  });
 
-  if (args.pkgDir && (p.startsWith('/pkg/') || p.startsWith('/pkg-scalar/'))) {
-    const rel = p.replace(/^\/pkg(?:-scalar)?\//, '');
-    const full = resolveContainedFile(args.pkgDir, rel);
-    if (full) {
-      sendRange(req, res, full);
-      return;
-    }
-  }
+  server.listen(args.port, '127.0.0.1', () => {
+    console.log(`Cogzilla STAC WASM demo listening at http://127.0.0.1:${args.port}`);
+    console.log(`  Public Earth Search: http://127.0.0.1:${args.port}/?demo=stac`);
+    console.log(`  Local Seeded Demo:   http://127.0.0.1:${args.port}/?demo=stac&preset=local-seeded`);
+  });
+}
 
-  const relPath = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
-  const full = resolveContainedFile(DEMO_DIR, relPath);
-  if (full) {
-    sendRange(req, res, full);
-    return;
-  }
-
-  res.writeHead(404);
-  res.end('not found');
-});
-
-server.listen(args.port, '127.0.0.1', () => {
-  console.log(`Cogzilla STAC WASM demo listening at http://127.0.0.1:${args.port}`);
-  console.log(`  Public Earth Search: http://127.0.0.1:${args.port}/?demo=stac`);
-  console.log(`  Local Seeded Demo:   http://127.0.0.1:${args.port}/?demo=stac&preset=local-seeded`);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startCliServer();
+}

@@ -44,8 +44,10 @@ http://localhost:8090/?demo=stac&catalog=https://earth-search.aws.element84.com/
 Generate 5 overlapping, dated GDAL COGs (`demo-puget-overlap`) and serve a local STAC API (`POST /stac/search`) + HTTP `Range` COG host with no database required:
 
 ```bash
-# 1. Generate the 5 overlapping COG scenes + items.json
-python3 examples/wasm-demo/stac-demo/seed_stac_demo.py
+# 1. Generate the 5 overlapping COG scenes + items.json (requires rasterio and numpy)
+uv run --no-project --python 3.12 --with rasterio --with numpy python examples/wasm-demo/stac-demo/seed_stac_demo.py
+# Or if rasterio and numpy are already installed in your Python environment:
+# python3 examples/wasm-demo/stac-demo/seed_stac_demo.py
 
 # 2. Serve the WASM demo + /stac/search + /cogs/* (HTTP 206 Range + CORS)
 node examples/wasm-demo/stac-demo/serve_stac_demo.mjs --port 8090
