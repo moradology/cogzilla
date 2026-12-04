@@ -513,7 +513,7 @@ fn append_http_budget_origin_zarr_metrics(
     let http = engine.http_telemetry.snapshot();
     let _ = writeln!(
         out,
-        "# HELP cogzilla_http_handler_duration_seconds End-to-end HTTP request handler duration by workload class and outcome."
+        "# HELP cogzilla_http_handler_duration_seconds HTTP request handler duration (through response headers for streamed bodies) by workload class and outcome."
     );
     let _ = writeln!(out, "# TYPE cogzilla_http_handler_duration_seconds histogram");
     for class in WorkloadClass::ALL {
@@ -696,7 +696,7 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
     write_prom_histogram_us(
         out,
         "cogzilla_gpu_coalescer_readback_seconds",
-        "Worker-observed GPU staging map_async readback duration per submitted frame.",
+        "Worker-observed successful GPU staging map_async readback duration per submitted frame (excludes failed/timed-out readbacks).",
         &COALESCER_READBACK_US_BOUNDS,
         &c.readback_us,
     );
@@ -827,14 +827,14 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
         "reason",
         &policy_declines,
     );
-    let fallbacks: [(&str, u64); 10] = std::array::from_fn(|i| {
+    let fallbacks: [(&str, u64); 12] = std::array::from_fn(|i| {
         let r = GpuFallbackReason::ALL[i];
         (r.as_str(), gpu.fallback.fallbacks[r.index()])
     });
     write_prom_labeled_counter(
         out,
         "cogzilla_gpu_fallbacks_total",
-        "GPU backend exits that fell back to CPU by classified reason.",
+        "GPU backend attempt exits that fell back to CPU by classified reason (one request may attempt multiple GPU paths).",
         "reason",
         &fallbacks,
     );
@@ -1337,7 +1337,7 @@ mod tests {
         .await;
         assert_eq!(r_head.status(), StatusCode::OK);
 
-        // 2. Error 404 (metadata class)
+        // 2. Client error 404 (classified as tile class)
         let r_err = crate::http::handle_bytes_request(
             Arc::clone(&engine),
             Request::builder()
@@ -1412,9 +1412,15 @@ mod tests {
         );
         assert_eq!(
             parsed.raw_series.get(
-                "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"error\"}"
+                "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"4xx\"}"
             ),
             Some(&1.0)
+        );
+        assert_eq!(
+            parsed.raw_series.get(
+                "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"5xx\"}"
+            ),
+            Some(&0.0)
         );
         assert_eq!(
             parsed.raw_series.get("cogzilla_http_probe_duration_seconds_count"),

@@ -345,15 +345,17 @@ struct CatalogEntry {
 pub(crate) enum HttpOutcome {
     Ok2xx = 0,
     Redirect3xx = 1,
-    Error = 2,
-    AimdRejected = 3,
+    ClientError4xx = 2,
+    ServerError5xx = 3,
+    AimdRejected = 4,
 }
 
 impl HttpOutcome {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Ok2xx,
         Self::Redirect3xx,
-        Self::Error,
+        Self::ClientError4xx,
+        Self::ServerError5xx,
         Self::AimdRejected,
     ];
 
@@ -367,7 +369,8 @@ impl HttpOutcome {
         match self {
             Self::Ok2xx => "2xx",
             Self::Redirect3xx => "3xx",
-            Self::Error => "error",
+            Self::ClientError4xx => "4xx",
+            Self::ServerError5xx => "5xx",
             Self::AimdRejected => "aimd_rejected",
         }
     }
@@ -378,8 +381,10 @@ impl HttpOutcome {
             Self::Ok2xx
         } else if status.is_redirection() {
             Self::Redirect3xx
+        } else if status.is_client_error() {
+            Self::ClientError4xx
         } else {
-            Self::Error
+            Self::ServerError5xx
         }
     }
 }
@@ -411,7 +416,7 @@ impl OptionalDenialReason {
 
 /// Lock-free HTTP handler, probe, and optional-compression telemetry owned by [`TileEngine`].
 pub(crate) struct HttpTelemetry {
-    handler: [[cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>; 4]; 3],
+    handler: [[cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>; 5]; 3],
     probe: cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>,
     compression_denials: [AtomicU64; 2],
 }
@@ -470,7 +475,7 @@ impl HttpTelemetry {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HttpTelemetrySnapshot {
-    pub(crate) handler: [[cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>; 4]; 3],
+    pub(crate) handler: [[cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>; 5]; 3],
     pub(crate) probe: cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>,
     pub(crate) compression_denials: [u64; 2],
 }

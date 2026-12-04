@@ -4336,6 +4336,14 @@ impl WorkerState {
     /// is true and no frame is ready yet, waits up to the earliest deadline across in-flight
     /// frames for a frame to complete or expire.
     fn drain_completed(&mut self, wait_oldest: bool) -> usize {
+        self.drain_completed_inner(wait_oldest, false)
+    }
+
+    fn drain_for_free_frame(&mut self) -> usize {
+        self.drain_completed_inner(true, true)
+    }
+
+    fn drain_completed_inner(&mut self, wait_oldest: bool, count_ring_full: bool) -> usize {
         if self.in_flight_order.is_empty() {
             return 0;
         }
@@ -4381,7 +4389,7 @@ impl WorkerState {
         // Pass 2: if caller needs a free slot (`wait_oldest`) and none drained yet, block on the
         // frame with the earliest deadline.
         if drained == 0 && wait_oldest && !self.in_flight_order.is_empty() {
-            if self.free_frames.is_empty() {
+            if count_ring_full && self.free_frames.is_empty() {
                 self.telemetry
                     .ring_full_waits
                     .fetch_add(1, Ordering::Relaxed);
@@ -4519,7 +4527,7 @@ impl GpuCoalescer {
                     // 2. If all ring frames are currently in flight, wait ONLY for the oldest
                     //    submission so the other (N-1) frames keep executing on the GPU.
                     if state.free_frames.is_empty() {
-                        state.drain_completed(true);
+                        state.drain_for_free_frame();
                         continue;
                     }
 
@@ -4696,7 +4704,7 @@ impl GpuCoalescer {
                         if let Some(idx) = state.free_frames.pop_front() {
                             break idx;
                         }
-                        state.drain_completed(true);
+                        state.drain_for_free_frame();
                     };
                     let to_run = std::mem::take(&mut batch);
                     if state.submit_batch(frame_idx, to_run) {

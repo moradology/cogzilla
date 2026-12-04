@@ -173,11 +173,13 @@ pub enum GpuFallbackReason {
     DeviceError = 6,
     WorkerReplyClosed = 7,
     LockPoisoned = 8,
-    Other = 9,
+    QueueFull = 9,
+    WorkerUnavailable = 10,
+    Other = 11,
 }
 
 impl GpuFallbackReason {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Unhealthy,
         Self::BelowSizeThreshold,
         Self::Unsupported,
@@ -187,6 +189,8 @@ impl GpuFallbackReason {
         Self::DeviceError,
         Self::WorkerReplyClosed,
         Self::LockPoisoned,
+        Self::QueueFull,
+        Self::WorkerUnavailable,
         Self::Other,
     ];
 
@@ -207,6 +211,8 @@ impl GpuFallbackReason {
             Self::DeviceError => "device_error",
             Self::WorkerReplyClosed => "worker_reply_closed",
             Self::LockPoisoned => "lock_poisoned",
+            Self::QueueFull => "queue_full",
+            Self::WorkerUnavailable => "worker_unavailable",
             Self::Other => "other",
         }
     }
@@ -216,7 +222,17 @@ impl GpuFallbackReason {
         match err {
             GpuError::InvalidDimensions(_) => Self::InvalidDimensions,
             GpuError::Unsupported(_) => Self::Unsupported,
-            GpuError::BufferMap(_) => Self::BufferMap,
+            GpuError::BufferMap(msg) => {
+                if msg == "coalescer queue full" {
+                    Self::QueueFull
+                } else if msg == "coalescer shut down" || msg == "coalescer worker exited" {
+                    Self::WorkerUnavailable
+                } else if msg.starts_with("coalescer reply dropped") {
+                    Self::WorkerReplyClosed
+                } else {
+                    Self::BufferMap
+                }
+            }
             GpuError::DeviceLost(_) => Self::DeviceLost,
             GpuError::DeviceError(_) => Self::DeviceError,
             _ => Self::Other,
@@ -228,7 +244,7 @@ impl GpuFallbackReason {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuFallbackSnapshot {
     pub policy_declines: [u64; 3],
-    pub fallbacks: [u64; 10],
+    pub fallbacks: [u64; 12],
 }
 
 /// Optional GPU acceleration backend owned by `TileEngine` when built with `--features gpu`.
@@ -246,7 +262,7 @@ pub struct GpuBackend {
     temporal: Arc<Mutex<GpuTemporalReducer>>,
     in_flight: AtomicUsize,
     policy_declines: [AtomicU64; 3],
-    fallbacks: [AtomicU64; 10],
+    fallbacks: [AtomicU64; 12],
 }
 
 impl std::fmt::Debug for GpuBackend {
