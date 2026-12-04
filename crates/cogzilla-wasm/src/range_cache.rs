@@ -801,4 +801,45 @@ mod tests {
         assert_eq!(cache.used_bytes(), 4);
         assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[5, 6, 7, 8]);
     }
+
+    #[test]
+    fn insert_for_fetch_overflow_is_noop_and_preserves_state_1665() {
+        let mut cache = CompressedRangeCache::new(64);
+        let uri = "https://ex/overflow.tif";
+
+        let ep_seed = cache.begin_fetch();
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), ep_seed);
+        assert_eq!(cache.used_bytes(), 4);
+
+        // Overflowing range ends on insert_for_fetch and get must neither panic nor corrupt state.
+        let ep_ovf = cache.begin_fetch();
+        cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v1\"")), ep_ovf);
+        cache.insert_for_fetch(uri, u64::MAX - 2, &mk_resp(&[9, 9, 9, 9], Some("\"v1\"")), ep_ovf);
+
+        assert_eq!(cache.used_bytes(), 4);
+        assert!(cache.get(uri, u64::MAX, 1, None).is_none());
+        assert!(cache.get(uri, 1, u64::MAX, None).is_none());
+        assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn multiple_clears_reject_all_pre_clear_fetches_1665() {
+        let mut cache = CompressedRangeCache::new(64);
+        let uri = "https://ex/multi-clear.tif";
+
+        let ep0 = cache.begin_fetch();
+        cache.clear();
+        let ep1 = cache.begin_fetch();
+        cache.clear();
+        let ep2 = cache.begin_fetch();
+
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1], Some("\"v0\"")), ep0);
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2], Some("\"v1\"")), ep1);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get(uri, 0, 2, None).is_none());
+
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[3, 3], Some("\"v2\"")), ep2);
+        assert_eq!(cache.used_bytes(), 2);
+        assert_eq!(cache.get(uri, 0, 2, None).unwrap().bytes.as_ref(), &[3, 3]);
+    }
 }

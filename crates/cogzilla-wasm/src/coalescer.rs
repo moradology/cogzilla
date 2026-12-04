@@ -1287,4 +1287,20 @@ mod tests {
         assert!(!content_range_starts_at("bytes abc-99/1000", 0));
         assert!(!content_range_starts_at("", 0));
     }
+
+    #[test]
+    fn coalescing_near_u64_max_does_not_wrap_or_panic_1665() {
+        let spans = coalesce_ranges(
+            vec![
+                TileByteReq { slot: 0, offset: u64::MAX, len: 1 },
+                TileByteReq { slot: 1, offset: u64::MAX - 10, len: 20 },
+            ],
+            32 * 1024,
+            1024 * 1024,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, u64::MAX - 10);
+        assert_eq!(spans[0].end, u64::MAX);
+        assert_eq!(spans[0].items.len(), 2);
+    }
 }

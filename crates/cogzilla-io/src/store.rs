@@ -9231,4 +9231,67 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         assert_eq!(lim.in_flight(), 0);
         assert_eq!(custom_store.upstream_limiter.origin_count(), 1);
     }
+
+    #[tokio::test]
+    async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
+        let tmp = std::env::temp_dir().join(format!(
+            "cgz_overflow_1665_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"0123456789abcdef").unwrap();
+        let store = CogStore::new(1024 * 1024);
+        let path_str = tmp.to_str().unwrap();
+
+        for bad in [&[(u64::MAX, 1u64)][..], &[(u64::MAX - 10, 11u64)][..]] {
+            let err = store.fetch_uri_ranges(path_str, bad).await.unwrap_err();
+            assert!(
+                matches!(err, IoError::InvalidUri(ref msg) if msg.contains("overflows u64")),
+                "expected InvalidUri overflow error for {bad:?}, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
+
+        // 2. Remote HTTP URI with range coalescing enabled: single-range overflow must bypass
+        //    the coalescer fast path and fail before opening any upstream connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((_sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut coalesced_store = CogStore::new(1024 * 1024);
+        coalesced_store.range_coalescer =
+            Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+                Duration::from_millis(5),
+                32 * 1024,
+                1024 * 1024,
+            ));
+        let url = format!("http://{addr}/overflow.tif");
+        let err = coalesced_store
+            .fetch_uri_ranges(&url, &[(u64::MAX, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidUri(ref msg) if msg.contains("overflows u64")),
+            "expected InvalidUri overflow error for remote single range, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "overflowing range must be rejected before issuing any upstream request"
+        );
+
+        srv.abort();
+    }
 }
