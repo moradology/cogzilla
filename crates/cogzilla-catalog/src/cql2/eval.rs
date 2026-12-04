@@ -1221,6 +1221,25 @@ fn compare_eval_values(op: &str, a: &EvalValue, b: &EvalValue) -> TriBool {
     if hit { TriBool::True } else { TriBool::False }
 }
 
+/// Evaluate a CQL2 temporal predicate (`t_*`) against a single row.
+///
+/// ## Boundary semantics
+/// - `t_during(a, b)` and its exact dual `t_contains(a, b)` intentionally use **closed-interval
+///   (inclusive)** boundary semantics (`a.start >= b.start && a.end <= b.end`, with open-ended
+///   `..` bounds on the enclosing interval always satisfied). This matches STAC `[start, end]`
+///   datetime interval queries and stays consistent with [`eval_temporal_bounds`] row-group
+///   pruning (where `bmin >= lo && bmax <= hi` yields `TriBool::True`). Note that unlike strict
+///   Allen's interval algebra / OGC CQL2 Table 15 (`a.start > b.start && a.end < b.end`), a
+///   sub-interval sharing a start (`t_starts`), end (`t_finishes`), or both endpoints
+///   (`t_equals`) with the enclosing interval is also considered `t_during` / `t_contains`.
+/// - The remaining Allen relations follow strict inequality semantics on non-shared endpoints:
+///   `t_before` / `t_after` (`a.end < b.start` / `a.start > b.end`),
+///   `t_meets` / `t_metBy` (`a.end == b.start` / `a.start == b.end`),
+///   `t_starts` / `t_startedBy` (`a.start == b.start && a.end < b.end` / `a.end > b.end`),
+///   `t_finishes` / `t_finishedBy` (`a.end == b.end && a.start > b.start` / `a.start < b.start`),
+///   `t_overlaps` / `t_overlappedBy` (`a.start < b.start < a.end < b.end` / dual),
+///   `t_equals` (`a.start == b.start && a.end == b.end`), and
+///   `t_intersects` / `t_disjoint` (exact logical complements).
 fn eval_temporal_row<F>(op: &str, left: &Value, right: &Value, lookup: &F) -> TriBool
 where
     F: Fn(&str) -> Option<RowValue>,
@@ -2431,6 +2450,182 @@ mod tests {
             num_rows: Some(5),
         };
         assert_eq!(f_open_lo.prune_with(&|_| Some(non_utc_summary.clone())), PruneDecision::MaybeMatch);
+    }
+
+    #[test]
+    fn cql2_temporal_boundary_semantics_and_allen_duality() {
+        let t_jun1 = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap().0;
+        let t_jun15 = parse_rfc3339_to_utc_ns("2024-06-15T12:00:00Z").unwrap().0;
+        let t_jun30 = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59Z").unwrap().0;
+
+        // T_DURING closed-interval boundary semantics for instants:
+        // start-equals, end-equals, and strictly-inside all match; 1 ns outside does not.
+        let f_during_closed = Cql2Filter::parse(
+            "T_DURING(dt, INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z'))",
+            None,
+        )
+        .unwrap();
+        assert!(!f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1 - 1))));
+        assert!(f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+        assert!(f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
+        assert!(f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
+        assert!(!f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30 + 1))));
+
+        // Open-ended intervals in T_DURING are also inclusive at the finite endpoint.
+        let f_open_lo = Cql2Filter::parse(
+            "T_DURING(dt, INTERVAL('..', '2024-06-30T23:59:59Z'))",
+            None,
+        )
+        .unwrap();
+        assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
+        assert!(!f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30 + 1))));
+
+        let f_open_hi = Cql2Filter::parse(
+            "T_DURING(dt, INTERVAL('2024-06-01T00:00:00Z', '..'))",
+            None,
+        )
+        .unwrap();
+        assert!(!f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1 - 1))));
+        assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+
+        // T_DURING / T_CONTAINS interval-to-interval boundary matrix:
+        // strictly-inside, start-equals, end-equals, both-equal, outside, and open-ended.
+        let interval_cases = [
+            // (a, b, expected t_during(a, b))
+            (
+                "INTERVAL('2024-06-10T00:00:00Z', '2024-06-20T00:00:00Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                true, // strictly inside
+            ),
+            (
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-20T00:00:00Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                true, // start-equals (closed boundary)
+            ),
+            (
+                "INTERVAL('2024-06-10T00:00:00Z', '2024-06-30T23:59:59Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                true, // end-equals (closed boundary)
+            ),
+            (
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                true, // both-equal (closed boundary)
+            ),
+            (
+                "INTERVAL('2024-05-31T23:59:59Z', '2024-06-20T00:00:00Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                false, // extends before start
+            ),
+            (
+                "INTERVAL('2024-06-10T00:00:00Z', '2024-07-01T00:00:00Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                false, // extends past end
+            ),
+            (
+                "INTERVAL('..', '2024-06-20T00:00:00Z')",
+                "INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z')",
+                false, // unbounded-below not during lower-bounded
+            ),
+            (
+                "INTERVAL('..', '2024-06-20T00:00:00Z')",
+                "INTERVAL('..', '2024-06-30T23:59:59Z')",
+                true, // both unbounded-below, end inside
+            ),
+        ];
+        for (a, b, expected) in interval_cases {
+            let f_during = Cql2Filter::parse(&format!("T_DURING({a}, {b})"), None).unwrap();
+            let f_contains = Cql2Filter::parse(&format!("T_CONTAINS({b}, {a})"), None).unwrap();
+            assert_eq!(f_during.eval_row(&|_| None), expected, "T_DURING({a}, {b})");
+            assert_eq!(f_contains.eval_row(&|_| None), expected, "T_CONTAINS({b}, {a})");
+        }
+
+        // Pruning consistency for T_DURING at exact boundaries:
+        // - Range touching lo or hi must NOT skip (MaybeMatch).
+        // - Range strictly outside skips (DefiniteSkip).
+        // - NOT T_DURING on an exact-boundary enclosed non-null range returns DefiniteSkip
+        //   because eval_temporal_bounds evaluates T_DURING to TriBool::True at [lo, hi].
+        let mk_summary = |lo: i128, hi: i128| ColumnStatSummary {
+            bound: Some(PropertyBound::TimestampNs(lo, hi)),
+            null_count: Some(0),
+            num_rows: Some(10),
+        };
+        assert_eq!(
+            f_during_closed.prune_with(&|_| Some(mk_summary(t_jun1 - 100, t_jun1 - 1))),
+            PruneDecision::DefiniteSkip
+        );
+        assert_eq!(
+            f_during_closed.prune_with(&|_| Some(mk_summary(t_jun1 - 100, t_jun1))),
+            PruneDecision::MaybeMatch
+        );
+        assert_eq!(
+            f_during_closed.prune_with(&|_| Some(mk_summary(t_jun30, t_jun30 + 100))),
+            PruneDecision::MaybeMatch
+        );
+        assert_eq!(
+            f_during_closed.prune_with(&|_| Some(mk_summary(t_jun30 + 1, t_jun30 + 100))),
+            PruneDecision::DefiniteSkip
+        );
+        let f_not_during = Cql2Filter::parse(
+            "NOT T_DURING(dt, INTERVAL('2024-06-01T00:00:00Z', '2024-06-30T23:59:59Z'))",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            f_not_during.prune_with(&|_| Some(mk_summary(t_jun1, t_jun30))),
+            PruneDecision::DefiniteSkip
+        );
+
+        // Full Allen relation duality and boundary checks across all 15 temporal operators.
+        let eval_op = |op: &str, a: &str, b: &str| {
+            Cql2Filter::parse(&format!("{op}({a}, {b})"), None)
+                .unwrap()
+                .eval_row(&|_| None)
+        };
+        let i_base = "INTERVAL('2024-06-10T00:00:00Z', '2024-06-20T00:00:00Z')";
+        let i_before = "INTERVAL('2024-06-01T00:00:00Z', '2024-06-09T00:00:00Z')";
+        let i_meets = "INTERVAL('2024-06-01T00:00:00Z', '2024-06-10T00:00:00Z')";
+        let i_starts = "INTERVAL('2024-06-10T00:00:00Z', '2024-06-15T00:00:00Z')";
+        let i_finishes = "INTERVAL('2024-06-15T00:00:00Z', '2024-06-20T00:00:00Z')";
+        let i_overlaps = "INTERVAL('2024-06-05T00:00:00Z', '2024-06-15T00:00:00Z')";
+
+        // Exact duality pairs: op(a, b) == dual(b, a)
+        assert!(eval_op("T_BEFORE", i_before, i_base));
+        assert!(eval_op("T_AFTER", i_base, i_before));
+        assert!(!eval_op("T_BEFORE", i_meets, i_base));
+        assert!(!eval_op("T_AFTER", i_base, i_meets));
+
+        assert!(eval_op("T_MEETS", i_meets, i_base));
+        assert!(eval_op("T_METBY", i_base, i_meets));
+        assert!(!eval_op("T_MEETS", i_before, i_base));
+
+        assert!(eval_op("T_STARTS", i_starts, i_base));
+        assert!(eval_op("T_STARTEDBY", i_base, i_starts));
+        assert!(!eval_op("T_STARTS", i_base, i_base));
+        assert!(!eval_op("T_STARTEDBY", i_base, i_base));
+
+        assert!(eval_op("T_FINISHES", i_finishes, i_base));
+        assert!(eval_op("T_FINISHEDBY", i_base, i_finishes));
+        assert!(!eval_op("T_FINISHES", i_base, i_base));
+        assert!(!eval_op("T_FINISHEDBY", i_base, i_base));
+
+        assert!(eval_op("T_OVERLAPS", i_overlaps, i_base));
+        assert!(eval_op("T_OVERLAPPEDBY", i_base, i_overlaps));
+        assert!(!eval_op("T_OVERLAPS", i_meets, i_base));
+        assert!(!eval_op("T_OVERLAPS", i_starts, i_base));
+        assert!(!eval_op("T_OVERLAPS", i_finishes, i_base));
+
+        assert!(eval_op("T_EQUALS", i_base, i_base));
+        assert!(!eval_op("T_EQUALS", i_starts, i_base));
+
+        // T_INTERSECTS and T_DISJOINT are exact complements on all pairs.
+        for other in [i_before, i_meets, i_starts, i_finishes, i_overlaps, i_base] {
+            let inter = eval_op("T_INTERSECTS", other, i_base);
+            let disj = eval_op("T_DISJOINT", other, i_base);
+            assert_ne!(inter, disj, "T_INTERSECTS vs T_DISJOINT for {other}");
+        }
+        assert!(eval_op("T_DISJOINT", i_before, i_base));
+        assert!(eval_op("T_INTERSECTS", i_meets, i_base));
     }
 
     #[test]
