@@ -884,9 +884,13 @@ async fn handle_rect_common(
                     q_res.common.height,
                 )
             };
+            let crs = &reader.asset.geo.crs;
+            let dst_epsg = crs
+                .epsg
+                .unwrap_or_else(|| if crs.model.is_geographic() { 4326 } else { 0 });
             (
-                reader.asset.geo.crs.model.clone(),
-                reader.asset.geo.crs.epsg.unwrap_or(4326),
+                crs.model.clone(),
+                dst_epsg,
                 reader.asset.geo.bounds,
                 wh,
             )
@@ -906,7 +910,12 @@ async fn handle_rect_common(
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
-    crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    crate::http::responses::attach_geo_headers(
+        &mut resp,
+        dst_bounds,
+        (dst_epsg != 0).then_some(dst_epsg),
+        false,
+    );
     Ok(resp)
 }
 
