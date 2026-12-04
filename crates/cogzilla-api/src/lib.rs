@@ -8,6 +8,21 @@
 //! Shared by `cogzilla-server` (standalone HTTP/1.1+HTTP/2 binary), `cogzilla-lambda`
 //! (AWS Lambda API Gateway / ALB adapter), and embedders.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Embed the HTTP API or mount as a `tower` / `axum` service | [`Api`], [`Api::handle`], [`ApiBody`], [`service`] *(enable `tower` for `tower_service::Service`)* |
+//! | Boot an engine from env/CLI config and register mosaic catalogs | [`boot_engine`], [`BootError`], [`Config`], [`CliOverrides`], [`EngineBootConfig`], [`config`] |
+//! | Configure engine caches, URL policies, and catalog registries | [`TileEngine`], [`EngineStats`], [`EngineError`], [`TileRequest`], [`BandRequest`], [`engine`] |
+//! | Dispatch raw `hyper` or buffered-bytes HTTP requests | [`handle_request`], [`handle_bytes_request`], [`http`] |
+//! | Cache rendered HTTP tiles with ETag/singleflight deduplication | [`TileCache`], [`CachedTile`], [`is_binary_content_type`], [`tile_cache`] |
+//! | Enforce class-aware AIMD HTTP admission control | [`AimdLimiter`], [`AimdPermit`], [`AimdSnapshot`], [`WorkloadClass`], [`aimd`] |
+//! | Build OGC/WMTS/WMS, TileJSON, HTML viewer, and OpenAPI documents | [`api`], [`openapi`], [`stats`] |
+//! | Load STAC items and resolve COG/Zarr asset specs | [`stac`], [`stac::load_stac_item`], [`stac::StacItem`] |
+//! | Parse TiTiler-pgSTAC queries and shape search/mosaic responses | `pgstac_http`, `pgstac_http::query_params`, `pgstac_http::search_meta`, `pgstac_http::mosaic_meta` *(requires `pgstac`)* |
+//! | Load and query spatial mosaic JSON catalogs | [`SceneCatalog`], [`MosaicJsonCatalog`], [`InMemoryCatalog`], [`CatalogQuery`], [`load_catalog_json_file`] |
+//!
 //! # Feature Flags & Downstream Configurations
 //!
 //! - `default` = `["gpu", "pgstac"]`

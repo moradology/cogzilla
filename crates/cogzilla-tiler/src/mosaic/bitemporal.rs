@@ -9,7 +9,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_catalog::coverage::SampleGrid;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
@@ -75,7 +74,7 @@ pub fn cache_key_for_windows(
 pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerError> {
     if assets.len() > 1 {
         return Err(TilerError::BadRequest(
-            "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
+            "multi-asset selection is not supported on temporal catalog mosaics; specify a single asset".into(),
         ));
     }
     Ok(())
@@ -191,20 +190,6 @@ fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
     } else {
         full.samples_per_pixel.max(1)
     }
-}
-
-fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, st: SampleType) -> bool {
-    !unscale
-        && matches!(bands, RenderStyle::MultiBand { .. })
-        && matches!(
-            st,
-            SampleType::Uint8
-                | SampleType::Int8
-                | SampleType::Uint16
-                | SampleType::Int16
-                | SampleType::Uint32
-                | SampleType::Int32
-        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,7 +313,8 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             if nb == 0 {
                 continue;
             }
-            let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
+            let integer =
+                crate::plan::dims::reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
             let fold_ref = match &mut fold {
                 Some(f) => f,
                 None => {
@@ -711,7 +697,6 @@ mod tests {
     use cogzilla_catalog::CatalogError;
     use cogzilla_catalog::catalog::DatetimeRange;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::ColormapName;
     use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
     };
@@ -955,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn data_band_count_and_reads_whole_numbers_helpers() {
+    fn data_band_count_helper() {
         let bytes = make_const_wgs84_cog(2, 2, [-1.0, -1.0, 1.0, 1.0], &[1.0], None);
         let idx = cogzilla_tiff::parse_cog(&bytes).expect("parse synthetic cog");
         let mut ifd = idx.full_res().clone();
@@ -975,22 +960,6 @@ mod tests {
         ifd.samples_per_pixel = 2;
         ifd.extra_samples = vec![1];
         assert_eq!(data_band_count(&ifd), 1);
-
-        let multi = RenderStyle::MultiBand {
-            bands_1based: vec![1, 2],
-        };
-        let single = RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        };
-        assert!(reads_whole_numbers(false, &multi, SampleType::Uint8));
-        assert!(reads_whole_numbers(false, &multi, SampleType::Int16));
-        assert!(reads_whole_numbers(false, &multi, SampleType::Uint32));
-        assert!(!reads_whole_numbers(true, &multi, SampleType::Uint8));
-        assert!(!reads_whole_numbers(false, &multi, SampleType::Float32));
-        assert!(!reads_whole_numbers(false, &multi, SampleType::Float64));
-        assert!(!reads_whole_numbers(false, &single, SampleType::Uint8));
     }
 
     #[test]

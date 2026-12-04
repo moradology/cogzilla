@@ -103,14 +103,7 @@ pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -
     }
 }
 
-pub fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, sample_type: SampleType) -> bool {
-    !unscale
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
-        )
-        && sample_type.storable_range().is_some()
-}
+pub use crate::plan::dims::reads_whole_numbers;
 
 fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
     match style {
