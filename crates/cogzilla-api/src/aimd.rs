@@ -297,15 +297,14 @@ impl ClassWindow {
         let is_slow = work_us > self.target_us;
         let win_id = (now_ms.max(0) / 100) as u32;
         // Atomically update `(win_id, total, slow)` in a single u64, ignoring stale windows so
-        // delayed completions from a prior 100 ms bucket can never rewind or split the window.
+        // delayed completions from a prior 100 ms bucket never rewind or skew a newer bucket.
         let mut cur = self.stats_window.load(Ordering::Relaxed);
-        let (total_cnt, slow_cnt) = loop {
+        let (is_stale, total_cnt, slow_cnt) = loop {
             let cur_win = (cur >> 32) as u32;
             let cur_total = ((cur >> 16) & 0xFFFF) as u16;
             let cur_slow = (cur & 0xFFFF) as u16;
             if win_id.wrapping_sub(cur_win) >= 0x8000_0000 {
-                // Stale completion from an older window: do not overwrite the newer bucket.
-                break (cur_total as u32, cur_slow as u32);
+                break (true, cur_total as u32, cur_slow as u32);
             }
             let (next_total, next_slow) = if win_id == cur_win {
                 (
@@ -322,26 +321,22 @@ impl ClassWindow {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break (next_total as u32, next_slow as u32),
+                Ok(_) => break (false, next_total as u32, next_slow as u32),
                 Err(actual) => cur = actual,
             }
         };
-        if is_slow {
-            // Only treat elevated local latency as concurrency contention when multiple requests
-            // were concurrently in flight:
-            // - At low concurrency (<= 16), react immediately on any slow completion.
-            // - At high concurrency (> 16), trigger either when >= 5% of a >= 20-sample 100 ms
-            //   window is slow (p95 > target_ms) OR on an acute >= 50%-slow burst (>= 4 slow),
-            //   catching sustained low-RPS overload while ignoring < 5% tail-jitter outliers.
+        if !is_stale {
             if prev_in_flight > 1 {
                 let high_conc_backoff = (total_cnt >= 20 && slow_cnt.saturating_mul(20) >= total_cnt)
-                    || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
-                if prev_in_flight <= 16 || high_conc_backoff {
+                    || (is_slow && slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
+                if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
                     self.decrease_limit(epoch);
+                } else if !is_slow {
+                    self.increase_limit(epoch, prev_in_flight);
                 }
+            } else if !is_slow {
+                self.increase_limit(epoch, prev_in_flight);
             }
-        } else {
-            self.increase_limit(epoch, prev_in_flight);
         }
         self.local_work.observe(&HTTP_DURATION_US_BOUNDS, work_us);
     }

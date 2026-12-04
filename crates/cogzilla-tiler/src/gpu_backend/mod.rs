@@ -1353,11 +1353,27 @@ impl GpuBackend {
                         };
                         let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
                             && matches!(mode, GpuColormapMode::Nearest);
+                        // Pre-validate that every strip slice exists and stays unwidened so a
+                        // warped local strip can never recompute a different resampling kernel.
+                        let all_strips_unwidened = |p: &OwnedCoordPlan, dh: usize, sr: usize| {
+                            let mut y = 0usize;
+                            while y < dh {
+                                let y_end = (y + sr).min(dh);
+                                let Some(sp) = p.slice_rows(y, y_end) else {
+                                    return false;
+                                };
+                                if !sp.is_unwidened(mode) {
+                                    return false;
+                                }
+                                y = y_end;
+                            }
+                            true
+                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
                             && !grid2d_nearest
                             && plan.is_unwidened(mode)
-                            && plan.slice_rows(0, strip_rows).is_some()
+                            && all_strips_unwidened(&plan, dst_h, strip_rows)
                         {
                             let row_bytes = dst_w * 4;
                             if let Some(return_mask) = direct_npy_mask {
@@ -1509,11 +1525,27 @@ impl GpuBackend {
                         };
                         let grid2d_nearest = matches!(plan, OwnedCoordPlan::Grid2D { .. })
                             && matches!(mode, GpuColormapMode::Nearest);
+                        // Pre-validate that every strip slice exists and stays unwidened so a
+                        // warped local strip can never recompute a different resampling kernel.
+                        let all_strips_unwidened = |p: &OwnedCoordPlan, dh: usize, sr: usize| {
+                            let mut y = 0usize;
+                            while y < dh {
+                                let y_end = (y + sr).min(dh);
+                                let Some(sp) = p.slice_rows(y, y_end) else {
+                                    return false;
+                                };
+                                if !sp.is_unwidened(mode) {
+                                    return false;
+                                }
+                                y = y_end;
+                            }
+                            true
+                        };
                         if total_bytes > BULK_STRIP_THRESHOLD_BYTES
                             && dst_h > strip_rows
                             && !grid2d_nearest
                             && plan.is_unwidened(mode)
-                            && plan.slice_rows(0, strip_rows).is_some()
+                            && all_strips_unwidened(&plan, dst_h, strip_rows)
                         {
                             let mut full_raw = Vec::with_capacity(total_bytes);
                             let mut y0 = 0usize;

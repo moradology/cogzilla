@@ -319,34 +319,14 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 _ => 1,
             }
         };
-        let out_bands = render_style_output_bands(bands);
-        let est_working_bytes = if engine.gpu.is_some()
-            && format == OutputFormat::Npy
-            && !use_exact_f64
-            && !widen_to_f64
-            && (2..=8).contains(&out_bands)
-            && width.saturating_mul(height) > 512 * 512
-        {
-            // Direct-into-.npy GPU strip assembly holds 1× final .npy allocation ((bands + mask)
-            // × 4 B/px) plus 1× host strip buffer (bands × width × 256 × 4).
-            let est_w = width.clamp(1, 4096) as usize;
-            let est_h = height.clamp(1, 4096) as usize;
-            let est_bands = out_bands + usize::from(return_mask);
-            let strip_scratch =
-                cogzilla_raster::checked_working_bytes(&[est_w, est_h.min(256), out_bands, 4])
-                    .unwrap_or(24 * 1024 * 1024);
-            cogzilla_raster::checked_working_bytes(&[est_w, est_h, est_bands, 4])
-                .and_then(|b| b.checked_add(strip_scratch))
-        } else {
-            estimate_bbox_working_bytes_with_mask_width(
-                width,
-                height,
-                bands,
-                use_exact_f64,
-                widen_to_f64,
-                mask_elem_bytes,
-            )
-        }
+        let est_working_bytes = estimate_bbox_working_bytes_with_mask_width(
+            width,
+            height,
+            bands,
+            use_exact_f64,
+            widen_to_f64,
+            mask_elem_bytes,
+        )
         .ok_or_else(|| {
             TilerError::Work(engine.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::BboxRender,

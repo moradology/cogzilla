@@ -4844,7 +4844,7 @@ impl GpuCoalescer {
                                         }
                                         let (req_bytes, _) =
                                             req.job.estimated_staging_and_slot_bytes();
-                                        if req_bytes > WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                                        if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
                                             bulk_q.push_back(req);
                                         } else if batch_staging_bytes.saturating_add(req_bytes)
                                             > max_frame_staging_bytes
