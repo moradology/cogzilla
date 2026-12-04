@@ -171,10 +171,11 @@ fn validate_suffix_content_range(content_range: Option<&str>) -> bool {
 /// Key invariants enforced uniformly across all transports:
 /// 1. Transient statuses (`429`, `500`, `502`, `503`, `504`) return [`ReadDecision::Retryable`].
 /// 2. `412 Precondition Failed` with a pinned validator returns [`IoError::SourceChanged`].
-/// 3. `416 Range Not Satisfiable` with a pinned validator runs fail-closed
-///    [`RemoteValidator::check_headers`] (`if_match_sent = false`) so a shrunk/rotated object
-///    surfaces [`IoError::SourceChanged`] instead of silently returning `416` or empty bytes;
-///    otherwise returns [`ReadDecision::Unsatisfiable`].
+/// 3. `416 Range Not Satisfiable` with a pinned validator runs [`RemoteValidator::check_headers`]
+///    with `if_match_sent`: an echoed differing validator returns [`IoError::SourceChanged`], a
+///    bare `416` after sending `If-Match` (e.g. S3 on a truncated object) returns
+///    [`ReadDecision::Unsatisfiable`], and a bare `416` under `VerifyEcho` (`if_match_sent == false`)
+///    fails closed with [`IoError::SourceChanged`].
 /// 4. On `200` and `206`, validator verification runs **before** range/shape checks so a stale
 ///    validator always surfaces [`IoError::SourceChanged`] rather than [`IoError::RangeNotSupported`].
 /// 5. On `206`, `multipart/byteranges` is rejected and `ReadShape::From(start)` validates that
@@ -211,7 +212,7 @@ pub fn classify_read(
         }
         416 => {
             if let Some(v) = pinned {
-                v.check_headers(spec.url_redacted, etag, last_modified, false)?;
+                v.check_headers(spec.url_redacted, etag, last_modified, if_match_sent)?;
             }
             Ok(ReadDecision::Unsatisfiable)
         }
@@ -442,6 +443,8 @@ mod tests {
     #[test]
     fn status_416_with_changed_or_missing_validator_surfaces_source_changed() {
         let pin = strong_pin();
+        let weak = weak_pin();
+        let lm_only = lm_only_pin();
         let changed_416 = ResponseHead {
             status: 416,
             content_length: Some(0),
@@ -456,20 +459,45 @@ mod tests {
             validators: ValidatorHeaders::default(),
             ..changed_416
         };
+        let base_spec = ReadSpec {
+            url_redacted: URL,
+            shape: ReadShape::From(4096),
+            pin: PinPolicy::IfMatchWhenStrong(Some(&pin)),
+            max_full_response_len: None,
+        };
+
+        // Changed ETag always surfaces SourceChanged regardless of pin policy.
         for pin_policy in [
             PinPolicy::IfMatchWhenStrong(Some(&pin)),
             PinPolicy::VerifyEcho(Some(&pin)),
         ] {
             let spec = ReadSpec {
-                url_redacted: URL,
-                shape: ReadShape::From(4096),
                 pin: pin_policy,
-                max_full_response_len: None,
+                ..base_spec
             };
             assert!(matches!(
                 classify_read(&spec, &changed_416),
                 Err(IoError::SourceChanged { .. })
             ));
+        }
+
+        // IfMatchWhenStrong with strong ETag sent If-Match: a bare 416 without echoed ETag
+        // (e.g. S3 on a truncated object) returns Unsatisfiable instead of SourceChanged.
+        assert_eq!(
+            classify_read(&base_spec, &missing_416).unwrap(),
+            ReadDecision::Unsatisfiable
+        );
+
+        // VerifyEcho (no If-Match sent) and weak/LM-only pins fail closed on a bare 416.
+        for pin_policy in [
+            PinPolicy::VerifyEcho(Some(&pin)),
+            PinPolicy::IfMatchWhenStrong(Some(&weak)),
+            PinPolicy::IfMatchWhenStrong(Some(&lm_only)),
+        ] {
+            let spec = ReadSpec {
+                pin: pin_policy,
+                ..base_spec
+            };
             assert!(matches!(
                 classify_read(&spec, &missing_416),
                 Err(IoError::SourceChanged { .. })
@@ -724,6 +752,22 @@ mod tests {
         );
         assert_eq!(
             parse_range_header_shape(Some("bytes=abc-9")),
+            ReadShape::UnsupportedRange
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("bytes=100-")),
+            ReadShape::From(100)
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("bytes=0-1023")),
+            ReadShape::From(0)
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("bytes=100")),
+            ReadShape::UnsupportedRange
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("")),
             ReadShape::UnsupportedRange
         );
 

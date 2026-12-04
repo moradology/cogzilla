@@ -2861,6 +2861,63 @@ mod uri_tests {
     }
 
     #[tokio::test]
+    async fn s3_bare_416_under_strong_etag_pin_returns_http_status_416_1901() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                Content-Range: bytes */64\r\n\
+                Content-Length: 0\r\n\
+                Connection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let validator = crate::error::RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let err = fetch_s3_range_with_meta(
+            &S3RequestContext {
+                client: &client,
+                cfg: &cfg,
+                dynamic_creds: None,
+                limiter: None,
+                metrics: None,
+            },
+            "test-bucket",
+            "truncated.tif",
+            "bytes=4096-8191",
+            4096,
+            Some(&validator),
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+
+        assert!(
+            matches!(err, IoError::HttpStatus { status: 416, .. }),
+            "expected HttpStatus 416 on bare S3 416 under strong ETag pin, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

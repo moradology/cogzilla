@@ -1467,7 +1467,11 @@ impl FetchByteStore {
             } else {
                 let spec = crate::range_classify::ReadSpec {
                     url_redacted: &redacted_url,
-                    shape: crate::range_classify::ReadShape::From(start),
+                    shape: if hdrs.status == 200 {
+                        crate::range_classify::ReadShape::Suffix
+                    } else {
+                        crate::range_classify::ReadShape::From(start)
+                    },
                     pin: crate::range_classify::PinPolicy::VerifyEcho(None),
                     max_full_response_len: Some(cap as u64),
                 };
@@ -1628,6 +1632,10 @@ impl FetchByteStore {
                     status: hdrs.status,
                     url: redacted_url,
                 })
+            }
+            Err(IoError::RangeNotSupported { .. }) if hdrs.status == 206 => {
+                Self::cancel_response_body(&resp);
+                Ok(None)
             }
             Err(err) => {
                 if hdrs.status == 412 || matches!(err, IoError::SourceChanged { .. }) {

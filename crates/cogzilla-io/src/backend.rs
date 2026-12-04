@@ -15,8 +15,6 @@ use crate::cloud::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use crate::error::io_error_from_reqwest;
-#[cfg(test)]
-use crate::error::parse_range_header_start;
 pub use crate::error::{
     ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
     redact_http_url, validate_content_range_headers,
@@ -1103,7 +1101,7 @@ impl CogSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_range_header_start, redact_http_url, validate_content_range_headers};
+    use super::{redact_http_url, validate_content_range_headers};
 
     #[test]
     fn redact_http_url_strips_credentials_query_and_fragment() {
@@ -1133,9 +1131,6 @@ mod tests {
             None,
             4096
         ));
-        assert_eq!(parse_range_header_start("bytes=262144-524287"), Some(262144));
-        assert_eq!(parse_range_header_start("bytes=0-1023"), Some(0));
-        assert_eq!(parse_range_header_start("items=0-10"), None);
     }
 
     #[test]

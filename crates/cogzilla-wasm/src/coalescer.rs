@@ -444,7 +444,7 @@ pub(crate) mod wasm_impl {
 
         let resp_headers = js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers"))
             .unwrap_or(JsValue::NULL);
-        let hdrs = cogzilla_io::byte_store::BrowserResponseHeaders::from_lookup(status, |name| {
+        let hdrs = cogzilla_tiler::BrowserResponseHeaders::from_lookup(status, |name| {
             let f = js_sys::Reflect::get(&resp_headers, &JsValue::from_str("get"))
                 .ok()?
                 .dyn_into::<js_sys::Function>()
@@ -454,33 +454,31 @@ pub(crate) mod wasm_impl {
                 .as_string()
         });
 
-        let redacted_url = cogzilla_io::redact_http_url(uri);
-        let cap = cogzilla_io::byte_store::ignored_range_200_cap(span_len);
-        let spec = cogzilla_io::range_classify::ReadSpec {
+        let redacted_url = cogzilla_tiler::redact_http_url(uri);
+        let cap = cogzilla_tiler::ignored_range_200_cap(span_len);
+        let spec = cogzilla_tiler::ReadSpec {
             url_redacted: &redacted_url,
-            shape: cogzilla_io::range_classify::ReadShape::From(span_start),
-            pin: cogzilla_io::range_classify::PinPolicy::VerifyEcho(validator),
+            shape: cogzilla_tiler::ReadShape::From(span_start),
+            pin: cogzilla_tiler::PinPolicy::VerifyEcho(validator),
             max_full_response_len: Some(cap as u64),
         };
-        let total_size = match cogzilla_io::range_classify::classify_read(&spec, &hdrs.as_head()) {
-            Ok(cogzilla_io::range_classify::ReadDecision::Partial { total }) => total,
-            Ok(cogzilla_io::range_classify::ReadDecision::Full) => {
+        let total_size = match cogzilla_tiler::classify_read(&spec, &hdrs.as_head()) {
+            Ok(cogzilla_tiler::ReadDecision::Partial { total }) => total,
+            Ok(cogzilla_tiler::ReadDecision::Full) => {
                 // Valid 200 OK (offset 0, bounded): fall back to FetchByteStore for bounded 200 buffering.
                 cancel_resp_body();
                 return Ok(false);
             }
-            Ok(cogzilla_io::range_classify::ReadDecision::Unsatisfiable) => {
+            Ok(cogzilla_tiler::ReadDecision::Unsatisfiable) => {
                 // Invalidate known size immediately on first 416 response before fallback.
                 inner.invalidate_known_size(uri);
                 cancel_resp_body();
                 return Ok(false);
             }
-            Ok(cogzilla_io::range_classify::ReadDecision::Retryable) => {
+            Ok(cogzilla_tiler::ReadDecision::Retryable) => {
+                // Transient 429/5xx: fall back to FetchByteStore for a second attempt.
                 cancel_resp_body();
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: redacted_url,
-                });
+                return Ok(false);
             }
             Err(err) => {
                 if status == 412 || status == 416 || matches!(err, IoError::SourceChanged { .. }) {
@@ -1064,8 +1062,10 @@ pub(crate) mod wasm_impl {
 #[cfg(test)]
 mod tests {
     use super::CoalescerConfig;
-    use cogzilla_io::{parse_content_range_total_str, validate_content_range_headers};
-    use cogzilla_tiler::{TileByteReq, coalesce_ranges};
+    use cogzilla_tiler::{
+        TileByteReq, coalesce_ranges, parse_content_range_total_str,
+        validate_content_range_headers,
+    };
 
     #[test]
     fn default_config_uses_1ms_window_streaming_and_32k_gap_coalescing() {

@@ -404,23 +404,6 @@ pub fn validate_content_range_headers(
     start_str.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
-/// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value
-/// (case-insensitive `bytes=` unit per RFC 9110 §14.1).
-#[cfg(test)]
-pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
-    let trimmed = range_header.trim();
-    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
-        return None;
-    }
-    let rest = &trimmed[6..];
-    let (start_str, _) = rest.split_once('-')?;
-    let start_str = start_str.trim();
-    if start_str.is_empty() {
-        return None;
-    }
-    start_str.parse::<u64>().ok()
-}
-
 /// Extract the total object length from a `Content-Range: bytes <start>-<end>/<total>` string.
 /// Returns `None` when malformed or using unknown length `/*`.
 pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
@@ -747,13 +730,6 @@ mod tests {
             Some("bytes 0-10/100"),
             0
         ));
-
-        // parse_range_header_start edge cases
-        assert_eq!(parse_range_header_start("bytes=100-"), Some(100));
-        assert_eq!(parse_range_header_start("bytes=-500"), None);
-        assert_eq!(parse_range_header_start("bytes=abc-500"), None);
-        assert_eq!(parse_range_header_start("bytes=100"), None);
-        assert_eq!(parse_range_header_start(""), None);
     }
 
     #[test]
