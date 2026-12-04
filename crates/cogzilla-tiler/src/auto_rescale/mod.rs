@@ -21,7 +21,7 @@ use cogzilla_kernel::ExprProgram;
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
-use cogzilla_io::SyncMap;
+use cogzilla_io::{ByteBudget, StampedMapEvictTarget, SyncMap};
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
 pub const MAX_SKETCH_SAMPLES: usize = 65_536;
@@ -97,7 +97,7 @@ pub struct AutoRescaleCache {
     /// Stores a bounded ring of recently evicted source IDs so an in-flight sample cannot
     /// publish an orphaned sketch after `evict_sources()` runs.
     publish_lock: std::sync::RwLock<VecDeque<u64>>,
-    clock: AtomicU64,
+    budget: ByteBudget,
 }
 
 impl std::fmt::Debug for AutoRescaleCache {
@@ -116,13 +116,17 @@ impl Default for AutoRescaleCache {
 
 impl AutoRescaleCache {
     pub fn new() -> Self {
+        Self::with_capacity(MAX_CACHED_SKETCHES)
+    }
+
+    fn with_capacity(max_sketches: usize) -> Self {
         Self {
             sketches: SyncMap::new(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inflight: SyncMap::new(),
             clear_epoch: AtomicU64::new(0),
             publish_lock: std::sync::RwLock::new(VecDeque::new()),
-            clock: AtomicU64::new(0),
+            budget: ByteBudget::new(max_sketches.max(1) as u64),
         }
     }
 
@@ -191,22 +195,13 @@ impl AutoRescaleCache {
 
     pub fn get_cached(&self, key: &str) -> Option<Arc<Vec<f64>>> {
         self.sketches.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
+            self.budget.touch_hit(&entry.stamp);
             Arc::clone(&entry.sorted)
         })
     }
 
     fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>, source_ids: &[u64]) {
-        if self.sketches.len() >= MAX_CACHED_SKETCHES
-            && !self.sketches.contains_key(&key)
-            && let Some(oldest) = self
-                .sketches
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-        {
-            self.sketches.remove(&oldest);
-        }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = self.budget.touch();
         self.sketches.insert(
             key,
             CachedSketch {
@@ -215,6 +210,10 @@ impl AutoRescaleCache {
                 stamp: AtomicU64::new(ts),
             },
         );
+        if (self.sketches.len() as u64) > self.budget.max_bytes() {
+            let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
+            self.budget.evict_to_budget(&target);
+        }
     }
 
     /// Return cached sketch for `key` or coalesce concurrent callers so `sample_fn` executes once.
@@ -849,5 +848,24 @@ mod tests {
             .unwrap();
         assert_eq!(v2.as_slice(), &[10.0, 20.0]);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
+        let cache = AutoRescaleCache::with_capacity(4);
+        for name in ["s_a", "s_b", "s_c", "s_d"] {
+            cache.insert_bounded(name.into(), Arc::new(vec![1.0, 2.0]), &[]);
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Touch s_a so s_b becomes the coldest sketch.
+        assert!(cache.get_cached("s_a").is_some());
+
+        // Inserting s_e past capacity evicts cold s_b while preserving hot s_a and new s_e.
+        cache.insert_bounded("s_e".into(), Arc::new(vec![3.0, 4.0]), &[]);
+        assert!(cache.len() <= 4);
+        assert!(cache.get_cached("s_b").is_none());
+        assert!(cache.get_cached("s_a").is_some());
+        assert!(cache.get_cached("s_e").is_some());
     }
 }
