@@ -479,9 +479,13 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     pixels.push(src.sample_f64_checked(c as i32, r as i32));
                 }
             }
+            let mut f64_opts = opts.clone();
+            if f64_opts.hist_dtype.is_none() {
+                f64_opts.hist_dtype = Some(HistDtype::Float64);
+            }
             compute_typed_weighted_f64_band_stats(
                 &pixels,
-                &zone.weighted_params(area_weighted, var_name, opts),
+                &zone.weighted_params(area_weighted, var_name, &f64_opts),
             )
         } else {
             let mut pixels = Vec::with_capacity(win_len);

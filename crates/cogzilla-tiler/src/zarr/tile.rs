@@ -769,7 +769,11 @@ pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
                     pixels.push(src.sample_f64_checked(c, r));
                 }
             }
-            compute_f64_band_stats(&pixels, &sel_var.name, opts)
+            let mut f64_opts = opts.clone();
+            if f64_opts.hist_dtype.is_none() {
+                f64_opts.hist_dtype = Some(HistDtype::Float64);
+            }
+            compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
             let gpu_b1 = if !opts.categorical
                 && opts.histogram_edges.is_none()
@@ -1537,7 +1541,12 @@ mod tests {
             assert!((f64_stats["b1"]["mean"].as_f64().unwrap() - 1_000_001.875).abs() < 1e-6);
         }
 
-        fn insert_v3_3d_f64_const_store(mem: &MemoryByteStore, base: &str, fill_val: f64) {
+        fn insert_v3_3d_f64_temporal_store(
+            mem: &MemoryByteStore,
+            base: &str,
+            slice0_val: f64,
+            slice1_val: f64,
+        ) {
             let root = json!({
                 "zarr_format": 3,
                 "node_type": "group",
@@ -1610,9 +1619,8 @@ mod tests {
                 f64_bytes(&[-1.5, -0.5, 0.5, 1.5]),
             );
             mem.insert(format!("{base}/y/c/0"), f64_bytes(&[0.5, -0.5]));
-            let slice_bytes = f64_bytes(&[fill_val; 8]);
-            mem.insert(format!("{base}/elev/c/0/0/0"), slice_bytes.clone());
-            mem.insert(format!("{base}/elev/c/1/0/0"), slice_bytes);
+            mem.insert(format!("{base}/elev/c/0/0/0"), f64_bytes(&[slice0_val; 8]));
+            mem.insert(format!("{base}/elev/c/1/0/0"), f64_bytes(&[slice1_val; 8]));
         }
 
         #[tokio::test]
@@ -1635,9 +1643,20 @@ mod tests {
             let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_gj, None).unwrap();
             let stats_opts = StatsOptions::default();
 
-            for (label, expected) in [("precise", 1.00000002_f64), ("large", 1e40_f64)] {
+            let assert_f64_close = |actual: Option<f64>, expected: f64, ctx: &str| {
+                let v = actual.unwrap_or_else(|| panic!("{ctx}: expected {expected}, got None"));
+                assert!(
+                    (v - expected).abs() <= expected.abs() * 1e-12,
+                    "{ctx}: expected {expected}, got {v}"
+                );
+            };
+
+            for (label, s0, s1, expected) in [
+                ("precise", 1.00000001_f64, 1.00000003_f64, 1.00000002_f64),
+                ("large", 0.5e40_f64, 1.5e40_f64, 1e40_f64),
+            ] {
                 let uri = format!("mem://zarr-tile-test/temporal-f64-{label}.zarr");
-                insert_v3_3d_f64_const_store(&mem, &uri, expected);
+                insert_v3_3d_f64_temporal_store(&mem, &uri, s0, s1);
                 let asset = open_test_asset(&mem, &uri, "elev").await;
                 let sel_var = asset.selected_variable();
                 let temporal_sel = ZarrBandSelection::Temporal(TemporalPlan {
@@ -1678,9 +1697,16 @@ mod tests {
                 let whole_b1 = &whole["b1"];
                 assert_eq!(whole_b1["valid_pixels"].as_u64(), Some(8), "{label} whole valid_pixels");
                 assert_eq!(whole_b1["masked_pixels"].as_u64(), Some(0), "{label} whole masked_pixels");
-                assert_eq!(whole_b1["min"].as_f64(), Some(expected), "{label} whole min");
-                assert_eq!(whole_b1["max"].as_f64(), Some(expected), "{label} whole max");
-                assert_eq!(whole_b1["mean"].as_f64(), Some(expected), "{label} whole mean");
+                assert_f64_close(whole_b1["min"].as_f64(), expected, &format!("{label} whole min"));
+                assert_f64_close(whole_b1["max"].as_f64(), expected, &format!("{label} whole max"));
+                assert_f64_close(whole_b1["mean"].as_f64(), expected, &format!("{label} whole mean"));
+                let whole_hist_sum: f64 = whole_b1["histogram"][0]
+                    .as_array()
+                    .expect("whole histogram counts")
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .sum();
+                assert_eq!(whole_hist_sum, 8.0, "{label} whole histogram count sum");
 
                 // 2. Polygon temporal statistics with area_weighted = false (#1880).
                 let poly = compute_zarr_mask_stats(&ZarrMaskStatsParams {
@@ -1704,13 +1730,16 @@ mod tests {
                 let poly_b1 = &poly["b1"];
                 assert_eq!(poly_b1["valid_pixels"].as_f64(), Some(8.0), "{label} poly valid_pixels");
                 assert_eq!(poly_b1["masked_pixels"].as_f64(), Some(0.0), "{label} poly masked_pixels");
-                assert_eq!(poly_b1["min"].as_f64(), Some(expected), "{label} poly min");
-                assert_eq!(poly_b1["max"].as_f64(), Some(expected), "{label} poly max");
-                let poly_mean = poly_b1["mean"].as_f64().expect("{label} poly mean");
-                assert!(
-                    (poly_mean - expected).abs() <= expected.abs() * 1e-12,
-                    "{label} poly mean: expected {expected}, got {poly_mean}"
-                );
+                assert_f64_close(poly_b1["min"].as_f64(), expected, &format!("{label} poly min"));
+                assert_f64_close(poly_b1["max"].as_f64(), expected, &format!("{label} poly max"));
+                assert_f64_close(poly_b1["mean"].as_f64(), expected, &format!("{label} poly mean"));
+                let poly_hist_sum: f64 = poly_b1["histogram"][0]
+                    .as_array()
+                    .expect("poly histogram counts")
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .sum();
+                assert_eq!(poly_hist_sum, 8.0, "{label} poly histogram count sum");
             }
         }
     }
