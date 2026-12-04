@@ -52,6 +52,7 @@ pub struct CrsMosaicParams<'a> {
     pub has_rescale: bool,
     pub want_array: bool,
     pub tiff: bool,
+    pub has_expr: bool,
     pub has_algorithm: bool,
     pub format: Option<(OutputFormat, &'static str)>,
     pub explicit_jpg: bool,
@@ -208,7 +209,8 @@ where
         if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
             let count = value_bands(&bands);
             let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
-            let needs_raw_score = method.accepts_quality_expr()
+            let needs_raw_score = p.has_expr
+                && method.accepts_quality_expr()
                 && data_bands >= 1
                 && !band_request_is_full_identity(&bands, data_bands);
             let score_count = if needs_raw_score {
@@ -779,6 +781,7 @@ mod tests {
             has_rescale: false,
             want_array: false,
             tiff: false,
+            has_expr: false,
             has_algorithm: false,
             format: None,
             explicit_jpg: false,
@@ -1205,6 +1208,7 @@ mod tests {
             p.fixed_dims = Some((4, 4));
             p.selection = Some(sel);
             p.quality_expr = Some("b2");
+            p.has_expr = true;
             p.want_array = true;
             p.return_mask = false;
             let prog_c = prog.clone();
@@ -1322,6 +1326,7 @@ mod tests {
         p_sb.fixed_dims = Some((4, 4));
         p_sb.selection = Some(Selection::QualityHigh);
         p_sb.quality_expr = Some("b2");
+        p_sb.has_expr = true;
         p_sb.want_array = true;
         p_sb.return_mask = false;
         let cb_sb = CrsMosaicCallbacks {
@@ -1442,6 +1447,68 @@ mod tests {
             vals_malb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
             "multi-asset LastBandHigh last-asset nodata: expected 20.0, got {:?}",
             &vals_malb[..4]
+        );
+    }
+
+    #[tokio::test]
+    async fn crs_mosaic_bidx_without_expression_scores_selected_band() {
+        // bidx=2&quality_expr=b1&pixel_selection=quality_high (no expression -> has_expr=false)
+        // Scene 1: (10, 200, 50, 90), Scene 2: (20, 100, 150, 10)
+        // Selected band is band 2 (200 vs 100), so `quality_expr=b1` must score 200 vs 100 -> scene 1 (200) wins.
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        store.insert(
+            "mem://crs_bidx_s1.tif",
+            make_cog(4, 4, 4, bbox, 4326, SampleType::Float32, None, |b, _, _| {
+                [10.0, 200.0, 50.0, 90.0][b]
+            }),
+        );
+        store.insert(
+            "mem://crs_bidx_s2.tif",
+            make_cog(4, 4, 4, bbox, 4326, SampleType::Float32, None, |b, _, _| {
+                [20.0, 100.0, 150.0, 10.0][b]
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![
+            vec!["mem://crs_bidx_s1.tif".to_string()],
+            vec!["mem://crs_bidx_s2.tif".to_string()],
+        ];
+        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p.fixed_dims = Some((4, 4));
+        p.selection = Some(Selection::QualityHigh);
+        p.quality_expr = Some("b1");
+        p.has_expr = false;
+        p.want_array = true;
+        p.return_mask = false;
+        let cb = CrsMosaicCallbacks {
+            build_bands: |_: &OpenedCog, _: usize| {
+                Ok((
+                    BandRequest::Single {
+                        band_1based: 2,
+                        rescale: (0.0, 255.0),
+                        colormap: ColormapName::Grayscale,
+                    },
+                    false,
+                    false,
+                ))
+            },
+            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
+        };
+        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let vals: Vec<f32> = npy[10 + hdr_len..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert!(
+            vals.iter().all(|&v| (v - 200.0).abs() < 1e-4),
+            "bidx=2&quality_expr=b1 without expression: expected scene 1 (200.0), got {:?}",
+            &vals[..4]
         );
     }
 }

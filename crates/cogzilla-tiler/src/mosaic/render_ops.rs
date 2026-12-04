@@ -730,6 +730,7 @@ where
                 &mut local_err,
             );
             let score_raw = if matches!(step, Ok(SceneRenderStep::Rendered(_)))
+                && opts.has_expr
                 && method.accepts_quality_expr()
                 && data_bands >= 1
                 && !style_is_full_identity_bands(&scene_bands, data_bands)
@@ -2290,6 +2291,242 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(raw.len(), px * 4);
+            let vals: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert!(
+                vals.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "quality_expr={quality_expr} method={method:?}: expected {expected}, got {:?}",
+                &vals[..4]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::ColormapName;
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        let bbox_3857 = [w, s, e, n];
+        let tile_size = 8u32;
+        let px = (tile_size * tile_size) as usize;
+
+        let make_4band = |bands: [f64; 4]| -> Vec<u8> {
+            let mut vals = Vec::with_capacity(4 * px);
+            for b in bands {
+                vals.extend(std::iter::repeat_n(b, px));
+            }
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                4,
+                SampleType::Float32,
+                None,
+                GeoTiffGridSpec {
+                    width: tile_size,
+                    height: tile_size,
+                    bbox: bbox_3857,
+                    epsg: 3857,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        // bidx=2&quality_expr=b1&pixel_selection=quality_high (no expression -> has_expr=false)
+        // Scene 1: (10, 200, 50, 90), Scene 2: (20, 100, 150, 10) -> scene 1 (200) must win!
+        let store = MemoryByteStore::new();
+        store.insert("mem://render_ops_bidx_s1.tif", make_4band([10.0, 200.0, 50.0, 90.0]));
+        store.insert("mem://render_ops_bidx_s2.tif", make_4band([20.0, 100.0, 150.0, 10.0]));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![
+            vec!["mem://render_ops_bidx_s1.tif".to_string()],
+            vec!["mem://render_ops_bidx_s2.tif".to_string()],
+        ];
+
+        let mut failed = Vec::new();
+        let raw = render_mosaic_scenes_pixel_selection(
+            &tiler,
+            &scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size,
+                style: RenderStyle::SingleBand {
+                    band_1based: 2,
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+                unscale: false,
+            },
+            &MosaicTileRenderOpts {
+                pixel_selection: Selection::QualityHigh,
+                nodata: None,
+                buffer: 0.0,
+                unscale: false,
+                return_mask: true,
+                bidx_empty: false,
+                has_expr: false,
+                has_algorithm: false,
+                has_custom_colormap: false,
+                colormap_explicit: false,
+                color_formula: None,
+                quality_expr: Some("b1"),
+            },
+            &mut failed,
+            MosaicPixelSelectionCallbacks {
+                apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
+                paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                    Ok(Vec::new())
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw.len(), px * 4);
+        let vals: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert!(
+            vals.iter().all(|&v| (v - 200.0).abs() < 1e-4),
+            "bidx=2&quality_expr=b1 without expression: expected scene 1 (200.0), got {:?}",
+            &vals[..4]
+        );
+    }
+
+    #[tokio::test]
+    async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::{ColormapName, ExprProgram};
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        let bbox_3857 = [w, s, e, n];
+        let tile_size = 8u32;
+        let px = (tile_size * tile_size) as usize;
+
+        let make_cog = |b1: f64, b2: f64, nodata: Option<f64>| -> Vec<u8> {
+            let mut vals = Vec::with_capacity(2 * px);
+            vals.extend(std::iter::repeat_n(b1, px));
+            vals.extend(std::iter::repeat_n(b2, px));
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                2,
+                SampleType::Float32,
+                nodata,
+                GeoTiffGridSpec {
+                    width: tile_size,
+                    height: tile_size,
+                    bbox: bbox_3857,
+                    epsg: 3857,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        let store = MemoryByteStore::new();
+        // Case 1: expression=(b1-b2)/(b1+b2)&quality_expr=b1&pixel_selection=quality_low
+        // Scene 1: (0, 0) -> 0/0=NaN, raw b1=0; Scene 2: (3, 1) -> 0.5, raw b1=3 -> Scene 2 (0.5) must win!
+        store.insert("mem://render_ops_nan_div_s1.tif", make_cog(0.0, 0.0, None));
+        store.insert("mem://render_ops_nan_div_s2.tif", make_cog(3.0, 1.0, None));
+        // Case 2: expression=b1&quality_expr=b2&pixel_selection=quality_high with nodata in b1
+        // Scene 1: (-9999, 90) with nodata=-9999 -> b1=NaN, raw b2=90; Scene 2: (80, 10) -> b1=80, raw b2=10 -> Scene 2 (80) must win!
+        store.insert("mem://render_ops_nan_nd_s1.tif", make_cog(-9999.0, 90.0, Some(-9999.0)));
+        store.insert("mem://render_ops_nan_nd_s2.tif", make_cog(80.0, 10.0, Some(-9999.0)));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        let div_prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
+        let b1_prog = ExprProgram::compile("b1").unwrap();
+
+        for (scenes, style, quality_expr, method, expected) in [
+            (
+                vec![
+                    vec!["mem://render_ops_nan_div_s1.tif".to_string()],
+                    vec!["mem://render_ops_nan_div_s2.tif".to_string()],
+                ],
+                RenderStyle::ExprVm {
+                    prog: div_prog,
+                    rescale: (-1.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b1",
+                Selection::QualityLow,
+                0.5f32,
+            ),
+            (
+                vec![
+                    vec!["mem://render_ops_nan_nd_s1.tif".to_string()],
+                    vec!["mem://render_ops_nan_nd_s2.tif".to_string()],
+                ],
+                RenderStyle::ExprVm {
+                    prog: b1_prog,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                "b2",
+                Selection::QualityHigh,
+                80.0f32,
+            ),
+        ] {
+            let mut failed = Vec::new();
+            let raw = render_mosaic_scenes_pixel_selection(
+                &tiler,
+                &scenes,
+                MosaicTileSpec {
+                    tile,
+                    tile_size,
+                    style,
+                    resample: ResampleMode::Nearest,
+                    format: OutputFormat::RawF32,
+                    unscale: false,
+                },
+                &MosaicTileRenderOpts {
+                    pixel_selection: method,
+                    nodata: None,
+                    buffer: 0.0,
+                    unscale: false,
+                    return_mask: true,
+                    bidx_empty: false,
+                    has_expr: true,
+                    has_algorithm: false,
+                    has_custom_colormap: false,
+                    colormap_explicit: false,
+                    color_formula: None,
+                    quality_expr: Some(quality_expr),
+                },
+                &mut failed,
+                MosaicPixelSelectionCallbacks {
+                    apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                    resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                    resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
+                    paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                        Ok(Vec::new())
+                    },
+                },
+            )
+            .await
+            .unwrap();
             let vals: Vec<f32> = raw
                 .as_chunks::<4>()
                 .0

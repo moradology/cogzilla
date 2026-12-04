@@ -1988,4 +1988,78 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn quality_expr_skips_nan_expression_output_in_planes() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        // Case 1: expression=(b1-b2)/(b1+b2)&quality_expr=b1&pixel_selection=quality_low
+        // Scene 1: (0, nodata, 0) -> expression output is NaN while raw b1=0 (lowest score);
+        // Scene 2: (3, 1, 0) -> expression output is 0.5, raw b1=3 -> Scene 2 (0.5) must win!
+        store.insert(
+            "mem://planes_nan_div_s1.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [0.0, -9999.0, 0.0][b]
+            }),
+        );
+        store.insert(
+            "mem://planes_nan_div_s2.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [3.0, 1.0, 0.0][b]
+            }),
+        );
+        // Case 2: expression=b1&quality_expr=b2&pixel_selection=quality_high with nodata in b1
+        // Scene 1: (-9999, 90, 0) with nodata=-9999 -> b1=NaN, raw b2=90; Scene 2: (80, 10, 0) -> Scene 2 (80) wins!
+        store.insert(
+            "mem://planes_nan_nd_s1.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [-9999.0, 90.0, 0.0][b]
+            }),
+        );
+        store.insert(
+            "mem://planes_nan_nd_s2.tif",
+            make_typed_cog(3, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
+                [80.0, 10.0, 0.0][b]
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        for (scenes, expr, qexpr, sel, expected) in [
+            (
+                vec![
+                    vec!["mem://planes_nan_div_s1.tif".to_string()],
+                    vec!["mem://planes_nan_div_s2.tif".to_string()],
+                ],
+                "(b1-b2)/(b1+b2)",
+                "b1",
+                Selection::QualityLow,
+                0.5f32,
+            ),
+            (
+                vec![
+                    vec!["mem://planes_nan_nd_s1.tif".to_string()],
+                    vec!["mem://planes_nan_nd_s2.tif".to_string()],
+                ],
+                "b1",
+                "b2",
+                Selection::QualityHigh,
+                80.0f32,
+            ),
+        ] {
+            let mut pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: Some(vec![1, 2]), expression: None }],
+                make_part_window(bbox, 4, 4, None, false),
+            );
+            pt.expression = Some(expr.into());
+            pt.selection = sel;
+            pt.quality_expr = Some(qexpr.into());
+            let (out, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+            assert_eq!(out.bands, 1);
+            assert!(
+                out.values.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "expr={expr} qexpr={qexpr} sel={sel:?}: expected {expected}, got {:?}",
+                &out.values[..4]
+            );
+        }
+    }
 }

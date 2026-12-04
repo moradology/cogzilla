@@ -6,7 +6,6 @@ use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
@@ -590,6 +589,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cogzilla_raster::SampleType;
     use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     };
