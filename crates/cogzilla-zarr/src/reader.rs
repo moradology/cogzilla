@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
@@ -3048,6 +3049,20 @@ impl<'a> TemporalWindowRequest<'a> {
         slices: &'a [TemporalSlice],
         window: PixelWindow,
     ) -> Self {
+        Self::from_ranges(array_prefix, meta, dims, op, slices, window.cols(), window.rows())
+    }
+
+    /// Create a temporal reduction request from half-open column and row ranges.
+    /// Empty or reversed ranges produce an empty window after temporal validation.
+    pub fn from_ranges(
+        array_prefix: &'a str,
+        meta: &'a ArrayMeta,
+        dims: &'a ArrangedDims,
+        op: TemporalOp,
+        slices: &'a [TemporalSlice],
+        cols: Range<u32>,
+        rows: Range<u32>,
+    ) -> Self {
         Self {
             array_prefix,
             meta,
@@ -3057,10 +3072,10 @@ impl<'a> TemporalWindowRequest<'a> {
             op,
             params: TemporalParams::default(),
             slices,
-            x0: window.col_start(),
-            y0: window.row_start(),
-            x1: window.col_end(),
-            y1: window.row_end(),
+            x0: cols.start,
+            y0: rows.start,
+            x1: cols.end,
+            y1: rows.end,
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
