@@ -19,7 +19,7 @@ use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonla
 use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
@@ -430,22 +430,8 @@ async fn render_cog_raster_tile(
     let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
-    let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms} matrix"));
-    let (geobox, buffer_px, out_dim, out_bbox) = if pq.buffer.fract() == 0.0 {
-        let gb = GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
-        let buf_px = pq.buffer as u32;
-        let (dim, bbox) = if buf_px == 0 {
-            (treq.tile_size, gb.bounds())
-        } else {
-            let p = gb.pad_pixels(buf_px)?;
-            (p.width, p.bounds())
-        };
-        (gb, buf_px, dim, bbox)
-    } else {
-        let bbox = tms_def.tile_bounds(z, x, y, pq.buffer, treq.tile_size).ok_or_else(oob)?;
-        let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
-        (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?.try_with_epsg(tms_def.epsg)?, 0, out_dim, bbox)
-    };
+    let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
+        build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer)?;
 
     let mut plan = RenderPlan {
         style: treq.style,

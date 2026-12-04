@@ -308,6 +308,11 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     mode: EpochFootprintMode,
     max_scenes_per_tile: usize,
 ) -> Result<CompositeWindowsPointResult, TilerError> {
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NoContent);
     };
@@ -382,7 +387,8 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                         ));
                     }
                     raw_nb_opt = Some(nb);
-                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, quality_expr)
+                    let win_qe = quality_expr.filter(|_| win.selection.accepts_quality_expr());
+                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, win_qe)
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);

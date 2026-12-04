@@ -46,8 +46,49 @@ pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &st
     resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await
 }
 
+/// Validate `pixel_selection*` and `quality_expr` pairing across the `num_windows` active
+/// temporal windows (`override.unwrap_or(pq.pixel_selection)`), ignoring unused window slots.
+pub(in crate::http) fn validate_bitemporal_quality_selection(
+    pq: &ParsedQuery,
+    num_windows: usize,
+) -> Result<(), String> {
+    let slots = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
+    let mut requires = None;
+    let mut any_accepts = false;
+    let mut active_names: Vec<String> = Vec::new();
+    for sel in slots[..num_windows.min(4)].iter().map(|s| s.unwrap_or(pq.pixel_selection)) {
+        if sel.requires_quality_expr() && requires.is_none() {
+            requires = Some(sel);
+        }
+        if sel.accepts_quality_expr() {
+            any_accepts = true;
+        }
+        let name = sel.name().into_owned();
+        if !active_names.contains(&name) {
+            active_names.push(name);
+        }
+    }
+    if let Some(sel) = requires
+        && pq.quality_expr.is_none()
+    {
+        return Err(format!("pixel_selection={} requires ?quality_expr=...", sel.name()));
+    }
+    if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr")) && !any_accepts {
+        let got = if active_names.is_empty() {
+            pq.pixel_selection.name().into_owned()
+        } else {
+            active_names.join(", ")
+        };
+        return Err(format!(
+            "quality_expr requires pixel_selection=quality_high or quality_low (got {got})"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, EngineError> {
-    let raw = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
+    let raw: Vec<_> = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
+    validate_bitemporal_quality_selection(pq, raw.len()).map_err(EngineError::BadRequest)?;
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
         pq.has_percentile_rescale(), pq.expr_raw.is_some(), raw, pq.pixel_selection,
     )
@@ -249,7 +290,7 @@ where
         }.await,
         (&Method::GET, ["bbox", bbox_seg]) | (&Method::GET, ["bbox", bbox_seg, _]) => async {
             let Some((raw_bbox, bbox_ext)) = crate::http::parsing::parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
-            let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext((sub.len() == 3).then_some(sub[2]), bbox_ext)?);
+            let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(sub.get(2).copied(), bbox_ext)?);
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.coord_crs_epsg, pq.coord_crs_3857, explicit_dims, pq.max_size, pq.width, pq.height)?;
             let (b, ct, used) = render_temporal_mosaic_bbox(
@@ -575,7 +616,7 @@ mod tests {
                 forwarded_prefix: "",
                 if_none_match: None,
             },
-            catalog,
+            Arc::clone(&catalog),
             Method::POST,
             &["feature.png"],
             parse_query(None),
@@ -585,5 +626,66 @@ mod tests {
         assert_eq!(resp_bad_feat.status(), StatusCode::BAD_REQUEST);
         let feat_body = resp_bad_feat.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&feat_body).contains("invalid GeoJSON"));
+
+        // Regression test: valid 2-segment bitemporal bbox without explicit dimensions must not panic.
+        let raw_q = "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&datetime_b=2024-06-01T00:00:00Z/2024-06-30T00:00:00Z&expression=t2_b1-t1_b1";
+        let resp_bbox_2seg = handle_catalog_subroute(
+            RequestCtx {
+                engine: &engine,
+                path: "/mosaic/bbox/-10,-10,10,10.png",
+                raw_query: raw_q,
+                host: "http://localhost:8080",
+                forwarded_prefix: "",
+                if_none_match: None,
+            },
+            catalog,
+            Method::GET,
+            &["bbox", "-10,-10,10,10.png"],
+            parse_query(Some(raw_q)),
+            Request::new(Full::new(Bytes::new())),
+        )
+        .await;
+        assert_eq!(resp_bbox_2seg.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn validate_bitemporal_quality_selection_covers_all_combinations() {
+        // Global median + window B quality_high without quality_expr -> error.
+        let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+
+        // Global median + window B quality_high with quality_expr -> ok.
+        let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+
+        // Global quality_high overridden on all active windows by first/median + quality_expr -> error
+        // reporting the active window selections rather than the overridden global selection.
+        let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1"));
+        let err = validate_bitemporal_quality_selection(&pq, 2).unwrap_err();
+        assert!(err.contains("first, median"), "expected active selections in error, got: {err}");
+        assert!(!err.contains("got quality_high"), "should not report overridden global selection: {err}");
+
+        // Global quality_high overridden on all active windows without quality_expr -> ok.
+        let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+
+        // Unused window C quality_high is ignored when only 2 windows are present.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_c=quality_high"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+        // Same query with 3 windows requires quality_expr.
+        assert!(validate_bitemporal_quality_selection(&pq, 3).is_err());
+
+        // Unused window C quality_high does not justify quality_expr when only 2 windows are present.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_c=quality_high&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        assert!(validate_bitemporal_quality_selection(&pq, 3).is_ok());
+
+        // Plain non-quality selections without quality_expr -> ok; with quality_expr (including blank) -> error.
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
+        let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median&quality_expr=b1"));
+        assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
+        assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
     }
 }

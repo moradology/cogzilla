@@ -100,6 +100,7 @@ pub use self::cache::{
     ZarrRemoteChunkCache, ZarrShardIndexCache,
 };
 pub use self::reader::ZarrReader;
+pub use self::render::try_build_zarr_render_plan;
 pub use self::selection::{
     TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
 };

@@ -262,6 +262,9 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 if auto_fmt {
                     treq.format = OutputFormat::RawRgba;
                 } else if wants_u16_png(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st) {
+                    // Keep RawF32 here (rather than `u16_png_render_format`, which only inspects
+                    // the first COG) so multi-scene fallback tracks per-pixel coverage via NaN
+                    // without synthesizing an NPY mask from a single scene.
                     treq.format = OutputFormat::RawF32;
                 }
                 let (fmt, out_dim) = (treq.format, (ts as f32 + 2.0 * pq.buffer).round() as u32);

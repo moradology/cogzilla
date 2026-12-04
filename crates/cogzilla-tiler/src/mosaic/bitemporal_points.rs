@@ -46,6 +46,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 ) -> Result<(Value, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let eps = 1e-6;
     let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
@@ -124,7 +129,8 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                         ));
                     }
                     raw_nb_opt = Some(nb);
-                    let mut nf = Fold::<f64>::try_new(method, nb, 1, false, quality_expr)
+                    let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
+                    let mut nf = Fold::<f64>::try_new(method, nb, 1, false, win_qe)
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
@@ -219,6 +225,11 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 ) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
+    if quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
     type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);
@@ -321,9 +332,10 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             scene_local_pos.insert(url.clone(), m);
         }
 
+        let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
         let mut out_rows = Vec::with_capacity(n_pts);
         for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
-            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, false, quality_expr)
+            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, false, win_qe)
                 .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
             if let Some(nd) = nodata {
                 fold = fold.absent_as(nd);
