@@ -1,7 +1,7 @@
 //! Canonical user CRS-string parsing and WKT EPSG extraction.
 
 use crate::crs::{CrsModel, ProjError};
-use crate::ellipsoid::{Ellipsoid, Mollweide};
+use crate::ellipsoid::{Ellipsoid, Geostationary, Mollweide, SweepAxis};
 
 impl CrsModel {
     /// Parse a user CRS string (`EPSG:32610`, `EPSG:900913`, `CRS84`, `http://.../EPSG/0/32610`,
@@ -151,13 +151,17 @@ fn parse_proj4(
     let mut a: Option<f64> = None;
     let mut b: Option<f64> = None;
     let mut r: Option<f64> = None;
+    let mut rf: Option<f64> = None;
     let mut has_custom_ellps_param = false;
     let mut units: Option<&str> = None;
+    let mut to_meter: Option<f64> = None;
     let mut lon_0: Option<f64> = None;
     let mut lat_ts: Option<f64> = None;
     let mut x_0: Option<f64> = None;
     let mut y_0: Option<f64> = None;
     let mut k: Option<f64> = None;
+    let mut h: Option<f64> = None;
+    let mut sweep: Option<SweepAxis> = None;
 
     for &tok in tokens {
         let Some((key, val)) = tok.split_once('=') else {
@@ -299,10 +303,54 @@ fn parse_proj4(
                     .ok_or_else(|| invalid(format!("invalid '+R={val}' in PROJ string")))?;
                 r = Some(v);
             }
-            "rf" | "f" | "es" | "e" => {
+            "rf" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+rf={val}' in PROJ string")))?;
+                rf = Some(v);
+                has_custom_ellps_param = true;
+            }
+            "f" | "es" | "e" => {
                 has_custom_ellps_param = true;
             }
             "units" => units = Some(val),
+            "to_meter" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| invalid(format!("invalid '+to_meter={val}' in PROJ string")))?;
+                to_meter = Some(v);
+            }
+            "h" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+h={val}' in PROJ string")))?;
+                h = Some(v);
+            }
+            "sweep" => {
+                let parsed = match val {
+                    "x" => SweepAxis::X,
+                    "y" => SweepAxis::Y,
+                    other => {
+                        return Err(invalid(format!(
+                            "unsupported '+sweep={other}' in PROJ string (expected 'x' or 'y')"
+                        )));
+                    }
+                };
+                if let Some(prev) = sweep
+                    && prev != parsed
+                {
+                    return Err(invalid(
+                        "conflicting +sweep parameters in PROJ string".into(),
+                    ));
+                }
+                sweep = Some(parsed);
+            }
             "lon_0" => {
                 let v = val
                     .parse::<f64>()
@@ -369,6 +417,9 @@ fn parse_proj4(
             || x_0.is_some()
             || y_0.is_some()
             || k.is_some()
+            || h.is_some()
+            || sweep.is_some()
+            || to_meter.is_some()
         {
             return Err(invalid(
                 "+init=epsg: with semantic parameter overrides is not supported".into(),
@@ -463,11 +514,14 @@ fn parse_proj4(
             if zone.is_some()
                 || is_south
                 || units.is_some()
+                || to_meter.is_some()
                 || lon_0.is_some()
                 || lat_ts.is_some()
                 || x_0.is_some()
                 || y_0.is_some()
                 || k.is_some()
+                || h.is_some()
+                || sweep.is_some()
             {
                 return Err(invalid(
                     "projected/UTM parameters are not supported with '+proj=longlat'".into(),
@@ -484,7 +538,15 @@ fn parse_proj4(
         }
         Some("utm") => {
             check_metre_units()?;
-            if lon_0.is_some() || lat_ts.is_some() || x_0.is_some() || y_0.is_some() || k.is_some() {
+            if lon_0.is_some()
+                || lat_ts.is_some()
+                || x_0.is_some()
+                || y_0.is_some()
+                || k.is_some()
+                || h.is_some()
+                || sweep.is_some()
+                || to_meter.is_some()
+            {
                 return Err(invalid(
                     "non-default projection overrides (+lon_0/+lat_ts/+x_0/+y_0/+k) are not supported with '+proj=utm'".into(),
                 ));
@@ -524,9 +586,10 @@ fn parse_proj4(
         }
         Some("merc") => {
             check_metre_units()?;
-            if zone.is_some() || is_south {
+            if zone.is_some() || is_south || h.is_some() || sweep.is_some() || to_meter.is_some() {
                 return Err(invalid(
-                    "UTM parameters (+zone/+south) are not supported with '+proj=merc'".into(),
+                    "UTM/geostationary/custom-unit parameters are not supported with '+proj=merc'"
+                        .into(),
                 ));
             }
             if lon_0.is_some_and(|v| v != 0.0)
@@ -574,9 +637,16 @@ fn parse_proj4(
             ))
         }
         Some("moll") => {
-            if zone.is_some() || is_south || lat_ts.is_some() || k.is_some() {
+            if zone.is_some()
+                || is_south
+                || lat_ts.is_some()
+                || k.is_some()
+                || h.is_some()
+                || sweep.is_some()
+                || to_meter.is_some()
+            {
                 return Err(invalid(
-                    "unsupported parameters (+zone/+south/+lat_ts/+k) for '+proj=moll'".into(),
+                    "unsupported parameters (+zone/+south/+lat_ts/+k/+h/+sweep/+to_meter) for '+proj=moll'".into(),
                 ));
             }
             if nadgrids.is_some() {
@@ -640,6 +710,157 @@ fn parse_proj4(
                 && (unit_m - 1.0).abs() <= 1e-9;
             let code = if is_world_mollweide { 54009 } else { 0 };
             Ok((CrsModel::Mollweide(m), code))
+        }
+        Some("geos") => {
+            if zone.is_some() || is_south || lat_ts.is_some() || k.is_some() {
+                return Err(invalid(
+                    "unsupported parameters (+zone/+south/+lat_ts/+k) for '+proj=geos'".into(),
+                ));
+            }
+            if nadgrids.is_some() {
+                return Err(invalid(
+                    "unsupported '+nadgrids' for '+proj=geos' in PROJ string".into(),
+                ));
+            }
+            let h_m = h.ok_or_else(|| invalid("missing required '+h=' for '+proj=geos'".into()))?;
+            if !h_m.is_finite() || h_m <= 0.0 {
+                return Err(invalid(format!(
+                    "invalid '+h={h_m}' for '+proj=geos' (must be finite and > 0)"
+                )));
+            }
+            let named_unit_m = match units {
+                None => None,
+                Some("m" | "metre" | "meter") => Some(1.0),
+                Some("km" | "kilometre" | "kilometer") => Some(1000.0),
+                Some("dm") => Some(0.1),
+                Some("cm") => Some(0.01),
+                Some("mm") => Some(0.001),
+                Some("ft" | "foot") => Some(0.3048),
+                Some("us-ft") => Some(1200.0 / 3937.0),
+                Some("yd") => Some(0.9144),
+                Some("mi") => Some(1609.344),
+                Some(u) => {
+                    return Err(invalid(format!(
+                        "unsupported linear units '+units={u}' in PROJ string"
+                    )));
+                }
+            };
+            let unit_m = match (named_unit_m, to_meter) {
+                (Some(u), Some(tm)) => {
+                    if (u - tm).abs() / u.max(tm) > 1e-6 {
+                        return Err(invalid(format!(
+                            "conflicting '+units=' ({u} m) and '+to_meter={tm}' in PROJ string"
+                        )));
+                    }
+                    tm
+                }
+                (Some(u), None) => u,
+                (None, Some(tm)) => tm,
+                (None, None) => 1.0,
+            };
+            let ellip = if let Some(radius) = r {
+                if a.is_some() || b.is_some() || has_custom_ellps_param {
+                    return Err(invalid(
+                        "conflicting ellipsoid parameters with '+R=' for '+proj=geos'".into(),
+                    ));
+                }
+                if !(6.35e6..=6.40e6).contains(&radius) {
+                    return Err(invalid(format!(
+                        "sphere radius '+R={radius}' is outside Earth range"
+                    )));
+                }
+                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(
+                        "conflicting datum/ellipsoid on '+proj=geos' PROJ string".into(),
+                    ));
+                }
+                Ellipsoid::sphere(radius)
+            } else if a.is_some() || b.is_some() || rf.is_some() {
+                if has_custom_ellps_param && rf.is_none() {
+                    return Err(invalid(
+                        "unsupported custom ellipsoid parameter (+f/+es/+e) for '+proj=geos'".into(),
+                    ));
+                }
+                if datum.is_some_and(|d| !matches!(d, ProjDatum::Wgs84 | ProjDatum::Nad83))
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(
+                        "conflicting datum/ellipsoid on '+proj=geos' PROJ string".into(),
+                    ));
+                }
+                let a_val = a.ok_or_else(|| {
+                    invalid("incomplete ellipsoid for '+proj=geos': missing '+a='".into())
+                })?;
+                if !a_val.is_finite() || a_val <= 0.0 {
+                    return Err(invalid(format!("invalid '+a={a_val}' for '+proj=geos'")));
+                }
+                let inv_f = match (b, rf) {
+                    (Some(_), Some(_)) => {
+                        return Err(invalid(
+                            "conflicting '+b=' and '+rf=' for '+proj=geos'".into(),
+                        ));
+                    }
+                    (None, Some(rf_val)) => {
+                        if !rf_val.is_finite() || (rf_val != 0.0 && rf_val <= 1.0) {
+                            return Err(invalid(format!(
+                                "invalid '+rf={rf_val}' for '+proj=geos'"
+                            )));
+                        }
+                        rf_val
+                    }
+                    (Some(b_val), None) => {
+                        if !b_val.is_finite() || b_val <= 0.0 || b_val > a_val {
+                            return Err(invalid(format!(
+                                "invalid '+b={b_val}' for '+proj=geos'"
+                            )));
+                        }
+                        if (a_val - b_val).abs() < 1e-6 {
+                            0.0
+                        } else {
+                            a_val / (a_val - b_val)
+                        }
+                    }
+                    (None, None) => {
+                        return Err(invalid(
+                            "incomplete ellipsoid for '+proj=geos': missing '+b=' or '+rf='".into(),
+                        ));
+                    }
+                };
+                if inv_f == 0.0 {
+                    if !(6.35e6..=6.40e6).contains(&a_val) {
+                        return Err(invalid(format!(
+                            "sphere radius '+a={a_val}' is outside Earth range"
+                        )));
+                    }
+                    Ellipsoid::sphere(a_val)
+                } else if (a_val - Ellipsoid::WGS84.a).abs() <= 1.0
+                    && (inv_f - 298.257_223_563).abs() <= 0.01
+                {
+                    Ellipsoid::new(a_val, inv_f)
+                } else {
+                    return Err(invalid(format!(
+                        "unsupported ellipsoid (a={a_val}, 1/f={inv_f}) for '+proj=geos'"
+                    )));
+                }
+            } else {
+                let eff_datum = resolve_datum()?;
+                if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {
+                    return Err(invalid(
+                        "unsupported datum for '+proj=geos' in PROJ string".into(),
+                    ));
+                }
+                Ellipsoid::WGS84
+            };
+            let lon0_deg = lon_0.unwrap_or(0.0);
+            let fe_m = x_0.unwrap_or(0.0);
+            let fn_m = y_0.unwrap_or(0.0);
+            let sweep_axis = sweep.unwrap_or(SweepAxis::Y);
+            let mut g =
+                Geostationary::new(ellip, h_m, lon0_deg, sweep_axis, fe_m / unit_m, fn_m / unit_m);
+            g.unit = unit_m;
+            Ok((CrsModel::Geostationary(g), 0))
         }
         _ => Err(invalid(format!(
             "unsupported PROJ projection '{}'",
@@ -1480,6 +1701,185 @@ mod tests {
 
         // 7-parameter TOWGS84 with rotation/scale-only non-zero shift must be rejected
         let wkt_rot_towgs84 = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,1.5,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",0],UNIT["metre",1]]"#;
+        assert!(CrsModel::from_wkt(wkt_rot_towgs84).is_err());
+    }
+
+    #[test]
+    fn parses_geostationary_proj4_and_wkt1_wkt2_and_sweep_discrimination() {
+        // 1. GOES-16 (+proj=geos, sweep=x)
+        let (goes_m, goes_code) = CrsModel::from_user_str(
+            "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs",
+        )
+        .unwrap();
+        assert_eq!(goes_code, 0);
+        assert_eq!(goes_m.epsg(), None);
+        assert!(matches!(
+            goes_m,
+            CrsModel::Geostationary(g)
+                if g.sweep == SweepAxis::X
+                    && (g.h - 35_786_023.0).abs() < 1e-6
+                    && (g.lon0.to_degrees() + 75.0).abs() < 1e-9
+                    && (g.unit - 1.0).abs() < 1e-12
+        ));
+
+        // GOES-16 with explicit GRS80 (+a/+b) matches exact PROJ reference off-axis point
+        let (goes_grs80, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +a=6378137 +b=6356752.31414 +units=m +no_defs",
+        )
+        .unwrap();
+        let (gx, gy) = goes_grs80.from_lonlat_deg(-100.0, 40.0);
+        assert!(
+            (gx - (-1_947_935.148_979_773_3)).abs() < 1e-3
+                && (gy - 3_852_931.246_131_861).abs() < 1e-3,
+            "GOES-16 off-axis mismatch: ({gx}, {gy})"
+        );
+        let (gx2, gy2) = goes_grs80.from_lonlat_deg(-55.0, 30.0);
+        assert!(
+            (gx2 - 1_821_988.025_964_811_2).abs() < 1e-3
+                && (gy2 - 3_061_409.562_816_923_5).abs() < 1e-3,
+            "GOES-16 off-axis #2 mismatch: ({gx2}, {gy2})"
+        );
+
+        // 2. Meteosat (+proj=geos, sweep=y explicit and default)
+        let (met_y, met_code) = CrsModel::from_user_str(
+            "+proj=geos +h=35785831 +lon_0=0 +sweep=y +datum=WGS84 +units=m +no_defs",
+        )
+        .unwrap();
+        assert_eq!(met_code, 0);
+        let (met_default, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35785831 +lon_0=0 +datum=WGS84 +units=m +no_defs",
+        )
+        .unwrap();
+        assert_eq!(met_y, met_default);
+        assert!(matches!(
+            met_y,
+            CrsModel::Geostationary(g)
+                if g.sweep == SweepAxis::Y && (g.h - 35_785_831.0).abs() < 1e-6
+        ));
+
+        // Himawari-8 (sweep=y, WGS84) off-axis PROJ reference point
+        let (hima, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35785863 +lon_0=140.7 +sweep=y +datum=WGS84 +units=m +no_defs",
+        )
+        .unwrap();
+        let (hx, hy) = hima.from_lonlat_deg(110.0, 20.0);
+        assert!(
+            (hx - (-2_953_282.054_206_965_5)).abs() < 1e-3
+                && (hy - 2_086_583.615_838_211).abs() < 1e-3,
+            "Himawari-8 off-axis mismatch: ({hx}, {hy})"
+        );
+
+        // Off-axis sweep=x vs sweep=y discrimination (> 10 km apart at off-axis points!)
+        let (goes_wrong_sweep, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35786023 +lon_0=-75 +sweep=y +a=6378137 +b=6356752.31414 +units=m",
+        )
+        .unwrap();
+        let (wx, wy) = goes_wrong_sweep.from_lonlat_deg(-100.0, 40.0);
+        assert!(
+            (gx - wx).hypot(gy - wy) > 10_000.0,
+            "sweep=x vs sweep=y must produce clearly distinct off-axis coordinates"
+        );
+        let (met_x, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35785831 +lon_0=0 +sweep=x +datum=WGS84 +units=m",
+        )
+        .unwrap();
+        let (myx, myy) = met_y.from_lonlat_deg(15.0, 30.0);
+        let (mxx, mxy) = met_x.from_lonlat_deg(15.0, 30.0);
+        assert!(
+            (myx - mxx).hypot(myy - mxy) > 2_000.0,
+            "Meteosat off-axis (15°, 30°) must distinguish sweep=y vs sweep=x"
+        );
+
+        // +to_meter, +units=km, +x_0/+y_0, +rf, and +R sphere
+        let (geos_km, _) = CrsModel::from_user_str(
+            "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +x_0=10000 +y_0=-5000 +to_meter=1000 +datum=WGS84",
+        )
+        .unwrap();
+        let (ox, oy) = geos_km.from_lonlat_deg(-75.0, 0.0);
+        assert!((ox - 10.0).abs() < 1e-9 && (oy + 5.0).abs() < 1e-9);
+        assert!(CrsModel::from_user_str(
+            "+proj=geos +h=35786023 +lon_0=-75 +a=6378137 +rf=298.257222101 +units=km"
+        )
+        .is_ok());
+        assert!(CrsModel::from_user_str("+proj=geos +h=35786023 +R=6371000 +units=m").is_ok());
+
+        // Error cases for +proj=geos
+        for bad in [
+            "+proj=geos +lon_0=-75 +sweep=x +datum=WGS84",
+            "+proj=geos +h=0 +lon_0=-75 +sweep=x +datum=WGS84",
+            "+proj=geos +h=-35786023 +lon_0=-75 +sweep=x +datum=WGS84",
+            "+proj=geos +h=35786023 +lon_0=-75 +sweep=z +datum=WGS84",
+            "+proj=geos +h=35786023 +sweep=x +sweep=y +datum=WGS84",
+            "+proj=geos +h=35786023 +units=m +to_meter=1000 +datum=WGS84",
+            "+proj=geos +h=35786023 +datum=NAD27",
+            "+proj=geos +h=35786023 +zone=10",
+            "+proj=geos +h=35786023 +k=0.9996",
+            "+proj=geos +h=35786023 +a=6378137",
+            "+proj=geos +h=35786023 +a=6378206.4 +rf=294.9786982",
+            "+proj=moll +h=35786023",
+            "+proj=utm +zone=10 +sweep=x",
+        ] {
+            assert!(CrsModel::from_user_str(bad).is_err(), "should reject {bad}");
+        }
+
+        // 3. WKT1 with EXTENSION["PROJ4", "...+sweep=x..."] (GDAL GOES-16)
+        let wkt1_goes = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs"]]"#;
+        let (wkt1_goes_m, wkt1_goes_code) = CrsModel::from_wkt(wkt1_goes).unwrap();
+        assert_eq!(wkt1_goes_code, 0);
+        assert!(matches!(
+            wkt1_goes_m,
+            CrsModel::Geostationary(g)
+                if g.sweep == SweepAxis::X
+                    && (g.h - 35_786_023.0).abs() < 1e-6
+                    && (g.lon0.to_degrees() + 75.0).abs() < 1e-12
+                    && (g.unit - 1.0).abs() < 1e-12
+        ));
+        let (w1x, w1y) = wkt1_goes_m.from_lonlat_deg(-100.0, 40.0);
+        let (p4x, p4y) = goes_m.from_lonlat_deg(-100.0, 40.0);
+        assert!((w1x - p4x).hypot(w1y - p4y) < 1e-6);
+
+        // WKT1 without EXTENSION defaults to SweepAxis::Y (Meteosat)
+        let wkt1_met = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",0],PARAMETER["satellite_height",35785831],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let (wkt1_met_m, _) = CrsModel::from_wkt(wkt1_met).unwrap();
+        assert_eq!(wkt1_met_m, met_y);
+
+        // 4. WKT2 METHOD["Geostationary Satellite (Sweep X)"] & (Sweep Y)
+        let wkt2_goes = r#"PROJCRS["GOES-16",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]],CONVERSION["GOES-16",METHOD["Geostationary Satellite (Sweep X)"],PARAMETER["Longitude of natural origin",-75,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Satellite Height",35786023,LENGTHUNIT["metre",1]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]"#;
+        let (wkt2_goes_m, wkt2_goes_code) = CrsModel::from_wkt(wkt2_goes).unwrap();
+        assert_eq!(wkt2_goes_code, 0);
+        assert!(matches!(
+            wkt2_goes_m,
+            CrsModel::Geostationary(g)
+                if g.sweep == SweepAxis::X
+                    && (g.h - 35_786_023.0).abs() < 1e-6
+                    && (g.lon0.to_degrees() + 75.0).abs() < 1e-12
+                    && (g.unit - 1.0).abs() < 1e-12
+        ));
+        let (w2x, w2y) = wkt2_goes_m.from_lonlat_deg(-100.0, 40.0);
+        assert!((w2x - p4x).hypot(w2y - p4y) < 1e-6);
+
+        let wkt2_met = r#"PROJCRS["Meteosat",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]],CONVERSION["Meteosat",METHOD["Geostationary_Satellite (Sweep Y)"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Satellite Height",35785831,LENGTHUNIT["metre",1]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]"#;
+        let (wkt2_met_m, _) = CrsModel::from_wkt(wkt2_met).unwrap();
+        assert_eq!(wkt2_met_m, met_y);
+
+        // 5. WKT contradiction & strict datum/TOWGS84 rejection
+        // Method (Sweep X) contradicts EXTENSION["PROJ4", "...+sweep=y..."]
+        let wkt_sweep_conflict = r#"PROJCRS["Conflict",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]]],CONVERSION["Conflict",METHOD["Geostationary_Satellite (Sweep X)"],PARAMETER["Longitude of natural origin",-75],PARAMETER["Satellite Height",35786023]],CS[Cartesian,2],AXIS["(E)",east,LENGTHUNIT["metre",1]],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=y"]]"#;
+        assert!(CrsModel::from_wkt(wkt_sweep_conflict).is_err());
+
+        // Missing satellite_height
+        let wkt_no_h = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],UNIT["metre",1]]"#;
+        assert!(CrsModel::from_wkt(wkt_no_h).is_err());
+
+        // Conflicting satellite_height vs EXTENSION["PROJ4"] +h
+        let wkt_h_conflict = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35785831 +sweep=x"]]"#;
+        assert!(CrsModel::from_wkt(wkt_h_conflict).is_err());
+
+        // Unrecognized datum (D_GGRS_1987) and 7-param TOWGS84 rotation/scale must be rejected
+        let wkt_bad_datum = r#"PROJCS["GGRS87_Geos",GEOGCS["GCS_GGRS_1987",DATUM["D_GGRS_1987",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["satellite_height",35786023],UNIT["metre",1]]"#;
+        assert!(CrsModel::from_wkt(wkt_bad_datum).is_err());
+
+        let wkt_rot_towgs84 = r#"PROJCS["Geos_Rot",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,0,0,0,1.5]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["satellite_height",35786023],UNIT["metre",1]]"#;
         assert!(CrsModel::from_wkt(wkt_rot_towgs84).is_err());
     }
 }
