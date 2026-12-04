@@ -1035,6 +1035,9 @@ pub struct MosaicStyledTile {
     pub bytes: Bytes,
     /// `true` iff at least one output pixel had no valid data across all folded scenes
     /// (evaluated before output encoding / `return_mask=false` strips alpha or mask planes).
+    ///
+    /// Populated for [`Selection::First`]; always `false` for non-`First` selections,
+    /// which do not use two-phase coverage-pruning fallback.
     pub has_unfilled_pixels: bool,
 }
 
@@ -1542,6 +1545,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 continue;
             };
             let mut scene_bands = treq.style.clone();
+            scene_bands.drop_terrain_nodata_height();
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -1622,7 +1626,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         };
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
-        let has_unfilled_pixels = raw.chunks_exact(4).any(|px| px[3] == 0);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || raw.chunks_exact(4).any(|px| px[3] == 0);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = opts.color_formula {
             let mut buf = raw.to_vec();
@@ -1647,7 +1652,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
         let n_px = (treq.tile_size as usize) * (treq.tile_size as usize);
-        let has_unfilled_pixels = masked_output_has_unfilled_pixels(treq.format, &raw, n_px);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
+            || masked_output_has_unfilled_pixels(treq.format, &raw, n_px);
         Ok(MosaicStyledTile {
             bytes: raw,
             has_unfilled_pixels,

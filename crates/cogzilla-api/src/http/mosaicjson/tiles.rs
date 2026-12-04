@@ -296,11 +296,15 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             debug_assert_ne!(report.output.path, RenderPath::Generic);
                             failed = report.failed_assets;
                             // `try_render_fast_scenes` only runs when `return_mask == true`.
-                            let unfilled = cogzilla_tiler::mosaic::render_ops::masked_output_has_unfilled_pixels(
-                                fmt,
-                                &report.output.bytes,
-                                (out_dim as usize) * (out_dim as usize),
-                            );
+                            // If terrain `nodata_height` was baked into clear pixels by the
+                            // single-scene fast path, conservatively treat the tile as having
+                            // unfilled pixels so rear elevation scenes are not hidden.
+                            let unfilled = treq.style.terrain_nodata_fill().is_some()
+                                || cogzilla_tiler::mosaic::render_ops::masked_output_has_unfilled_pixels(
+                                    fmt,
+                                    &report.output.bytes,
+                                    (out_dim as usize) * (out_dim as usize),
+                                );
                             (report.output.bytes, unfilled)
                         } else {
                             let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?;
