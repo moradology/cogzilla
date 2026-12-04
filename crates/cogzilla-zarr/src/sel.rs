@@ -72,9 +72,11 @@ pub enum SelMethod {
     #[default]
     Exact,
     Nearest,
-    /// `pad` / `ffill`: last valid coordinate <= target.
+    /// `pad` / `ffill`: previous coordinate in index order if no exact match
+    /// (last valid `<= target` on ascending axes; last valid `>= target` on descending axes).
     Pad,
-    /// `backfill` / `bfill`: first valid coordinate >= target.
+    /// `backfill` / `bfill`: next coordinate in index order if no exact match
+    /// (first valid `>= target` on ascending axes; first valid `<= target` on descending axes).
     Backfill,
 }
 
@@ -361,6 +363,15 @@ pub fn resolve_sel_indices_values(
     }
 }
 
+/// Return `true` when `coords` is monotonically non-increasing and strictly decreases from
+/// first to last element (e.g. `[30, 20, 10]`). Returns `false` for ascending, constant,
+/// single-element, non-monotonic, or NaN-containing slices.
+fn is_monotonic_descending<T: PartialOrd>(coords: &[T]) -> bool {
+    coords.len() >= 2
+        && coords[0] > coords[coords.len() - 1]
+        && coords.windows(2).all(|w| w[0] >= w[1])
+}
+
 fn resolve_sel_indices_i64(spec: &SelDimSpec, coords: &[i64]) -> Result<Vec<usize>, ZarrError> {
     if coords.is_empty() {
         return Err(ZarrError::InvalidSel {
@@ -369,6 +380,7 @@ fn resolve_sel_indices_i64(spec: &SelDimSpec, coords: &[i64]) -> Result<Vec<usiz
     }
     let c_min = coords.iter().copied().min().unwrap_or(0);
     let c_max = coords.iter().copied().max().unwrap_or(0);
+    let descending = is_monotonic_descending(coords);
     let out_of_range = |raw_val: &str| ZarrError::SelOutOfRange {
         dim: spec.dim.clone(),
         requested: raw_val.to_string(),
@@ -417,7 +429,14 @@ fn resolve_sel_indices_i64(spec: &SelDimSpec, coords: &[i64]) -> Result<Vec<usiz
                 SelMethod::Nearest => coords
                     .iter()
                     .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(target))
+                    .min_by_key(|&(_, &v)| (v.abs_diff(target), std::cmp::Reverse(v)))
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Pad if descending => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v >= target)
+                    .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
                     .map(|(i, _)| i)
                     .ok_or_else(|| out_of_range(raw_val))?,
                 SelMethod::Pad => coords
@@ -425,6 +444,13 @@ fn resolve_sel_indices_i64(spec: &SelDimSpec, coords: &[i64]) -> Result<Vec<usiz
                     .enumerate()
                     .filter(|&(_, &v)| v <= target)
                     .max_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Backfill if descending => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v <= target)
+                    .min_by_key(|&(i, &v)| (std::cmp::Reverse(v), i))
                     .map(|(i, _)| i)
                     .ok_or_else(|| out_of_range(raw_val))?,
                 SelMethod::Backfill => coords
@@ -462,6 +488,7 @@ fn resolve_sel_indices_u64(spec: &SelDimSpec, coords: &[u64]) -> Result<Vec<usiz
     }
     let c_min = coords.iter().copied().min().unwrap_or(0);
     let c_max = coords.iter().copied().max().unwrap_or(0);
+    let descending = is_monotonic_descending(coords);
     let out_of_range = |raw_val: &str| ZarrError::SelOutOfRange {
         dim: spec.dim.clone(),
         requested: raw_val.to_string(),
@@ -510,7 +537,14 @@ fn resolve_sel_indices_u64(spec: &SelDimSpec, coords: &[u64]) -> Result<Vec<usiz
                 SelMethod::Nearest => coords
                     .iter()
                     .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(target))
+                    .min_by_key(|&(_, &v)| (v.abs_diff(target), std::cmp::Reverse(v)))
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Pad if descending => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v >= target)
+                    .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
                     .map(|(i, _)| i)
                     .ok_or_else(|| out_of_range(raw_val))?,
                 SelMethod::Pad => coords
@@ -518,6 +552,13 @@ fn resolve_sel_indices_u64(spec: &SelDimSpec, coords: &[u64]) -> Result<Vec<usiz
                     .enumerate()
                     .filter(|&(_, &v)| v <= target)
                     .max_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Backfill if descending => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v <= target)
+                    .min_by_key(|&(i, &v)| (std::cmp::Reverse(v), i))
                     .map(|(i, _)| i)
                     .ok_or_else(|| out_of_range(raw_val))?,
                 SelMethod::Backfill => coords
@@ -573,6 +614,7 @@ pub fn resolve_sel_indices(
 
     let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let descending = is_monotonic_descending(coords);
     let fmt_bound = |v: f64| match cf_time {
         Some(cf) => cf.decode_to_iso(v),
         None => format!("{v}"),
@@ -634,7 +676,20 @@ pub fn resolve_sel_indices(
                     (*a - target)
                         .abs()
                         .total_cmp(&(*b - target).abs())
+                        .then_with(|| b.total_cmp(a))
                 })
+                .map(|(i, _)| i)
+                .ok_or_else(|| ZarrError::SelOutOfRange {
+                    dim: spec.dim.clone(),
+                    requested: raw_val.clone(),
+                    min: fmt_bound(c_min),
+                    max: fmt_bound(c_max),
+                })?,
+            SelMethod::Pad if descending => coords
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v >= target - coord_tol(**v, target))
+                .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
                 .map(|(i, _)| i)
                 .ok_or_else(|| ZarrError::SelOutOfRange {
                     dim: spec.dim.clone(),
@@ -647,6 +702,18 @@ pub fn resolve_sel_indices(
                 .enumerate()
                 .filter(|(_, v)| **v <= target + coord_tol(**v, target))
                 .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .ok_or_else(|| ZarrError::SelOutOfRange {
+                    dim: spec.dim.clone(),
+                    requested: raw_val.clone(),
+                    min: fmt_bound(c_min),
+                    max: fmt_bound(c_max),
+                })?,
+            SelMethod::Backfill if descending => coords
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v <= target + coord_tol(**v, target))
+                .min_by(|(ia, a), (ib, b)| b.total_cmp(a).then_with(|| ia.cmp(ib)))
                 .map(|(i, _)| i)
                 .ok_or_else(|| ZarrError::SelOutOfRange {
                     dim: spec.dim.clone(),
@@ -1509,5 +1576,274 @@ mod tests {
                 "expected InvalidSel for CF units {units:?}"
             );
         }
+    }
+
+    #[test]
+    fn sel_pad_backfill_follow_index_order_and_nearest_prefers_larger_label_1877() {
+        let sel = |expr: &str| parse_sel_params(&[expr.into()]).unwrap().pop().unwrap();
+
+        // 1. Signed Int64: ascending [10, 20, 30] and descending [30, 20, 10]
+        let i64_asc = CoordValues::Int64(vec![10, 20, 30]);
+        let i64_desc = CoordValues::Int64(vec![30, 20, 10]);
+
+        for m in ["pad", "ffill"] {
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::25")), &i64_asc, None).unwrap(),
+                vec![1], // 20
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::25")), &i64_desc, None)
+                    .unwrap(),
+                vec![0], // 30 (previous index on descending axis)
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::20")), &i64_desc, None)
+                    .unwrap(),
+                vec![1], // exact hit
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::30")), &i64_desc, None)
+                    .unwrap(),
+                vec![0],
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::10")), &i64_desc, None)
+                    .unwrap(),
+                vec![2],
+            );
+        }
+        for m in ["backfill", "bfill"] {
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::25")), &i64_asc, None).unwrap(),
+                vec![2], // 30
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::25")), &i64_desc, None)
+                    .unwrap(),
+                vec![1], // 20 (next index on descending axis)
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::20")), &i64_desc, None)
+                    .unwrap(),
+                vec![1],
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::30")), &i64_desc, None)
+                    .unwrap(),
+                vec![0],
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("time={m}::10")), &i64_desc, None)
+                    .unwrap(),
+                vec![2],
+            );
+        }
+        // Equidistant nearest ties prefer the larger label regardless of storage order
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::15"), &i64_asc, None).unwrap(),
+            vec![1], // 20 (larger label)
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::15"), &i64_desc, None).unwrap(),
+            vec![1], // 20
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::25"), &i64_asc, None).unwrap(),
+            vec![2], // 30
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::25"), &i64_desc, None).unwrap(),
+            vec![0], // 30
+        );
+        // Out-of-range edges still return SelOutOfRange on both ascending and descending axes
+        for coords in [&i64_asc, &i64_desc] {
+            for expr in [
+                "time=pad::5",
+                "time=backfill::5",
+                "time=nearest::5",
+                "time=pad::35",
+                "time=backfill::35",
+                "time=nearest::35",
+            ] {
+                assert!(
+                    matches!(
+                        resolve_sel_indices_values(&sel(expr), coords, None),
+                        Err(ZarrError::SelOutOfRange { .. })
+                    ),
+                    "expected SelOutOfRange for {expr}"
+                );
+            }
+        }
+        // Negative signed integers
+        let neg_asc = CoordValues::Int64(vec![-30, -20, -10]);
+        let neg_desc = CoordValues::Int64(vec![-10, -20, -30]);
+        assert_eq!(
+            resolve_sel_indices_values(&sel("z=nearest::-25"), &neg_asc, None).unwrap(),
+            vec![1], // -20 > -30
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("z=nearest::-25"), &neg_desc, None).unwrap(),
+            vec![1], // -20 > -30
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("z=pad::-15"), &neg_desc, None).unwrap(),
+            vec![0], // -10
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("z=backfill::-15"), &neg_desc, None).unwrap(),
+            vec![1], // -20
+        );
+
+        // 2. Unsigned Uint64: ascending, descending, and > 2^53 midpoint tie
+        let u64_asc = CoordValues::Uint64(vec![10, 20, 30]);
+        let u64_desc = CoordValues::Uint64(vec![30, 20, 10]);
+        for m in ["pad", "ffill"] {
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("t={m}::25")), &u64_asc, None).unwrap(),
+                vec![1],
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("t={m}::25")), &u64_desc, None).unwrap(),
+                vec![0],
+            );
+        }
+        for m in ["backfill", "bfill"] {
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("t={m}::25")), &u64_asc, None).unwrap(),
+                vec![2],
+            );
+            assert_eq!(
+                resolve_sel_indices_values(&sel(&format!("t={m}::25")), &u64_desc, None).unwrap(),
+                vec![1],
+            );
+        }
+        assert_eq!(
+            resolve_sel_indices_values(&sel("t=nearest::15"), &u64_asc, None).unwrap(),
+            vec![1],
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("t=nearest::15"), &u64_desc, None).unwrap(),
+            vec![1],
+        );
+        let big_asc = CoordValues::Uint64(vec![9_007_199_254_740_992, 9_007_199_254_740_994]);
+        let big_desc = CoordValues::Uint64(vec![9_007_199_254_740_994, 9_007_199_254_740_992]);
+        assert_eq!(
+            resolve_sel_indices_values(&sel("t=nearest::9007199254740993"), &big_asc, None)
+                .unwrap(),
+            vec![1], // larger label 9007199254740994
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("t=nearest::9007199254740993"), &big_desc, None)
+                .unwrap(),
+            vec![0], // larger label 9007199254740994
+        );
+
+        // 3. Floating-point f64: ascending and descending
+        let f64_asc = [10.0, 20.0, 30.0];
+        let f64_desc = [30.0, 20.0, 10.0];
+        for m in ["pad", "ffill"] {
+            assert_eq!(
+                resolve_sel_indices(&sel(&format!("x={m}::25")), &f64_asc, None).unwrap(),
+                vec![1],
+            );
+            assert_eq!(
+                resolve_sel_indices(&sel(&format!("x={m}::25")), &f64_desc, None).unwrap(),
+                vec![0],
+            );
+        }
+        for m in ["backfill", "bfill"] {
+            assert_eq!(
+                resolve_sel_indices(&sel(&format!("x={m}::25")), &f64_asc, None).unwrap(),
+                vec![2],
+            );
+            assert_eq!(
+                resolve_sel_indices(&sel(&format!("x={m}::25")), &f64_desc, None).unwrap(),
+                vec![1],
+            );
+        }
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::15"), &f64_asc, None).unwrap(),
+            vec![1],
+        );
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::15"), &f64_desc, None).unwrap(),
+            vec![1],
+        );
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::25"), &f64_asc, None).unwrap(),
+            vec![2],
+        );
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::25"), &f64_desc, None).unwrap(),
+            vec![0],
+        );
+
+        // 4. Decoded CF time: ascending [2000-01-01, 2000-01-11, 2000-01-21] and descending
+        let cf = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("standard")))
+            .unwrap()
+            .unwrap();
+        let cf_asc = CoordValues::Int64(vec![0, 10, 20]);
+        let cf_desc = CoordValues::Int64(vec![20, 10, 0]);
+        for m in ["pad", "ffill"] {
+            assert_eq!(
+                resolve_sel_indices_values(
+                    &sel(&format!("time={m}::2000-01-16")),
+                    &cf_asc,
+                    Some(&cf)
+                )
+                .unwrap(),
+                vec![1], // 2000-01-11
+            );
+            assert_eq!(
+                resolve_sel_indices_values(
+                    &sel(&format!("time={m}::2000-01-16")),
+                    &cf_desc,
+                    Some(&cf)
+                )
+                .unwrap(),
+                vec![0], // 2000-01-21 (previous index on descending axis)
+            );
+        }
+        for m in ["backfill", "bfill"] {
+            assert_eq!(
+                resolve_sel_indices_values(
+                    &sel(&format!("time={m}::2000-01-16")),
+                    &cf_asc,
+                    Some(&cf)
+                )
+                .unwrap(),
+                vec![2], // 2000-01-21
+            );
+            assert_eq!(
+                resolve_sel_indices_values(
+                    &sel(&format!("time={m}::2000-01-16")),
+                    &cf_desc,
+                    Some(&cf)
+                )
+                .unwrap(),
+                vec![1], // 2000-01-11 (next index on descending axis)
+            );
+        }
+        // Equidistant CF time midpoint: 2000-01-06 is 5 days from both 2000-01-01 and 2000-01-11
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::2000-01-06"), &cf_asc, Some(&cf))
+                .unwrap(),
+            vec![1], // 2000-01-11 (larger timestamp)
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::2000-01-06"), &cf_desc, Some(&cf))
+                .unwrap(),
+            vec![1], // 2000-01-11 (larger timestamp)
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::2000-01-16"), &cf_asc, Some(&cf))
+                .unwrap(),
+            vec![2], // 2000-01-21
+        );
+        assert_eq!(
+            resolve_sel_indices_values(&sel("time=nearest::2000-01-16"), &cf_desc, Some(&cf))
+                .unwrap(),
+            vec![0], // 2000-01-21
+        );
     }
 }
