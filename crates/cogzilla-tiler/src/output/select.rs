@@ -676,22 +676,9 @@ mod compat {
             // silently returning a blank 16-bit PNG (skip when buffer starts with NPY magic so a
             // non-f32 NPY header is never misinterpreted as float32 pixels).
             if !data.starts_with(b"\x93NUMPY")
-                && let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
-                && let Some(row_bytes) = n_px.checked_mul(4)
+                && let Some(png) = png16_from_raw_f32(&data, w, h, return_mask)
             {
-                let n_bands = data.len() / row_bytes;
-                if n_bands >= 1
-                    && data.len() == n_bands * row_bytes
-                    && (n_bands + usize::from(return_mask)) <= 4
-                {
-                    let vals: Vec<f32> = data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| f32::from_le_bytes(c))
-                        .collect();
-                    return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
-                }
+                return png;
             }
             debug_assert!(
                 false,
@@ -702,22 +689,8 @@ mod compat {
             );
             png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
         } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
-            if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
-                && let Some(row_bytes) = n_px.checked_mul(4)
-            {
-                let n_bands = data.len() / row_bytes;
-                if n_bands >= 1
-                    && data.len() == n_bands * row_bytes
-                    && (n_bands + usize::from(return_mask)) <= 4
-                {
-                    let vals: Vec<f32> = data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| f32::from_le_bytes(c))
-                        .collect();
-                    return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
-                }
+            if let Some(png) = png16_from_raw_f32(&data, w, h, return_mask) {
+                return png;
             }
             debug_assert!(
                 false,
@@ -730,6 +703,25 @@ mod compat {
         } else {
             data
         }
+    }
+
+    fn png16_from_raw_f32(data: &[u8], w: u32, h: u32, return_mask: bool) -> Option<Bytes> {
+        let n_px = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)?;
+        let row_bytes = n_px.checked_mul(4)?;
+        let n_bands = data.len() / row_bytes;
+        if n_bands >= 1
+            && data.len() == n_bands * row_bytes
+            && (n_bands + usize::from(return_mask)) <= 4
+        {
+            let vals: Vec<f32> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            return Some(png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask));
+        }
+        None
     }
 }
 

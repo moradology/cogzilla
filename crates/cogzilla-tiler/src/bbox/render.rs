@@ -26,6 +26,43 @@ pub(super) enum BboxRenderOutput {
     Stats(serde_json::Value),
 }
 
+fn visual_style<'a>(
+    bands: &'a RenderStyle,
+    cogs: &[Arc<OpenedCog>],
+    format: OutputFormat,
+    has_custom_lut: bool,
+) -> std::borrow::Cow<'a, RenderStyle> {
+    if let RenderStyle::SingleBand {
+        band_1based,
+        rescale,
+        colormap,
+    } = bands
+    {
+        let source_cog = if cogs.len() == 1 {
+            Some(&cogs[0])
+        } else {
+            cogs.get(band_1based.saturating_sub(1) as usize)
+        };
+        let eff_rescale = source_cog.map_or(*rescale, |c| {
+            crate::output::select::apply_miniswhite_visual_rescale(
+                c,
+                *rescale,
+                *colormap,
+                format,
+                has_custom_lut,
+            )
+        });
+        if eff_rescale != *rescale {
+            return std::borrow::Cow::Owned(RenderStyle::SingleBand {
+                band_1based: *band_1based,
+                rescale: eff_rescale,
+                colormap: *colormap,
+            });
+        }
+    }
+    std::borrow::Cow::Borrowed(bands)
+}
+
 fn encode_f32_float_sink(
     raw: Bytes,
     bands: usize,
@@ -443,38 +480,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             ));
         }
 
-        let visual_bands: std::borrow::Cow<'_, RenderStyle> = match bands {
-            RenderStyle::SingleBand {
-                band_1based,
-                rescale,
-                colormap,
-            } => {
-                let source_cog = if cogs.len() == 1 {
-                    Some(&cogs[0])
-                } else {
-                    cogs.get(band_1based.saturating_sub(1) as usize)
-                };
-                let eff_rescale = source_cog.map_or(*rescale, |c| {
-                    crate::output::select::apply_miniswhite_visual_rescale(
-                        c,
-                        *rescale,
-                        *colormap,
-                        format,
-                        custom_lut.is_some(),
-                    )
-                });
-                if eff_rescale != *rescale {
-                    std::borrow::Cow::Owned(RenderStyle::SingleBand {
-                        band_1based: *band_1based,
-                        rescale: eff_rescale,
-                        colormap: *colormap,
-                    })
-                } else {
-                    std::borrow::Cow::Borrowed(bands)
-                }
-            }
-            _ => std::borrow::Cow::Borrowed(bands),
-        };
+        let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
 
         if continuous_alpha.is_none()
             && matches!(
@@ -534,34 +540,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             asset_decode_masks_p1,
         )) = bulk_gpu_async_inputs
         {
-            let visual_bands_owned: RenderStyle = match &bands_owned {
-                RenderStyle::SingleBand {
-                    band_1based,
-                    rescale,
-                    colormap,
-                } => {
-                    let source_cog = if cogs.len() == 1 {
-                        Some(&cogs[0])
-                    } else {
-                        cogs.get(band_1based.saturating_sub(1) as usize)
-                    };
-                    let eff_rescale = source_cog.map_or(*rescale, |c| {
-                        crate::output::select::apply_miniswhite_visual_rescale(
-                            c,
-                            *rescale,
-                            *colormap,
-                            format,
-                            lut_owned.is_some(),
-                        )
-                    });
-                    RenderStyle::SingleBand {
-                        band_1based: *band_1based,
-                        rescale: eff_rescale,
-                        colormap: *colormap,
-                    }
-                }
-                other => other.clone(),
-            };
+            let visual_bands_owned =
+                visual_style(&bands_owned, cogs, format, lut_owned.is_some()).into_owned();
             let is_float_format = matches!(
                 format,
                 OutputFormat::RawF32

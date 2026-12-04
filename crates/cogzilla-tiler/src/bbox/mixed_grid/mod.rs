@@ -165,84 +165,32 @@ pub(super) fn wrap_raw_or_npy(
 }
 
 pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Vec<u16>, TilerError> {
+    if let RenderStyle::Pansharpen { band_count, .. } = bands
+        && !matches!(band_count, 4 | 5)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "pansharpen requires 4 or 5 bands, got {band_count}"
+        )));
+    }
     let mut needed: Vec<u16> = Vec::new();
-    let mut push_slice = |slice: &[u16]| -> Result<(), TilerError> {
-        for &b in slice {
-            if b == 0 || b > max_b {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b} out of range (dataset has {max_b} assets)"
-                )));
-            }
-            if !needed.contains(&b) {
-                needed.push(b);
-            }
+    bands.op_view().try_visit_source_bands(|b| {
+        if b == 0 || b > max_b {
+            return Err(TilerError::BadRequest(format!(
+                "band {b} out of range (dataset has {max_b} assets)"
+            )));
+        }
+        if !needed.contains(&b) {
+            needed.push(b);
         }
         Ok(())
-    };
-    match bands {
-        RenderStyle::Terrain { math: Some(prog), .. }
-        | RenderStyle::Dem { math: Some(prog), .. }
-        | RenderStyle::ExprVm { prog, .. } => push_slice(&prog.used_bands)?,
-        RenderStyle::SingleBand { band_1based, .. }
-        | RenderStyle::Complex { band_1based, .. }
-        | RenderStyle::Terrain { band_1based, .. }
-        | RenderStyle::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
-        RenderStyle::ComplexCoherence { bands_1based, .. }
-        | RenderStyle::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
-        RenderStyle::Spectral { expr, bands_1based, .. } => {
-            push_slice(&bands_1based[..expr.required_bands()])?;
-        }
-        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::ExprRgb { progs, .. } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::ExprMulti { progs } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
-            if !matches!(band_count, 4 | 5) {
-                return Err(TilerError::BadRequest(format!(
-                    "pansharpen requires 4 or 5 bands, got {band_count}"
-                )));
-            }
-            push_slice(&bands_1based[..usize::from(*band_count)])?;
-        }
-        RenderStyle::Vector { band_1based, math, .. } => {
-            if let Some(prog) = math {
-                push_slice(&prog.used_bands)?;
-            } else {
-                push_slice(&[*band_1based])?;
-            }
-        }
-    }
+    })?;
     Ok(needed)
 }
 
 /// Compute native CRS and native bounding box for a COG's full-resolution IFD.
 pub(crate) fn cog_native_crs_and_bbox(cog: &OpenedCog) -> Result<(CrsModel, [f64; 4]), TilerError> {
     let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
-    let full = cog.index.full_res();
-    let a = &full.pixel_to_crs;
-    let corners = [
-        a.forward(0.0, 0.0),
-        a.forward(full.width as f64, 0.0),
-        a.forward(0.0, full.height as f64),
-        a.forward(full.width as f64, full.height as f64),
-    ];
-    let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
-    let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
-    Ok((crs, [min_x, min_y, max_x, max_y]))
+    Ok((crs, crate::geo::cog_native_epsg_and_bounds(cog).1))
 }
 
 /// Parameters for sampling a single asset slot into a `(w * h)` `f32` plane.
