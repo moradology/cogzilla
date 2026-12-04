@@ -120,6 +120,15 @@
   #stac-panel button.primary {
     background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent);
   }
+  #stac-panel button[aria-pressed="true"] {
+    background: rgba(240,163,94,0.2); border-color: #f0a35e; color: #f0a35e;
+  }
+  #stac-draw-box {
+    position: absolute; z-index: 6; display: none; pointer-events: none;
+    border: 2px solid #5fd08a; background: rgba(95,208,138,0.16);
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
+  }
+  #mapwrap.drawing-box, #mapwrap.drawing-box canvas { cursor: crosshair !important; }
   #stac-summary { color: var(--text); font-size: 11px; min-height: 15px; }
   #stac-scenes {
     list-style: none; margin: 0; padding: 0; max-height: 156px; overflow-y: auto;
@@ -216,8 +225,9 @@
       </label>
     </div>
     <div class="stac-actions">
-      <button id="stac-use-viewport" type="button">Use Viewport</button>
-      <button id="stac-run" type="button" class="primary">Search &amp; Render</button>
+      <button id="stac-draw" type="button" aria-pressed="false">Draw Box</button>
+      <button id="stac-use-viewport" type="button">Viewport</button>
+      <button id="stac-run" type="button" class="primary">Search</button>
     </div>
     <label class="stac-toggle">
       <input id="stac-footprints" type="checkbox" checked />
@@ -232,6 +242,7 @@
 <div id="mapwrap">
   <div id="map"></div>
   <div id="map-compare"></div>
+  <div id="stac-draw-box"></div>
   <div id="divider" title="Drag to compare"></div>
   <div id="cmp-left" class="cmp-label"></div>
   <div id="cmp-right" class="cmp-label"></div>
@@ -691,30 +702,55 @@ function viewportBbox() {
 }
 
 function clearStacFootprints() {
+  if (map.getLayer('stac-search-bbox-line')) map.removeLayer('stac-search-bbox-line');
+  if (map.getSource('stac-search-bbox')) map.removeSource('stac-search-bbox');
   if (map.getLayer('stac-footprints-hi')) map.removeLayer('stac-footprints-hi');
   if (map.getLayer('stac-footprints-line')) map.removeLayer('stac-footprints-line');
   if (map.getSource('stac-footprints')) map.removeSource('stac-footprints');
 }
 
-function updateStacFootprints(scenes) {
+function updateStacSearchBoxOverlay(bbox) {
+  if (map.getLayer('stac-search-bbox-line')) map.removeLayer('stac-search-bbox-line');
+  if (map.getSource('stac-search-bbox')) map.removeSource('stac-search-bbox');
+  if (!Array.isArray(bbox) || bbox.length !== 4) return;
+  const [w, s, e, n] = bbox;
+  map.addSource('stac-search-bbox', {
+    type: 'geojson',
+    data: {
+      type: 'Feature',
+      geometry: { type: 'Polygon', coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] },
+    },
+  });
+  map.addLayer({
+    id: 'stac-search-bbox-line',
+    type: 'line',
+    source: 'stac-search-bbox',
+    paint: { 'line-color': '#f0a35e', 'line-width': 2, 'line-opacity': 0.9 },
+  });
+}
+
+function updateStacFootprints(scenes, searchBbox = null) {
   clearStacFootprints();
-  if (!$('stac-footprints').checked || !scenes || !scenes.length) return;
-  const fc = buildFootprintsGeoJson(scenes);
-  if (!fc.features.length) return;
-  map.addSource('stac-footprints', { type: 'geojson', data: fc });
-  map.addLayer({
-    id: 'stac-footprints-line',
-    type: 'line',
-    source: 'stac-footprints',
-    paint: { 'line-color': '#5fd08a', 'line-width': 1.25, 'line-opacity': 0.55, 'line-dasharray': [3, 2] },
-  });
-  map.addLayer({
-    id: 'stac-footprints-hi',
-    type: 'line',
-    source: 'stac-footprints',
-    filter: ['==', ['get', 'id'], ''],
-    paint: { 'line-color': '#ffffff', 'line-width': 2.5, 'line-opacity': 0.95 },
-  });
+  if ($('stac-footprints').checked && scenes && scenes.length) {
+    const fc = buildFootprintsGeoJson(scenes);
+    if (fc.features.length) {
+      map.addSource('stac-footprints', { type: 'geojson', data: fc });
+      map.addLayer({
+        id: 'stac-footprints-line',
+        type: 'line',
+        source: 'stac-footprints',
+        paint: { 'line-color': '#5fd08a', 'line-width': 1.25, 'line-opacity': 0.55, 'line-dasharray': [3, 2] },
+      });
+      map.addLayer({
+        id: 'stac-footprints-hi',
+        type: 'line',
+        source: 'stac-footprints',
+        filter: ['==', ['get', 'id'], ''],
+        paint: { 'line-color': '#ffffff', 'line-width': 2.5, 'line-opacity': 0.95 },
+      });
+    }
+  }
+  updateStacSearchBoxOverlay(searchBbox);
 }
 
 function highlightStacFootprint(sceneId) {
@@ -910,7 +946,7 @@ async function runStacSearch({ fitView = true } = {}) {
   const attached = await attachRasterLayer(map, spec, { ...meta, bounds: layerBounds }, req.isCurrent);
   if (!attached || !req.isCurrent()) return lastCatalogState;
 
-  updateStacFootprints(discovery.scenes);
+  updateStacFootprints(discovery.scenes, bbox);
   map.setTerrain(null);
   if (map.getSource('dem')) map.removeSource('dem');
   if (fitView) {
@@ -933,17 +969,91 @@ async function runStacSearch({ fitView = true } = {}) {
   return lastCatalogState;
 }
 
+let drawingBox = false;
+let drawStart = null;
+const drawBoxEl = $('stac-draw-box');
+const mapWrapEl = $('mapwrap');
+
+function setDrawBoxMode(on) {
+  drawingBox = Boolean(on);
+  drawStart = null;
+  drawBoxEl.style.display = 'none';
+  $('stac-draw').setAttribute('aria-pressed', String(drawingBox));
+  mapWrapEl.classList.toggle('drawing-box', drawingBox);
+  if (drawingBox) {
+    map.dragPan.disable();
+    status('Drag on the map to draw a STAC search box (Esc to cancel)…');
+  } else {
+    map.dragPan.enable();
+    if ($('status').textContent.startsWith('Drag on the map')) status('');
+  }
+}
+
+$('stac-draw').addEventListener('click', () => setDrawBoxMode(!drawingBox));
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && drawingBox) setDrawBoxMode(false);
+});
+mapWrapEl.addEventListener('pointerdown', (e) => {
+  if (!drawingBox || e.button !== 0) return;
+  if (e.target.closest('#hud, .maplibregl-ctrl-top-right, .maplibregl-ctrl-bottom-right')) return;
+  e.preventDefault();
+  const rect = mapWrapEl.getBoundingClientRect();
+  drawStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  drawBoxEl.style.left = `${drawStart.x}px`;
+  drawBoxEl.style.top = `${drawStart.y}px`;
+  drawBoxEl.style.width = '0px';
+  drawBoxEl.style.height = '0px';
+  drawBoxEl.style.display = 'block';
+  mapWrapEl.setPointerCapture(e.pointerId);
+});
+mapWrapEl.addEventListener('pointermove', (e) => {
+  if (!drawingBox || !drawStart) return;
+  const rect = mapWrapEl.getBoundingClientRect();
+  const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+  drawBoxEl.style.left = `${Math.min(drawStart.x, curX)}px`;
+  drawBoxEl.style.top = `${Math.min(drawStart.y, curY)}px`;
+  drawBoxEl.style.width = `${Math.abs(curX - drawStart.x)}px`;
+  drawBoxEl.style.height = `${Math.abs(curY - drawStart.y)}px`;
+});
+mapWrapEl.addEventListener('pointerup', (e) => {
+  if (!drawingBox || !drawStart) return;
+  const rect = mapWrapEl.getBoundingClientRect();
+  const endX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const endY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+  const start = drawStart;
+  setDrawBoxMode(false);
+  if (Math.abs(endX - start.x) < 6 || Math.abs(endY - start.y) < 6) return;
+  const p1 = map.unproject([Math.min(start.x, endX), Math.max(start.y, endY)]);
+  const p2 = map.unproject([Math.max(start.x, endX), Math.min(start.y, endY)]);
+  const drawn = [
+    Number(Math.max(-180, p1.lng).toFixed(5)),
+    Number(Math.max(-90, p1.lat).toFixed(5)),
+    Number(Math.min(180, p2.lng).toFixed(5)),
+    Number(Math.min(90, p2.lat).toFixed(5)),
+  ];
+  $('stac-bbox').value = drawn.join(',');
+  void runStacSearch({ fitView: false });
+});
+
 $('stac-preset').addEventListener('change', () => {
+  setDrawBoxMode(false);
   applyStacPreset($('stac-preset').value);
   void runStacSearch({ fitView: true });
 });
 $('stac-use-viewport').addEventListener('click', () => {
+  setDrawBoxMode(false);
   $('stac-bbox').value = viewportBbox().join(',');
   void runStacSearch({ fitView: false });
 });
-$('stac-run').addEventListener('click', () => void runStacSearch({ fitView: true }));
+$('stac-run').addEventListener('click', () => {
+  setDrawBoxMode(false);
+  void runStacSearch({ fitView: true });
+});
 $('stac-footprints').addEventListener('change', () => {
-  updateStacFootprints(lastCatalogState.scenes);
+  let activeBbox = null;
+  try { activeBbox = normalizeBbox($('stac-bbox').value); } catch {}
+  updateStacFootprints(lastCatalogState.scenes, activeBbox);
 });
 for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-collection', 'stac-max', 'stac-cloud']) {
   $(id).addEventListener('change', () => void runStacSearch({ fitView: false }));
@@ -966,6 +1076,7 @@ async function showDemo(d) {
     return;
   }
   catalogGuard.cancel();
+  setDrawBoxMode(false);
   clearStacFootprints();
 
   status(`Opening ${d.name}…`);
