@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   MAX_RANGE_FALLBACK_200_BYTES,
   SharedFetchPool,
+  computePreflightKey,
   isNonReusable,
+  isSimpleRangeHeaderValue,
   parseAgeMs,
   parseMaxAgeMs,
   parseExplicitRange,
@@ -379,54 +381,155 @@ test('200 OK ignores stray Content-Range header and honors If-Match validator on
   assert.equal(weakOriginCalls, 3);
 });
 
-test('CORS preflight gate serializes first Range request per URL until headers arrive, then fans out', async () => {
-  const dispatched = [];
-  let releaseFirstHeaders;
-  const firstHeadersGate = new Promise((resolve) => {
-    releaseFirstHeaders = resolve;
-  });
+test('CORS preflight gate skips safelisted explicit ranges and gates non-safelisted headers/ranges (#1891)', async () => {
+  const url = 'https://s3.example/sar.tif';
 
-  const pool = new SharedFetchPool({
-    baseFetch: async (url, init) => {
-      const range = new Headers(init?.headers).get('range');
-      dispatched.push({ url, range });
-      if (dispatched.length === 1) {
-        await firstHeadersGate;
-      }
-      const r = parseExplicitRange(range);
-      const len = r.end - r.start + 1;
-      return new Response(new Uint8Array(len), {
-        status: 206,
-        headers: { 'Content-Range': `bytes ${r.start}-${r.end}/1000` },
-      });
-    },
-  });
+  // Fetch Standard simple range header value classification
+  assert.equal(isSimpleRangeHeaderValue('bytes=0-3'), true);
+  assert.equal(isSimpleRangeHeaderValue('bytes=10-'), true);
+  assert.equal(isSimpleRangeHeaderValue('bytes=-100'), false);
+  assert.equal(isSimpleRangeHeaderValue('bytes=0-3,5-8'), false);
+  assert.equal(isSimpleRangeHeaderValue('bytes=10-5'), false);
+  assert.equal(isSimpleRangeHeaderValue('BYTES=0-3'), false);
+  assert.equal(isSimpleRangeHeaderValue('bytes=0 - 3'), false);
+  assert.equal(isSimpleRangeHeaderValue(`bytes=0-${'9'.repeat(125)}`), false);
 
-  const p1 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=0-3' } });
-  const p2 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=10-13' } });
-  const p3 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=20-23' } });
+  assert.equal(computePreflightKey(url, new Headers({ Range: 'bytes=0-3' })), null);
+  assert.equal(computePreflightKey(url, new Headers({ Range: 'bytes=10-' })), null);
+  assert.equal(computePreflightKey(url, new Headers({ Range: 'bytes=-100' })), `${url}\0range`);
+  assert.equal(computePreflightKey(url, new Headers({ Range: 'bytes=0-3,5-8' })), `${url}\0range`);
+  assert.equal(
+    computePreflightKey(url, new Headers({ Range: 'bytes=0-3', 'X-Custom': '1' })),
+    `${url}\0x-custom`,
+  );
+  assert.equal(
+    computePreflightKey(url, new Headers({ Range: 'bytes=0-3', Authorization: 'Bearer tok' })),
+    `${url}\0authorization`,
+  );
 
-  // Yield a microtask: only the leader should have hit origin while preflight is cold
-  await Promise.resolve();
-  assert.equal(dispatched.length, 1);
-  assert.equal(dispatched[0].range, 'bytes=0-3');
-  assert.equal(pool.stats().preflightGateWaits, 2);
+  // 1. Simple explicit ranges must NOT be gated: all three dispatch concurrently
+  {
+    const dispatched = [];
+    let releaseFirstHeaders;
+    const firstHeadersGate = new Promise((resolve) => {
+      releaseFirstHeaders = resolve;
+    });
+    const pool = new SharedFetchPool({
+      baseFetch: async (reqUrl, init) => {
+        const range = new Headers(init?.headers).get('range');
+        dispatched.push({ url: reqUrl, range });
+        if (dispatched.length === 1) {
+          await firstHeadersGate;
+        }
+        const r = parseExplicitRange(range);
+        return new Response(new Uint8Array(r.end - r.start + 1), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${r.start}-${r.end}/1000` },
+        });
+      },
+    });
 
-  // Release the leader's headers: followers should fan out immediately
-  releaseFirstHeaders();
-  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-  assert.equal(r1.status, 206);
-  assert.equal(r2.status, 206);
-  assert.equal(r3.status, 206);
-  assert.equal(dispatched.length, 3);
+    const p1 = pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+    const p2 = pool.fetch(url, { headers: { Range: 'bytes=10-13' } });
+    const p3 = pool.fetch(url, { headers: { Range: 'bytes=20-23' } });
 
-  // Subsequent burst on the now-warm URL must not wait on the preflight gate
-  const waitsBefore = pool.stats().preflightGateWaits;
-  await Promise.all([
-    pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=30-33' } }),
-    pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=40-43' } }),
-  ]);
-  assert.equal(pool.stats().preflightGateWaits, waitsBefore);
+    await Promise.resolve();
+    assert.deepEqual(
+      dispatched.map((d) => d.range),
+      ['bytes=0-3', 'bytes=10-13', 'bytes=20-23'],
+    );
+    assert.equal(pool.stats().preflightGateWaits, 0);
+
+    releaseFirstHeaders();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.status, 206);
+    assert.equal(r2.status, 206);
+    assert.equal(r3.status, 206);
+  }
+
+  // 2. Suffix and multi-range headers are NOT safelisted -> still gated
+  {
+    const dispatched = [];
+    let releaseLeader;
+    const leaderGate = new Promise((resolve) => {
+      releaseLeader = resolve;
+    });
+    const pool = new SharedFetchPool({
+      baseFetch: async (_reqUrl, init) => {
+        const range = new Headers(init?.headers).get('range');
+        dispatched.push(range);
+        if (dispatched.length === 1) {
+          await leaderGate;
+        }
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 206,
+          headers: { 'Content-Range': 'bytes 0-3/1000' },
+        });
+      },
+    });
+
+    const pSuffix = pool.fetch(url, { headers: { Range: 'bytes=-100' } });
+    const pMulti = pool.fetch(url, { headers: { Range: 'bytes=0-3,5-8' } });
+
+    await Promise.resolve();
+    assert.deepEqual(dispatched, ['bytes=-100']);
+    assert.equal(pool.stats().preflightGateWaits, 1);
+
+    releaseLeader();
+    await Promise.all([pSuffix, pMulti]);
+    assert.deepEqual(dispatched, ['bytes=-100', 'bytes=0-3,5-8']);
+  }
+
+  // 3. Non-safelisted custom header IS gated and shares warm-up across ranges
+  {
+    const dispatched = [];
+    let releaseFirstHeaders;
+    const firstHeadersGate = new Promise((resolve) => {
+      releaseFirstHeaders = resolve;
+    });
+
+    const pool = new SharedFetchPool({
+      baseFetch: async (reqUrl, init) => {
+        const range = new Headers(init?.headers).get('range');
+        dispatched.push({ url: reqUrl, range });
+        if (dispatched.length === 1) {
+          await firstHeadersGate;
+        }
+        const r = parseExplicitRange(range);
+        const len = r.end - r.start + 1;
+        return new Response(new Uint8Array(len), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${r.start}-${r.end}/1000` },
+        });
+      },
+    });
+
+    const p1 = pool.fetch(url, { headers: { Range: 'bytes=0-3', 'X-Custom': '1' } });
+    const p2 = pool.fetch(url, { headers: { Range: 'bytes=10-13', 'X-Custom': '1' } });
+    const p3 = pool.fetch(url, { headers: { Range: 'bytes=20-23', 'X-Custom': '1' } });
+
+    // Yield a microtask: only the leader should have hit origin while preflight is cold
+    await Promise.resolve();
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].range, 'bytes=0-3');
+    assert.equal(pool.stats().preflightGateWaits, 2);
+
+    // Release the leader's headers: followers should fan out immediately
+    releaseFirstHeaders();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.status, 206);
+    assert.equal(r2.status, 206);
+    assert.equal(r3.status, 206);
+    assert.equal(dispatched.length, 3);
+
+    // Subsequent burst on the now-warm URL must not wait on the preflight gate
+    const waitsBefore = pool.stats().preflightGateWaits;
+    await Promise.all([
+      pool.fetch(url, { headers: { Range: 'bytes=30-33', 'X-Custom': '1' } }),
+      pool.fetch(url, { headers: { Range: 'bytes=40-43', 'X-Custom': '1' } }),
+    ]);
+    assert.equal(pool.stats().preflightGateWaits, waitsBefore);
+  }
 });
 
 test('aborted follower waiting on preflight gate is pruned; aborted leader promotes next waiter', async () => {
@@ -457,15 +560,15 @@ test('aborted follower waiting on preflight gate is pruned; aborted leader promo
   const acPruned = new AbortController();
 
   const pLeader = pool.fetch('https://s3.example/abort.tif', {
-    headers: { Range: 'bytes=0-3' },
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
     signal: acLeader.signal,
   });
   const pPruned = pool.fetch('https://s3.example/abort.tif', {
-    headers: { Range: 'bytes=10-13' },
+    headers: { Range: 'bytes=10-13', 'X-Custom': '1' },
     signal: acPruned.signal,
   });
   const pSurvivor = pool.fetch('https://s3.example/abort.tif', {
-    headers: { Range: 'bytes=20-23' },
+    headers: { Range: 'bytes=20-23', 'X-Custom': '1' },
   });
 
   await Promise.resolve();
@@ -505,9 +608,15 @@ test('leader network failure releases waiting burst concurrently instead of seri
     },
   });
 
-  const p1 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=0-3' } });
-  const p2 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=10-13' } });
-  const p3 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=20-23' } });
+  const p1 = pool.fetch('https://down.example/fail.tif', {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
+  const p2 = pool.fetch('https://down.example/fail.tif', {
+    headers: { Range: 'bytes=10-13', 'X-Custom': '1' },
+  });
+  const p3 = pool.fetch('https://down.example/fail.tif', {
+    headers: { Range: 'bytes=20-23', 'X-Custom': '1' },
+  });
 
   await Promise.resolve();
   assert.deepEqual(dispatched, ['bytes=0-3']);
@@ -553,23 +662,33 @@ test('preflight warm cache enforces TTL expiry, max entry cap, and clearCache re
   });
 
   // Warm url1 at t=10_000
-  await pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=0-3' } });
+  await pool.fetch('https://s3.example/u1.tif', {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
   // Advance past 5_000ms TTL -> next burst on u1 must re-gate
   clock += 5_001;
   let unlock;
   releaseHeaders = new Promise((r) => {
     unlock = r;
   });
-  const p1 = pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=10-13' } });
-  const p2 = pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=20-23' } });
+  const p1 = pool.fetch('https://s3.example/u1.tif', {
+    headers: { Range: 'bytes=10-13', 'X-Custom': '1' },
+  });
+  const p2 = pool.fetch('https://s3.example/u1.tif', {
+    headers: { Range: 'bytes=20-23', 'X-Custom': '1' },
+  });
   await Promise.resolve();
   assert.equal(pool.stats().preflightGateWaits, 1);
   unlock();
   await Promise.all([p1, p2]);
 
   // Size cap = 2: warming u2 and u3 evicts u1
-  await pool.fetch('https://s3.example/u2.tif', { headers: { Range: 'bytes=0-3' } });
-  await pool.fetch('https://s3.example/u3.tif', { headers: { Range: 'bytes=0-3' } });
+  await pool.fetch('https://s3.example/u2.tif', {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
+  await pool.fetch('https://s3.example/u3.tif', {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
   assert.equal(pool._preflightWarm.size, 2);
 
   // clearCache() clears warm entries too
@@ -599,9 +718,11 @@ test('abort arriving immediately after gate release prunes waiter before origin 
     },
   });
 
-  const pLeader = pool.fetch('https://s3.example/race.tif', { headers: { Range: 'bytes=0-3' } });
+  const pLeader = pool.fetch('https://s3.example/race.tif', {
+    headers: { Range: 'bytes=0-3', 'X-Custom': '1' },
+  });
   const pWaiter = pool.fetch('https://s3.example/race.tif', {
-    headers: { Range: 'bytes=10-13' },
+    headers: { Range: 'bytes=10-13', 'X-Custom': '1' },
     signal: acWaiter.signal,
   });
 
@@ -895,4 +1016,140 @@ test('M2: concurrent normal fetch dispatched during in-flight reload cannot over
   const after = await pool.fetch(url);
   assert.deepEqual(await after.json(), { gen: 2 });
   assert.equal(pending.length, 2);
+});
+
+test('#1886: late range response from old validator cannot roll back newer validator or poison cache', async () => {
+  let version = 'A';
+  let originCalls = 0;
+  let releaseDelayedA = null;
+  const url = 'https://cdn.example/versioned.tif';
+
+  const makeRangeResp = (rangeHeader, ver) => {
+    const r = parseExplicitRange(rangeHeader);
+    const fill = ver === 'A' ? 10 : 20;
+    return new Response(new Uint8Array(r.end - r.start + 1).fill(fill), {
+      status: 206,
+      headers: {
+        'Content-Range': `bytes ${r.start}-${r.end}/100`,
+        ETag: `"${ver}"`,
+        'Cache-Control': 'max-age=300',
+      },
+    });
+  };
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: (_reqUrl, init) => {
+      originCalls += 1;
+      const range = new Headers(init?.headers).get('range');
+      if (originCalls === 2) {
+        // Hold A's bytes=4-7 response in a deferred promise
+        const snapVersion = version;
+        return new Promise((resolve) => {
+          releaseDelayedA = () => resolve(makeRangeResp(range, snapVersion));
+        });
+      }
+      return Promise.resolve(makeRangeResp(range, version));
+    },
+  });
+
+  // 1. Fetch bytes=0-3 from A
+  const r1 = await pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(r1.headers.get('etag'), '"A"');
+  assert.deepEqual(Array.from(new Uint8Array(await r1.arrayBuffer())), [10, 10, 10, 10]);
+
+  // 2. Start bytes=4-7 while origin is at A (held in deferred promise)
+  const pDelayedA = pool.fetch(url, { headers: { Range: 'bytes=4-7' } });
+
+  // 3. Switch origin to B and fetch bytes=8-11
+  version = 'B';
+  const r3 = await pool.fetch(url, { headers: { Range: 'bytes=8-11' } });
+  assert.equal(r3.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [20, 20, 20, 20]);
+
+  // 4. Resolve the pending A response; it must NOT roll back the validator or cache stale A bytes
+  releaseDelayedA();
+  const rDelayed = await pDelayedA;
+  assert.equal(rDelayed.headers.get('etag'), '"A"');
+
+  // 5. Re-request bytes=4-7 -> must fetch B from origin (4th GET), NOT serve stale A from cache
+  const r4 = await pool.fetch(url, { headers: { Range: 'bytes=4-7' } });
+  assert.equal(r4.status, 206);
+  assert.equal(r4.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await r4.arrayBuffer())), [20, 20, 20, 20]);
+  assert.equal(originCalls, 4);
+
+  // B's earlier cached span (bytes=8-11) must still be served from cache without another GET
+  const rCachedB = await pool.fetch(url, { headers: { Range: 'bytes=8-11' } });
+  assert.equal(rCachedB.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await rCachedB.arrayBuffer())), [20, 20, 20, 20]);
+  assert.equal(originCalls, 4);
+});
+
+test('#1889: new consumer does not join aborted flight while old rejection is still pending', async () => {
+  const url = 'https://cdn.example/pan.tif';
+  let originCalls = 0;
+  let releaseFirstAbort = null;
+  let firstSignalAborted = false;
+  let releaseSecond = null;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: (_reqUrl, init) => {
+      originCalls += 1;
+      if (originCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            firstSignalAborted = true;
+            releaseFirstAbort = () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+          });
+        });
+      }
+      return new Promise((resolve) => {
+        releaseSecond = () =>
+          resolve(
+            new Response(new Uint8Array([20, 20, 20, 20]), {
+              status: 206,
+              headers: { 'Content-Range': 'bytes 0-3/100', ETag: '"B"' },
+            }),
+          );
+      });
+    },
+  });
+
+  // 1. Start first request with an AbortController
+  const ac = new AbortController();
+  const p1 = pool.fetch(url, {
+    headers: { Range: 'bytes=0-3' },
+    signal: ac.signal,
+  });
+  assert.equal(originCalls, 1);
+
+  // 2. Abort last consumer; before first origin promise rejects, submit a new uncancelled request
+  ac.abort();
+  assert.equal(firstSignalAborted, true);
+  assert.ok(releaseFirstAbort, 'first origin fetch must have observed abort');
+
+  const p2 = pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(originCalls, 2, 'second caller must dispatch a fresh origin request');
+
+  // 3. Release the old aborted flight's rejection; its finally cleanup must NOT delete p2's slot
+  releaseFirstAbort();
+  await assert.rejects(p1, { name: 'AbortError' });
+
+  // A 3rd identical request arriving while p2 is still in flight must coalesce onto p2
+  const p3 = pool.fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(originCalls, 2, 'old flight cleanup must not evict replacement flight');
+
+  releaseSecond();
+  const [r2, r3] = await Promise.all([p2, p3]);
+  assert.equal(r2.status, 206);
+  assert.equal(r2.headers.get('etag'), '"B"');
+  assert.deepEqual(Array.from(new Uint8Array(await r2.arrayBuffer())), [20, 20, 20, 20]);
+  assert.equal(r3.status, 206);
+  assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [20, 20, 20, 20]);
 });

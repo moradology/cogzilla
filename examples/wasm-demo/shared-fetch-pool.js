@@ -203,6 +203,21 @@ const CORS_SAFELISTED_GET_HEADERS = new Set([
 ]);
 
 /**
+ * Return `true` when `value` is a CORS-safelisted simple range header value per the
+ * Fetch Standard (`https://fetch.spec.whatwg.org/#cors-safelisted-request-header`):
+ * `"bytes=" 1*DIGIT "-" *DIGIT` (case-sensitive, no whitespace, length <= 128, and
+ * `end >= start` when `end` is present). Suffix ranges (`bytes=-N`) and multi-range
+ * values (`bytes=0-3,5-8`) are not safelisted and still trigger a CORS preflight.
+ */
+export function isSimpleRangeHeaderValue(value) {
+  if (typeof value !== 'string' || value.length > 128) return false;
+  const m = /^bytes=(\d+)-(\d*)$/.exec(value);
+  if (!m) return false;
+  if (m[2].length > 0 && BigInt(m[2]) < BigInt(m[1])) return false;
+  return true;
+}
+
+/**
  * Compute a CORS preflight cache key `(url, sorted-non-safelisted-header-names)` for a GET
  * request, or `null` when the request is same-origin or requires no CORS preflight.
  */
@@ -218,11 +233,11 @@ export function computePreflightKey(url, headers) {
   }
   const names = [];
   if (headers) {
-    for (const rawName of headers.keys()) {
+    for (const [rawName, rawValue] of headers.entries()) {
       const name = rawName.toLowerCase();
-      if (!CORS_SAFELISTED_GET_HEADERS.has(name)) {
-        names.push(name);
-      }
+      if (CORS_SAFELISTED_GET_HEADERS.has(name)) continue;
+      if (name === 'range' && isSimpleRangeHeaderValue(rawValue)) continue;
+      names.push(name);
     }
   }
   if (names.length === 0) return null;
@@ -520,6 +535,7 @@ export class SharedFetchPool {
       const prevVer = this._urlVersion.get(url);
       if (prevVer && prevVer !== payload.validator) {
         this._invalidateUrl(url);
+        this._bumpUrlGeneration(url);
       }
       this._urlVersion.set(url, payload.validator);
     }
@@ -687,6 +703,9 @@ export class SharedFetchPool {
       : this._getUrlGeneration(url);
     const flightKey = makeFlightKey(dispatchGen);
     let flight = this._inFlight.get(flightKey);
+    if (flight?.aborted) {
+      flight = undefined;
+    }
     let isFollower = false;
 
     if (!flight) {
@@ -730,6 +749,7 @@ export class SharedFetchPool {
       if (cacheMode && cacheMode !== 'default') {
         forwardInit.cache = cacheMode;
       }
+      const entry = { url, consumers, controller, promise: null, aborted: false };
       const promise = (async () => {
         try {
           const resp = await this.baseFetch(url, forwardInit);
@@ -814,13 +834,14 @@ export class SharedFetchPool {
           throw err;
         } finally {
           releaseGate('failed');
-          if (this._inFlight.get(flightKey) === flight) {
+          if (this._inFlight.get(flightKey) === entry) {
             this._inFlight.delete(flightKey);
           }
         }
       })();
 
-      flight = { url, consumers, controller, promise };
+      entry.promise = promise;
+      flight = entry;
       this._inFlight.set(flightKey, flight);
     } else {
       isFollower = true;
@@ -837,6 +858,10 @@ export class SharedFetchPool {
         consumer.settled = true;
         flight.consumers.delete(consumer);
         if (flight.consumers.size === 0) {
+          flight.aborted = true;
+          if (this._inFlight.get(flightKey) === flight) {
+            this._inFlight.delete(flightKey);
+          }
           this._stats.abortedOriginFetches += 1;
           flight.controller.abort();
         } else {
