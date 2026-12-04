@@ -34,11 +34,12 @@ pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type SceneRead<'a> =
-    Pin<Box<dyn Future<Output = Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> + Send + 'a>>;
+type SceneRead<'a> = Pin<
+    Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + Send + 'a>,
+>;
 #[cfg(target_arch = "wasm32")]
 type SceneRead<'a> =
-    Pin<Box<dyn Future<Output = Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> + 'a>>;
+    Pin<Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + 'a>>;
 
 struct ScenesInOrder<'a, S: CogBlockStore> {
     ctx: &'a TilerContext<S>,
@@ -237,7 +238,7 @@ impl SceneFailure {
 }
 
 impl<'a, S: CogBlockStore> ScenesInOrder<'a, S> {
-    async fn next(&mut self) -> Option<Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> {
+    async fn next(&mut self) -> Option<Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> {
         while self.reading.len() < self.window && self.next < self.scenes.len() {
             let scene = &self.scenes[self.next];
             self.reading.push_back(Box::pin(
@@ -395,16 +396,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         scene: &[String],
         base: TileDispatch<'_>,
         unscale: bool,
-    ) -> Result<(Bytes, cogzilla_raster::SampleType), SceneFailure> {
+    ) -> Result<(Bytes, crate::array_type::DtypeRule), SceneFailure> {
         let cogs = self
             .open_scene(scene)
             .await
             .map_err(SceneFailure::Unopened)?;
-        let sample_type = cogs
+        let scene_rule: crate::array_type::DtypeRule = cogs
             .iter()
             .map(|c| c.index.full_res().sample_type)
-            .reduce(crate::array_type::wider_type)
-            .unwrap_or(cogzilla_raster::SampleType::Float64);
+            .collect();
         let folded = if unscale && !base.style.needs_source_unscale(base.format) {
             let mut s = base.style.clone();
             crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
@@ -422,7 +422,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             &crate::ortho::OrthoOptions::default(),
         )
         .await
-        .map(|(b, _)| (b, sample_type))
+        .map(|(b, _)| (b, scene_rule))
         .map_err(SceneFailure::Unread)
     }
 
@@ -647,7 +647,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
                 Err(failure) => return Err(failure.into_error()),
             };
-            dtype_rule.insert(st);
+            dtype_rule = dtype_rule.merge(st);
             on_scene(&src, &mut filled);
         }
 

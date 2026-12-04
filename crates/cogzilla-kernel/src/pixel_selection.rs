@@ -395,6 +395,14 @@ impl<T: Sample> Fold<T> {
         self.bands
     }
 
+    /// How many raw input bands `quality_expr` expects per scene (`bands` for non-scored folds).
+    pub fn score_bands(&self) -> usize {
+        match &self.state {
+            State::Scored { score_bands, .. } => *score_bands,
+            _ => self.bands,
+        }
+    }
+
     /// Selection method configured for this fold.
     pub fn method(&self) -> Selection {
         self.method

@@ -4,7 +4,9 @@
 //! `Selection::First` hits 100% pixel coverage), no further scenes can be pushed into the fold,
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
-use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Sample};
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+use cogzilla_kernel::pixel_selection::Selection;
 #[cfg(test)]
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_raster::SampleType;
@@ -19,6 +21,7 @@ use crate::array_type::DtypeRule;
 ///   read amplification 4× vs. eager 8 on full-coverage tiles, then ramping `2 -> 4 -> 8` via
 ///   [`ramp_mosaic_ahead`] if still incomplete.
 /// - Reducers that require every scene open up to `max_ahead` eagerly on small tiles.
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn initial_mosaic_ahead(
     selection: Selection,
@@ -35,6 +38,7 @@ pub(crate) const fn initial_mosaic_ahead(
 }
 
 /// Exponentially ramp the read-ahead window after an incomplete scene, capped at `max_ahead`.
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn ramp_mosaic_ahead(current: usize, max_ahead: usize) -> usize {
     let doubled = current.saturating_mul(2);
@@ -89,6 +93,18 @@ impl<T: Sample> OpenFold<T> {
         self.fold.bands()
     }
 
+    /// Expected raw input band count for `quality_expr` scoring (`bands()` for non-scored folds).
+    #[inline]
+    pub(crate) fn score_bands(&self) -> usize {
+        self.fold.score_bands()
+    }
+
+    /// Downgrade `integer` to `false` when a later scene is non-integer.
+    #[inline]
+    pub(crate) fn set_non_integer(&mut self) {
+        self.fold.set_non_integer();
+    }
+
     /// Push one scene's band-major samples and uncollapsed [`DtypeRule`] bitset into the fold,
     /// consuming `self` and transitioning to [`FoldStep::Done`] as soon as the reduction reaches
     /// completion.
@@ -99,6 +115,23 @@ impl<T: Sample> OpenFold<T> {
     ) -> FoldStep<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold.add(samples);
+        if self.fold.is_done() {
+            FoldStep::Done(self.close())
+        } else {
+            FoldStep::Continue(self)
+        }
+    }
+
+    /// Push one scene's post-expression samples together with its pre-expression `score_planes`
+    /// (`score_bands * pixels`, band-major) and uncollapsed [`DtypeRule`] bitset.
+    pub(crate) fn push_scene_with_score_planes(
+        mut self,
+        samples: impl Iterator<Item = T>,
+        score_planes: &[T],
+        scene_rule: DtypeRule,
+    ) -> FoldStep<T> {
+        self.dtype_rule = self.dtype_rule.merge(scene_rule);
+        self.fold.add_with_score_planes(samples, score_planes);
         if self.fold.is_done() {
             FoldStep::Done(self.close())
         } else {

@@ -12,6 +12,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
+use crate::array_type::DtypeRule;
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
@@ -25,6 +26,7 @@ use crate::mosaic::engine::{
     MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, composite_rgba_first, is_skippable_scene_error,
     on_one_grid,
 };
+use crate::mosaic::fold::{ClosedFold, FoldStep, OpenFold};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
@@ -184,14 +186,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         hrefs: &[String],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
-    ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType), TilerError> {
+    ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType, DtypeRule, Option<f64>), TilerError>
+    {
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n = w * h;
 
         if hrefs.len() == 1 {
             let reader = CogReader::open(Arc::clone(ctx), &hrefs[0]).await?;
-            let st = reader.info().sample_type;
+            let info = reader.info();
+            let st = info.sample_type;
+            let rule = DtypeRule::of(st);
+            let source_nodata = info.nodata;
             let buf = reader.read(geobox, base_opts).await?;
             let nb = buf.bands().max(1);
             let is_direct_f32 = matches!(
@@ -222,7 +228,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         }
                     }
                 }
-                return Ok((slab, nb, st));
+                return Ok((slab, nb, st, rule, source_nodata));
             }
             let alpha = buf.mask.to_alpha_vec(n);
             let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
@@ -237,7 +243,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                 }
             }
-            return Ok((slab, nb, st));
+            return Ok((slab, nb, st, rule, source_nodata));
         }
 
         // Multi-asset scene: open each asset concurrently and stack band 1 of each.
@@ -250,20 +256,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let opts = single_opts.clone();
             async move {
                 let reader = CogReader::open(ctx, uri).await?;
-                let st = reader.info().sample_type;
+                let info = reader.info();
+                let st = info.sample_type;
+                let source_nodata = info.nodata;
                 let buf = reader.read(geobox, &opts).await?;
-                Ok::<_, TilerError>((buf, st))
+                Ok::<_, TilerError>((buf, st, source_nodata))
             }
         });
         let bufs = try_join_all(futs).await?;
         let nb = bufs.len();
         let st = bufs
             .first()
-            .map(|(_, s)| *s)
+            .map(|(_, s, _)| *s)
             .unwrap_or(SampleType::Float32);
+        let rule: DtypeRule = bufs.iter().map(|(_, s, _)| *s).collect();
+        let source_nodata = bufs.first().and_then(|(_, _, nd)| *nd);
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
         let dst = slab.as_mut_slice();
-        for (b, (buf, _)) in bufs.into_iter().enumerate() {
+        for (b, (buf, _, _)) in bufs.into_iter().enumerate() {
             let out = &mut dst[b * n..(b + 1) * n];
             let alpha = (!matches!(buf.mask, RasterMask::AllValid)).then(|| buf.mask.to_alpha_vec(n));
             if let RasterStorage::ContiguousChw {
@@ -285,7 +295,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
             }
         }
-        Ok((slab, nb, st))
+        Ok((slab, nb, st, rule, source_nodata))
     }
 
     async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
@@ -352,10 +362,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             _ => (opts.clone(), None),
         };
 
-        let mut fold: Option<Fold<f32>> = None;
+        let mut open_fold: Option<OpenFold<f32>> = None;
+        let mut closed_fold: Option<ClosedFold<f32>> = None;
         let mut taken = 0usize;
         let mut scenes_evaluated = 0usize;
-        let mut sample_type = SampleType::Float32;
         let method = self.query.pixel_selection;
         let max_bytes = self.query.max_fold_bytes;
 
@@ -389,7 +399,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
             let mut done = false;
             for item in batch_results.into_iter().flatten() {
-                let (flat_raw, raw_nb, mut st) = item;
+                let (flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
                 let mut nb = raw_nb;
                 scenes_evaluated += 1;
                 let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
@@ -420,31 +430,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                     nb = progs.len();
                     st = SampleType::Float32;
+                    scene_rule = DtypeRule::of(SampleType::Float32);
                     Some(out_flat)
                 } else {
                     None
                 };
                 let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
-                let integer = expr_flat.is_none()
-                    && !opts.unscale
-                    && matches!(
-                        st,
-                        SampleType::Uint1
-                            | SampleType::Uint4
-                            | SampleType::Uint8
-                            | SampleType::Uint12
-                            | SampleType::Uint16
-                            | SampleType::Uint32
-                            | SampleType::Uint64
-                            | SampleType::Int8
-                            | SampleType::Int16
-                            | SampleType::Int32
-                            | SampleType::Int64
-                    );
-                let f = match fold.as_mut() {
-                    Some(f) => f,
+                let integer =
+                    expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
+                let mut open = match open_fold.take() {
+                    Some(open) => open,
                     None => {
-                        sample_type = st;
                         Fold::<f32>::check_working_limit(
                             method,
                             nb,
@@ -472,33 +468,52 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             )
                         }
                         .map_err(catalog_err_to_tiler)?;
-                        fold.insert(f)
+                        let absent = opts
+                            .nodata_override
+                            .or(source_nodata)
+                            .unwrap_or(0.0) as f32;
+                        OpenFold::new(f.absent_as(absent), st, scene_rule)
                     }
                 };
-                if flat_slice.len() != f.bands() * n_px {
+                if flat_slice.len() != open.bands() * n_px
+                    || (expr_flat.is_some()
+                        && method.accepts_quality_expr()
+                        && flat_raw.len() != open.score_bands() * n_px)
+                {
+                    open_fold = Some(open);
                     continue;
                 }
                 if !integer {
-                    f.set_non_integer();
+                    open.set_non_integer();
                 }
                 taken += 1;
                 Fold::<f32>::check_held_limit(
                     method,
                     taken,
-                    f.bands(),
+                    open.bands(),
                     n_px,
                     max_bytes,
                     "mosaic max_scenes or tile size",
                 )
                 .map_err(catalog_err_to_tiler)?;
-                if expr_flat.is_some() && method.accepts_quality_expr() {
-                    f.add_with_score_planes(flat_slice.iter().copied(), flat_raw.as_slice());
+                let step = if expr_flat.is_some() && method.accepts_quality_expr() {
+                    open.push_scene_with_score_planes(
+                        flat_slice.iter().copied(),
+                        flat_raw.as_slice(),
+                        scene_rule,
+                    )
                 } else {
-                    f.add(flat_slice.iter().copied());
-                }
-                if f.is_done() {
-                    done = true;
-                    break;
+                    open.push_scene(flat_slice.iter().copied(), scene_rule)
+                };
+                match step {
+                    FoldStep::Done(closed) => {
+                        closed_fold = Some(closed);
+                        done = true;
+                        break;
+                    }
+                    FoldStep::Continue(next_open) => {
+                        open_fold = Some(next_open);
+                    }
                 }
             }
             if done {
@@ -506,19 +521,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
         }
 
-        let (selected, gpu_used): (Option<Selected<f32>>, bool) = match fold {
-            Some(f) => {
-                if let Some(gpu_sel) = f.try_gpu_composite(&self.ctx, geobox.width, geobox.height) {
-                    (Some(gpu_sel), true)
-                } else {
-                    (
-                        block_in_place_if_multithread(n_px >= 65_536, move || f.finish()),
-                        false,
-                    )
+        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
+        let (selected, sample_type, gpu_used): (Option<Selected<f32>>, SampleType, bool) =
+            match closed {
+                Some(c) => {
+                    let (f, _first_st, widest_st) = c.into_parts();
+                    if let Some(gpu_sel) =
+                        f.try_gpu_composite(&self.ctx, geobox.width, geobox.height)
+                    {
+                        (Some(gpu_sel), widest_st, true)
+                    } else {
+                        (
+                            block_in_place_if_multithread(n_px >= 65_536, move || f.finish()),
+                            widest_st,
+                            false,
+                        )
+                    }
                 }
-            }
-            None => (None, false),
-        };
+                None => (None, SampleType::Float32, false),
+            };
 
         if post_exprs.is_none()
             && let Some(Selected { bands, values }) = selected
@@ -3416,5 +3437,162 @@ mod tests {
             multi.render(&south_up, &plan).await.unwrap_err(),
             TilerError::NotImplemented(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn mosaic_reader_quality_expr_mixed_mean_and_last_band_negative_nodata() {
+        use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bbox);
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 4, 4).unwrap();
+
+        let make_cog = |bands: usize, kind: SampleType, nodata: Option<f64>, vals: &[f64]| -> Vec<u8> {
+            let mut data = Vec::with_capacity(bands * 16);
+            for &v in vals {
+                data.extend(std::iter::repeat_n(v, 16));
+            }
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &data,
+                bands,
+                kind,
+                nodata,
+                GeoTiffGridSpec {
+                    width: 4,
+                    height: 4,
+                    bbox,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert("mem://mr_qe_a.tif", make_cog(2, SampleType::Float32, None, &[20.0, 90.0]));
+        store.insert("mem://mr_qe_b.tif", make_cog(2, SampleType::Float32, None, &[80.0, 10.0]));
+        store.insert("mem://mr_u16.tif", make_cog(1, SampleType::Uint16, None, &[2.0]));
+        store.insert("mem://mr_f32.tif", make_cog(1, SampleType::Float32, None, &[1.5]));
+        store.insert(
+            "mem://mr_lb_s1.tif",
+            make_cog(2, SampleType::Float32, Some(-9999.0), &[10.0, -9999.0]),
+        );
+        store.insert(
+            "mem://mr_lb_s2.tif",
+            make_cog(2, SampleType::Float32, Some(-9999.0), &[20.0, -5.0]),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+
+        let make_catalog = |uris: &[&str]| -> Arc<InMemoryCatalog> {
+            Arc::new(InMemoryCatalog::new(
+                uris.iter()
+                    .enumerate()
+                    .map(|(i, u)| SceneEntry {
+                        uri: (*u).to_string(),
+                        bbox_3857,
+                        priority: i as i64 + 1,
+                    })
+                    .collect(),
+            ))
+        };
+
+        // 1. quality_expr="b2" + expression="b1" -> QualityHigh=20.0, QualityLow=80.0
+        let qe_cat = make_catalog(&["mem://mr_qe_a.tif", "mem://mr_qe_b.tif"]);
+        let prog = ExprProgram::compile("b1").unwrap();
+        for (sel, expected) in [
+            (Selection::QualityHigh, 20.0f32),
+            (Selection::QualityLow, 80.0f32),
+        ] {
+            let reader = MosaicReader::new(
+                Arc::clone(&ctx),
+                Arc::clone(&qe_cat),
+                MosaicQuery {
+                    pixel_selection: sel,
+                    quality_expr: Some("b2".into()),
+                    ..Default::default()
+                },
+            );
+            let buf = reader
+                .read(
+                    &geobox,
+                    &ReadOpts {
+                        bands: BandSelection::Expr(prog.clone()),
+                        resample: cogzilla_kernel::ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let p = buf.band_to_f32(0).unwrap();
+            assert!(
+                p.iter().all(|&v| (v - expected).abs() < 1e-4),
+                "selection={sel:?}: expected {expected}, got {:?}",
+                &p[..4]
+            );
+        }
+
+        // 2. Order-independent mixed-type Mean ([Uint16, Float32] and [Float32, Uint16]) -> 1.75 + Float32
+        for uris in [
+            ["mem://mr_u16.tif", "mem://mr_f32.tif"],
+            ["mem://mr_f32.tif", "mem://mr_u16.tif"],
+        ] {
+            let cat = make_catalog(&uris);
+            let reader = MosaicReader::new(
+                Arc::clone(&ctx),
+                cat,
+                MosaicQuery {
+                    pixel_selection: Selection::Mean,
+                    ..Default::default()
+                },
+            );
+            let buf = reader
+                .read(
+                    &geobox,
+                    &ReadOpts {
+                        resample: cogzilla_kernel::ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(buf.band_meta[0].source_sample_type, SampleType::Float32);
+            let p = buf.band_to_f32(0).unwrap();
+            assert!(
+                p.iter().all(|&v| (v - 1.75).abs() < 1e-4),
+                "uris={uris:?}: expected 1.75, got {:?}",
+                &p[..4]
+            );
+        }
+
+        // 3. Negative-sentinel LastBandHigh absent_as uses declared source nodata (-9999.0)
+        let lb_cat = make_catalog(&["mem://mr_lb_s1.tif", "mem://mr_lb_s2.tif"]);
+        let lb_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            lb_cat,
+            MosaicQuery {
+                pixel_selection: Selection::LastBandHigh,
+                ..Default::default()
+            },
+        );
+        let lb_buf = lb_reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    resample: cogzilla_kernel::ResampleMode::Nearest,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lb_p = lb_buf.band_to_f32(0).unwrap();
+        assert!(
+            lb_p.iter().all(|&v| (v - 20.0).abs() < 1e-4),
+            "LastBandHigh negative sentinel: expected 20.0, got {:?}",
+            &lb_p[..4]
+        );
     }
 }

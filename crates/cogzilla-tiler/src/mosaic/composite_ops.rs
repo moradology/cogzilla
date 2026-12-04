@@ -401,6 +401,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldF64Params {
                     raw: &raw,
+                    score_raw: None,
                     expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
@@ -465,6 +466,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldParams {
                     raw: &raw,
+                    score_raw: None,
                     n_px: total_px,
                     method,
                     integer,
@@ -1043,6 +1045,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldF64Params {
                     raw: &raw,
+                    score_raw: None,
                     expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
@@ -1066,6 +1069,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             &mut taken,
             &RawSceneFoldParams {
                 raw: &raw,
+                score_raw: None,
                 n_px: total_px,
                 method,
                 integer,
