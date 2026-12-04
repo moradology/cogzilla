@@ -549,7 +549,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             {
                 return Ok(true);
             }
-            let _guard = revalidate_lock.lock().await;
+            let _guard = cogzilla_io::lock_tracking_upstream_wait(revalidate_lock).await;
             let elapsed_ms = opened_at.elapsed().as_millis() as u64;
             if ttl > Duration::ZERO
                 && elapsed_ms.saturating_sub(last_checked_ms.load(Ordering::Relaxed))

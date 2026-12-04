@@ -262,3 +262,31 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
         snap.limit
     );
 }
+
+#[tokio::test]
+async fn six_cold_viewports_at_once_are_not_shed_on_6_cores() {
+    let _guard = VIEWPORT_TEST_LOCK.lock().await;
+    let base = TileCoord {
+        z: 10,
+        x: 512,
+        y: 512,
+    };
+    let cog_bytes = build_8x8_tiled_3857_cog(base);
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(300)).await;
+
+    // 96 requests for 48 slots, all of them only waiting on the origin.
+    let (init_limit, min_limit) = AimdLimiter::default_limits(false, 6);
+    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 1000);
+    let store = Arc::new(CogStore::builder().cache_mb(32).build());
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
+
+    let mut viewports = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let (engine, url) = (Arc::clone(&engine), origin.url());
+        let (x0, y0) = (base.x * 16 + i % 3 * 4, base.y * 16 + i / 3 * 4);
+        viewports.spawn(async move { fire_viewport(&engine, &url, base.z + 4, x0, y0).await });
+    }
+    while let Some(viewport) = viewports.join_next().await {
+        assert_eq!(viewport.expect("viewport task panicked"), (16, 0));
+    }
+}

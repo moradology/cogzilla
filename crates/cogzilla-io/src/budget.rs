@@ -527,7 +527,14 @@ impl<K: Eq + Hash + Clone> FlightLockGuard<'_, K> {
     pub async fn acquire(&mut self) {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         if self.mutex_guard.is_none() {
-            self.mutex_guard = Some(Arc::clone(&self.slot.mutex).lock_owned().await);
+            let mutex = &self.slot.mutex;
+            self.mutex_guard = Some(match Arc::clone(mutex).try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    Arc::clone(mutex).lock_owned().await
+                }
+            });
         }
     }
 }

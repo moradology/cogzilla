@@ -288,11 +288,9 @@ where
             }
         }
     };
-    let upstream_wait = aimd_permit.as_mut().map(|permit| {
-        let tracker = Arc::new(cogzilla_tiler::deps::io::UpstreamWaitTracker::new());
-        permit.set_upstream_wait_tracker(Arc::clone(&tracker));
-        tracker
-    });
+    let upstream_wait = aimd_permit
+        .as_mut()
+        .map(crate::aimd::AimdPermit::track_upstream_waits);
     let preferred_enc = negotiate_encoding(
         req.headers().get_all(hyper::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()),
     );
@@ -322,10 +320,10 @@ where
     let mut resp = match upstream_wait.clone() {
         Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
             t,
-            handle_request_inner(engine.clone(), req, is_head),
+            handle_request_inner(&engine, req, is_head),
         ))
         .await?,
-        None => Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?,
+        None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
     };
     if resp.headers_mut().remove("x-cogzilla-retry").is_some()
         && let Some(saved_headers) = retry_headers
@@ -342,10 +340,10 @@ where
         resp = match upstream_wait {
             Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
                 t,
-                handle_request_inner(engine.clone(), retry_req, is_head),
+                handle_request_inner(&engine, retry_req, is_head),
             ))
             .await?,
-            None => Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?,
+            None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
         };
         resp.headers_mut().remove("x-cogzilla-retry");
     }

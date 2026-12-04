@@ -3370,7 +3370,8 @@ impl CogStore {
                 }
                 // Singleflight TTL revalidation: serialize concurrent waiters and re-check TTL
                 // (and whether this cog was already invalidated) after acquiring the lock.
-                let _guard = revalidate_lock.lock().await;
+                let _guard =
+                    crate::upstream_wait::lock_tracking_upstream_wait(revalidate_lock).await;
                 let now_ms = opened_at.elapsed().as_millis() as u64;
                 let prev_ms = last_checked_ms.load(Ordering::Acquire);
                 if ttl_ms > 0 && now_ms.saturating_sub(prev_ms) < ttl_ms {

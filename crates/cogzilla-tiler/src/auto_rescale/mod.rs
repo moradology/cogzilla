@@ -312,6 +312,7 @@ impl AutoRescaleCache {
                         .with_value(&key, |c| Arc::ptr_eq(c, &cell))
                         .unwrap_or(false);
                     if still_same {
+                        let _upstream_wait = cogzilla_io::track_upstream_wait();
                         notified.await;
                     }
                     if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()

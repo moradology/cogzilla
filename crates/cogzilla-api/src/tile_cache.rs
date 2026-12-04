@@ -694,6 +694,9 @@ impl TileCache {
                             .map(|v| Arc::ptr_eq(v.value(), &slot))
                             .unwrap_or(false);
                         if still_present {
+                            // Idle until the render that owns this tile finishes; that render
+                            // reports its own local work to admission control.
+                            let _wait = cogzilla_tiler::deps::io::track_upstream_wait();
                             notified.await;
                         }
                         if let Some(res) = slot

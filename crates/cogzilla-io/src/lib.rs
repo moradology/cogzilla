@@ -215,6 +215,7 @@ pub use store::{
 pub use sync_map::SyncMap;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use upstream_wait::{
-    UpstreamWaitGuard, UpstreamWaitTracker, current_upstream_wait_tracker,
-    maybe_scope_upstream_wait, scope_upstream_wait, track_upstream_wait,
+    UpstreamWaitGuard, UpstreamWaitObserver, UpstreamWaitTracker, current_upstream_wait_tracker,
+    lock_tracking_upstream_wait, maybe_scope_upstream_wait, scope_upstream_wait,
+    track_upstream_wait,
 };

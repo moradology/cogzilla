@@ -792,7 +792,7 @@ where
 }
 
 pub(super) async fn handle_request_inner<B>(
-    engine: Arc<TileEngine>,
+    engine: &Arc<TileEngine>,
     req: Request<B>,
     is_head: bool,
 ) -> Result<Resp, Infallible>
@@ -805,7 +805,7 @@ where
     let path = uri.path();
     let raw_query_orig = uri.query().unwrap_or("");
 
-    if let Some(resp) = handle_control_plane(&engine, &method, &uri, req.headers(), path, raw_query_orig).await {
+    if let Some(resp) = handle_control_plane(engine, &method, &uri, req.headers(), path, raw_query_orig).await {
         return Ok(resp);
     }
 
@@ -854,7 +854,7 @@ where
     let query::FamilyRequestParams { common: pq, family: req_family } =
         query::parse_family_request(segs.first().copied(), raw_query);
     let req_ctx = RequestCtx {
-        engine: &engine, path, raw_query, host,
+        engine, path, raw_query, host,
         forwarded_prefix, if_none_match,
     };
 
@@ -865,7 +865,7 @@ where
         match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
             PgStacItemOutcome::Done(mut resp) => {
                 if host_and_prefix.is_some() {
-                    append_host_vary(resp.headers_mut(), &engine);
+                    append_host_vary(resp.headers_mut(), engine);
                 }
                 return Ok(resp);
             }
@@ -902,7 +902,7 @@ where
     };
     let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
     if host_and_prefix.is_some() {
-        append_host_vary(resp.headers_mut(), &engine);
+        append_host_vary(resp.headers_mut(), engine);
     }
     Ok(resp)
 }
