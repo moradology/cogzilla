@@ -420,7 +420,13 @@ impl PmTilesHeader {
         }
         let [tw, ts, te, tn] = xyz_wgs84_bounds(z, x, y);
         let [aw, as_, ae, an] = self.wgs84_bounds();
-        te > aw + 1e-6 && tw < ae - 1e-6 && tn > as_ + 1e-6 && ts < an - 1e-6
+        // Scale the boundary-touching tolerance to the smaller of the tile and archive spans
+        // (capped at 1e-6 deg) so high-zoom tiles (up to z30, ~3.35e-7 deg wide) with tight
+        // E7-rounded archive bounds are accepted while exact boundary-touching neighbors
+        // (including floating-point jitter from mercator_to_lonlat_deg) are still rejected.
+        let lon_eps = ((te - tw).min(ae - aw) * 1e-3).min(1e-6);
+        let lat_eps = ((tn - ts).min(an - as_) * 1e-3).min(1e-6);
+        te > aw + lon_eps && tw < ae - lon_eps && tn > as_ + lat_eps && ts < an - lat_eps
     }
 
     /// True if `(lon, lat)` falls within `[min_lon..=max_lon] × [min_lat..=max_lat]` (or global WebMercator).
@@ -541,5 +547,74 @@ mod tests {
         assert_eq!(Compression::Other(2).normalize(), Compression::Gzip);
         assert_eq!(Compression::Other(99).normalize(), Compression::Other(99));
         assert_eq!(Compression::Other(99).as_str(), "other");
+    }
+
+    #[test]
+    fn tile_within_bounds_accepts_z30_with_tight_e7_bounds() {
+        let mut h = global_header();
+        h.min_zoom = 30;
+        h.max_zoom = 30;
+        // Tight E7-rounded bounds of tile 30/536870912/536870912: [0, -0.0000003, 0.0000003, 0]
+        h.min_lon_e7 = 0;
+        h.min_lat_e7 = -3;
+        h.max_lon_e7 = 3;
+        h.max_lat_e7 = 0;
+
+        let x = 536_870_912;
+        let y = 536_870_912;
+        assert!(h.tile_within_bounds(30, x, y));
+
+        // Adjacent boundary-touching tiles at z30 must be rejected.
+        assert!(!h.tile_within_bounds(30, x - 1, y), "west neighbor touches aw=0");
+        assert!(!h.tile_within_bounds(30, x + 1, y), "east neighbor starts past ae=3e-7");
+        assert!(!h.tile_within_bounds(30, x, y - 1), "north neighbor touches an=0");
+        assert!(!h.tile_within_bounds(30, x, y + 1), "south neighbor ends past as=-3e-7");
+
+        // Clearly out-of-bounds tiles at z30 must be rejected.
+        assert!(!h.tile_within_bounds(30, 0, 0));
+        assert!(!h.tile_within_bounds(30, x + 100, y + 100));
+    }
+
+    #[test]
+    fn tile_within_bounds_rejects_low_zoom_boundary_touching_and_oob_tiles() {
+        let mut h = global_header();
+        h.min_zoom = 1;
+        h.max_zoom = 4;
+        // Exact WGS84 bounds of tile 1/0/0: lon [-180, 0], lat [0, ~85.0511288]
+        h.min_lon_e7 = -1_800_000_000;
+        h.min_lat_e7 = 0;
+        h.max_lon_e7 = 0;
+        h.max_lat_e7 = 850_511_288;
+
+        assert!(h.tile_within_bounds(1, 0, 0));
+        // Exact boundary-touching neighbors at z1
+        assert!(!h.tile_within_bounds(1, 1, 0), "east neighbor touches lon=0");
+        assert!(!h.tile_within_bounds(1, 0, 1), "south neighbor touches lat=0");
+        // Diagonal out-of-bounds tile
+        assert!(!h.tile_within_bounds(1, 1, 1));
+
+        // Same check at z2: (2, 1, 1) is inside; (2, 2, 1) and (2, 1, 2) touch the boundary.
+        assert!(h.tile_within_bounds(2, 1, 1));
+        assert!(!h.tile_within_bounds(2, 2, 1));
+        assert!(!h.tile_within_bounds(2, 1, 2));
+        assert!(!h.tile_within_bounds(2, 3, 3));
+    }
+
+    #[test]
+    fn tile_within_bounds_accepts_low_zoom_parent_of_tiny_archive() {
+        let mut h = global_header();
+        h.min_zoom = 1;
+        h.max_zoom = 30;
+        h.min_lon_e7 = 0;
+        h.min_lat_e7 = -3;
+        h.max_lon_e7 = 3;
+        h.max_lat_e7 = 0;
+
+        // Tile 1/1/1 covers lon [0, 180], lat [-85.05, 0], which contains the tiny archive.
+        assert!(h.tile_within_bounds(1, 1, 1));
+        // Adjacent z1 tiles only touch the archive along lon=0 or lat=0.
+        assert!(!h.tile_within_bounds(1, 0, 1));
+        assert!(!h.tile_within_bounds(1, 1, 0));
+        assert!(!h.tile_within_bounds(1, 0, 0));
     }
 }

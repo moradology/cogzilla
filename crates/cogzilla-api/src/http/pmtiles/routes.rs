@@ -1223,4 +1223,39 @@ mod tests {
         let elev = pt["values"][0].as_f64().expect("finite elevation");
         assert!((elev - 100.0).abs() < 1e-3, "expected ~100.0m, got {elev}");
     }
+
+    #[tokio::test]
+    async fn handle_tile_serves_z30_tile_with_tight_e7_bounds() {
+        let tile_png = solid_rgba_png(4, [42, 84, 126, 255]);
+        let mut builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "z30-tight-bounds-test"
+        }));
+        let (z, x, y) = (30u8, 536_870_912u32, 536_870_912u32);
+        builder.add_tile(z, x, y, tile_png.clone()).unwrap();
+        let file = TempPmTiles::write("routes_tile_z30_tight_bounds", &builder.build().unwrap());
+        let url = file.url();
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Stored z30 tile with tight E7-rounded bounds must return 200 OK with exact bytes.
+        let (status, headers, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/{z}/{x}/{y}.png?url={url}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(body.as_ref(), tile_png.as_slice());
+
+        // Adjacent boundary-touching z30 neighbor must still return 404 Not Found.
+        let (status, _, _) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/{z}/{}/{y}.png?url={url}", x - 1),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
