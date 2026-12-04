@@ -99,22 +99,17 @@ impl<T: Sample> OpenFold<T> {
         self.fold.score_bands()
     }
 
-    /// Downgrade `integer` to `false` when a later scene is non-integer.
-    #[inline]
-    pub(crate) fn set_non_integer(&mut self) {
-        self.fold.set_non_integer();
-    }
-
-    /// Push one scene's band-major samples and uncollapsed [`DtypeRule`] bitset into the fold,
-    /// consuming `self` and transitioning to [`FoldStep::Done`] as soon as the reduction reaches
-    /// completion.
+    /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
+    /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
+    /// the reduction reaches completion.
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
         scene_rule: DtypeRule,
+        integer: bool,
     ) -> FoldStep<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
-        self.fold.add(samples);
+        self.fold.add(samples, integer);
         if self.fold.is_done() {
             FoldStep::Done(self.close())
         } else {
@@ -123,15 +118,17 @@ impl<T: Sample> OpenFold<T> {
     }
 
     /// Push one scene's post-expression samples together with its pre-expression `score_planes`
-    /// (`score_bands * pixels`, band-major) and uncollapsed [`DtypeRule`] bitset.
+    /// (`score_bands * pixels`, band-major), uncollapsed [`DtypeRule`] bitset, and integer-source
+    /// flag.
     pub(crate) fn push_scene_with_score_planes(
         mut self,
         samples: impl Iterator<Item = T>,
         score_planes: &[T],
         scene_rule: DtypeRule,
+        integer: bool,
     ) -> FoldStep<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
-        self.fold.add_with_score_planes(samples, score_planes);
+        self.fold.add_with_score_planes(samples, score_planes, integer);
         if self.fold.is_done() {
             FoldStep::Done(self.close())
         } else {
@@ -140,16 +137,18 @@ impl<T: Sample> OpenFold<T> {
     }
 
     /// Push one scene's post-expression samples together with separate per-band pre-expression
-    /// `score_planes` slices (avoiding flattening) and uncollapsed [`DtypeRule`] bitset.
+    /// `score_planes` slices (avoiding flattening), uncollapsed [`DtypeRule`] bitset, and
+    /// integer-source flag.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn push_scene_with_score_slices<P: AsRef<[T]>>(
         mut self,
         samples: impl Iterator<Item = T>,
         score_planes: &[P],
         scene_rule: DtypeRule,
+        integer: bool,
     ) -> FoldStep<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
-        self.fold.add_with_score_slices(samples, score_planes);
+        self.fold.add_with_score_slices(samples, score_planes, integer);
         if self.fold.is_done() {
             FoldStep::Done(self.close())
         } else {
@@ -196,13 +195,13 @@ mod tests {
 
     #[test]
     fn open_fold_transitions_to_done_on_full_first_coverage_and_promotes_dtype_associatively() {
-        let fold = Fold::<f32>::try_new(Selection::First, 1, 4, true, None).expect("valid fold");
+        let fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
         let mut s1_rule = DtypeRule::of(SampleType::Uint16);
         s1_rule.insert(SampleType::Int16);
         let open = OpenFold::new(fold, SampleType::Uint16, s1_rule);
 
         // Partial scene (2 of 4 valid) with mixed [Uint16, Int16] stays Continue.
-        let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), s1_rule) {
+        let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), s1_rule, true) {
             FoldStep::Continue(next) => next,
             FoldStep::Done(_) => panic!("partial coverage must not finish"),
         };
@@ -211,6 +210,7 @@ mod tests {
         let closed = match open.push_scene(
             [99.0, 20.0, 99.0, 40.0].into_iter(),
             DtypeRule::of(SampleType::Float32),
+            false,
         ) {
             FoldStep::Done(closed) => closed,
             FoldStep::Continue(_) => panic!("full coverage must transition to Done"),
@@ -226,11 +226,11 @@ mod tests {
     #[test]
     fn per_scene_expression_staging_mean_of_square_equals_ten() {
         // Canonical PerScene staging: b1*b1 on scenes [2, 4] -> [4, 16] -> Mean = 10.0.
-        let fold = Fold::<f32>::try_new(Selection::Mean, 1, 1, false, None).expect("valid fold");
+        let fold = Fold::<f32>::try_new(Selection::Mean, 1, 1, None).expect("valid fold");
         let f32_rule = DtypeRule::of(SampleType::Float32);
         let mut open = OpenFold::new(fold, SampleType::Float32, f32_rule);
         for v in [2.0f32, 4.0f32] {
-            open = match open.push_scene([v * v].into_iter(), f32_rule) {
+            open = match open.push_scene([v * v].into_iter(), f32_rule, false) {
                 FoldStep::Continue(next) => next,
                 FoldStep::Done(_) => unreachable!(),
             };

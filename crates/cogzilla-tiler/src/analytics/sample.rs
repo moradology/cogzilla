@@ -574,7 +574,6 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
             opts.pixel_selection,
             fold_nb,
             1,
-            false,
             opts.quality_expr,
         )
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
@@ -597,9 +596,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                             for part in 0..prog.len() {
                                 expr_row.push(prog.eval(part, row));
                             }
-                            fold.add(expr_row.iter().copied());
+                            fold.add(expr_row.iter().copied(), false);
                         } else {
-                            fold.add(row.iter().copied());
+                            fold.add(row.iter().copied(), false);
                         }
                         if fold.is_done() {
                             break;
@@ -630,9 +629,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                         for part in 0..prog.len() {
                             expr_row.push(prog.eval(part, &stacked));
                         }
-                        fold.add(expr_row.iter().copied());
+                        fold.add(expr_row.iter().copied(), false);
                     } else {
-                        fold.add(stacked.into_iter());
+                        fold.add(stacked.into_iter(), false);
                     }
                     if fold.is_done() {
                         break;

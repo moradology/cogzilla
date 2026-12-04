@@ -264,9 +264,15 @@ enum State<T> {
 
 impl Fold<f32> {
     /// Take one scene as the renderer writes it: little-endian `f32`, band after band.
-    pub fn add_le_bytes(&mut self, scene: &[u8]) {
+    ///
+    /// `integer` says whether this scene's samples are whole numbers; once any non-integer scene
+    /// is added, the fold preserves fractional results for the remainder of the reduction.
+    pub fn add_le_bytes(&mut self, scene: &[u8], integer: bool) {
         debug_assert_eq!(scene.len(), self.bands * self.pixels * 4);
-        self.add(scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])));
+        self.add(
+            scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+            integer,
+        );
     }
 }
 
@@ -274,16 +280,16 @@ impl<T: Sample> Fold<T> {
     /// Construct a validated [`Fold`] for any [`Selection`] method, including
     /// `quality_high` / `quality_low` which require a single scalar `quality_expr`.
     ///
-    /// `integer` says the source holds whole numbers, which `mean`, `median` and percentiles
-    /// are cast back to (`iqr`, `stdev`, `medoid`, and quality selectors preserve exact/float values).
+    /// Integer truncation for `mean`, `median`, and percentiles is tracked per pushed scene:
+    /// it applies only when every added scene reports `integer = true` (`iqr`, `stdev`,
+    /// `medoid`, and quality selectors always preserve exact/float values).
     pub fn try_new(
         method: Selection,
         bands: usize,
         pixels: usize,
-        integer: bool,
         quality_expr: Option<&str>,
     ) -> Result<Self, PixelSelectionError> {
-        Self::try_new_with_score_bands(method, bands, bands, pixels, integer, quality_expr)
+        Self::try_new_with_score_bands(method, bands, bands, pixels, quality_expr)
     }
 
     /// Construct a validated [`Fold`] where `quality_expr` (for `quality_high` / `quality_low`)
@@ -294,7 +300,6 @@ impl<T: Sample> Fold<T> {
         bands: usize,
         score_bands: usize,
         pixels: usize,
-        integer: bool,
         quality_expr: Option<&str>,
     ) -> Result<Self, PixelSelectionError> {
         let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
@@ -357,7 +362,7 @@ impl<T: Sample> Fold<T> {
             method,
             bands,
             pixels,
-            integer,
+            integer: true,
             scenes: 0,
             absent: T::ZERO,
             state,
@@ -370,13 +375,6 @@ impl<T: Sample> Fold<T> {
     pub fn absent_as(mut self, value: T) -> Self {
         self.absent = value;
         self
-    }
-
-    /// Downgrade `integer` to `false` when a heterogeneous mosaic pushes a floating-point scene
-    /// after an integer scene 0, preventing scene-order-dependent integer truncation.
-    #[inline]
-    pub fn set_non_integer(&mut self) {
-        self.integer = false;
     }
 
     /// How many bands each scene must bring.
@@ -465,8 +463,12 @@ impl<T: Sample> Fold<T> {
     }
 
     /// Take one scene: `bands * pixels` values, band after band, NaN where it has no data.
-    pub fn add(&mut self, scene: impl Iterator<Item = T>) {
+    ///
+    /// `integer` says whether this scene's samples are whole numbers; once any non-integer scene
+    /// is added, the fold preserves fractional results for the remainder of the reduction.
+    pub fn add(&mut self, scene: impl Iterator<Item = T>, integer: bool) {
         self.scenes += 1;
+        self.integer &= integer;
         match &mut self.state {
             State::Kept(kept) if self.method.by_last_band() => {
                 // rio-tiler compares the last bands as stored, masked or not; a value that
@@ -565,10 +567,16 @@ impl<T: Sample> Fold<T> {
     /// (`score_bands * pixels`, band-major) while `scene` (`bands * pixels`) provides the
     /// output values kept for winning pixels. For non-quality methods this delegates to
     /// [`Fold::add`].
-    pub fn add_with_score_planes(&mut self, scene: impl Iterator<Item = T>, score_scene: &[T]) {
+    pub fn add_with_score_planes(
+        &mut self,
+        scene: impl Iterator<Item = T>,
+        score_scene: &[T],
+        integer: bool,
+    ) {
         match &mut self.state {
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
+                self.integer &= integer;
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
                 let bands = self.bands;
@@ -588,7 +596,7 @@ impl<T: Sample> Fold<T> {
                     program,
                 );
             }
-            _ => self.add(scene),
+            _ => self.add(scene, integer),
         }
     }
 
@@ -600,10 +608,12 @@ impl<T: Sample> Fold<T> {
         &mut self,
         scene: impl Iterator<Item = T>,
         score_planes: &[P],
+        integer: bool,
     ) {
         match &mut self.state {
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
+                self.integer &= integer;
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
                 let bands = self.bands;
@@ -626,7 +636,7 @@ impl<T: Sample> Fold<T> {
                     program,
                 );
             }
-            _ => self.add(scene),
+            _ => self.add(scene, integer),
         }
     }
 
@@ -944,8 +954,8 @@ mod tests {
 
     /// `method` over `scenes`, taken in order.
     fn select(method: Selection, scenes: &[Vec<u8>], bands: usize, pixels: usize, integer: bool) -> Option<Selected> {
-        let mut fold = Fold::try_new(method, bands, pixels, integer, None).expect("valid fold");
-        scenes.iter().for_each(|s| fold.add_le_bytes(s));
+        let mut fold = Fold::try_new(method, bands, pixels, None).expect("valid fold");
+        scenes.iter().for_each(|s| fold.add_le_bytes(s, integer));
         fold.finish()
     }
 
@@ -1033,9 +1043,9 @@ mod tests {
         let got = select(Selection::Stdev, &[scene(&[41.0])], 1, 1, true).unwrap();
         assert_eq!(got.values, [0.0]);
         // A small spread around a large value is kept.
-        let mut fold = Fold::<f64>::try_new(Selection::Stdev, 1, 1, false, None).expect("valid fold");
-        fold.add([1_000_000_001.0].into_iter());
-        fold.add([1_000_000_002.0].into_iter());
+        let mut fold = Fold::<f64>::try_new(Selection::Stdev, 1, 1, None).expect("valid fold");
+        fold.add([1_000_000_001.0].into_iter(), false);
+        fold.add([1_000_000_002.0].into_iter(), false);
         assert_eq!(fold.finish().unwrap().values, [0.5]);
     }
 
@@ -1065,18 +1075,18 @@ mod tests {
 
     #[test]
     fn first_keeps_the_first_value_and_knows_when_it_is_done() {
-        let mut fold = Fold::<f32>::try_new(Selection::First, 1, 4, true, None).expect("valid fold");
+        let mut fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
         assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[3.0, N, 7.0, N]));
+        fold.add_le_bytes(&scene(&[3.0, N, 7.0, N]), true);
         assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[5.0, 2.0, N, N]));
+        fold.add_le_bytes(&scene(&[5.0, 2.0, N, N]), true);
         assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[4.0, 9.0, 8.0, 1.0]));
+        fold.add_le_bytes(&scene(&[4.0, 9.0, 8.0, 1.0]), true);
         assert!(fold.is_done());
         assert_eq!(fold.finish().unwrap(), Selected { bands: 1, values: vec![3.0, 2.0, 7.0, 1.0] });
         // The other methods are never done before the scenes are.
-        let mut fold = Fold::<f32>::try_new(Selection::Highest, 1, 1, true, None).expect("valid fold");
-        fold.add_le_bytes(&scene(&[3.0]));
+        let mut fold = Fold::<f32>::try_new(Selection::Highest, 1, 1, None).expect("valid fold");
+        fold.add_le_bytes(&scene(&[3.0]), true);
         assert!(!fold.is_done());
     }
 
@@ -1100,8 +1110,8 @@ mod tests {
     fn statistics_are_worked_out_in_double_precision() {
         let scenes = [vec![0.1f64, f64::NAN, 3.0], vec![0.2, 5.0, 4.0], vec![0.4, 7.0, f64::NAN]];
         let run = |method, integer| {
-            let mut fold = Fold::<f64>::try_new(method, 1, 3, integer, None).expect("valid fold");
-            scenes.iter().for_each(|s| fold.add(s.iter().copied()));
+            let mut fold = Fold::<f64>::try_new(method, 1, 3, None).expect("valid fold");
+            scenes.iter().for_each(|s| fold.add(s.iter().copied(), integer));
             fold.finish().unwrap().values
         };
         assert_eq!(run(Selection::Mean, false), [(0.1 + 0.2 + 0.4) / 3.0, 6.0, 3.5]);
@@ -1130,9 +1140,9 @@ mod tests {
             vec![vec![f32::INFINITY]],
             vec![vec![f32::NEG_INFINITY], vec![2.0f32]],
         ] {
-            let mut fold = Fold::<f32>::try_new(Selection::Stdev, 1, 1, false, None).expect("valid fold");
+            let mut fold = Fold::<f32>::try_new(Selection::Stdev, 1, 1, None).expect("valid fold");
             for s in &scenes {
-                fold.add(s.iter().copied());
+                fold.add(s.iter().copied(), false);
             }
             let out = fold.finish().unwrap();
             assert!(
@@ -1264,11 +1274,11 @@ mod tests {
         assert!((got.values[0] - 1.5).abs() < 1e-6, "{got:?}");
 
         // GPU eligibility: integers block Median/Percentile (truncation), allow Iqr (always float).
-        let mut fold_med = Fold::<f32>::try_new(Selection::Median, 1, 1, true, None).expect("valid fold");
-        let mut fold_iqr = Fold::<f32>::try_new(Selection::Iqr, 1, 1, true, None).expect("valid fold");
+        let mut fold_med = Fold::<f32>::try_new(Selection::Median, 1, 1, None).expect("valid fold");
+        let mut fold_iqr = Fold::<f32>::try_new(Selection::Iqr, 1, 1, None).expect("valid fold");
         for s in [&scene(&[1.0]), &scene(&[2.0]), &scene(&[3.0])] {
-            fold_med.add_le_bytes(s);
-            fold_iqr.add_le_bytes(s);
+            fold_med.add_le_bytes(s, true);
+            fold_iqr.add_le_bytes(s, true);
         }
         assert!(fold_med.held_scenes_for_gpu().is_none());
         assert!(fold_iqr.held_scenes_for_gpu().is_some());
@@ -1278,17 +1288,17 @@ mod tests {
     fn big_stack_percentiles_and_iqr_match_full_sort() {
         // Exercises both <= 64 and > 64 O(n) select_nth paths across varying lengths and ties.
         for n in [2usize, 3, 4, 17, 64, 65, 83, 120] {
-            let mut fold_p10 = Fold::<f64>::try_new(Selection::Percentile(10), 1, 1, false, None).expect("valid fold");
-            let mut fold_p90 = Fold::<f64>::try_new(Selection::Percentile(90), 1, 1, false, None).expect("valid fold");
-            let mut fold_iqr = Fold::<f64>::try_new(Selection::Iqr, 1, 1, false, None).expect("valid fold");
+            let mut fold_p10 = Fold::<f64>::try_new(Selection::Percentile(10), 1, 1, None).expect("valid fold");
+            let mut fold_p90 = Fold::<f64>::try_new(Selection::Percentile(90), 1, 1, None).expect("valid fold");
+            let mut fold_iqr = Fold::<f64>::try_new(Selection::Iqr, 1, 1, None).expect("valid fold");
             let mut raw = Vec::with_capacity(n);
             for i in 0..n {
                 // Deterministic non-monotone sequence with duplicates.
                 let v = (((i * 37 + 13) % 29) as f64) * 1.25 - 7.0;
                 raw.push(v);
-                fold_p10.add([v].into_iter());
-                fold_p90.add([v].into_iter());
-                fold_iqr.add([v].into_iter());
+                fold_p10.add([v].into_iter(), false);
+                fold_p90.add([v].into_iter(), false);
+                fold_iqr.add([v].into_iter(), false);
             }
             raw.sort_by(f64::total_cmp);
             let ref_q = |q: f64| -> f64 {
@@ -1362,12 +1372,11 @@ mod tests {
             Selection::QualityHigh,
             2,
             2,
-            true,
             Some("(b2-b1)/(b2+b1)"),
         )
         .unwrap();
         for s in &scenes {
-            fold.add_le_bytes(s);
+            fold.add_le_bytes(s, true);
         }
         let got_high = fold.finish().unwrap();
         assert_eq!([got_high.values[0], got_high.values[2]], [50.0, 250.0]);
@@ -1375,27 +1384,27 @@ mod tests {
 
         // quality_low picks scene with min b1=50!
         let mut qlow =
-            Fold::<f32>::try_new(Selection::QualityLow, 2, 2, true, Some("b1")).unwrap();
+            Fold::<f32>::try_new(Selection::QualityLow, 2, 2, Some("b1")).unwrap();
         for s in &scenes {
-            qlow.add_le_bytes(s);
+            qlow.add_le_bytes(s, true);
         }
         let got_low = qlow.finish().unwrap();
         assert_eq!([got_low.values[0], got_low.values[2]], [50.0, 250.0]);
 
         // Validation guards: missing quality_expr, mismatched selection, out-of-range band, multi-part expr.
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, None).is_err());
-        assert!(Fold::<f32>::try_new(Selection::Mean, 2, 1, false, Some("b1")).is_err());
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, Some("b3")).is_err());
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, Some("b1;b2")).is_err());
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, None).is_err());
+        assert!(Fold::<f32>::try_new(Selection::Mean, 2, 1, Some("b1")).is_err());
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, Some("b3")).is_err());
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, Some("b1;b2")).is_err());
 
         // f64 precision in quality_expr distinguishes scores that would collide in f32.
         let mut fold_f64 =
-            Fold::<f64>::try_new(Selection::QualityHigh, 2, 1, false, Some("b1")).unwrap();
+            Fold::<f64>::try_new(Selection::QualityHigh, 2, 1, Some("b1")).unwrap();
         let base = 1_000_000_000.0_f64;
         let slightly_higher = base + 1e-3;
-        fold_f64.add([base, 1.0].into_iter());
-        fold_f64.add([slightly_higher, 2.0].into_iter());
-        fold_f64.add([f64::NAN, 3.0].into_iter());
+        fold_f64.add([base, 1.0].into_iter(), false);
+        fold_f64.add([slightly_higher, 2.0].into_iter(), false);
+        fold_f64.add([f64::NAN, 3.0].into_iter(), false);
         let got_f64 = fold_f64.finish().unwrap();
         assert_eq!(got_f64.values, vec![slightly_higher, 2.0]);
     }
@@ -1403,15 +1412,14 @@ mod tests {
     #[test]
     fn fold_set_non_integer_prevents_order_dependent_truncation() {
         // Scene 0 is integer (1.0), scene 1 is float (2.5); mean must be 1.75 in both orders.
-        let mut int_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, true, None).expect("valid fold");
-        int_first.add([1.0f32].into_iter());
-        int_first.set_non_integer();
-        int_first.add([2.5f32].into_iter());
+        let mut int_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, None).expect("valid fold");
+        int_first.add([1.0f32].into_iter(), true);
+        int_first.add([2.5f32].into_iter(), false);
         let got_int_first = int_first.finish().unwrap();
 
-        let mut float_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, false, None).expect("valid fold");
-        float_first.add([2.5f32].into_iter());
-        float_first.add([1.0f32].into_iter());
+        let mut float_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, None).expect("valid fold");
+        float_first.add([2.5f32].into_iter(), false);
+        float_first.add([1.0f32].into_iter(), true);
         let got_float_first = float_first.finish().unwrap();
 
         assert_eq!(got_int_first.values, vec![1.75]);
@@ -1428,12 +1436,11 @@ mod tests {
             1,
             2,
             1,
-            false,
             Some("b1"),
         )
         .unwrap();
-        fold_planes.add_with_score_planes([f32::NAN].into_iter(), &[0.0, 0.0]);
-        fold_planes.add_with_score_planes([0.5].into_iter(), &[3.0, 1.0]);
+        fold_planes.add_with_score_planes([f32::NAN].into_iter(), &[0.0, 0.0], false);
+        fold_planes.add_with_score_planes([0.5].into_iter(), &[3.0, 1.0], false);
         let got_planes = fold_planes.finish().unwrap();
         assert!((got_planes.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_planes.values);
 
@@ -1442,12 +1449,15 @@ mod tests {
             1,
             2,
             1,
-            false,
             Some("b1"),
         )
         .unwrap();
-        fold_slices.add_with_score_slices([f32::NAN].into_iter(), &[&[0.0f32][..], &[0.0][..]]);
-        fold_slices.add_with_score_slices([0.5].into_iter(), &[&[3.0f32][..], &[1.0][..]]);
+        fold_slices.add_with_score_slices(
+            [f32::NAN].into_iter(),
+            &[&[0.0f32][..], &[0.0][..]],
+            false,
+        );
+        fold_slices.add_with_score_slices([0.5].into_iter(), &[&[3.0f32][..], &[1.0][..]], false);
         let got_slices = fold_slices.finish().unwrap();
         assert!((got_slices.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_slices.values);
 
@@ -1459,12 +1469,11 @@ mod tests {
             1,
             2,
             1,
-            false,
             Some("b2"),
         )
         .unwrap();
-        fold_nodata_planes.add_with_score_planes([f32::NAN].into_iter(), &[f32::NAN, 90.0]);
-        fold_nodata_planes.add_with_score_planes([80.0].into_iter(), &[80.0, 10.0]);
+        fold_nodata_planes.add_with_score_planes([f32::NAN].into_iter(), &[f32::NAN, 90.0], false);
+        fold_nodata_planes.add_with_score_planes([80.0].into_iter(), &[80.0, 10.0], false);
         let got_nd_planes = fold_nodata_planes.finish().unwrap();
         assert!((got_nd_planes.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_planes.values);
 
@@ -1473,14 +1482,19 @@ mod tests {
             1,
             2,
             1,
-            false,
             Some("b2"),
         )
         .unwrap();
-        fold_nodata_slices
-            .add_with_score_slices([f32::NAN].into_iter(), &[&[f32::NAN][..], &[90.0f32][..]]);
-        fold_nodata_slices
-            .add_with_score_slices([80.0].into_iter(), &[&[80.0f32][..], &[10.0][..]]);
+        fold_nodata_slices.add_with_score_slices(
+            [f32::NAN].into_iter(),
+            &[&[f32::NAN][..], &[90.0f32][..]],
+            false,
+        );
+        fold_nodata_slices.add_with_score_slices(
+            [80.0].into_iter(),
+            &[&[80.0f32][..], &[10.0][..]],
+            false,
+        );
         let got_nd_slices = fold_nodata_slices.finish().unwrap();
         assert!((got_nd_slices.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_slices.values);
     }

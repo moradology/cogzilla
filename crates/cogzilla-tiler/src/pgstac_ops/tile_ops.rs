@@ -350,18 +350,21 @@ where
             }
             let integer = (cb.reads_whole_numbers)(&treq.bands, full.sample_type);
             let bands = value_bands(&treq.bands);
-            let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, integer, true)?;
+            let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
             if array && integer {
                 let pixels = bands * dim * dim * 4;
                 tiler
                     .mosaic_scene_values(p.scenes, &treq, |scene| {
                         if scene.len() == pixels {
-                            fold.add(scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()));
+                            fold.add(
+                                scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()),
+                                true,
+                            );
                         }
                     })
                     .await?;
             } else {
-                tiler.mosaic_scene_values(p.scenes, &treq, |scene| fold.add_le_bytes(scene)).await?;
+                tiler.mosaic_scene_values(p.scenes, &treq, |scene| fold.add_le_bytes(scene, integer)).await?;
             }
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
             if array {

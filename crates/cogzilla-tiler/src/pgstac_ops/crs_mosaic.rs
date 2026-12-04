@@ -261,7 +261,6 @@ where
                             count,
                             score_count,
                             width * height,
-                            reads_whole,
                             false,
                         )?
                         .absent_as(absent),
@@ -286,7 +285,6 @@ where
                             count,
                             score_count,
                             width * height,
-                            reads_whole,
                             false,
                         )?
                         .absent_as(absent as f32),
@@ -297,9 +295,6 @@ where
             }
             let default_ortho = OrthoOptions::default();
             if let Some((fold, expected_count)) = &mut selecting_f64 {
-                if !reads_whole {
-                    fold.set_non_integer();
-                }
                 let values = render_crs_bbox_with_ortho(
                     tiler,
                     &cogs,
@@ -378,6 +373,7 @@ where
                             fold.add_with_score_planes(
                                 values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
                                 &score_vals,
+                                reads_whole,
                             );
                             if fold.is_done() {
                                 break;
@@ -390,6 +386,7 @@ where
                                     .iter()
                                     .map(|&c| f64::from(f32::from_le_bytes(c))),
                                 &score_vals,
+                                reads_whole,
                             );
                             if fold.is_done() {
                                 break;
@@ -399,7 +396,10 @@ where
                     continue;
                 }
                 if values.len() == *expected_count * width * height * 8 {
-                    fold.add(values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
+                    fold.add(
+                        values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
+                        reads_whole,
+                    );
                     if fold.is_done() {
                         break;
                     }
@@ -410,6 +410,7 @@ where
                             .0
                             .iter()
                             .map(|&c| f64::from(f32::from_le_bytes(c))),
+                        reads_whole,
                     );
                     if fold.is_done() {
                         break;
@@ -439,60 +440,58 @@ where
                 },
             )
             .await?;
-            if let Some((fold, _, _)) = &mut selecting {
-                if !reads_whole {
-                    fold.set_non_integer();
-                }
-                if values.len() == count * width * height * 4 {
-                    if needs_raw_score {
-                        if score_count != fold.score_bands() {
-                            continue;
-                        }
-                        let raw_bands = BandRequest::MultiBand {
-                            bands_1based: (1..=data_bands).collect(),
-                        };
-                        let score_bytes = render_crs_bbox_with_ortho(
-                            tiler,
-                            &cogs,
-                            &crate::bbox::BboxBandRenderRequest {
-                                bbox: p.bbox,
-                                dst_crs: p.dst_crs,
-                                native_preview: false,
-                                width: width as u32,
-                                height: height as u32,
-                                poly_mask: p.mask,
-                                bands: &raw_bands,
-                                resample,
-                                format: OutputFormat::RawF32,
-                                nodata_override: None,
-                                custom_lut: p.custom_lut,
-                                color_formula: None,
-                                return_mask: true,
-                                unscale: p.unscale,
-                                ortho: &default_ortho,
-                            },
-                        )
-                        .await?;
-                        if score_bytes.len() == fold.score_bands() * width * height * 4 {
-                            let score_vals: Vec<f32> = score_bytes
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|&c| f32::from_le_bytes(c))
-                                .collect();
-                            fold.add_with_score_planes(
-                                values.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)),
-                                &score_vals,
-                            );
-                            if fold.is_done() {
-                                break;
-                            }
-                        }
-                    } else {
-                        fold.add_le_bytes(&values);
+            if let Some((fold, _, _)) = &mut selecting
+                && values.len() == count * width * height * 4
+            {
+                if needs_raw_score {
+                    if score_count != fold.score_bands() {
+                        continue;
+                    }
+                    let raw_bands = BandRequest::MultiBand {
+                        bands_1based: (1..=data_bands).collect(),
+                    };
+                    let score_bytes = render_crs_bbox_with_ortho(
+                        tiler,
+                        &cogs,
+                        &crate::bbox::BboxBandRenderRequest {
+                            bbox: p.bbox,
+                            dst_crs: p.dst_crs,
+                            native_preview: false,
+                            width: width as u32,
+                            height: height as u32,
+                            poly_mask: p.mask,
+                            bands: &raw_bands,
+                            resample,
+                            format: OutputFormat::RawF32,
+                            nodata_override: None,
+                            custom_lut: p.custom_lut,
+                            color_formula: None,
+                            return_mask: true,
+                            unscale: p.unscale,
+                            ortho: &default_ortho,
+                        },
+                    )
+                    .await?;
+                    if score_bytes.len() == fold.score_bands() * width * height * 4 {
+                        let score_vals: Vec<f32> = score_bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect();
+                        fold.add_with_score_planes(
+                            values.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)),
+                            &score_vals,
+                            reads_whole,
+                        );
                         if fold.is_done() {
                             break;
                         }
+                    }
+                } else {
+                    fold.add_le_bytes(&values, reads_whole);
+                    if fold.is_done() {
+                        break;
                     }
                 }
             }
