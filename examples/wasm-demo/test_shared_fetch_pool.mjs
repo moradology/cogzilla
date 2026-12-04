@@ -896,3 +896,296 @@ test('M2: concurrent normal fetch dispatched during in-flight reload cannot over
   assert.deepEqual(await after.json(), { gen: 2 });
   assert.equal(pending.length, 2);
 });
+
+test('adaptive 206 streaming resolves early sub-range before tail chunk arrives and caches full span', async () => {
+  const payload = new Uint8Array(2048);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+
+  let releaseSecondChunk;
+  let originCalls = 0;
+  let secondChunkReleased = false;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      originCalls += 1;
+      assert.equal(init.headers.get('range'), 'bytes=0-2047');
+      let chunkIdx = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          if (chunkIdx === 0) {
+            chunkIdx = 1;
+            controller.enqueue(payload.slice(0, 1024));
+          } else if (chunkIdx === 1) {
+            chunkIdx = 2;
+            await new Promise((r) => {
+              releaseSecondChunk = r;
+            });
+            secondChunkReleased = true;
+            controller.enqueue(payload.slice(1024, 2048));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          'content-range': 'bytes 0-2047/4096',
+          'content-length': '2048',
+          etag: '"s1"',
+        },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 5,
+    extendMs: 2,
+    maxDeadlineMs: 15,
+    maxGapBytes: 32768,
+    maxSpanBytes: 4 * 1024 * 1024,
+    streaming: true,
+  });
+
+  const url = 'https://cdn.example/stream.tif';
+  const pFirst = pool.fetch(url, { headers: { Range: 'bytes=0-1023' } });
+  const pSecond = pool.fetch(url, { headers: { Range: 'bytes=1024-2047' } });
+
+  // First sub-range MUST resolve while second chunk is still blocked!
+  const r1 = await pFirst;
+  assert.equal(secondChunkReleased, false, 'first sub-range must resolve before tail chunk arrives');
+  assert.equal(r1.status, 206);
+  assert.equal(r1.headers.get('content-range'), 'bytes 0-1023/4096');
+  const b1 = new Uint8Array(await r1.arrayBuffer());
+  assert.equal(b1.byteLength, 1024);
+  assert.equal(b1[0], 0);
+  assert.equal(b1[1023], 255);
+
+  // Now release the tail chunk -> second sub-range resolves
+  releaseSecondChunk();
+  const r2 = await pSecond;
+  assert.equal(r2.status, 206);
+  const b2 = new Uint8Array(await r2.arrayBuffer());
+  assert.equal(b2.byteLength, 1024);
+  assert.equal(b2[0], 0);
+  assert.equal(originCalls, 1);
+
+  // Subsequent request inside [0, 2047] must hit cache with 0 additional origin calls
+  const r3 = await pool.fetch(url, { headers: { Range: 'bytes=512-1535' } });
+  assert.equal((await r3.arrayBuffer()).byteLength, 1024);
+  assert.equal(originCalls, 1);
+});
+
+test('in-flight covering span joins overlapping sub-range without duplicate origin GET', async () => {
+  const payload = new Uint8Array(2048);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 7) & 0xff;
+
+  let releaseSecondChunk;
+  let originCalls = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => {
+      originCalls += 1;
+      let step = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1;
+            controller.enqueue(payload.slice(0, 1024));
+          } else if (step === 1) {
+            step = 2;
+            await new Promise((r) => {
+              releaseSecondChunk = r;
+            });
+            controller.enqueue(payload.slice(1024, 2048));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          'content-range': 'bytes 0-2047/4096',
+          'content-length': '2048',
+          etag: '"v1"',
+        },
+      });
+    },
+  });
+
+  const url = 'https://cdn.example/overlap.tif';
+  const pFull = pool.fetch(url, { headers: { Range: 'bytes=0-2047' } });
+
+  // Wait a tick for chunk 0 (0..1023) to arrive while chunk 1 is still in flight
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Sub-range inside chunk 0 resolves IMMEDIATELY from live streaming buffer with 0 origin calls
+  const rEarly = await pool.fetch(url, { headers: { Range: 'bytes=256-767' } });
+  assert.equal(originCalls, 1);
+  const bEarly = new Uint8Array(await rEarly.arrayBuffer());
+  assert.equal(bEarly.byteLength, 512);
+  assert.equal(bEarly[0], payload[256]);
+  assert.equal(bEarly[511], payload[767]);
+
+  // Sub-range inside chunk 1 joins the in-flight span and resolves when chunk 1 arrives (still 1 origin call!)
+  const pLate = pool.fetch(url, { headers: { Range: 'bytes=1024-1535' } });
+  assert.equal(originCalls, 1);
+  releaseSecondChunk();
+  const [rFull, rLate] = await Promise.all([pFull, pLate]);
+  assert.equal((await rFull.arrayBuffer()).byteLength, 2048);
+  const bLate = new Uint8Array(await rLate.arrayBuffer());
+  assert.equal(bLate.byteLength, 512);
+  assert.equal(bLate[0], payload[1024]);
+  assert.equal(originCalls, 1);
+  assert.equal(pool.stats().inFlightSubrangeHits, 2);
+});
+
+test('Stage 7 socket-budget-aware coalescing preserves parallel sockets for <=4 large disjoint blocks and merges >4 down to budget', async () => {
+  const seenRanges = [];
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = init.headers.get('range');
+      seenRanges.push(r);
+      const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(r);
+      const len = Number(e) - Number(s) + 1;
+      return new Response(new Uint8Array(len), {
+        status: 206,
+        headers: { 'content-range': `bytes ${s}-${e}/16777216`, 'content-length': String(len) },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 4,
+    extendMs: 2,
+    maxDeadlineMs: 12,
+    maxGapBytes: 32768,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 4,
+    minParallelSpanBytes: 256 * 1024,
+    streaming: true,
+  });
+
+  // Case 1: Two adjacent disjoint 1 MiB blocks -> MUST stay 2 parallel GETs (never collapse onto 1 socket)
+  const MB = 1024 * 1024;
+  await Promise.all([
+    pool.fetch('https://cdn.example/two.tif', { headers: { Range: `bytes=0-${MB - 1}` } }),
+    pool.fetch('https://cdn.example/two.tif', { headers: { Range: `bytes=${MB}-${2 * MB - 1}` } }),
+  ]);
+  assert.equal(seenRanges.length, 2, '2 large disjoint blocks must stay 2 parallel GETs');
+
+  // Case 2: Six adjacent disjoint 512 KiB blocks -> MUST merge down to exactly 4 parallel GETs
+  seenRanges.length = 0;
+  const H = 512 * 1024;
+  await Promise.all(
+    Array.from({ length: 6 }, (_, i) =>
+      pool.fetch('https://cdn.example/six.tif', { headers: { Range: `bytes=${i * H}-${(i + 1) * H - 1}` } }),
+    ),
+  );
+  assert.equal(seenRanges.length, 4, '6 large blocks must coalesce down to targetParallelSpans=4');
+
+  // Case 3: Four adjacent tiny 32 KiB blocks -> MUST still merge aggressively into 1 GET
+  seenRanges.length = 0;
+  const K32 = 32 * 1024;
+  await Promise.all(
+    Array.from({ length: 4 }, (_, i) =>
+      pool.fetch('https://cdn.example/tiny.tif', { headers: { Range: `bytes=${i * K32}-${(i + 1) * K32 - 1}` } }),
+    ),
+  );
+  assert.equal(seenRanges.length, 1, 'tiny <256 KiB blocks must merge into 1 GET');
+});
+
+test('Stage 8 stalled-socket hedging fires hedge after hedgeMs, resolves fast, and aborts stalled primary', async () => {
+  let calls = 0;
+  let primaryAborted = false;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    hedgeMs: 25,
+    baseFetch: (_url, init) => {
+      calls += 1;
+      const attempt = calls;
+      if (attempt === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            primaryAborted = true;
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/100', 'content-length': '4' },
+        }),
+      );
+    },
+  });
+
+  const t0 = performance.now();
+  const resp = await pool.fetch('https://cdn.example/stalled.tif', { headers: { Range: 'bytes=0-3' } });
+  const dt = performance.now() - t0;
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  assert.deepEqual(Array.from(bytes), [1, 2, 3, 4]);
+  assert.equal(calls, 2);
+  assert.equal(primaryAborted, true, 'losing stalled primary socket must be aborted');
+  assert.equal(pool.stats().hedgesFired, 1);
+  assert.equal(pool.stats().hedgeWins, 1);
+  assert.ok(dt < 150, `hedged fetch should complete quickly, got ${dt}ms`);
+});
+
+test('Stage 9 mid-body resume-hedging requests only remaining suffix on stall and returns intact buffer', async () => {
+  const payload = new Uint8Array(1024);
+  for (let i = 0; i < 1024; i++) payload[i] = (i * 13) & 0xff;
+
+  const seenRanges = [];
+  let primaryCanceled = false;
+
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    bodyStallMs: 25,
+    bodyMinBytesPerSec: 1024 * 1024, // 1 MiB/s threshold so 512B in 25ms (~20 KiB/s) triggers resume-hedge
+    baseFetch: async (_url, init) => {
+      const r = init.headers.get('range');
+      seenRanges.push(r);
+      if (r === 'bytes=0-1023') {
+        let step = 0;
+        const stream = new ReadableStream({
+          async pull(controller) {
+            if (step === 0) {
+              step = 1;
+              controller.enqueue(payload.slice(0, 512));
+            } else {
+              // Stall indefinitely until canceled
+              await new Promise(() => {});
+            }
+          },
+          cancel() {
+            primaryCanceled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-1023/4096', 'content-length': '1024' },
+        });
+      }
+      assert.equal(r, 'bytes=512-1023', 'resume-hedge must request only the remaining suffix');
+      return new Response(payload.slice(512, 1024), {
+        status: 206,
+        headers: { 'content-range': 'bytes 512-1023/4096', 'content-length': '512' },
+      });
+    },
+  });
+
+  const resp = await pool.fetch('https://cdn.example/bodystall.tif', { headers: { Range: 'bytes=0-1023' } });
+  const got = new Uint8Array(await resp.arrayBuffer());
+  assert.equal(got.byteLength, 1024);
+  assert.equal(got[0], payload[0]);
+  assert.equal(got[511], payload[511]);
+  assert.equal(got[512], payload[512]);
+  assert.equal(got[1023], payload[1023]);
+  assert.deepEqual(seenRanges, ['bytes=0-1023', 'bytes=512-1023']);
+  assert.equal(primaryCanceled, true);
+  assert.equal(pool.stats().hedgesFired, 1);
+  assert.equal(pool.stats().hedgeWins, 1);
+});

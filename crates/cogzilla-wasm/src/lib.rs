@@ -540,6 +540,25 @@ mod browser_bindings {
         })
     }
 
+    /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
+    /// uncompressed RGBA8 buffer (`(K * 256) * 256 * 4` bytes) (#1932 Workstream 4).
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_tile_strip_rgba_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        min_x: u32,
+        max_x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        let eng = engine();
+        start_cancelable(request_id, async move {
+            eng.render_tile_strip_rgba_with_handle(&url, z, min_x, max_x, y, handle)
+                .await
+        })
+    }
+
     /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band) for WebGL2
     /// `R32F` textures or instant client-side re-styling via [`colorize_f32_tile_rgba`].
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]

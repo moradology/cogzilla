@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cogzilla WASM — Feel the 6-Connection HTTP/1.1 Difference (#1961)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121926;
+      --border: #243047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px 22px 28px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .preset-btn {
+      background: #182234;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 13px;
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .preset-btn:hover { border-color: var(--accent); background: #1e2b42; }
+    .preset-btn.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #fff; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+    }
+    .ctrl {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    select {
+      background: #0d131f;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12.5px;
+    }
+    .race-btn {
+      margin-left: auto;
+      background: linear-gradient(135deg, #0ea5e9, #2563eb);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 18px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 4px 14px rgba(14, 165, 233, 0.35);
+    }
+    .race-btn:disabled { opacity: 0.5; cursor: wait; }
+    .verdict {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: linear-gradient(90deg, rgba(52, 211, 153, 0.14), rgba(56, 189, 248, 0.1));
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 10px;
+      padding: 10px 16px;
+      margin-bottom: 14px;
+      font-size: 13.5px;
+    }
+    .verdict.show { display: flex; }
+    .verdict strong { color: var(--green); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 960px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .pane {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.2s;
+    }
+    .pane.winner { border-color: var(--green); box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.3); }
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pane-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: var(--muted);
+    }
+    .badge.running { background: rgba(56, 189, 248, 0.2); color: var(--accent); }
+    .badge.done { background: rgba(52, 211, 153, 0.2); color: var(--green); }
+    .stage {
+      position: relative;
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 280px;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      image-rendering: auto;
+    }
+    .timer-pill {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(11, 15, 23, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fff;
+    }
+    .sockets-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .led {
+      width: 26px;
+      height: 10px;
+      border-radius: 3px;
+      background: #1c2638;
+      border: 1px solid #2b3a55;
+      transition: background 0.08s, box-shadow 0.08s;
+    }
+    .led.on {
+      background: var(--accent);
+      border-color: #7dd3fc;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+    }
+    .queue-pill {
+      margin-left: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .queue-pill.hot { color: var(--amber); font-weight: 600; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+    }
+    .kpi {
+      background: #0d131f;
+      border: 1px solid #1d283b;
+      border-radius: 8px;
+      padding: 7px 8px;
+      text-align: center;
+    }
+    .kpi .lbl {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .kpi .val {
+      margin-top: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .progress-bar {
+      height: 4px;
+      background: #182234;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.08s linear;
+    }
+    .pane.winner .progress-fill { background: var(--green); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Cogzilla WASM · 6-Connection HTTP/1.1 Live Race</h1>
+      <div class="sub">Real <code>cogzilla-wasm</code> (simd128) + <code>SharedFetchPool</code> racing side-by-side through two independent 6-socket HTTP/1.1 simulators (#1961)</div>
+    </div>
+  </header>
+
+  <div class="presets">
+    <button class="preset-btn active" data-preset="liveRainier">🌐 Live S3: Mt. Rainier DEM 4×4</button>
+    <button class="preset-btn" data-preset="liveS2Rgb">🌐 Live S3: Sentinel-2 RGB 4×4</button>
+    <button class="preset-btn" data-preset="liveS2Ndvi">🌐 Live S3: Sentinel-2 2-File NDVI 4×4</button>
+  </div>
+
+  <div class="controls">
+    <label class="ctrl">Dataset
+      <select id="sel-dataset">
+        <option value="live_rainier_dem" selected>🌐 USGS 3DEP Mt. Rainier DEM (S3 HTTP/1.1)</option>
+        <option value="live_s2_rgb">🌐 Sentinel-2 L2A Seattle RGB (AWS S3)</option>
+        <option value="live_s2_ndvi">🌐 Sentinel-2 L2A 2-File NDVI B08+B04 (AWS S3)</option>
+      </select>
+    </label>
+    <label class="ctrl">Grid
+      <select id="sel-grid">
+        <option value="4x4" selected>4×4 (16 tiles)</option>
+        <option value="6x4">6×4 (24 tiles)</option>
+      </select>
+    </label>
+    <label class="ctrl">Order
+      <select id="sel-order">
+        <option value="spiral" selected>Center-out Spiral</option>
+        <option value="row">Row-major</option>
+      </select>
+    </label>
+    <label class="ctrl">Network
+      <select id="sel-net">
+        <option value="80,25,shared" selected>80ms / 25 Mbps (Shared Residential)</option>
+        <option value="120,10,shared">120ms / 10 Mbps (Mobile 4G)</option>
+        <option value="25,100,shared">25ms / 100 Mbps (Fiber Shared)</option>
+        <option value="80,25,per_socket">80ms / 25 Mbps (Per-Socket Cap)</option>
+      </select>
+    </label>
+    <button id="btn-race" class="race-btn">▶ Race Side-by-Side</button>
+  </div>
+
+  <div id="verdict" class="verdict"></div>
+
+  <div class="grid">
+    <div class="pane" id="pane-L">
+      <div class="pane-head">
+        <div class="pane-title">
+          <span>Left</span>
+          <select id="sel-left">
+            <option value="S0_base_off" selected>S0 · Baseline (Uncoalesced 256²)</option>
+            <option value="S1_wasm_1ms">S1 · Old Per-Worker 1ms Coalescer</option>
+            <option value="S2_buf_4M">S2 · Global Coalesce (Buffered, No Stream)</option>
+            <option value="S2_stream_4M">S7 · Socket-Budget Streaming 206 (No Hedge)</option>
+            <option value="S9_relative_hedge">S9 · Streaming 206 + Relative Resume-Hedge (Champion)</option>
+            <option value="S5_strips_stream_4M">S5 · 4×1 Strips + Streaming Coalesce</option>
+          </select>
+        </div>
+        <span class="badge" id="badge-L">idle</span>
+      </div>
+      <div class="stage">
+        <canvas id="cv-L" width="1536" height="1024"></canvas>
+        <div class="timer-pill" id="timer-L">0.00 s</div>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="prog-L"></div></div>
+      <div class="sockets-row">
+        <span>HTTP/1.1 Sockets:</span>
+        <div class="led" id="led-L-0"></div>
+        <div class="led" id="led-L-1"></div>
+        <div class="led" id="led-L-2"></div>
+        <div class="led" id="led-L-3"></div>
+        <div class="led" id="led-L-4"></div>
+        <div class="led" id="led-L-5"></div>
+        <span class="queue-pill" id="queue-L">queued: 0</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="lbl">GETs / Waves</div><div class="val" id="kpi-L-gets">—</div></div>
+        <div class="kpi"><div class="lbl">Egress</div><div class="val" id="kpi-L-mb">—</div></div>
+        <div class="kpi"><div class="lbl">TTFT</div><div class="val" id="kpi-L-ttft">—</div></div>
+        <div class="kpi"><div class="lbl">p50</div><div class="val" id="kpi-L-p50">—</div></div>
+        <div class="kpi"><div class="lbl">Total</div><div class="val" id="kpi-L-total">—</div></div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-R">
+      <div class="pane-head">
+        <div class="pane-title">
+          <span>Right</span>
+          <select id="sel-right">
+            <option value="S0_base_off">S0 · Baseline (Uncoalesced 256²)</option>
+            <option value="S1_wasm_1ms">S1 · Old Per-Worker 1ms Coalescer</option>
+            <option value="S2_buf_4M">S2 · Global Coalesce (Buffered, No Stream)</option>
+            <option value="S2_stream_4M">S7 · Socket-Budget Streaming 206 (No Hedge)</option>
+            <option value="S9_relative_hedge" selected>S9 · Streaming 206 + Relative Resume-Hedge (Champion)</option>
+            <option value="S5_strips_stream_4M">S5 · 4×1 Strips + Streaming Coalesce</option>
+          </select>
+        </div>
+        <span class="badge" id="badge-R">idle</span>
+      </div>
+      <div class="stage">
+        <canvas id="cv-R" width="1536" height="1024"></canvas>
+        <div class="timer-pill" id="timer-R">0.00 s</div>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="prog-R"></div></div>
+      <div class="sockets-row">
+        <span>HTTP/1.1 Sockets:</span>
+        <div class="led" id="led-R-0"></div>
+        <div class="led" id="led-R-1"></div>
+        <div class="led" id="led-R-2"></div>
+        <div class="led" id="led-R-3"></div>
+        <div class="led" id="led-R-4"></div>
+        <div class="led" id="led-R-5"></div>
+        <span class="queue-pill" id="queue-R">queued: 0</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="lbl">GETs / Waves</div><div class="val" id="kpi-R-gets">—</div></div>
+        <div class="kpi"><div class="lbl">Egress</div><div class="val" id="kpi-R-mb">—</div></div>
+        <div class="kpi"><div class="lbl">TTFT</div><div class="val" id="kpi-R-ttft">—</div></div>
+        <div class="kpi"><div class="lbl">p50</div><div class="val" id="kpi-R-p50">—</div></div>
+        <div class="kpi"><div class="lbl">Total</div><div class="val" id="kpi-R-total">—</div></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+
+    const PRESETS = {
+      liveRainier: { dataset: 'live_rainier_dem', grid: '4x4', order: 'spiral', net: '80,25,shared', left: 'S0_base_off', right: 'S9_relative_hedge' },
+      liveS2Rgb: { dataset: 'live_s2_rgb', grid: '4x4', order: 'spiral', net: '80,25,shared', left: 'S0_base_off', right: 'S9_relative_hedge' },
+      liveS2Ndvi: { dataset: 'live_s2_ndvi', grid: '4x4', order: 'spiral', net: '80,25,shared', left: 'S0_base_off', right: 'S9_relative_hedge' },
+    };
+
+    const workers = {
+      L: new Worker('./feel-6conn-worker.js?v=s9', { type: 'module' }),
+      R: new Worker('./feel-6conn-worker.js?v=s9', { type: 'module' }),
+    };
+
+    let currentRunId = 0;
+    let rafId = null;
+    let pendingRightPayload = null;
+    const state = {
+      L: { running: false, t0: 0, totalTiles: 1, painted: 0, ttft: null, result: null },
+      R: { running: false, t0: 0, totalTiles: 1, painted: 0, ttft: null, result: null },
+    };
+
+    function syncNetControl() {
+      const isLive = $('sel-dataset').value.startsWith('live_');
+      $('sel-net').disabled = isLive;
+      $('btn-race').textContent = isLive ? '▶ Run Live S3 (Left → Right Cold)' : '▶ Race Side-by-Side';
+    }
+    $('sel-dataset').addEventListener('change', syncNetControl);
+
+    function drawPlaceholderGrid(canvas, gw, gh) {
+      canvas.width = gw * 256;
+      canvas.height = gh * 256;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#090d16';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = '#1b263b';
+      ctx.lineWidth = 2;
+      for (let x = 0; x <= gw; x++) {
+        ctx.beginPath();
+        ctx.moveTo(x * 256, 0);
+        ctx.lineTo(x * 256, canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 0; y <= gh; y++) {
+        ctx.beginPath();
+        ctx.moveTo(0, y * 256);
+        ctx.lineTo(canvas.width, y * 256);
+        ctx.stroke();
+      }
+    }
+
+    function setSockets(side, active, queued) {
+      for (let i = 0; i < 6; i++) {
+        $(`led-${side}-${i}`).classList.toggle('on', i < active);
+      }
+      const q = $(`queue-${side}`);
+      q.textContent = `queued: ${queued}`;
+      q.classList.toggle('hot', queued > 0);
+    }
+
+    function resetPane(side, gw, gh) {
+      state[side] = { running: false, t0: 0, totalTiles: gw * gh, painted: 0, ttft: null, result: null };
+      $(`pane-${side}`).classList.remove('winner');
+      const b = $(`badge-${side}`);
+      b.textContent = 'loading…';
+      b.className = 'badge running';
+      $(`timer-${side}`).textContent = '0.00 s';
+      $(`prog-${side}`).style.width = '0%';
+      setSockets(side, 0, 0);
+      $(`kpi-${side}-gets`).textContent = '…';
+      $(`kpi-${side}-mb`).textContent = '…';
+      $(`kpi-${side}-ttft`).textContent = '…';
+      $(`kpi-${side}-p50`).textContent = '…';
+      $(`kpi-${side}-total`).textContent = '…';
+      drawPlaceholderGrid($(`cv-${side}`), gw, gh);
+    }
+
+    function tickTimers() {
+      const now = performance.now();
+      let any = false;
+      for (const side of ['L', 'R']) {
+        if (state[side].running) {
+          any = true;
+          $(`timer-${side}`).textContent = `${((now - state[side].t0) / 1000).toFixed(2)} s`;
+        }
+      }
+      if (any) rafId = requestAnimationFrame(tickTimers);
+      else rafId = null;
+    }
+
+    function checkVerdict() {
+      const L = state.L.result;
+      const R = state.R.result;
+      if (!L || !R) return;
+      $('btn-race').disabled = false;
+
+      const fasterSide = R.totalMs <= L.totalMs ? 'R' : 'L';
+      $(`pane-${fasterSide}`).classList.add('winner');
+      const speedup = L.totalMs / Math.max(1, R.totalMs);
+      const ttftRatio = L.ttftMs / Math.max(1, R.ttftMs);
+      const bytePct = L.bytesServed > 0 ? ((L.bytesServed - R.bytesServed) / L.bytesServed) * 100 : 0;
+
+      const v = $('verdict');
+      v.innerHTML = `
+        <span><strong>Right vs Left:</strong>
+          Total <strong>${speedup.toFixed(2)}×</strong> (${(L.totalMs / 1000).toFixed(2)}s → ${(R.totalMs / 1000).toFixed(2)}s) ·
+          TTFT <strong>${ttftRatio.toFixed(2)}×</strong> (${Math.round(L.ttftMs)} ms → ${Math.round(R.ttftMs)} ms) ·
+          GETs <strong>${L.gets} → ${R.gets}</strong> (${L.waves}w → ${R.waves}w) ·
+          Egress <strong>${bytePct >= 0 ? `-${bytePct.toFixed(0)}%` : `+${Math.abs(bytePct).toFixed(0)}%`}</strong>
+        </span>
+      `;
+      v.classList.add('show');
+    }
+
+    for (const side of ['L', 'R']) {
+      workers[side].onmessage = (ev) => {
+        const m = ev.data;
+        if (m.runId !== currentRunId) return;
+        const st = state[side];
+        const canvas = $(`cv-${side}`);
+        const ctx = canvas.getContext('2d');
+
+        if (m.type === 'started') {
+          st.running = true;
+          st.t0 = performance.now();
+          st.totalTiles = m.totalTiles;
+          $(`badge-${side}`).textContent = 'racing';
+          if (!rafId) rafId = requestAnimationFrame(tickTimers);
+        } else if (m.type === 'stats') {
+          setSockets(side, m.active, m.queued);
+          $(`kpi-${side}-gets`).textContent = `${m.gets} / ${Math.ceil(m.gets / 6)}w`;
+          $(`kpi-${side}-mb`).textContent = `${(m.bytesServed / (1024 * 1024)).toFixed(1)} MiB`;
+        } else if (m.type === 'tile') {
+          const img = new ImageData(new Uint8ClampedArray(m.rgba), 256, 256);
+          ctx.putImageData(img, m.col * 256, m.row * 256);
+          st.painted += 1;
+          if (st.ttft === null) {
+            st.ttft = m.elapsedMs;
+            $(`kpi-${side}-ttft`).textContent = `${Math.round(m.elapsedMs)} ms`;
+          }
+          $(`prog-${side}`).style.width = `${Math.min(100, (st.painted / st.totalTiles) * 100)}%`;
+        } else if (m.type === 'strip') {
+          const img = new ImageData(new Uint8ClampedArray(m.rgba), m.width, m.height);
+          ctx.putImageData(img, m.col0 * 256, m.row * 256);
+          st.painted += m.count;
+          if (st.ttft === null) {
+            st.ttft = m.elapsedMs;
+            $(`kpi-${side}-ttft`).textContent = `${Math.round(m.elapsedMs)} ms`;
+          }
+          $(`prog-${side}`).style.width = `${Math.min(100, (st.painted / st.totalTiles) * 100)}%`;
+        } else if (m.type === 'done') {
+          st.running = false;
+          st.result = m;
+          setSockets(side, 0, 0);
+          $(`timer-${side}`).textContent = `${(m.totalMs / 1000).toFixed(2)} s`;
+          $(`prog-${side}`).style.width = '100%';
+          const b = $(`badge-${side}`);
+          b.textContent = 'done';
+          b.className = 'badge done';
+          $(`kpi-${side}-gets`).textContent = `${m.gets} / ${m.waves}w`;
+          $(`kpi-${side}-mb`).textContent = `${(m.bytesServed / (1024 * 1024)).toFixed(1)} MiB`;
+          $(`kpi-${side}-ttft`).textContent = `${Math.round(m.ttftMs)} ms`;
+          $(`kpi-${side}-p50`).textContent = `${Math.round(m.p50Ms)} ms`;
+          $(`kpi-${side}-total`).textContent = `${(m.totalMs / 1000).toFixed(2)} s`;
+          if (side === 'L' && pendingRightPayload && pendingRightPayload.runId === currentRunId) {
+            const next = pendingRightPayload;
+            pendingRightPayload = null;
+            $('badge-R').textContent = 'starting…';
+            workers.R.postMessage(next);
+          }
+          checkVerdict();
+        } else if (m.type === 'error') {
+          st.running = false;
+          $(`badge-${side}`).textContent = `err: ${m.message}`;
+          $('btn-race').disabled = false;
+        }
+      };
+    }
+
+    function startRace() {
+      const [gw, gh] = $('sel-grid').value.split('x').map(Number);
+      const [rttMs, bwMbps, bwMode] = $('sel-net').value.split(',');
+      const dataset = $('sel-dataset').value;
+      const isLive = dataset.startsWith('live_');
+      const order = $('sel-order').value;
+      const originBase = location.origin;
+
+      syncNetControl();
+      currentRunId += 1;
+      pendingRightPayload = null;
+      $('btn-race').disabled = true;
+      $('verdict').classList.remove('show');
+      resetPane('L', gw, gh);
+      resetPane('R', gw, gh);
+
+      const common = {
+        type: 'run',
+        runId: currentRunId,
+        dataset,
+        gridW: gw,
+        gridH: gh,
+        order,
+        net: { rttMs: Number(rttMs), bwMbps: Number(bwMbps), bwMode },
+        originBase,
+      };
+      const leftPayload = { ...common, side: 'L', strategyId: $('sel-left').value };
+      const rightPayload = { ...common, side: 'R', strategyId: $('sel-right').value };
+
+      if (isLive) {
+        // Run sequentially so Left & Right never compete for the browser's 6 sockets to S3
+        $('badge-R').textContent = 'waiting for Left…';
+        $('badge-R').className = 'badge';
+        pendingRightPayload = rightPayload;
+        workers.L.postMessage(leftPayload);
+      } else {
+        workers.L.postMessage(leftPayload);
+        workers.R.postMessage(rightPayload);
+      }
+    }
+
+    $('btn-race').addEventListener('click', startRace);
+
+    document.querySelectorAll('.preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.preset-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const p = PRESETS[btn.dataset.preset];
+        $('sel-dataset').value = p.dataset;
+        $('sel-grid').value = p.grid;
+        $('sel-order').value = p.order;
+        $('sel-net').value = p.net;
+        $('sel-left').value = p.left;
+        $('sel-right').value = p.right;
+        startRace();
+      });
+    });
+
+    // Auto-run the flagship Live S3 preset on load!
+    syncNetControl();
+    startRace();
+  </script>
+</body>
+</html>

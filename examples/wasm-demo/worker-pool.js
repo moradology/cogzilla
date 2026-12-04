@@ -212,6 +212,23 @@ class WorkerClient {
 
 export { WorkerClient };
 
+export const DEFAULT_ADAPTIVE_IO = Object.freeze({
+  initialMs: 3,
+  extendMs: 2,
+  maxDeadlineMs: 12,
+  maxGapBytes: 32 * 1024,
+  maxSpanBytes: 4 * 1024 * 1024,
+  flushItems: 64,
+  flushBytes: 64 * 1024 * 1024,
+  extendOnSameUrl: true,
+  streaming: true,
+  targetParallelSpans: 4,
+  minParallelSpanBytes: 256 * 1024,
+  bodyStallMs: 1200,
+  bodyMinBytesPerSec: 150 * 1024,
+  bodyRelativeRatio: 0.35,
+});
+
 export class CogzillaWorkerPool {
   constructor({
     clients,
@@ -271,22 +288,31 @@ export class CogzillaWorkerPool {
     pkg = selectWasmPackage({ baseUrl: import.meta.url }),
     wasmUrl = pkg.wasmUrl,
     jsUrl = pkg.jsUrl,
+    workerUrl = new URL('./worker.js', import.meta.url),
     aggregateCacheBytes = DEFAULT_AGGREGATE_BLOCK_CACHE_BYTES,
     sharedFetch = true,
     sharedFetchCacheBytes = DEFAULT_SHARED_FETCH_CACHE_BYTES,
     compressedRangeCacheBytes = undefined,
     zarrLatestTtlMs = null,
     startOnFirstReady = true,
+    io = 'auto',
   } = {}) {
     const count = Math.max(1, size | 0);
     const blockCacheBytes = Math.max(1024 * 1024, Math.floor(aggregateCacheBytes / count));
     const compiled = await compileWasmOnce(wasmUrl);
-    const workerUrl = new URL('./worker.js', import.meta.url);
 
     const baseFetch = globalThis.fetch.bind(globalThis);
     const fetchPool = sharedFetch
       ? new SharedFetchPool({ baseFetch, maxCacheBytes: sharedFetchCacheBytes })
       : null;
+
+    if (fetchPool && io !== 'off' && io !== false && io !== null) {
+      const adaptiveCfg =
+        io === 'auto' || io === true
+          ? { ...DEFAULT_ADAPTIVE_IO }
+          : { ...DEFAULT_ADAPTIVE_IO, ...io };
+      fetchPool.setAdaptiveCoalesce(adaptiveCfg);
+    }
 
     // When SharedFetchPool is active on the main thread, disable the redundant per-worker
     // 16 MiB WASM CompressedRangeCache (saving up to 64 MiB across 4 workers) unless overridden.
@@ -308,6 +334,9 @@ export class CogzillaWorkerPool {
       fetchPool,
       zarrLatestTtlMs,
     });
+    if (fetchPool?._adaptiveCoalesce) {
+      pool.setRowAffinity(true);
+    }
 
     try {
       for (let i = 0; i < count; i++) {
@@ -366,6 +395,17 @@ export class CogzillaWorkerPool {
         markReady: true,
         initialZarrLatestTtlMs: initMsg.zarrLatestTtlMs ?? null,
       });
+      if (this._fetchPool?._adaptiveCoalesce && !this._terminated && !client._terminated) {
+        await client
+          .call({
+            op: 'set_range_coalescer',
+            enabled: false,
+            windowMs: 0,
+            maxGapBytes: 32 * 1024,
+            maxSpanBytes: 2 * 1024 * 1024,
+          })
+          .catch(() => {});
+      }
       if (this._terminated || client._terminated || this.clients[idx] !== client) {
         client.ready = false;
         client.draining = false;
@@ -711,7 +751,9 @@ export class CogzillaWorkerPool {
     if (signal && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    const targetIdx = pickWorkerIndex(url, z, x, y, this.clients.length);
+    const targetIdx = this._rowAffinity
+      ? ((y % this.clients.length) + this.clients.length) % this.clients.length
+      : pickWorkerIndex(url, z, x, y, this.clients.length);
     // Fall back to another ready non-draining worker if target is still initializing or recycling
     let idx = targetIdx;
     if (
@@ -728,6 +770,7 @@ export class CogzillaWorkerPool {
       idx = fallback;
     }
     const handle = poolHandle.handles[idx];
+    const t0 = performance.now();
     const { id: reqId, promise: p } = this.clients[idx].callWithId({
       op,
       kind: poolHandle.kind,
@@ -737,7 +780,27 @@ export class CogzillaWorkerPool {
       y,
       handle,
     });
-    if (!signal) return p;
+    const emitSingle = () => {
+      if (this._onStripEvent) {
+        this._onStripEvent({
+          kind: 'single',
+          z,
+          minX: x,
+          maxX: x,
+          y,
+          xs: [x],
+          workerIdx: idx,
+          startMs: t0,
+          durationMs: performance.now() - t0,
+        });
+      }
+    };
+    if (!signal) {
+      return p.then((res) => {
+        emitSingle();
+        return res;
+      });
+    }
     return await new Promise((resolve, reject) => {
       const onAbort = () => {
         this.clients[idx].cancelRender(reqId);
@@ -747,6 +810,7 @@ export class CogzillaWorkerPool {
       p.then(
         (res) => {
           signal.removeEventListener('abort', onAbort);
+          emitSingle();
           resolve(res);
         },
         (err) => {
@@ -762,20 +826,495 @@ export class CogzillaWorkerPool {
     return this._dispatchRender('render_tile', url, z, x, y, poolHandle, signal);
   }
 
+  /** Enable or disable W4 4×1 horizontal row-strip batching at runtime. */
+  setStripBatching(enabled) {
+    this._stripBatching = !!enabled;
+  }
+
+  /** Register an optional listener for live strip/tile dispatch & completion events. */
+  setStripEventListener(fn) {
+    this._onStripEvent = typeof fn === 'function' ? fn : null;
+  }
+
+  /** Return live SharedFetchPool origin dispatch & dedup counters. */
+  fetchStats() {
+    return this._fetchPool ? this._fetchPool.stats() : null;
+  }
+
+  /** Enable or disable row-affinity routing (`y % poolSize`) instead of 2×2 super-blocks. */
+  setRowAffinity(enabled) {
+    this._rowAffinity = !!enabled;
+  }
+
+  /**
+   * Configure W3 global cross-worker bounded adaptive byte-range coalescing on SharedFetchPool.
+   * When enabled, automatically disables per-worker coalescing windows (`windowMs = 0`) so
+   * workers never double-batch or pre-fragment spans before global coalescing sees them.
+   */
+  setAdaptiveCoalesce(cfg) {
+    if (this._fetchPool && typeof this._fetchPool.setAdaptiveCoalesce === 'function') {
+      this._fetchPool.setAdaptiveCoalesce(cfg);
+    }
+    const workerEnabled = !cfg;
+    const workerWindowMs = cfg ? 0 : 1;
+    for (const c of this.clients) {
+      if (c.ready && !c._terminated) {
+        c.call({
+          op: 'set_range_coalescer',
+          enabled: workerEnabled,
+          windowMs: workerWindowMs,
+          maxGapBytes: 32 * 1024,
+          maxSpanBytes: 2 * 1024 * 1024,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  /** Return live W4 4×1 row-strip telemetry counters. */
+  stripStats() {
+    return {
+      enabled: !!this._stripBatching,
+      stripsDispatched: this._stripsDispatched || 0,
+      tilesInStrips: this._tilesInStrips || 0,
+      singleTiles: this._stripSingleTiles || 0,
+    };
+  }
+
+  resetStripStats() {
+    this._stripsDispatched = 0;
+    this._tilesInStrips = 0;
+    this._stripSingleTiles = 0;
+  }
+
+  /**
+   * Pre-construct and dispatch balanced horizontal `<=4×1` strips for a known browser viewport
+   * `[x0..=x1] × [y0..=y1]` at `t = 0` (zero batching wait, immune to MapLibre's spiral tile
+   * request order). Subsequent `renderTileBitmap(url, z, x, y, poolHandle)` calls join the
+   * already-in-flight strip promises immediately.
+   */
+  prefetchViewportStrips(url, z, x0, x1, y0, y1, poolHandle) {
+    if (!this._stripBatching || poolHandle?.kind === 'zarr' || typeof createImageBitmap !== 'function') {
+      return 0;
+    }
+    if (!this._handleIds) this._handleIds = new WeakMap();
+    let hid = this._handleIds.get(poolHandle);
+    if (hid == null) {
+      hid = (this._nextHandleId = (this._nextHandleId || 0) + 1);
+      this._handleIds.set(poolHandle, hid);
+    }
+    if (!this._prefetchedTiles) this._prefetchedTiles = new Map();
+
+    // Balance row splits so e.g. width=5 becomes 3+2 instead of 4+1, width=6 -> 3+3, width=8 -> 4+4
+    const rowWidth = x1 - x0 + 1;
+    const numChunks = Math.ceil(rowWidth / 4);
+    const xRanges = [];
+    let cur = x0;
+    for (let c = 0; c < numChunks; c++) {
+      const remTiles = x1 - cur + 1;
+      const remChunks = numChunks - c;
+      const w = Math.ceil(remTiles / remChunks);
+      xRanges.push([cur, cur + w - 1]);
+      cur += w;
+    }
+
+    let dispatched = 0;
+    let stripSeq = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (const [minX, maxX] of xRanges) {
+        const xs = [];
+        for (let x = minX; x <= maxX; x++) {
+          const tkey = `${url}|${z}|${x}|${y}|${hid}`;
+          if (!this._prefetchedTiles.has(tkey)) xs.push(x);
+        }
+        if (xs.length === 0) continue;
+
+        let idx = stripSeq % this.clients.length;
+        stripSeq += 1;
+        if (
+          !this.clients[idx]?.ready ||
+          this.clients[idx]?.draining ||
+          poolHandle.handles[idx] == null
+        ) {
+          const fallback = this.clients.findIndex(
+            (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
+          );
+          if (fallback < 0) continue;
+          idx = fallback;
+        }
+
+        const handle = poolHandle.handles[idx];
+        const stripStartMs = performance.now();
+        this._stripsDispatched = (this._stripsDispatched || 0) + 1;
+        this._tilesInStrips = (this._tilesInStrips || 0) + xs.length;
+        dispatched += 1;
+
+        const { promise: p } = this.clients[idx].callWithId({
+          op: 'render_tile_strip_bitmap',
+          url,
+          z,
+          minX: xs[0],
+          maxX: xs[xs.length - 1],
+          y,
+          xs,
+          handle,
+        });
+
+        const stripDone = p.then((res) => {
+          if (this._onStripEvent) {
+            this._onStripEvent({
+              kind: xs.length >= 2 ? 'strip' : 'single',
+              z,
+              minX: xs[0],
+              maxX: xs[xs.length - 1],
+              y,
+              xs: res.xs,
+              workerIdx: idx,
+              startMs: stripStartMs,
+              durationMs: performance.now() - stripStartMs,
+            });
+          }
+          const mapByX = new Map();
+          for (let i = 0; i < res.xs.length; i++) mapByX.set(res.xs[i], res.bitmaps[i]);
+          return mapByX;
+        });
+
+        for (const x of xs) {
+          const tkey = `${url}|${z}|${x}|${y}|${hid}`;
+          const tilePromise = stripDone.then((mapByX) => mapByX.get(x));
+          // Prevent unhandled rejection if MapLibre never asks for an edge tile
+          tilePromise.catch(() => {});
+          this._prefetchedTiles.set(tkey, tilePromise);
+        }
+      }
+    }
+    return dispatched;
+  }
+
+  /** Clear any pending pre-constructed viewport strip promises. */
+  clearPrefetchedStrips() {
+    if (this._prefetchedTiles) this._prefetchedTiles.clear();
+  }
+
   /**
    * Render a tile directly to a transferable `ImageBitmap` via raw RGBA8 in the worker,
    * bypassing both WASM PNG encoding (zlib/CRC32/Adler32) and browser PNG decoding.
+   * When W4 4×1 strip batching is enabled (`setStripBatching(true)`), checks pre-constructed
+   * viewport strips first (`0 ms` wait), falling back to bounded adaptive row batching.
    */
   async renderTileBitmap(url, z, x, y, poolHandle, signal) {
+    if (
+      this._stripBatching &&
+      poolHandle?.kind !== 'zarr' &&
+      typeof createImageBitmap === 'function'
+    ) {
+      if (this._prefetchedTiles && this._handleIds) {
+        const hid = this._handleIds.get(poolHandle);
+        if (hid != null) {
+          const tkey = `${url}|${z}|${x}|${y}|${hid}`;
+          const pre = this._prefetchedTiles.get(tkey);
+          if (pre) {
+            this._prefetchedTiles.delete(tkey);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            return await pre;
+          }
+        }
+      }
+      return this._enqueueStripBitmap(url, z, x, y, poolHandle, signal);
+    }
     return this._dispatchRender('render_tile_bitmap', url, z, x, y, poolHandle, signal);
+  }
+
+  _enqueueStripBitmap(url, z, x, y, poolHandle, signal) {
+    if (signal && signal.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    if (!this._stripGroups) this._stripGroups = new Map();
+    if (!this._handleIds) this._handleIds = new WeakMap();
+    let hid = this._handleIds.get(poolHandle);
+    if (hid == null) {
+      hid = (this._nextHandleId = (this._nextHandleId || 0) + 1);
+      this._handleIds.set(poolHandle, hid);
+    }
+    const key = `${url}|${z}|${y}|${hid}`;
+    const INITIAL_MS = 3;
+    const EXTEND_MS = 2;
+    const MAX_DEADLINE_MS = 10;
+    const MAX_WIDTH = 4;
+
+    return new Promise((resolve, reject) => {
+      const waiter = { x, signal, resolve, reject, aborted: false };
+      if (signal) {
+        const onAbort = () => {
+          waiter.aborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        waiter._cleanup = () => signal.removeEventListener('abort', onAbort);
+      }
+
+      const now = performance.now();
+      let group = this._stripGroups.get(key);
+      if (!group) {
+        group = {
+          key,
+          url,
+          z,
+          y,
+          poolHandle,
+          waiters: [],
+          xsSet: new Set(),
+          hardDeadline: now + MAX_DEADLINE_MS,
+          timer: null,
+        };
+        this._stripGroups.set(key, group);
+      }
+      group.waiters.push(waiter);
+      group.xsSet.add(x);
+
+      const flush = () => {
+        if (group.timer != null) {
+          clearTimeout(group.timer);
+          group.timer = null;
+        }
+        if (this._stripGroups.get(key) === group) {
+          this._stripGroups.delete(key);
+        }
+        this._flushStripGroup(group);
+      };
+
+      if (group.xsSet.size >= MAX_WIDTH) {
+        flush();
+        return;
+      }
+
+      const remaining = Math.max(0, group.hardDeadline - now);
+      const delay = Math.min(group.waiters.length === 1 ? INITIAL_MS : EXTEND_MS, remaining);
+      if (group.timer != null) clearTimeout(group.timer);
+      if (delay <= 0) {
+        flush();
+      } else {
+        group.timer = setTimeout(flush, delay);
+      }
+    });
+  }
+
+  _flushStripGroup(group) {
+    const live = group.waiters.filter((w) => !w.aborted && !(w.signal && w.signal.aborted));
+    if (live.length === 0) return;
+
+    const byX = new Map();
+    for (const w of live) {
+      let arr = byX.get(w.x);
+      if (!arr) {
+        arr = [];
+        byX.set(w.x, arr);
+      }
+      arr.push(w);
+    }
+    const sortedXs = Array.from(byX.keys()).sort((a, b) => a - b);
+
+    // Pack into contiguous/gap-bounded 4×1 horizontal strips (min_fill_ratio = 0.5)
+    const runs = [];
+    for (const x of sortedXs) {
+      const last = runs[runs.length - 1];
+      if (last && x - last.minX + 1 <= 4 && x - last.maxX <= 2) {
+        last.maxX = x;
+        last.xs.push(x);
+      } else {
+        runs.push({ minX: x, maxX: x, xs: [x] });
+      }
+    }
+
+    for (const run of runs) {
+      const width = run.maxX - run.minX + 1;
+      const fill = run.xs.length / width;
+      if (run.xs.length < 2 || fill < 0.5) {
+        for (const x of run.xs) {
+          this._stripSingleTiles = (this._stripSingleTiles || 0) + 1;
+          const ws = byX.get(x);
+          this._dispatchRender('render_tile_bitmap', group.url, group.z, x, group.y, group.poolHandle, ws[0].signal)
+            .then((bm) => {
+              for (let i = 0; i < ws.length; i++) {
+                ws[i]._cleanup?.();
+                if (!ws[i].aborted) ws[i].resolve(bm);
+              }
+            })
+            .catch((err) => {
+              for (const w of ws) {
+                w._cleanup?.();
+                if (!w.aborted) w.reject(err);
+              }
+            });
+        }
+        continue;
+      }
+
+      this._stripsDispatched = (this._stripsDispatched || 0) + 1;
+      this._tilesInStrips = (this._tilesInStrips || 0) + run.xs.length;
+
+      // Route row `y` to worker `y % poolSize` so 4 viewport rows render in parallel across 4 workers
+      let idx = ((group.y % this.clients.length) + this.clients.length) % this.clients.length;
+      if (
+        !this.clients[idx]?.ready ||
+        this.clients[idx]?.draining ||
+        group.poolHandle.handles[idx] == null
+      ) {
+        const fallback = this.clients.findIndex(
+          (c, i) => c.ready && !c.draining && group.poolHandle.handles[i] != null,
+        );
+        if (fallback < 0) {
+          const err = new Error('No ready workers available with compiled render options');
+          for (const x of run.xs) {
+            for (const w of byX.get(x)) {
+              w._cleanup?.();
+              if (!w.aborted) w.reject(err);
+            }
+          }
+          continue;
+        }
+        idx = fallback;
+      }
+
+      const handle = group.poolHandle.handles[idx];
+      const stripStartMs = performance.now();
+      const { id: reqId, promise: p } = this.clients[idx].callWithId({
+        op: 'render_tile_strip_bitmap',
+        url: group.url,
+        z: group.z,
+        minX: run.minX,
+        maxX: run.maxX,
+        y: group.y,
+        xs: run.xs,
+        handle,
+      });
+
+      // Cancel strip in worker only if EVERY waiter in the strip aborts
+      const allWaiters = run.xs.flatMap((x) => byX.get(x));
+      let remaining = allWaiters.length;
+      for (const w of allWaiters) {
+        if (w.signal) {
+          const onAbortStrip = () => {
+            remaining -= 1;
+            if (remaining <= 0) {
+              this.clients[idx].cancelRender(reqId);
+            }
+          };
+          w.signal.addEventListener('abort', onAbortStrip, { once: true });
+          const prevClean = w._cleanup;
+          w._cleanup = () => {
+            prevClean?.();
+            w.signal.removeEventListener('abort', onAbortStrip);
+          };
+        }
+      }
+
+      p.then(({ xs, bitmaps }) => {
+        if (this._onStripEvent) {
+          this._onStripEvent({
+            kind: 'strip',
+            z: group.z,
+            minX: run.minX,
+            maxX: run.maxX,
+            y: group.y,
+            xs,
+            workerIdx: idx,
+            startMs: stripStartMs,
+            durationMs: performance.now() - stripStartMs,
+          });
+        }
+        for (let i = 0; i < xs.length; i++) {
+          const ws = byX.get(xs[i]) || [];
+          const bm = bitmaps[i];
+          for (const w of ws) {
+            w._cleanup?.();
+            if (!w.aborted) w.resolve(bm);
+          }
+        }
+      }).catch((err) => {
+        for (const w of allWaiters) {
+          w._cleanup?.();
+          if (!w.aborted) w.reject(err);
+        }
+      });
+    }
   }
 
   /**
    * Render a tile directly to raw premultiplied-free RGBA8 `{ buffer, width, height }`
    * (transferred zero-copy), bypassing PNG encoding.
    */
+  /**
+   * Render a horizontal `K×1` strip (`minX..=maxX`, `y`) directly to a raw RGBA8
+   * `{ buffer, width, height }` `ArrayBuffer` (transferred zero-copy) for direct WebGL2
+   * `gl.texImage2D` upload inside a MapLibre `CustomLayerInterface`.
+   */
+  async renderTileStripRgba(url, z, minX, maxX, y, poolHandle, signal, preferredWorkerIdx = null) {
+    if (signal && signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const targetIdx = preferredWorkerIdx != null
+      ? ((preferredWorkerIdx % this.clients.length) + this.clients.length) % this.clients.length
+      : ((y % this.clients.length) + this.clients.length) % this.clients.length;
+    let idx = targetIdx;
+    if (
+      !this.clients[idx]?.ready ||
+      this.clients[idx]?.draining ||
+      poolHandle.handles[idx] == null
+    ) {
+      const fallback = this.clients.findIndex(
+        (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
+      );
+      if (fallback < 0) {
+        throw new Error('No ready workers available with compiled render options');
+      }
+      idx = fallback;
+    }
+    const handle = poolHandle.handles[idx];
+    const t0 = performance.now();
+    const { id: reqId, promise: p } = this.clients[idx].callWithId({
+      op: 'render_tile_strip_rgba',
+      url,
+      z,
+      minX,
+      maxX,
+      y,
+      handle,
+    });
+    const wrap = (res) => ({
+      ...res,
+      workerIdx: idx,
+      durationMs: performance.now() - t0,
+    });
+    if (!signal) return p.then(wrap);
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.clients[idx].cancelRender(reqId);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      p.then(
+        (res) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(wrap(res));
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async renderTileRgba(url, z, x, y, poolHandle, signal) {
     return this._dispatchRender('render_tile_rgba', url, z, x, y, poolHandle, signal);
+  }
+
+  /**
+   * Render a 256×256 raw little-endian `f32` tile plane (`ArrayBuffer`, transferred zero-copy)
+   * for direct WebGL2 `R32F` texture upload and 60fps shader restyling.
+   */
+  async renderTileF32(url, z, x, y, poolHandle, signal) {
+    return this._dispatchRender('render_tile_f32', url, z, x, y, poolHandle, signal);
   }
 
   /**
@@ -873,6 +1412,7 @@ export class CogzillaWorkerPool {
   async clearCaches() {
     this._localFiles.clear();
     this._localCogs.clear();
+    this.clearPrefetchedStrips();
     for (const poolHandle of this._compiledOptions) {
       poolHandle._dropped = true;
       poolHandle.handles.fill(null);

@@ -222,6 +222,59 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: { buffer: buf, width: dim, height: dim } }, [buf]);
         return;
       }
+      case 'render_tile_strip_bitmap': {
+        const u8 = await mod.render_tile_strip_rgba_with_handle_cancelable(
+          id,
+          msg.url,
+          msg.z,
+          msg.minX,
+          msg.maxX,
+          msg.y,
+          msg.handle,
+        );
+        const stripTiles = msg.maxX - msg.minX + 1;
+        const stripW = stripTiles * 256;
+        const clamped = new Uint8ClampedArray(u8.buffer, u8.byteOffset, u8.byteLength);
+        const imgData = new ImageData(clamped, stripW, 256);
+        const xs = msg.xs;
+        const bitmaps = await Promise.all(
+          xs.map((x) => createImageBitmap(imgData, (x - msg.minX) * 256, 0, 256, 256)),
+        );
+        self.postMessage({ id, ok: true, result: { xs, bitmaps } }, bitmaps);
+        return;
+      }
+      case 'render_tile_strip_rgba': {
+        const u8 = await mod.render_tile_strip_rgba_with_handle_cancelable(
+          id,
+          msg.url,
+          msg.z,
+          msg.minX,
+          msg.maxX,
+          msg.y,
+          msg.handle,
+        );
+        const stripW = (msg.maxX - msg.minX + 1) * 256;
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: { buffer: buf, width: stripW, height: 256 } }, [buf]);
+        return;
+      }
+      case 'render_tile_f32': {
+        const u8 = await mod.render_tile_f32_with_handle_cancelable(
+          id,
+          msg.url,
+          msg.z,
+          msg.x,
+          msg.y,
+          msg.handle,
+        );
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
       case 'cache_stats': {
         const s = mod.cache_stats();
         try {
@@ -244,6 +297,18 @@ self.onmessage = async (event) => {
       case 'set_zarr_latest_ttl_ms': {
         if (typeof mod.set_zarr_latest_ttl_ms === 'function') {
           mod.set_zarr_latest_ttl_ms(msg.ms);
+        }
+        self.postMessage({ id, ok: true, result: null });
+        return;
+      }
+      case 'set_range_coalescer': {
+        if (typeof mod.set_range_coalescer_config === 'function') {
+          mod.set_range_coalescer_config(
+            !!msg.enabled,
+            msg.windowMs ?? 0,
+            msg.maxGapBytes ?? 32 * 1024,
+            msg.maxSpanBytes ?? 2 * 1024 * 1024,
+          );
         }
         self.postMessage({ id, ok: true, result: null });
         return;

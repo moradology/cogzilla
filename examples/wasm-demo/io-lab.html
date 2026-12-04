@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>cogzilla-wasm — Interactive I/O &amp; Metatile Experiment Lab</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1e293b; --text: #e2e8f0;
+    --muted: #94a3b8; --accent: #38bdf8; --win: #4ade80; --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.92); position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+  header h1 span { color: var(--accent); font-weight: 500; font-size: 12px; margin-left: 6px; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  select, button {
+    background: #1e293b; color: var(--text); border: 1px solid #334155;
+    border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  }
+  button.primary {
+    background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 700;
+  }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  a.back { color: var(--muted); text-decoration: none; font-size: 12px; }
+  a.back:hover { color: var(--accent); }
+  main {
+    display: grid; grid-template-columns: repeat(2, minmax(340px, 1fr));
+    gap: 14px; padding: 14px 18px 28px; max-width: 1440px; margin: 0 auto;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .card-hdr h2 { margin: 0; font-size: 14px; color: #f8fafc; }
+  .card-hdr p { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .kpi {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 7px;
+    padding: 5px 7px; text-align: center;
+  }
+  .kpi b { display: block; font-size: 14px; font-family: ui-monospace, Menlo, monospace; color: var(--accent); }
+  .kpi b.win { color: var(--win); }
+  .kpi span { font-size: 10px; color: var(--muted); }
+  .canvas-wrap {
+    position: relative; background: #020617; border: 1px solid #1e293b; border-radius: 8px;
+    overflow: hidden; aspect-ratio: 4 / 3; display: flex; align-items: center; justify-content: center;
+  }
+  .canvas-wrap canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .badge-overlay {
+    position: absolute; top: 6px; left: 6px; background: rgba(2, 6, 23, 0.8);
+    border: 1px solid #334155; border-radius: 5px; padding: 2px 7px;
+    font-size: 10.5px; font-family: ui-monospace, Menlo, monospace; color: #cbd5e1;
+  }
+  .lanes { display: flex; flex-direction: column; gap: 3px; }
+  .lane { display: flex; align-items: center; gap: 6px; height: 15px; }
+  .lane-lbl { width: 22px; font-size: 10px; color: var(--muted); font-family: monospace; }
+  .lane-track {
+    position: relative; flex: 1; height: 13px; background: #0f172a;
+    border-radius: 3px; overflow: hidden;
+  }
+  .bar {
+    position: absolute; top: 1px; height: 11px; border-radius: 2px;
+    font-size: 8.5px; line-height: 11px; color: #0f172a; font-weight: 700;
+    padding: 0 3px; overflow: hidden; white-space: nowrap;
+  }
+  .gl-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 7px; padding: 7px 10px;
+    font-size: 11px;
+  }
+  .gl-controls label { display: flex; align-items: center; gap: 5px; color: var(--muted); }
+  .gl-controls input[type="range"] { width: 88px; accent-color: var(--accent); }
+  .gl-controls b { color: var(--win); font-family: monospace; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>cogzilla-wasm I/O Lab <span>Live S3 HTTP/1.1 Visual Experiments</span></h1>
+  </div>
+  <div class="controls">
+    <select id="sel-ds">
+      <option value="rainier-hillshade">Mt. Rainier DEM Hillshade (USGS S3)</option>
+      <option value="rainier-relief">Mt. Rainier Shaded Relief (USGS S3)</option>
+      <option value="s2-rgb">Sentinel-2 Puget Sound RGB (AWS S3)</option>
+    </select>
+    <select id="sel-grid">
+      <option value="2x4">Phone 2×4 (8 tiles)</option>
+      <option value="4x4" selected>Laptop 4×4 (16 tiles)</option>
+      <option value="6x4">Wide 6×4 (24 tiles)</option>
+    </select>
+    <select id="sel-order">
+      <option value="row" selected>Row-Major Order (COG-aligned)</option>
+      <option value="spiral">MapLibre Spiral Order</option>
+    </select>
+    <button id="btn-run-all" class="primary">Run All 4 Cold</button>
+    <a class="back" href="./index.html">← Full Map Demo</a>
+  </div>
+</header>
+
+<main>
+  <!-- Experiment 1: Baseline -->
+  <section class="card" id="card-base">
+    <div class="card-hdr">
+      <div>
+        <h2>1. Baseline (256×256, no cross-worker batching)</h2>
+        <p>Individual tiles across 4 workers; each tile fetches its own ranges over HTTP/1.1.</p>
+      </div>
+      <button id="btn-base">Run Cold</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><b id="base-gets">–</b><span>origin GETs</span></div>
+      <div class="kpi"><b id="base-ttft">–</b><span>TTFT</span></div>
+      <div class="kpi"><b id="base-tot">–</b><span>viewport total</span></div>
+      <div class="kpi"><b id="base-dedup">–</b><span>deduped</span></div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="cv-base" width="1024" height="768"></canvas>
+      <div class="badge-overlay" id="badge-base">idle</div>
+    </div>
+    <div class="lanes" id="lanes-base"></div>
+  </section>
+
+  <!-- Experiment 2: W3 Adaptive -->
+  <section class="card" id="card-w3">
+    <div class="card-hdr">
+      <div>
+        <h2>2. W3 Adaptive Coalescer (3 / 2 / 10 ms)</h2>
+        <p>Single 256×256 tiles + cross-worker bounded adaptive byte-range coalescing in SharedFetchPool.</p>
+      </div>
+      <button id="btn-w3">Run Cold</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><b id="w3-gets">–</b><span>origin GETs</span></div>
+      <div class="kpi"><b id="w3-ttft">–</b><span>TTFT</span></div>
+      <div class="kpi"><b id="w3-tot">–</b><span>viewport total</span></div>
+      <div class="kpi"><b id="w3-dedup">–</b><span>deduped</span></div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="cv-w3" width="1024" height="768"></canvas>
+      <div class="badge-overlay" id="badge-w3">idle</div>
+    </div>
+    <div class="lanes" id="lanes-w3"></div>
+  </section>
+
+  <!-- Experiment 3: W4 4x1 Pre-Planned Strips -->
+  <section class="card" id="card-w4">
+    <div class="card-hdr">
+      <div>
+        <h2>3. W4 Pre-Planned 4×1 Strips (0 ms wait)</h2>
+        <p>Viewport rows pre-split into balanced ≤4×1 strips at t=0 across W0–W3 (colored borders).</p>
+      </div>
+      <button id="btn-w4">Run Cold</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><b id="w4-gets">–</b><span>origin GETs</span></div>
+      <div class="kpi"><b id="w4-ttft">–</b><span>TTFT</span></div>
+      <div class="kpi"><b id="w4-tot">–</b><span>viewport total</span></div>
+      <div class="kpi"><b id="w4-strips">–</b><span>strips</span></div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="cv-w4" width="1024" height="768"></canvas>
+      <div class="badge-overlay" id="badge-w4">idle</div>
+    </div>
+    <div class="lanes" id="lanes-w4"></div>
+  </section>
+
+  <!-- Experiment 4: WebGL2 R32F Custom Layer -->
+  <section class="card" id="card-gl">
+    <div class="card-hdr">
+      <div>
+        <h2>4. WebGL2 R32F Custom Layer (0-GET GPU Restyling)</h2>
+        <p>Fetches raw float32 elevation tiles once into WebGL2 R32F; drag sliders at 60fps with 0 GETs.</p>
+      </div>
+      <button id="btn-gl">Load Cold</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><b id="gl-gets">–</b><span>origin GETs</span></div>
+      <div class="kpi"><b id="gl-tot">–</b><span>load time</span></div>
+      <div class="kpi"><b id="gl-restyle" class="win">0</b><span>restyle GETs</span></div>
+      <div class="kpi"><b id="gl-fps">–</b><span>shader ms</span></div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="cv-gl" width="1024" height="1024"></canvas>
+      <div class="badge-overlay" id="badge-gl">idle</div>
+    </div>
+    <div class="gl-controls">
+      <label>Min <input id="gl-min" type="range" min="0" max="3000" value="400" /><b id="gl-min-v">400m</b></label>
+      <label>Max <input id="gl-max" type="range" min="1000" max="4500" value="4400" /><b id="gl-max-v">4400m</b></label>
+      <label>Palette
+        <select id="gl-pal">
+          <option value="0" selected>Terrain</option>
+          <option value="1">Viridis</option>
+          <option value="2">Magma</option>
+        </select>
+      </label>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { createCogzillaEngine } from './worker-pool.js';
+
+const $ = (id) => document.getElementById(id);
+const WORKER_COLORS = ['#38bdf8', '#4ade80', '#fbbf24', '#f472b6'];
+
+const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
+const S2_RGB = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A/TCI.tif';
+
+const DATASETS = {
+  'rainier-hillshade': {
+    url: DEM_RAINIER,
+    opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    center: [-121.50, 46.55],
+    z: 11,
+  },
+  'rainier-relief': {
+    url: DEM_RAINIER,
+    opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' },
+    center: [-121.50, 46.55],
+    z: 11,
+  },
+  's2-rgb': {
+    url: S2_RGB,
+    opts: { reproject: 'bilinear' },
+    center: [-122.35, 47.62],
+    z: 12,
+  },
+};
+
+function lonLatToTile(lon, lat, z) {
+  const n = Math.pow(2, z);
+  const x = Math.floor(((lon + 180) / 360) * n);
+  const r = (lat * Math.PI) / 180;
+  const y = Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
+  return [x, y];
+}
+
+function buildGrid(dsKey, gridKey, orderKey) {
+  const ds = DATASETS[dsKey];
+  const [gw, gh] = gridKey.split('x').map(Number);
+  const [cx, cy] = lonLatToTile(ds.center[0], ds.center[1], ds.z);
+  const x0 = cx - Math.floor(gw / 2);
+  const y0 = cy - Math.floor(gh / 2);
+  const x1 = x0 + gw - 1;
+  const y1 = y0 + gh - 1;
+  const tiles = [];
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      tiles.push({ z: ds.z, x, y, gx: x - x0, gy: y - y0 });
+    }
+  }
+  if (orderKey === 'spiral') {
+    const midX = (x0 + x1) / 2;
+    const midY = (y0 + y1) / 2;
+    tiles.sort((a, b) => {
+      const da = Math.hypot(a.x - midX, a.y - midY);
+      const db = Math.hypot(b.x - midX, b.y - midY);
+      return da - db;
+    });
+  }
+  return { ds, gw, gh, x0, x1, y0, y1, tiles };
+}
+
+function initLanes(containerId) {
+  const el = $(containerId);
+  el.innerHTML = '';
+  for (let i = 0; i < 4; i++) {
+    const row = document.createElement('div');
+    row.className = 'lane';
+    row.innerHTML = `<span class="lane-lbl">W${i}</span><div class="lane-track" id="${containerId}-${i}"></div>`;
+    el.appendChild(row);
+  }
+}
+
+function renderLanes(containerId, events, t0, totalMs) {
+  for (let i = 0; i < 4; i++) $(`${containerId}-${i}`).innerHTML = '';
+  const span = Math.max(50, totalMs);
+  for (const ev of events) {
+    const track = $(`${containerId}-${ev.workerIdx % 4}`);
+    if (!track) continue;
+    const leftPct = Math.max(0, ((ev.startMs - t0) / span) * 100);
+    const widthPct = Math.max(2, (ev.durationMs / span) * 100);
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.style.left = `${leftPct.toFixed(1)}%`;
+    bar.style.width = `${Math.min(100 - leftPct, widthPct).toFixed(1)}%`;
+    bar.style.background = ev.kind === 'strip'
+      ? WORKER_COLORS[ev.workerIdx % 4]
+      : '#64748b';
+    const w = ev.maxX - ev.minX + 1;
+    bar.textContent = ev.kind === 'strip' ? `${w}×1` : '1';
+    bar.title = `${w}×1 (y=${ev.y}, x=${ev.minX}..${ev.maxX}) · ${Math.round(ev.durationMs)}ms`;
+    track.appendChild(bar);
+  }
+}
+
+initLanes('lanes-base');
+initLanes('lanes-w3');
+initLanes('lanes-w4');
+
+const engine = await createCogzillaEngine();
+let baselineResult = null;
+
+async function runCanvasExperiment(mode) {
+  const dsKey = $('sel-ds').value;
+  const gridKey = $('sel-grid').value;
+  const orderKey = $('sel-order').value;
+  const { ds, gw, gh, x0, x1, y0, y1, tiles } = buildGrid(dsKey, gridKey, orderKey);
+
+  const cv = $(`cv-${mode}`);
+  cv.width = gw * 256;
+  cv.height = gh * 256;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  // Subtle grid lines
+  ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+  ctx.lineWidth = 1;
+  for (let gx = 1; gx < gw; gx++) {
+    ctx.beginPath(); ctx.moveTo(gx * 256, 0); ctx.lineTo(gx * 256, cv.height); ctx.stroke();
+  }
+  for (let gy = 1; gy < gh; gy++) {
+    ctx.beginPath(); ctx.moveTo(0, gy * 256); ctx.lineTo(cv.width, gy * 256); ctx.stroke();
+  }
+
+  $(`badge-${mode}`).textContent = 'clearing caches…';
+  await engine.clearCaches();
+  const handle = await engine.compileOptions('cog', JSON.stringify(ds.opts));
+
+  const isW4 = mode === 'w4';
+  const isW3 = mode === 'w3';
+  engine.setStripBatching(isW4);
+  engine.setRowAffinity(isW3);
+  engine.setAdaptiveCoalesce(isW3 ? { initialMs: 4, extendMs: 3, maxDeadlineMs: 15 } : null);
+  engine.resetStripStats();
+
+  const events = [];
+  engine.setStripEventListener((ev) => {
+    events.push(ev);
+    if (isW4 && ev.kind === 'strip') {
+      // Draw colored strip outline after tiles paint
+      setTimeout(() => {
+        ctx.strokeStyle = WORKER_COLORS[ev.workerIdx % 4];
+        ctx.lineWidth = 4;
+        ctx.strokeRect(
+          (ev.minX - x0) * 256 + 2,
+          (ev.y - y0) * 256 + 2,
+          (ev.maxX - ev.minX + 1) * 256 - 4,
+          252,
+        );
+        ctx.fillStyle = 'rgba(2,6,23,0.75)';
+        ctx.fillRect((ev.minX - x0) * 256 + 6, (ev.y - y0) * 256 + 6, 130, 22);
+        ctx.fillStyle = WORKER_COLORS[ev.workerIdx % 4];
+        ctx.font = 'bold 13px monospace';
+        ctx.fillText(
+          `${ev.maxX - ev.minX + 1}×1 W${ev.workerIdx} ${Math.round(ev.durationMs)}ms`,
+          (ev.minX - x0) * 256 + 11,
+          (ev.y - y0) * 256 + 21,
+        );
+      }, 0);
+    }
+  });
+
+  const fBefore = engine.fetchStats();
+  const t0 = performance.now();
+  let ttft = Infinity;
+  let doneCount = 0;
+  $(`badge-${mode}`).textContent = `fetching ${tiles.length} tiles…`;
+
+  if (isW4) {
+    engine.prefetchViewportStrips(ds.url, ds.z, x0, x1, y0, y1, handle);
+  }
+
+  await Promise.all(
+    tiles.map(async (t) => {
+      try {
+        const bm = await engine.renderTileBitmap(ds.url, t.z, t.x, t.y, handle);
+        const elapsed = performance.now() - t0;
+        ttft = Math.min(ttft, elapsed);
+        doneCount += 1;
+        ctx.drawImage(bm, t.gx * 256, t.gy * 256);
+        bm.close?.();
+        if (!isW4) {
+          ctx.fillStyle = 'rgba(2,6,23,0.68)';
+          ctx.fillRect(t.gx * 256 + 4, t.gy * 256 + 4, 62, 18);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = 'bold 11px monospace';
+          ctx.fillText(`${Math.round(elapsed)}ms`, t.gx * 256 + 8, t.gy * 256 + 16);
+        }
+        $(`badge-${mode}`).textContent = `${doneCount}/${tiles.length} tiles · ${Math.round(elapsed)}ms`;
+      } catch (err) {
+        if (!String(err?.message || err).includes('outside dataset bounds')) {
+          console.warn(`[${mode}] tile (${t.z}/${t.x}/${t.y}) error:`, err);
+        }
+      }
+    }),
+  );
+
+  const total = performance.now() - t0;
+  const fAfter = engine.fetchStats();
+  const gets = fAfter.originDispatches - fBefore.originDispatches;
+  const dedup = fAfter.inFlightDedupHits - fBefore.inFlightDedupHits;
+  const st = engine.stripStats();
+  await engine.dropOptions(handle);
+  engine.setStripEventListener(null);
+
+  if (mode === 'base') baselineResult = { gets, ttft, total };
+  const fmtWin = (val, baseVal, el, unit = '') => {
+    if (mode !== 'base' && baselineResult) {
+      const d = Math.round(val - baseVal);
+      el.textContent = `${Math.round(val)}${unit} (${d >= 0 ? '+' : ''}${d})`;
+      el.className = d <= 0 ? 'win' : '';
+    } else {
+      el.textContent = `${Math.round(val)}${unit}`;
+      el.className = '';
+    }
+  };
+  fmtWin(gets, baselineResult?.gets ?? gets, $(`${mode}-gets`));
+  $(`${mode}-ttft`).textContent = `${Math.round(ttft)}ms`;
+  fmtWin(total, baselineResult?.total ?? total, $(`${mode}-tot`), 'ms');
+  if (isW4) {
+    $('w4-strips').textContent = `${st.stripsDispatched} (${st.tilesInStrips}t)`;
+  } else {
+    $(`${mode}-dedup`).textContent = String(dedup);
+  }
+  $(`badge-${mode}`).textContent = `done · ${gets} GETs · ${Math.round(total)}ms`;
+  renderLanes(`lanes-${mode}`, events, t0, total);
+}
+
+// ---- Experiment 4: WebGL2 R32F Custom Layer ----
+let glState = null;
+
+function initWebGL2(canvas, width, height) {
+  canvas.width = width;
+  canvas.height = height;
+  const gl = canvas.getContext('webgl2');
+  if (!gl) throw new Error('WebGL2 unavailable');
+  const vsSrc = `#version 300 es
+    in vec2 a_pos;
+    out vec2 v_uv;
+    void main() {
+      v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }`;
+  const fsSrc = `#version 300 es
+    precision highp float;
+    uniform sampler2D u_elev;
+    uniform float u_min;
+    uniform float u_max;
+    uniform int u_pal;
+    uniform vec2 u_texel;
+    in vec2 v_uv;
+    out vec4 outColor;
+
+    vec3 palTerrain(float t) {
+      vec3 c0 = vec3(0.10, 0.35, 0.22);
+      vec3 c1 = vec3(0.42, 0.62, 0.32);
+      vec3 c2 = vec3(0.78, 0.72, 0.48);
+      vec3 c3 = vec3(0.55, 0.44, 0.36);
+      vec3 c4 = vec3(0.96, 0.98, 1.00);
+      if (t < 0.25) return mix(c0, c1, t * 4.0);
+      if (t < 0.50) return mix(c1, c2, (t - 0.25) * 4.0);
+      if (t < 0.75) return mix(c2, c3, (t - 0.50) * 4.0);
+      return mix(c3, c4, (t - 0.75) * 4.0);
+    }
+    vec3 palViridis(float t) {
+      return mix(vec3(0.267,0.005,0.329), mix(vec3(0.128,0.567,0.551), vec3(0.993,0.906,0.144), t), t);
+    }
+    vec3 palMagma(float t) {
+      return mix(vec3(0.001,0.000,0.014), mix(vec3(0.716,0.215,0.475), vec3(0.987,0.991,0.749), t), t);
+    }
+    void main() {
+      float z = texture(u_elev, v_uv).r;
+      if (isnan(z)) { outColor = vec4(0.01, 0.02, 0.09, 1.0); return; }
+      float zL = texture(u_elev, v_uv - vec2(u_texel.x, 0.0)).r;
+      float zR = texture(u_elev, v_uv + vec2(u_texel.x, 0.0)).r;
+      float zU = texture(u_elev, v_uv - vec2(0.0, u_texel.y)).r;
+      float zD = texture(u_elev, v_uv + vec2(0.0, u_texel.y)).r;
+      vec3 n = normalize(vec3((zL - zR) * 0.025, (zU - zD) * 0.025, 1.0));
+      float shade = clamp(dot(n, normalize(vec3(-0.6, -0.6, 0.7))), 0.25, 1.0);
+      float t = clamp((z - u_min) / max(1.0, u_max - u_min), 0.0, 1.0);
+      vec3 col = u_pal == 0 ? palTerrain(t) : (u_pal == 1 ? palViridis(t) : palMagma(t));
+      outColor = vec4(col * (0.45 + 0.65 * shade), 1.0);
+    }`;
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, null);
+
+  return { gl, prog, tex, width, height };
+}
+
+function drawWebGL2() {
+  if (!glState) return;
+  const { gl, prog, width, height } = glState;
+  const t0 = performance.now();
+  gl.viewport(0, 0, width, height);
+  gl.useProgram(prog);
+  gl.uniform1f(gl.getUniformLocation(prog, 'u_min'), Number($('gl-min').value));
+  gl.uniform1f(gl.getUniformLocation(prog, 'u_max'), Number($('gl-max').value));
+  gl.uniform1i(gl.getUniformLocation(prog, 'u_pal'), Number($('gl-pal').value));
+  gl.uniform2f(gl.getUniformLocation(prog, 'u_texel'), 1 / width, 1 / height);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const ms = performance.now() - t0;
+  $('gl-fps').textContent = `${ms.toFixed(2)}ms`;
+}
+
+async function runWebGL2Experiment() {
+  const gridKey = $('sel-grid').value;
+  const { gw, gh, tiles } = buildGrid('rainier-hillshade', gridKey, 'row');
+  $('badge-gl').textContent = 'clearing caches…';
+  await engine.clearCaches();
+  const handle = await engine.compileOptions('cog', JSON.stringify({ reproject: 'bilinear' }));
+  engine.setStripBatching(false);
+  engine.setAdaptiveCoalesce({ initialMs: 3, extendMs: 2, maxDeadlineMs: 10 });
+
+  glState = initWebGL2($('cv-gl'), gw * 256, gh * 256);
+  const fBefore = engine.fetchStats();
+  const t0 = performance.now();
+  let done = 0;
+
+  await Promise.all(
+    tiles.map(async (t) => {
+      try {
+        const buf = await engine.renderTileF32(DEM_RAINIER, t.z, t.x, t.y, handle);
+        const floats = new Float32Array(buf);
+        glState.gl.bindTexture(glState.gl.TEXTURE_2D, glState.tex);
+        glState.gl.texSubImage2D(
+          glState.gl.TEXTURE_2D,
+          0,
+          t.gx * 256,
+          t.gy * 256,
+          256,
+          256,
+          glState.gl.RED,
+          glState.gl.FLOAT,
+          floats,
+        );
+        done += 1;
+        drawWebGL2();
+        $('badge-gl').textContent = `R32F ${done}/${tiles.length} tiles · drag sliders!`;
+      } catch (err) {
+        if (!String(err?.message || err).includes('outside dataset bounds')) {
+          console.warn(`[gl] tile (${t.z}/${t.x}/${t.y}) error:`, err);
+        }
+      }
+    }),
+  );
+
+  const total = performance.now() - t0;
+  const fAfter = engine.fetchStats();
+  await engine.dropOptions(handle);
+  $('gl-gets').textContent = String(fAfter.originDispatches - fBefore.originDispatches);
+  $('gl-tot').textContent = `${Math.round(total)}ms`;
+  $('badge-gl').textContent = `R32F live in VRAM · drag sliders (0 GETs!)`;
+}
+
+for (const id of ['gl-min', 'gl-max', 'gl-pal']) {
+  $(id).addEventListener('input', () => {
+    $('gl-min-v').textContent = `${$('gl-min').value}m`;
+    $('gl-max-v').textContent = `${$('gl-max').value}m`;
+    drawWebGL2();
+  });
+}
+
+let busy = false;
+async function withBusy(fn) {
+  if (busy) return;
+  busy = true;
+  for (const id of ['btn-run-all', 'btn-base', 'btn-w3', 'btn-w4', 'btn-gl']) $(id).disabled = true;
+  try { await fn(); } finally {
+    busy = false;
+    for (const id of ['btn-run-all', 'btn-base', 'btn-w3', 'btn-w4', 'btn-gl']) $(id).disabled = false;
+  }
+}
+
+$('btn-base').addEventListener('click', () => withBusy(() => runCanvasExperiment('base')));
+$('btn-w3').addEventListener('click', () => withBusy(() => runCanvasExperiment('w3')));
+$('btn-w4').addEventListener('click', () => withBusy(() => runCanvasExperiment('w4')));
+$('btn-gl').addEventListener('click', () => withBusy(() => runWebGL2Experiment()));
+$('btn-run-all').addEventListener('click', () => withBusy(async () => {
+  await runCanvasExperiment('base');
+  await runCanvasExperiment('w3');
+  await runCanvasExperiment('w4');
+  await runWebGL2Experiment();
+}));
+</script>
+</body>
+</html>

@@ -1039,12 +1039,23 @@ impl WasmEngine {
         call: RenderCallOpts<'_>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
+        let geobox = resolve_tile_geobox(call.opts.tms.as_deref(), z, x, y, 256)
+            .map_err(WasmError::bad_request)?;
+        self.render_geobox_with_format(url, geobox, call, format)
+            .await
+    }
+
+    async fn render_geobox_with_format(
+        &self,
+        url: &str,
+        geobox: cogzilla_tiler::GeoBox,
+        call: RenderCallOpts<'_>,
+        format: OutputFormat,
+    ) -> Result<Bytes, WasmError> {
         let RenderCallOpts {
             opts,
             preparsed_custom_colormap,
         } = call;
-        let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
-            .map_err(WasmError::bad_request)?;
         // Validate options upfront so typos and invalid specs fail fast before any I/O.
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
@@ -1691,6 +1702,41 @@ impl WasmEngine {
             z,
             x,
             y,
+            RenderCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::RawRgba,
+        )
+        .await
+    }
+
+    /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
+    /// uncompressed RGBA8 buffer (`(K * 256) * 256 * 4` bytes) in a single coalesced I/O +
+    /// halo-amortized render pass (#1932 Workstream 4).
+    pub async fn render_tile_strip_rgba_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        min_x: u32,
+        max_x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        if min_x > max_x || max_x - min_x >= 8 {
+            return Err(WasmError::bad_request(format!(
+                "invalid strip x range [{min_x}..={max_x}] (must have 1..=8 tiles)"
+            )));
+        }
+        let compiled = self
+            .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
+        let mut geobox = resolve_tile_geobox(compiled.opts.tms.as_deref(), z, min_x, y, 256)
+            .map_err(WasmError::bad_request)?;
+        geobox.width = (max_x - min_x + 1) * 256;
+        self.render_geobox_with_format(
+            url,
+            geobox,
             RenderCallOpts {
                 opts: &compiled.opts,
                 preparsed_custom_colormap: Some(&compiled.custom_colormap),
