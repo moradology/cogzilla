@@ -2887,7 +2887,17 @@ mod tests {
 
         // 2. Initialized GPU backend: PolicyOverride::Never -> Declined; PolicyOverride::Always -> Gpu.
         #[cfg(feature = "gpu")]
-        if let Some(gpu_arc) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+        {
+            let gpu_arc = match crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+                Some(g) => g,
+                None => {
+                    assert!(
+                        std::env::var_os("COGZILLA_REQUIRE_GPU").is_none(),
+                        "COGZILLA_REQUIRE_GPU is set but GPU backend failed to initialize"
+                    );
+                    return;
+                }
+            };
             let mut gpu = Arc::try_unwrap(gpu_arc).expect("fresh unique GpuBackend");
             gpu.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
             let mut ctx_never = TilerContext::new(store.clone(), 1024 * 1024);

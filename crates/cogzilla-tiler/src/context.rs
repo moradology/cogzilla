@@ -223,7 +223,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     pub fn get(&self, key: &str) -> Option<Arc<V>> {
         self.map.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
+            entry.stamp.fetch_max(ts, Ordering::Relaxed);
             Arc::clone(&entry.value)
         })
     }
@@ -244,10 +244,10 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         key: &str,
         mut is_fresh: impl FnMut(&CacheValidator) -> bool,
     ) -> Option<Arc<V>> {
-        loop {
+        for _ in 0..4 {
             let (value, validator, insert_id) = self.map.with_value(key, |entry| {
                 let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-                entry.stamp.store(ts, Ordering::Relaxed);
+                entry.stamp.fetch_max(ts, Ordering::Relaxed);
                 (
                     Arc::clone(&entry.value),
                     entry.validator.clone(),
@@ -265,6 +265,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
                 return None;
             }
         }
+        None
     }
 
     fn evict_if_full(&self, incoming_key: &str) {

@@ -363,7 +363,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            bands: &RenderStyle,
                            custom_lut: Option<&CustomColormap>,
                            color_formula: Option<&ColorFormula>,
-                           fused_stats: Option<(&StatsOptions, &str)>|
+                           fused_stats: Option<(&StatsOptions, &str)>,
+                           prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
         let apply_source_unscale = unscale
             && (bands.needs_source_unscale(format)
@@ -408,8 +409,14 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 OutputFormat::NpyF64 => OutputFormat::Npy,
                 other => other,
             };
-            let mut gpu_decision = GpuDecision::NotAttempted;
-            if let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx {
+            let mut gpu_decision = if prior_gpu_declined {
+                GpuDecision::Declined
+            } else {
+                GpuDecision::NotAttempted
+            };
+            if !prior_gpu_declined
+                && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
+            {
                 let dispatcher = GpuBboxDispatcher {
                     gpu,
                     sampler: &sampler,
@@ -486,8 +493,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
         let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
 
-        let mut gpu_decision = GpuDecision::NotAttempted;
-        if continuous_alpha.is_none()
+        let mut gpu_decision = if prior_gpu_declined {
+            GpuDecision::Declined
+        } else {
+            GpuDecision::NotAttempted
+        };
+        if !prior_gpu_declined
+            && continuous_alpha.is_none()
             && matches!(
                 format,
                 OutputFormat::Png
@@ -589,6 +601,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         && (bands_p1.needs_source_unscale(format)
                             || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
                     let continuous_alpha;
+                    let mut prepare_declined = false;
                     let prepared_opt = {
                         let sampler = BboxSampler::new(BboxSamplerParams {
                             w,
@@ -641,7 +654,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 color_formula: cf_p1.as_ref(),
                                 attempted: std::cell::Cell::new(false),
                             };
-                            dispatcher.try_prepare_f32(&bands_p1)
+                            let prepared = dispatcher.try_prepare_f32(&bands_p1);
+                            prepare_declined = prepared.is_none()
+                                && dispatcher.fallback_decision() == GpuDecision::Declined;
+                            prepared
                         } else if is_rgba_out && continuous_alpha.is_none() {
                             let dispatcher = GpuBboxDispatcher {
                                 gpu: &gpu_p1,
@@ -658,7 +674,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 color_formula: cf_p1.as_ref(),
                                 attempted: std::cell::Cell::new(false),
                             };
-                            dispatcher.try_prepare_rgba(&visual_p1)
+                            let prepared = dispatcher.try_prepare_rgba(&visual_p1);
+                            prepare_declined = prepared.is_none()
+                                && dispatcher.fallback_decision() == GpuDecision::Declined;
+                            prepared
                         } else {
                             None
                         }
@@ -679,6 +698,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             lut_p1.as_ref(),
                             cf_p1.as_ref(),
                             None,
+                            prepare_declined,
                         ))
                     }
                 })
@@ -811,6 +831,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     lut_owned.as_ref(),
                     cf_owned.as_ref(),
                     stats_owned.as_ref().map(|(o, d)| (o, d.as_str())),
+                    false,
                 )
             })
             .await
@@ -822,6 +843,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             custom_lut,
             color_formula,
             fused_stats,
+            false,
         )
     }
 }
