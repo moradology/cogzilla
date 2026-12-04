@@ -3084,11 +3084,14 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     )
 }
 
-/// Like [`write_geotiff_typed_f32_chw_with_options`], but georeferences the output with an
-/// explicit 6-parameter affine `[a, b, c, d, e, f]` (`ModelPixelScaleTag` + `ModelTiepointTag`
-/// when strictly north-up, `ModelTransformationTag` for rotated, sheared, or south-up grids),
-/// preserving internal 1-bit transparency mask IFDs and overview downsampling.
-pub fn write_geotiff_typed_f32_chw_affine_with_options(
+/// Fallible variant of [`write_geotiff_typed_f32_chw_with_options`] that georeferences the output
+/// with an explicit 6-parameter affine `[a, b, c, d, e, f]` (`ModelPixelScaleTag` +
+/// `ModelTiepointTag` when strictly north-up, `ModelTransformationTag` for rotated, sheared, or
+/// south-up grids), preserving internal 1-bit transparency mask IFDs and overview downsampling.
+///
+/// Returns an error instead of panicking on invalid [`GeoTiffWriteOptions`] (e.g. a non-multiple-of-16
+/// `tile_size`).
+pub fn try_write_geotiff_typed_f32_chw_affine_with_options(
     raw_f32_chw: &[u8],
     kind: cogzilla_raster::SampleType,
     alpha_mask: Option<&[f32]>,
@@ -3096,8 +3099,8 @@ pub fn write_geotiff_typed_f32_chw_affine_with_options(
     prepare: impl Fn(f64) -> f64,
     grid: GeoTiffGridSpec,
     affine: [f64; 6],
-) -> Bytes {
-    write_geotiff_typed_f32_chw_placed_with_options(
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    try_write_geotiff_typed_f32_chw_placed_with_options(
         raw_f32_chw,
         kind,
         alpha_mask,
@@ -3117,6 +3120,28 @@ fn write_geotiff_typed_f32_chw_placed_with_options(
     grid: GeoTiffGridSpec,
     placement_override: Option<GeoTiffPlacement>,
 ) -> Bytes {
+    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
+    try_write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        placement_override,
+    )
+    .expect("geotiff compression")
+}
+
+fn try_write_geotiff_typed_f32_chw_placed_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    placement_override: Option<GeoTiffPlacement>,
+) -> Result<Bytes, cogzilla_codec::CodecError> {
     let GeoTiffGridSpec {
         width,
         height,
@@ -3216,12 +3241,14 @@ fn write_geotiff_typed_f32_chw_placed_with_options(
         let (pixel_size, corner) = spec.pixel_size_and_corner();
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
     });
-    write_geotiff_placed_with_options_and_mask(
+    let effective = downgrade_unsupported_compression(options);
+    try_write_geotiff_placed_with_options_and_mask_inner(
         &spec,
         placement,
-        options,
+        effective,
         overview_validity,
         internal_mask,
+        PayloadLengthPolicy::PadOrTruncate,
         |buf| {
             write_typed_sample_stream(
                 buf,

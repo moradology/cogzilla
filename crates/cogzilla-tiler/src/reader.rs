@@ -165,7 +165,6 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
 /// The underlying bbox renderer clamps output dimensions to `4096`; rejecting larger
 /// GeoTIFF requests upfront prevents writing a header with the requested dimensions
 /// over a clamped pixel buffer.
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 pub(crate) const MAX_GEOTIFF_RENDER_DIM: u32 = 4096;
 
 /// Reject GeoTIFF render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].

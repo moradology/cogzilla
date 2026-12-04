@@ -354,6 +354,13 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
+    let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
+    if p.w > max_dim || p.h > max_dim {
+        return Err(TilerError::BadRequest(format!(
+            "mixed-grid slot sample dimensions {}x{} exceed maximum {}x{}",
+            p.w, p.h, max_dim, max_dim
+        )));
+    }
     let req = BboxRenderRequest {
         bbox: p.eff_bbox,
         dst_crs: p.eff_crs,
@@ -402,6 +409,13 @@ impl AssetSlotSource for Arc<OpenedCog> {
         ctx: &TilerContext<S>,
         p: &SlotFootprintParams<'_>,
     ) -> Result<Vec<bool>, TilerError> {
+        let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
+        if p.w > max_dim || p.h > max_dim {
+            return Err(TilerError::BadRequest(format!(
+                "mixed-grid slot footprint dimensions {}x{} exceed maximum {}x{}",
+                p.w, p.h, max_dim, max_dim
+            )));
+        }
         let single_cog = [Arc::clone(self)];
         let raw = Box::pin(render_same_grid_bbox_preleased(
             ctx,
@@ -845,6 +859,16 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
             .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
+    }
+
+    if let RenderStyle::Dem {
+        math: Some(prog), ..
+    } = bands
+        && prog.used_bands.is_empty()
+    {
+        return Err(TilerError::BadRequest(
+            "a terrain algorithm's expression must read a band".into(),
+        ));
     }
 
     if matches!(bands, RenderStyle::Dem { .. })

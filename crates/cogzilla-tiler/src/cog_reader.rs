@@ -10,7 +10,7 @@ use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
 #[cfg(not(target_arch = "wasm32"))]
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_affine_with_options;
+use cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
@@ -216,7 +216,7 @@ impl<S: CogBlockStore> CogReader<S> {
                         )));
                     }
                     let aff = geobox.affine;
-                    let tif_bytes = write_geotiff_typed_f32_chw_affine_with_options(
+                    let tif_bytes = try_write_geotiff_typed_f32_chw_affine_with_options(
                         &raw,
                         SampleType::Float32,
                         None,
@@ -237,7 +237,8 @@ impl<S: CogBlockStore> CogReader<S> {
                             options: gt_opts,
                         },
                         [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
-                    );
+                    )
+                    .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
                     let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
                     return Ok((
                         EncodedOutput {
@@ -2790,6 +2791,24 @@ mod tests {
         assert!(
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for 4097x2 GeoTIFF, got {err:?}"
+        );
+
+        // 5. Invalid GeoTIFF write options (non-multiple-of-16 tile_size) return BadRequest without panicking.
+        let bad_tile_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
+                tile_size: Some(15),
+                ..GeoTiffWriteOptions::default()
+            }),
+        );
+        let err = reader.render(&rotated_32, &bad_tile_plan).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
         );
     }
 }
