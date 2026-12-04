@@ -31,6 +31,8 @@ pub mod composite_ops;
 pub(crate) mod composite_ops;
 
 pub mod engine;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) mod fold;
 pub mod gpu;
 pub mod reader;
 

@@ -611,7 +611,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut opened_any = false;
         let mut last_err: Option<TilerError> = None;
         let mut failed_assets: Vec<String> = Vec::new();
-        let mut sample_type: Option<cogzilla_raster::SampleType> = None;
+        let mut dtype_rule = crate::array_type::DtypeRule::empty();
         let mut scene_i = 0usize;
         let scene_style = scene_req.style.for_mosaic_scene();
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
@@ -647,10 +647,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
                 Err(failure) => return Err(failure.into_error()),
             };
-            sample_type = Some(match sample_type {
-                Some(prev) => crate::array_type::wider_type(prev, st),
-                None => st,
-            });
+            dtype_rule.insert(st);
             on_scene(&src, &mut filled);
         }
 
@@ -659,7 +656,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             opened_any,
             last_err,
             failed_assets,
-            sample_type,
+            sample_type: dtype_rule.resolve(),
         })
     }
 

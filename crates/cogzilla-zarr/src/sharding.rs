@@ -1315,4 +1315,283 @@ mod tests {
         );
     }
 
+    struct CountingShardStore {
+        inner: crate::hierarchy::MemoryStore,
+        full_gets: std::sync::atomic::AtomicUsize,
+        footer_gets: std::sync::Mutex<Vec<(String, u64)>>,
+        payload_range_gets: std::sync::Mutex<Vec<(String, u64, u64)>>,
+    }
+
+    impl CountingShardStore {
+        fn new(inner: crate::hierarchy::MemoryStore) -> Self {
+            Self {
+                inner,
+                full_gets: std::sync::atomic::AtomicUsize::new(0),
+                footer_gets: std::sync::Mutex::new(Vec::new()),
+                payload_range_gets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn full_get_count(&self) -> usize {
+            self.full_gets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn footer_gets(&self) -> Vec<(String, u64)> {
+            self.footer_gets.lock().unwrap().clone()
+        }
+
+        fn payload_range_gets(&self) -> Vec<(String, u64, u64)> {
+            self.payload_range_gets.lock().unwrap().clone()
+        }
+    }
+
+    impl ZarrStore for CountingShardStore {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            self.full_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(key)
+        }
+
+        fn get_range<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            end: u64,
+        ) -> crate::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            self.payload_range_gets
+                .lock()
+                .unwrap()
+                .push((key.to_string(), start, end));
+            self.inner.get_range(key, start, end)
+        }
+
+        fn size<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::hierarchy::BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+            self.inner.size(key)
+        }
+
+        fn get_suffix_with_size_and_validator<'a>(
+            &'a self,
+            key: &'a str,
+            suffix_bytes: u64,
+        ) -> crate::hierarchy::BoxFuture<
+            'a,
+            Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>,
+        > {
+            self.footer_gets
+                .lock()
+                .unwrap()
+                .push((key.to_string(), suffix_bytes));
+            self.inner
+                .get_suffix_with_size_and_validator(key, suffix_bytes)
+        }
+
+        fn get_shard_index_tail<'a>(
+            &'a self,
+            key: &'a str,
+            index_bytes: u64,
+            demanded_chunks: usize,
+            total_inner_chunks: usize,
+            uncompressed_shard_bytes: u64,
+        ) -> crate::hierarchy::BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>>
+        {
+            self.footer_gets
+                .lock()
+                .unwrap()
+                .push((key.to_string(), index_bytes));
+            self.inner.get_shard_index_tail(
+                key,
+                index_bytes,
+                demanded_chunks,
+                total_inner_chunks,
+                uncompressed_shard_bytes,
+            )
+        }
+    }
+
+    fn build_four_chunk_sharded_fixture() -> (CountingShardStore, ArrayMeta, ShardingConfig, [[f32; 4]; 4]) {
+        let expected: [[f32; 4]; 4] = [
+            [1.0, 2.0, 3.0, 4.0],
+            [10.0, 20.0, 30.0, 40.0],
+            [100.0, 200.0, 300.0, 400.0],
+            [1000.0, 2000.0, 3000.0, 4000.0],
+        ];
+        let meta_bytes = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4, 4] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_codecs": [
+                        { "name": "bytes", "configuration": { "endian": "little" } },
+                        { "name": "crc32c" }
+                    ],
+                    "index_location": "end"
+                }
+            }],
+            "dimension_names": ["y", "x"]
+        }))
+        .unwrap();
+        let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+        let cfg = ShardingConfig::from_meta(&meta)
+            .unwrap()
+            .expect("sharding_indexed config");
+
+        let mut shard = Vec::new();
+        let mut index = Vec::with_capacity(4 * 16 + 4);
+        for chunk_vals in &expected {
+            let offset = shard.len() as u64;
+            for &v in chunk_vals {
+                shard.extend_from_slice(&v.to_le_bytes());
+            }
+            let nbytes = (chunk_vals.len() * std::mem::size_of::<f32>()) as u64;
+            index.extend_from_slice(&offset.to_le_bytes());
+            index.extend_from_slice(&nbytes.to_le_bytes());
+        }
+        let checksum = crc32c(&index);
+        index.extend_from_slice(&checksum.to_le_bytes());
+        shard.extend_from_slice(&index);
+
+        let mut mem = crate::hierarchy::MemoryStore::new();
+        mem.insert(format!("arr/{}", meta.chunk_key(&[0, 0])), shard);
+        (CountingShardStore::new(mem), meta, cfg, expected)
+    }
+
+    fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn single_shard_then_batched_lookup_issues_exactly_one_shard_footer_get() {
+        let (store, meta, cfg, expected) = build_four_chunk_sharded_fixture();
+        let index_cache = ShardIndexCache::new();
+        let shard_key = "arr/c/0/0".to_string();
+        let index_bytes = cfg.index_encoded_bytes(&shard_key).unwrap();
+
+        // 1. Single-shard inner-chunk lookup populates the shared ShardIndexCache with one footer GET.
+        let single = read_sharded_inner_chunk(&store, "arr", &meta, &cfg, &index_cache, &[0, 0])
+            .await
+            .expect("single inner-chunk lookup should succeed")
+            .expect("inner chunk [0, 0] present");
+        assert_eq!(decode_f32_le(&single), expected[0]);
+        assert_eq!(store.full_get_count(), 0);
+        assert_eq!(store.footer_gets(), vec![(shard_key.clone(), index_bytes)]);
+        assert_eq!(
+            store.payload_range_gets(),
+            vec![(shard_key.clone(), 0, 16)]
+        );
+
+        // 2. Follow-up batched lookup in the same shard hits the cached index (still 1 footer GET total).
+        let batch = fetch_sharded_raw_batch(
+            &store,
+            "arr",
+            &meta,
+            &cfg,
+            &index_cache,
+            &[vec![0, 1], vec![1, 0], vec![1, 1]],
+            4,
+        )
+        .await
+        .expect("batched lookup should succeed");
+        assert_eq!(batch.len(), 3);
+        for (slot, want) in batch.iter().zip(&expected[1..]) {
+            let (raw, label) = slot.as_ref().expect("inner chunk present");
+            let decoded = decode_sharded_inner_chunk(&meta, &cfg, raw, label).unwrap();
+            assert_eq!(decode_f32_le(&decoded), *want);
+        }
+
+        assert_eq!(store.full_get_count(), 0);
+        assert_eq!(
+            store.footer_gets(),
+            vec![(shard_key.clone(), index_bytes)],
+            "single-shard + batched lookup must issue exactly one shard-footer GET"
+        );
+        assert_eq!(
+            store.payload_range_gets(),
+            vec![
+                (shard_key.clone(), 0, 16),
+                (shard_key.clone(), 16, 32),
+                (shard_key.clone(), 32, 48),
+                (shard_key, 48, 64),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_then_single_shard_lookup_issues_exactly_one_shard_footer_get() {
+        let (store, meta, cfg, expected) = build_four_chunk_sharded_fixture();
+        let index_cache = ShardIndexCache::new();
+        let shard_key = "arr/c/0/0".to_string();
+        let index_bytes = cfg.index_encoded_bytes(&shard_key).unwrap();
+
+        // 1. Batched multi-chunk lookup populates the shared ShardIndexCache with one footer GET.
+        let batch = fetch_sharded_raw_batch(
+            &store,
+            "arr",
+            &meta,
+            &cfg,
+            &index_cache,
+            &[vec![0, 0], vec![0, 1], vec![1, 0]],
+            4,
+        )
+        .await
+        .expect("batched lookup should succeed");
+        assert_eq!(batch.len(), 3);
+        for (slot, want) in batch.iter().zip(&expected[..3]) {
+            let (raw, label) = slot.as_ref().expect("inner chunk present");
+            let decoded = decode_sharded_inner_chunk(&meta, &cfg, raw, label).unwrap();
+            assert_eq!(decode_f32_le(&decoded), *want);
+        }
+        assert_eq!(store.full_get_count(), 0);
+        assert_eq!(store.footer_gets(), vec![(shard_key.clone(), index_bytes)]);
+        assert_eq!(
+            store.payload_range_gets(),
+            vec![
+                (shard_key.clone(), 0, 16),
+                (shard_key.clone(), 16, 32),
+                (shard_key.clone(), 32, 48),
+            ]
+        );
+
+        // 2. Follow-up single-shard inner-chunk lookup hits the cached index (still 1 footer GET total).
+        let single = read_sharded_inner_chunk(&store, "arr", &meta, &cfg, &index_cache, &[1, 1])
+            .await
+            .expect("single inner-chunk lookup should succeed")
+            .expect("inner chunk [1, 1] present");
+        assert_eq!(decode_f32_le(&single), expected[3]);
+
+        assert_eq!(store.full_get_count(), 0);
+        assert_eq!(
+            store.footer_gets(),
+            vec![(shard_key.clone(), index_bytes)],
+            "batched + single-shard lookup must issue exactly one shard-footer GET"
+        );
+        assert_eq!(
+            store.payload_range_gets(),
+            vec![
+                (shard_key.clone(), 0, 16),
+                (shard_key.clone(), 16, 32),
+                (shard_key.clone(), 32, 48),
+                (shard_key, 48, 64),
+            ]
+        );
+    }
+
 }

@@ -671,19 +671,32 @@ impl OwnedRangeFlight<'_> {
     }
 
     pub(crate) fn finish_ok(mut self, compact: Bytes) {
-        // Guard ready-cache publication with `publish_lock.read()` + `clear_epoch` so a pre-clear
-        // flight finishing after `clear()` can never republish stale bytes into `inner` (#1703).
+        // Guard ready-cache publication with `publish_lock.read()` + BOTH generation AND active
+        // flight identity in `self.stripe` (matching `clear()`'s `publish_lock.write()` -> stripe
+        // lock order), so a leader detached by a concurrent `clear()` sweep can never overwrite a
+        // replacement flight's cached value (#1703, #1842).
         {
             let _publish_guard = self
                 .cache
                 .publish_lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch {
+            let mut stripe_guard = self
+                .stripe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_active_leader = stripe_guard
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
+            if is_active_leader
+                && self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch
+            {
                 self.cache.put(Arc::clone(&self.key), compact.clone());
             }
+            if is_active_leader && stripe_guard.remove(&self.key).is_some() {
+                self.cache.range_flights_inflight.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        self.remove_from_stripe();
         let _ = self.flight.tx.send(Some(Ok(Some(compact))));
         self.finished = true;
     }
@@ -1921,5 +1934,40 @@ mod tests {
             .get_if("https://example.com/a.zarr", |e| Some(e.validator.clone()))
             .unwrap();
         assert_eq!(got, "v2");
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn range_cache_detached_leader_finish_ok_cannot_overwrite_post_clear_entry() {
+        let cache = ZarrRemoteChunkCache::new(1024 * 1024);
+        let uri = "https://example.com/a.zarr/c/0/0";
+        let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0@0..16");
+
+        // Leader 1 claims the range key before a cache clear.
+        let mut claims_1 = cache.claim_many(uri, std::slice::from_ref(&key));
+        let leader_1 = match claims_1.pop().unwrap() {
+            RangeClaim::Owner(owner) => owner,
+            other => panic!("expected Owner for leader 1, got {}", matches!(other, RangeClaim::Hit(_))),
+        };
+
+        // Cache is cleared while leader 1 is still in flight.
+        cache.clear();
+
+        // Leader 2 claims the same key in the new epoch and publishes fresh bytes.
+        let mut claims_2 = cache.claim_many(uri, std::slice::from_ref(&key));
+        let leader_2 = match claims_2.pop().unwrap() {
+            RangeClaim::Owner(owner) => owner,
+            _ => panic!("expected Owner for leader 2 after clear"),
+        };
+        leader_2.finish_ok(Bytes::from_static(b"fresh_v2"));
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"fresh_v2")));
+
+        // Stale detached leader 1 finishes late — must NOT overwrite fresh_v2!
+        leader_1.finish_ok(Bytes::from_static(b"stale_v1"));
+        assert_eq!(
+            cache.get(&key),
+            Some(Bytes::from_static(b"fresh_v2")),
+            "detached pre-clear leader must not overwrite post-clear cached bytes"
+        );
     }
 }

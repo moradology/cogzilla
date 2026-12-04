@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::point_expr::Program;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
@@ -15,7 +15,10 @@ use cogzilla_zonal::PolygonMask;
 use crate::block_store::CogBlockStore;
 use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::{default_rescale_for_dtype, wider_type};
+use crate::array_type::{DtypeRule, default_rescale_for_dtype};
+use crate::mosaic::fold::{
+    ClosedFold, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
+};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 
 use super::encoding::{
@@ -84,6 +87,7 @@ pub struct ItemBands {
     pub integer: bool,
     pub sample_type: SampleType,
     pub widest: SampleType,
+    pub(crate) dtype_rule: DtypeRule,
 }
 
 /// What one asset brings: its planes, its sample type, and whether they are its own numbers.
@@ -95,7 +99,7 @@ struct ItemBandsF64 {
     stacked: usize,
     integer: bool,
     sample_type: SampleType,
-    widest: SampleType,
+    dtype_rule: DtypeRule,
 }
 
 type AssetReadF64 = (Vec<Vec<f64>>, SampleType, bool);
@@ -637,7 +641,8 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts.iter().map(|(_, st, _)| *st).reduce(wider_type).unwrap_or(sample_type);
+        let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
+        let widest = dtype_rule.resolve().unwrap_or(sample_type);
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -651,7 +656,7 @@ impl PlanesTile {
         if let Some(expression) = &self.expression {
             bands = band_math(expression, &bands)?;
         }
-        Ok(ItemBands { bands, stacked, integer, sample_type, widest })
+        Ok(ItemBands { bands, stacked, integer, sample_type, widest, dtype_rule })
     }
 
     pub async fn mosaic<S: CogBlockStore>(
@@ -664,9 +669,10 @@ impl PlanesTile {
         let mut reading: futures_util::stream::FuturesOrdered<Reading<'_, ItemBands>> =
             futures_util::stream::FuturesOrdered::new();
         let mut next = 0;
-        let mut fold: Option<(Fold, SampleType, SampleType)> = None;
+        let mut open_fold: Option<OpenFold<f32>> = None;
+        let mut closed_fold: Option<ClosedFold<f32>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
-        let mut ahead = if small { MOSAIC_SCENES_AHEAD } else { 1 };
+        let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
         loop {
             while reading.len() < ahead && next < scenes.len() {
                 reading.push_back(Box::pin(self.item(tiler, &scenes[next])));
@@ -676,15 +682,14 @@ impl PlanesTile {
                 break;
             };
             let item = item?;
-            if !small {
-                ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                    .clamp(1, MOSAIC_SCENES_AHEAD);
-            }
-            let (fold, _, _) = match &mut fold {
-                Some(fold) => {
-                    fold.2 = wider_type(fold.2, item.widest);
-                    fold
-                }
+            let max_ahead = if small {
+                MOSAIC_SCENES_AHEAD
+            } else {
+                (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                    .clamp(1, MOSAIC_SCENES_AHEAD)
+            };
+            let open = match open_fold.take() {
+                Some(open) => open,
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -701,26 +706,42 @@ impl PlanesTile {
                         item.integer,
                         true,
                     )?;
-                    fold.insert((new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)), item.sample_type, item.widest))
+                    OpenFold::new(
+                        new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)),
+                        item.sample_type,
+                        item.dtype_rule,
+                    )
                 }
             };
-            if item.bands.len() != fold.bands() {
+            if item.bands.len() != open.bands() {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
             }
-            fold.add(item.bands.iter().flatten().copied());
             let left = match self.selection {
                 Selection::Count => 1,
-                method if method.by_last_band() => fold.bands() - 1,
-                _ => fold.bands(),
+                method if method.by_last_band() => open.bands() - 1,
+                _ => open.bands(),
             };
-            if fold.is_done() || (left > 3 && !self.array) {
-                break;
+            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
+                FoldStep::Done(closed) => {
+                    closed_fold = Some(closed);
+                    break;
+                }
+                FoldStep::Continue(next_open) => {
+                    if left > 3 && !self.array {
+                        closed_fold = Some(next_open.close());
+                        break;
+                    }
+                    open_fold = Some(next_open);
+                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                }
             }
         }
+        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
         let (w, h) = self.window.dims();
-        Ok(fold.and_then(|(fold, sample_type, widest)| {
+        Ok(closed.and_then(|c| {
+            let (fold, sample_type, widest) = c.into_parts();
             fold.try_gpu_composite(tiler, w, h)
                 .or_else(|| fold.finish())
                 .map(|selected| (selected, sample_type, widest))
@@ -769,7 +790,7 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts.iter().map(|(_, st, _)| *st).reduce(wider_type).unwrap_or(sample_type);
+        let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -783,7 +804,7 @@ impl PlanesTile {
         if let Some(expression) = &self.expression {
             bands = band_math_f64(expression, &bands)?;
         }
-        Ok(ItemBandsF64 { bands, stacked, integer, sample_type, widest })
+        Ok(ItemBandsF64 { bands, stacked, integer, sample_type, dtype_rule })
     }
 
     async fn mosaic_f64<S: CogBlockStore>(
@@ -796,9 +817,10 @@ impl PlanesTile {
         let mut reading: futures_util::stream::FuturesOrdered<Reading<'_, ItemBandsF64>> =
             futures_util::stream::FuturesOrdered::new();
         let mut next = 0;
-        let mut fold: Option<(Fold<f64>, SampleType, SampleType)> = None;
+        let mut open_fold: Option<OpenFold<f64>> = None;
+        let mut closed_fold: Option<ClosedFold<f64>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
-        let mut ahead = if small { MOSAIC_SCENES_AHEAD } else { 1 };
+        let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
         loop {
             while reading.len() < ahead && next < scenes.len() {
                 reading.push_back(Box::pin(self.item_f64(tiler, &scenes[next])));
@@ -808,12 +830,14 @@ impl PlanesTile {
                 break;
             };
             let item = item?;
-            if !small {
-                ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                    .clamp(1, MOSAIC_SCENES_AHEAD);
-            }
-            let (fold, _, widest_acc) = match &mut fold {
-                Some(fold) => fold,
+            let max_ahead = if small {
+                MOSAIC_SCENES_AHEAD
+            } else {
+                (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                    .clamp(1, MOSAIC_SCENES_AHEAD)
+            };
+            let open = match open_fold.take() {
+                Some(open) => open,
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -830,26 +854,41 @@ impl PlanesTile {
                         item.integer,
                         true,
                     )?;
-                    fold.insert((new.absent_as(self.nodata.map_or(0.0, f64::from)), item.sample_type, item.widest))
+                    OpenFold::new(
+                        new.absent_as(self.nodata.map_or(0.0, f64::from)),
+                        item.sample_type,
+                        item.dtype_rule,
+                    )
                 }
             };
-            *widest_acc = wider_type(*widest_acc, item.widest);
-            if item.bands.len() != fold.bands() {
+            if item.bands.len() != open.bands() {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
             }
-            fold.add(item.bands.iter().flatten().copied());
             let left = match self.selection {
                 Selection::Count => 1,
-                method if method.by_last_band() => fold.bands() - 1,
-                _ => fold.bands(),
+                method if method.by_last_band() => open.bands() - 1,
+                _ => open.bands(),
             };
-            if fold.is_done() || (left > 3 && !self.array) {
-                break;
+            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
+                FoldStep::Done(closed) => {
+                    closed_fold = Some(closed);
+                    break;
+                }
+                FoldStep::Continue(next_open) => {
+                    if left > 3 && !self.array {
+                        closed_fold = Some(next_open.close());
+                        break;
+                    }
+                    open_fold = Some(next_open);
+                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                }
             }
         }
-        Ok(fold.and_then(|(fold, sample_type, widest)| {
+        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
+        Ok(closed.and_then(|c| {
+            let (fold, sample_type, widest) = c.into_parts();
             fold.finish().map(|selected| (selected, sample_type, widest))
         }))
     }
@@ -1662,5 +1701,108 @@ mod tests {
             .await
             .expect_err("2-band jpeg");
         assert!(matches!(jpeg2_err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn first_mosaic_small_tile_opens_two_ahead_and_ramps_on_partial_coverage() {
+        use std::sync::Arc;
+        use cogzilla_io::{ByteStore, IoError, RangeResponse};
+
+        #[derive(Clone)]
+        struct CountingStore {
+            inner: MemoryByteStore,
+            calls: Arc<AtomicUsize>,
+        }
+        impl ByteStore for CountingStore {
+            async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(uri, offset, len).await
+            }
+            async fn get_suffix(&self, uri: &str, len: u64) -> Result<Option<RangeResponse>, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_suffix(uri, len).await
+            }
+            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_size(uri).await
+            }
+            async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<bytes::Bytes, IoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_bytes_capped(uri, max_bytes).await
+            }
+        }
+        impl CogBlockStore for CountingStore {}
+
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(tile);
+        let bbox_3857 = [minx, miny, maxx, maxy];
+        let tile_size = 16u32;
+
+        // Test 1, 2, 4, and 8 scenes needed out of 8 candidates.
+        // Each scene fills a vertical slice so the tile completes on scene `needed`.
+        for (needed, expected_max_calls) in [(1usize, 4usize), (2, 4), (4, 12), (8, 16)] {
+            let mem = MemoryByteStore::new();
+            let mut scenes: Vec<Vec<String>> = Vec::with_capacity(8);
+            for s in 0..8 {
+                let uri = format!("mem://ahead/{needed}/s{s}.tif");
+                let x_lo = (s * (tile_size as usize)) / needed.max(1);
+                let x_hi = ((s + 1) * (tile_size as usize)) / needed.max(1);
+                let cog = make_typed_cog(
+                    1,
+                    tile_size,
+                    tile_size,
+                    bbox_3857,
+                    3857,
+                    SampleType::Float32,
+                    Some(-9999.0),
+                    |_, x, _| {
+                        if s < needed && (x as usize) >= x_lo && (x as usize) < x_hi {
+                            (s + 1) as f64 * 10.0
+                        } else {
+                            -9999.0
+                        }
+                    },
+                );
+                mem.insert(&uri, cog);
+                scenes.push(vec![uri]);
+            }
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let store = CountingStore { inner: mem, calls: Arc::clone(&calls) };
+            let tiler = TilerContext::new(store, 0);
+            let pt = make_planes_tile(
+                vec![AssetSpec { name: "data".into(), indexes: Some(vec![1]), expression: None }],
+                Window::Tile(make_tile_request(tile.z, tile.x, tile.y, tile_size, false)),
+            );
+            let (selected, _, _) = pt
+                .mosaic(&tiler, &scenes)
+                .await
+                .expect("first mosaic")
+                .expect("non-empty mosaic");
+            assert_eq!(selected.values.len(), (tile_size * tile_size) as usize);
+            for y in 0..(tile_size as usize) {
+                for x in 0..(tile_size as usize) {
+                    let expected_scene = (0..needed)
+                        .find(|&s| {
+                            let x_lo = (s * (tile_size as usize)) / needed;
+                            let x_hi = ((s + 1) * (tile_size as usize)) / needed;
+                            x >= x_lo && x < x_hi
+                        })
+                        .expect("pixel covered by some scene");
+                    let expected_val = (expected_scene + 1) as f32 * 10.0;
+                    let got_val = selected.values[y * (tile_size as usize) + x];
+                    assert_eq!(
+                        got_val, expected_val,
+                        "needed={needed} px=({x},{y}): expected scene {} value {expected_val}, got {got_val}",
+                        expected_scene + 1
+                    );
+                }
+            }
+            let got_calls = calls.load(Ordering::Relaxed);
+            assert!(
+                got_calls <= expected_max_calls,
+                "needed={needed}: expected <= {expected_max_calls} store calls with ahead=2 ramp, got {got_calls}"
+            );
+        }
     }
 }

@@ -105,18 +105,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let ts = req.tile_size as usize;
                 let n_px = ts * ts;
                 let mut vals = Vec::with_capacity(b1.len() * n_px);
-                let mut kind = cogzilla_raster::SampleType::Float64;
-                let mut first_kind = true;
+                let mut dtype_rule = crate::array_type::DtypeRule::empty();
                 for &band_1 in &b1 {
-                    let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
+                    let slot =
+                        crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                            .as_usize();
                     let cog = &cogs[slot];
                     let st = cog.index.full_res().sample_type;
-                    if first_kind {
-                        kind = st;
-                        first_kind = false;
-                    } else {
-                        kind = crate::array_type::wider_type(kind, st);
-                    }
+                    dtype_rule.insert(st);
                     let plane_bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
                         self,
                         cog,
@@ -154,6 +150,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                     return Ok((out.freeze(), RenderPath::FusedCpu));
                 }
+                let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
                 return Ok((
                     cogzilla_kernel::encode_npy_typed_f64(
                         &vals,
@@ -943,6 +940,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
+            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
+                .require_north_up("MultiCogReader::read")?;
             let bbox = geobox.bounds();
             let w = geobox.width;
             let h = geobox.height;
@@ -1267,6 +1266,9 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     path: crate::plan::RenderPath::FusedCpu,
                 });
             }
+
+            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
+                .require_north_up("MultiCogReader::render")?;
 
             #[cfg(target_arch = "wasm32")]
             if matches!(plan.format, crate::plan::TilerOutputFormat::GeoTiff(_)) {

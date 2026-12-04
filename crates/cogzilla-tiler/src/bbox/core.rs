@@ -59,8 +59,32 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, true)).await? {
+    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, true)).await? {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
+    }
+}
+
+/// Render a single-COG or same-grid multi-COG bbox with an optional non-north-up destination
+/// affine (`Some(aff)` for south-up/rotated/sheared `GeoBox`, `None` for north-up `bbox`),
+/// returning both the encoded bytes and the executed [`crate::plan::RenderPath`].
+pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        *req,
+        dst_affine,
+        None,
+        true,
+    ))
+    .await?
+    {
+        BboxRenderOutput::Bytes(b, p) => Ok((b, p)),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -72,7 +96,8 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, false)).await? {
+    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, false)).await?
+    {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
@@ -151,13 +176,14 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     req: BboxRenderRequest<'_>,
     fused_stats: Option<(&StatsOptions, &str)>,
 ) -> Result<BboxRenderOutput, TilerError> {
-    render_bbox_core_with_ortho_inner(engine, cogs, req, fused_stats, true).await
+    render_bbox_core_with_ortho_inner(engine, cogs, req, None, fused_stats, true).await
 }
 
 async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     mut req: BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
     fused_stats: Option<(&StatsOptions, &str)>,
     reserve_working_mem: bool,
 ) -> Result<BboxRenderOutput, TilerError> {
@@ -187,30 +213,57 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if !native_preview {
         *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
-    if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
-        match bands {
-            RenderStyle::MultiBand { bands_1based } => {
-                return Err(TilerError::BadRequest(format!(
-                    "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
-                    bands_1based.len()
-                )));
-            }
-            RenderStyle::ExprMulti { progs } => {
-                return Err(TilerError::BadRequest(format!(
-                    "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
-                    progs.len()
-                )));
-            }
-            _ => {}
-        }
-    }
+    let _ = crate::output::product::ValidatedProduct::classify(
+        bands,
+        &crate::plan::TilerOutputFormat::Raster(format),
+    )?;
     // Exact f64 data path for wide sample types (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`,
     // including promoted multi-asset integer stacks like `Uint16 + Int16 -> Int32`) on unstyled
     // `.npy` / `.tif` requests (single-COG and multi-COG stacks): bypasses `f32` quantization
     // while leaving the hot 8-bit / f32 render path completely untouched (#619).
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
-    let exact_f64_bands: Option<Vec<u16>> = if !cogs.is_empty()
+    if let Some(aff) = dst_affine {
+        if matches!(bands, RenderStyle::Dem { .. }) {
+            return Err(TilerError::NotImplemented(
+                "DEM derivative algorithms require a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        if !aff.is_axis_aligned()
+            && matches!(
+                resample,
+                ResampleMode::Average
+                    | ResampleMode::Mode
+                    | ResampleMode::Rms
+                    | ResampleMode::Min
+                    | ResampleMode::Max
+                    | ResampleMode::Med
+                    | ResampleMode::Q1
+                    | ResampleMode::Q3
+                    | ResampleMode::Sum
+                    | ResampleMode::Gauss
+            )
+        {
+            return Err(TilerError::NotImplemented(
+                "footprint resampling requires an axis-aligned GeoBox".into(),
+            ));
+        }
+        if matches!(format, OutputFormat::NpyF64) && !unscale {
+            return Err(TilerError::NotImplemented(
+                "typed NpyF64 output requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        if matches!(format, OutputFormat::RawF64)
+            && !unscale
+            && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64())
+        {
+            return Err(TilerError::NotImplemented(
+                "exact f64 wide-dtype output requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+    }
+    let exact_f64_bands: Option<Vec<u16>> = if dst_affine.is_none()
+        && !cogs.is_empty()
         && !unscale
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
@@ -289,18 +342,13 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             let h_us = height.clamp(1, 4096) as usize;
             let n_px = w_us * h_us;
             let mut vals = Vec::with_capacity(b1.len() * n_px);
-            let mut kind = cogzilla_raster::SampleType::Float64;
-            let mut first_kind = true;
+            let mut dtype_rule = crate::array_type::DtypeRule::empty();
             for &band_1 in &b1 {
-                let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
+                let slot = crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                    .as_usize();
                 let cog = &cogs[slot];
                 let st = cog.index.full_res().sample_type;
-                if first_kind {
-                    kind = st;
-                    first_kind = false;
-                } else {
-                    kind = crate::array_type::wider_type(kind, st);
-                }
+                dtype_rule.insert(st);
                 let plane_bytes = render_exact_f64_array_with_ortho(
                     engine,
                     cog,
@@ -339,6 +387,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
+            let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
             let absent = crate::output::select::npy_absent_fill(
                 unscale,
                 return_mask,
@@ -371,7 +420,13 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     let h = height.clamp(1, 4096) as usize;
     let primary = &cogs[0];
     let rpc_ctx = if !native_preview {
-        crate::ortho::resolve_cog_rpc(primary, ortho)?
+        let resolved = crate::ortho::resolve_cog_rpc(primary, ortho)?;
+        if resolved.is_some() && dst_affine.is_some() {
+            return Err(TilerError::NotImplemented(
+                "RPC orthorectification requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        resolved
     } else {
         None
     };
@@ -384,7 +439,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         let idx = crate::ortho::select_rpc_ifd(&primary.index, &resolved.model, target_rx, target_ry);
         (crs, idx, dlx, dly, target_rx, target_ry)
     } else {
-        super::geom::select_ifd_for_bbox(engine, primary, bbox, dst_crs, native_preview, w, h)?
+        super::geom::select_ifd_for_bbox_with_affine(
+            engine,
+            primary,
+            bbox,
+            dst_affine,
+            dst_crs,
+            native_preview,
+            w,
+            h,
+        )?
     };
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
@@ -401,6 +465,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             crs: &crs,
             ifd_idx,
             bbox,
+            dst_affine,
             dst_crs,
             native_preview,
             w,

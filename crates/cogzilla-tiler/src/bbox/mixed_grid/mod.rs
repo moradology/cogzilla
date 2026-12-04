@@ -207,6 +207,11 @@ pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Ve
             push_slice(bands_1based)?;
         }
         RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
+            if !matches!(band_count, 4 | 5) {
+                return Err(TilerError::BadRequest(format!(
+                    "pansharpen requires 4 or 5 bands, got {band_count}"
+                )));
+            }
             push_slice(&bands_1based[..usize::from(*band_count)])?;
         }
         RenderStyle::Vector { band_1based, math, .. } => {
@@ -618,19 +623,13 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     };
 
     let mut vals = Vec::with_capacity(bands_1based.len() * n_px);
-    let mut kind = cogzilla_raster::SampleType::Float64;
-    let mut first_kind = true;
+    let mut dtype_rule = crate::array_type::DtypeRule::empty();
     for &band_1 in &bands_1based {
         let slot = (band_1 - 1) as usize;
         let cog = &cogs[slot];
         let src_band = slot_band_at(asset_bands, band_1);
         let st = cog.index.full_res().sample_type;
-        if first_kind {
-            kind = st;
-            first_kind = false;
-        } else {
-            kind = crate::array_type::wider_type(kind, st);
-        }
+        dtype_rule.insert(st);
         let plane_bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
             ctx,
             cog,
@@ -667,6 +666,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         }
         return Ok(Some(out.freeze()));
     }
+    let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
     Ok(Some(cogzilla_kernel::encode_npy_typed_f64(
         &vals,
         bands_1based.len(),

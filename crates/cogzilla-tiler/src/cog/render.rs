@@ -15,8 +15,11 @@ use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 
 use crate::block_store::CogBlockStore;
+use crate::dispatch::{ExecutionReceipt, GpuDecision};
 use crate::error::TilerError;
-use crate::plan::{RenderPath, RenderStyle};
+#[cfg(test)]
+use crate::plan::RenderPath;
+use crate::plan::RenderStyle;
 
 use super::context::band_scale_offset;
 use super::{TileDispatch, TilerContext, tile_fetch_range_for_plan};
@@ -231,7 +234,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         plan: &CoordPlan<N>,
         req: TileDispatch<'_>,
         elev: ElevationDispatch<'_>,
-    ) -> Result<(Bytes, RenderPath), TilerError> {
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         let ifd = &cog.index.ifds[ifd_idx];
         let (tx0, tx1, ty0, ty1) = tile_range;
         let grid_w = tx1 - tx0 + 1;
@@ -325,11 +328,17 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 if let Some(bytes) = gpu_bytes {
                     self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
+                    return Ok((bytes, ExecutionReceipt::gpu()));
                 }
             }
             read.compute_math(cog, prog, req.unscale);
         }
+
+        let mut gpu_decision = if elev.math.is_some() && self.gpu.is_some() {
+            GpuDecision::Declined
+        } else {
+            GpuDecision::NotAttempted
+        };
 
         let fetched;
         let fetched_refs;
@@ -399,8 +408,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             if let Some(bytes) = gpu_bytes {
                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return Ok((bytes, RenderPath::Gpu));
+                return Ok((bytes, ExecutionReceipt::gpu()));
             }
+            gpu_decision = GpuDecision::Declined;
         }
 
         let bytes = match elev.mode {
@@ -421,15 +431,28 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .await
             }
         };
-        Ok((bytes, RenderPath::FusedCpu))
+        Ok((bytes, ExecutionReceipt::fused_cpu(gpu_decision)))
     }
 
+    #[cfg(test)]
     pub(super) async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, RenderPath), TilerError> {
+        let (bytes, receipt) = self
+            .render_tile_sized_with_ortho_receipt::<N>(cog, req, ortho)
+            .await?;
+        Ok((bytes, receipt.to_render_path()))
+    }
+
+    pub(super) async fn render_tile_sized_with_ortho_receipt<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
         let (ifd_idx, plan) = if rpc_active {
             let Some((_crs, ifd_idx, plan)) =
@@ -438,7 +461,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 return Ok((
                     crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::synthesized_empty(),
                 ));
             };
             (ifd_idx, plan)
@@ -452,11 +475,11 @@ impl<S: CogBlockStore> TilerContext<S> {
             // when the requested XYZ tile matches an internal IFD tile 1:1 with identity RGB
             // styling and matching compression, stream raw compressed bytes straight through
             // without decoding, resampling, or re-encoding.
-            if let Some(bytes) = self
+            if let Some((bytes, receipt)) = self
                 .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
                 .await?
             {
-                return Ok((bytes, RenderPath::Passthrough));
+                return Ok((bytes, receipt));
             }
 
             let Some(plan) = CoordPlan::<N>::build(
@@ -470,7 +493,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 return Ok((
                     crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::synthesized_empty(),
                 ));
             };
             (ifd_idx, plan)
@@ -519,8 +542,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_single_band::<N>(
                             crate::gpu_types::CogBandSourceId {
                                 cog_id: cog.id,
@@ -532,16 +555,20 @@ impl<S: CogBlockStore> TilerContext<S> {
                             &style,
                         )
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_cpu_render(N, style.resample, || {
                         render_single_band::<N>(&plan, &src, &style)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::Terrain {
@@ -624,8 +651,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_spectral::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -638,16 +665,20 @@ impl<S: CogBlockStore> TilerContext<S> {
                             &style,
                         )
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_cpu_render(N, style.resample, || {
                         render_bandmath::<N>(&plan, &srcs, *expr, &style)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::LuptonRgb {
@@ -664,8 +695,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                     fetched.make_source(2, grid, &refs[2], req.unscale),
                 ];
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_lupton_rgb::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -679,16 +710,20 @@ impl<S: CogBlockStore> TilerContext<S> {
                             req.format,
                         )
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_cpu_render(N, req.resample, || {
                         render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::SarRgb {
@@ -711,8 +746,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(0, grid, &refs[0], req.unscale),
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                 ];
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_sar_rgb::<N>(
                             cog.id,
                             ifd_idx,
@@ -722,16 +757,20 @@ impl<S: CogBlockStore> TilerContext<S> {
                             &style,
                         )
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_cpu_render(N, style.resample, || {
                         render_sar_rgb::<N>(&plan, &srcs, &style)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::Rgb {
@@ -759,20 +798,24 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style)
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_cpu_render(N, style.resample, || {
                         render_rgb_bands::<N>(&plan, &srcs, &style)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::ExprRgb { .. }
@@ -800,7 +843,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             render_expr_vm::<N>(&plan, &[], prog, &style, (ifd.width, ifd.height))
                         })
                         .await,
-                        RenderPath::FusedCpu,
+                        ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                     ));
                 }
                 let fetched = self
@@ -809,20 +852,24 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(gpu) = &self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style)
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 Ok((
                     self.run_heavy_cpu_render(|| {
                         render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::Speckle {
@@ -852,8 +899,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                if let Some(ref gpu) = self.gpu
-                    && let Some(bytes) = gpu
+                let gpu_decision = if let Some(ref gpu) = self.gpu {
+                    if let Some(bytes) = gpu
                         .try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -870,10 +917,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                             },
                         )
                         .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
+                    }
+                    GpuDecision::Declined
+                } else {
+                    GpuDecision::NotAttempted
+                };
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
                 Ok((
                     self.run_cpu_render(N, ResampleMode::Cubic, || {
@@ -887,7 +938,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         )
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(gpu_decision),
                 ))
             }
             RenderStyle::Complex {
@@ -915,7 +966,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         render_complex_tile::<N>(&plan, &src, &style, mode)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ))
             }
             RenderStyle::ComplexCoherence {
@@ -944,7 +995,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                     })
                     .await,
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ))
             }
         }

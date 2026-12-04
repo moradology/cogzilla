@@ -391,3 +391,249 @@ async fn mosaic_dual_window_stac_catalog_and_validation() {
     assert!(matches!(st_5win, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY), "got {st_5win}");
 }
 
+#[tokio::test]
+async fn mosaic_dual_window_named_asset_parity_all_routes() {
+    let dir = TempDir::new("mosaic_bitemp_assets");
+    let p = dir.path();
+
+    let utm = CrsModel::from_epsg(32610).unwrap();
+    let (ox, oy) = lonlat_to_utm(32610, -122.2, 37.4);
+
+    // Same spatial footprint (9600m x 9600m) with distinct GSDs so native-grid profile
+    // discretization also proves the selected asset controls grid discovery.
+    let g_red = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: 150.0 };
+    let g_nir = ProjectedGrid { width: 32, height: 32, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: 300.0 };
+
+    let t1_red = p.join("t1_red.tif");
+    let t1_nir = p.join("t1_nir.tif");
+    let t2_red = p.join("t2_red.tif");
+    let t2_nir = p.join("t2_nir.tif");
+
+    // red: 10 -> 13 (+3); nir: 100 -> 89 (-11)
+    write_f32_projected_cog(&t1_red, &g_red, &vec![10.0f32; 64 * 64]);
+    write_f32_projected_cog(&t1_nir, &g_nir, &vec![100.0f32; 32 * 32]);
+    write_f32_projected_cog(&t2_red, &g_red, &vec![13.0f32; 64 * 64]);
+    write_f32_projected_cog(&t2_nir, &g_nir, &vec![89.0f32; 32 * 32]);
+
+    let wgs_main = utm.wgs84_bounds(
+        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
+        None,
+        64,
+        64,
+    );
+
+    let fc_path = p.join("multi_asset_catalog.json");
+    let fc_json = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "epoch_t1",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-06-15T12:00:00Z"},
+                "assets": {
+                    "red": {"href": t1_red.to_str().unwrap(), "type": "image/tiff"},
+                    "nir": {"href": t1_nir.to_str().unwrap(), "type": "image/tiff"}
+                }
+            },
+            {
+                "type": "Feature",
+                "id": "epoch_t2",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-09-15T12:00:00Z"},
+                "assets": {
+                    "red": {"href": t2_red.to_str().unwrap(), "type": "image/tiff"},
+                    "nir": {"href": t2_nir.to_str().unwrap(), "type": "image/tiff"}
+                }
+            }
+        ]
+    });
+    fs::write(&fc_path, fc_json.to_string()).unwrap();
+    let fc_url = fc_path.to_str().unwrap();
+
+    let engine = test_engine();
+    let dt_q = "datetime_a=2024-06-01/2024-06-30&datetime_b=2024-09-01/2024-09-30&expression=t2_b1-t1_b1";
+    let (sub_w, sub_s, sub_e, sub_n) = (
+        wgs_main[0] + 0.015,
+        wgs_main[1] + 0.015,
+        wgs_main[2] - 0.015,
+        wgs_main[3] - 0.015,
+    );
+    let mid_lon = 0.5 * (wgs_main[0] + wgs_main[2]);
+    let mid_lat = 0.5 * (wgs_main[1] + wgs_main[3]);
+    let z = 12u8;
+    let n_tiles = f64::from(1u32 << z);
+    let tx = ((mid_lon + 180.0) / 360.0 * n_tiles).floor() as u32;
+    let lat_rad = mid_lat.to_radians();
+    let ty = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0
+        * n_tiles)
+        .floor() as u32;
+
+    let poly_feat = json!({
+        "type": "Feature",
+        "geometry": { "type": "Polygon", "coordinates": [[[sub_w, sub_s], [sub_e, sub_s], [sub_e, sub_n], [sub_w, sub_n], [sub_w, sub_s]]] },
+        "properties": {}
+    });
+    let line_geom = json!({
+        "type": "LineString",
+        "coordinates": [[sub_w, mid_lat], [sub_e, mid_lat]]
+    });
+
+    let mut tile_etags = Vec::new();
+    let mut profile_lens = Vec::new();
+
+    for (asset, expected) in [("red", 3.0f64), ("nir", -11.0f64)] {
+        // 1. GET tiles (.npy)
+        let r_tile = get(
+            &engine,
+            &format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.npy?url={fc_url}&{dt_q}&assets={asset}&return_mask=false"),
+        )
+        .await;
+        assert_eq!(r_tile.status, StatusCode::OK, "tiles {asset}: {}", String::from_utf8_lossy(&r_tile.body));
+        let tile_vals = decode_npy_f32(&r_tile.body);
+        let finite_tile: Vec<f32> = tile_vals.into_iter().filter(|v| v.is_finite()).collect();
+        assert!(!finite_tile.is_empty(), "expected finite pixels in tile for {asset}");
+        assert!(
+            (f64::from(finite_tile[finite_tile.len() / 2]) - expected).abs() < 1e-3,
+            "tiles {asset}: expected {expected}, got {}",
+            finite_tile[finite_tile.len() / 2]
+        );
+        tile_etags.push(r_tile.etag().map(str::to_string));
+
+        // 2. GET bbox (.npy)
+        let r_bbox = get(
+            &engine,
+            &format!("/mosaicjson/bbox/{sub_w},{sub_s},{sub_e},{sub_n}/16x16.npy?url={fc_url}&{dt_q}&assets={asset}"),
+        )
+        .await;
+        assert_eq!(r_bbox.status, StatusCode::OK, "bbox {asset}");
+        let bbox_vals = decode_npy_f32(&r_bbox.body);
+        assert!(
+            (f64::from(bbox_vals[128]) - expected).abs() < 1e-3,
+            "bbox {asset}: expected {expected}, got {}",
+            bbox_vals[128]
+        );
+
+        // 3. POST feature (.npy)
+        let r_feat = post_json_raw(
+            &engine,
+            &format!("/mosaicjson/feature.npy?url={fc_url}&{dt_q}&assets={asset}&width=16&height=16"),
+            &poly_feat,
+        )
+        .await;
+        assert_eq!(r_feat.status, StatusCode::OK, "feature {asset}");
+        let feat_vals = decode_npy_f32(&r_feat.body);
+        assert!(
+            (f64::from(feat_vals[128]) - expected).abs() < 1e-3,
+            "feature {asset}: expected {expected}, got {}",
+            feat_vals[128]
+        );
+
+        // 4. GET point
+        let pt = get_ok_json(
+            &engine,
+            &format!("/mosaicjson/point/{mid_lon},{mid_lat}?url={fc_url}&{dt_q}&assets={asset}"),
+        )
+        .await;
+        let pt_v = pt["values"][0].as_f64().unwrap();
+        assert!((pt_v - expected).abs() < 1e-3, "point {asset}: expected {expected}, got {pt_v}");
+
+        // 5. POST points
+        let (st, pts) = post_json(
+            &engine,
+            &format!("/mosaicjson/points?url={fc_url}&{dt_q}&assets={asset}"),
+            &json!({"coordinates": [[mid_lon, mid_lat]]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "points {asset}");
+        let pts_v = pts["values"][0][0].as_f64().unwrap();
+        assert!((pts_v - expected).abs() < 1e-3, "points {asset}: expected {expected}, got {pts_v}");
+
+        // 6. POST profile (native grid — checks both value AND selected asset grid resolution)
+        let (st, prof) = post_json(
+            &engine,
+            &format!("/mosaicjson/profile?url={fc_url}&{dt_q}&assets={asset}&mode=native"),
+            &line_geom,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "profile {asset}");
+        let prof_vals = prof["values"].as_array().unwrap();
+        assert!(!prof_vals.is_empty(), "profile {asset} returned empty values");
+        let prof_mid = prof_vals[prof_vals.len() / 2][0].as_f64().unwrap();
+        assert!(
+            (prof_mid - expected).abs() < 1e-3,
+            "profile {asset}: expected {expected}, got {prof_mid}"
+        );
+        profile_lens.push(prof_vals.len());
+
+        // 7a. GET statistics (global)
+        let gstats = get_ok_json(
+            &engine,
+            &format!("/mosaicjson/statistics?url={fc_url}&{dt_q}&assets={asset}&max_size=32"),
+        )
+        .await;
+        let gmean = gstats["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (gmean - expected).abs() < 1e-3,
+            "GET statistics {asset}: expected {expected}, got {gmean}"
+        );
+
+        // 7b. POST statistics (polygon)
+        let (st, pstats) = post_json(
+            &engine,
+            &format!("/mosaicjson/statistics?url={fc_url}&{dt_q}&assets={asset}&max_size=32"),
+            &poly_feat,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "POST statistics {asset}");
+        let pmean = pstats["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (pmean - expected).abs() < 1e-3,
+            "POST statistics {asset}: expected {expected}, got {pmean}"
+        );
+    }
+
+    assert_ne!(tile_etags[0], tile_etags[1], "tile ETag must isolate different assets");
+    assert!(
+        profile_lens[0] > profile_lens[1],
+        "expected native-grid profile on red (150m, {} samples) to be denser than nir (300m, {} samples)",
+        profile_lens[0],
+        profile_lens[1]
+    );
+
+    // 8. Multi-asset (>1) must fail loudly with 400 across all temporal routes.
+    let bad_assets = "assets=red&assets=nir";
+    assert_eq!(
+        get(&engine, &format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.npy?url={fc_url}&{dt_q}&{bad_assets}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&engine, &format!("/mosaicjson/bbox/{sub_w},{sub_s},{sub_e},{sub_n}/16x16.npy?url={fc_url}&{dt_q}&{bad_assets}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_raw(&engine, &format!("/mosaicjson/feature.npy?url={fc_url}&{dt_q}&{bad_assets}"), &poly_feat).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&engine, &format!("/mosaicjson/point/{mid_lon},{mid_lat}?url={fc_url}&{dt_q}&{bad_assets}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_raw(&engine, &format!("/mosaicjson/points?url={fc_url}&{dt_q}&{bad_assets}"), &json!({"coordinates": [[mid_lon, mid_lat]]})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_raw(&engine, &format!("/mosaicjson/profile?url={fc_url}&{dt_q}&{bad_assets}"), &line_geom).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&engine, &format!("/mosaicjson/statistics?url={fc_url}&{dt_q}&{bad_assets}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_raw(&engine, &format!("/mosaicjson/statistics?url={fc_url}&{dt_q}&{bad_assets}"), &poly_feat).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+

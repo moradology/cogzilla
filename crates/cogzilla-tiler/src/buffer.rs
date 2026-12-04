@@ -557,6 +557,91 @@ pub struct RasterBuffer {
 }
 
 impl RasterBuffer {
+    /// Construct a validated [`RasterBuffer`], checking grid geometry, `(C, H, W)` storage
+    /// length, mask length, and band-metadata alignment.
+    pub fn try_new(
+        geobox: GeoBox,
+        storage: RasterStorage,
+        mask: RasterMask,
+        band_meta: Vec<BandMeta>,
+    ) -> Result<Self, TilerError> {
+        let buf = Self {
+            geobox,
+            storage,
+            mask,
+            band_meta,
+        };
+        buf.validate()?;
+        Ok(buf)
+    }
+
+    /// Validate that grid geometry, storage length, mask length, and band metadata are mutually
+    /// consistent.
+    pub fn validate(&self) -> Result<(), TilerError> {
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&self.geobox)?;
+        let pixels = grid.pixel_count();
+        let bands = self.storage.bands();
+        let shape = ChwShape::new(bands, grid.height() as usize, grid.width() as usize);
+        let expected_samples = shape.samples().ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "RasterBuffer shape {}x{}x{} overflows usize",
+                bands,
+                grid.height(),
+                grid.width()
+            ))
+        })?;
+        let actual_samples = match &self.storage {
+            RasterStorage::ContiguousChw { data, .. } => data.len(),
+            RasterStorage::Heterogeneous(planes) => {
+                for (i, p) in planes.iter().enumerate() {
+                    let ok = match p {
+                        BandBuffer::Scalar(s) => s.len() == pixels,
+                        BandBuffer::ComplexF32 { re, im } => {
+                            re.len() == pixels && im.len() == pixels
+                        }
+                        BandBuffer::ComplexF64 { re, im } => {
+                            re.len() == pixels && im.len() == pixels
+                        }
+                    };
+                    if !ok {
+                        return Err(TilerError::BadRequest(format!(
+                            "RasterBuffer band {i} length mismatch: expected {pixels} samples for {}x{}",
+                            grid.width(),
+                            grid.height(),
+                        )));
+                    }
+                }
+                expected_samples
+            }
+        };
+        if actual_samples != expected_samples {
+            return Err(TilerError::BadRequest(format!(
+                "RasterBuffer storage length mismatch: expected {expected_samples} samples for {}x{}x{}, got {actual_samples}",
+                bands,
+                grid.height(),
+                grid.width()
+            )));
+        }
+        match &self.mask {
+            RasterMask::AllValid => {}
+            RasterMask::AlphaU8(alpha) => {
+                if alpha.len() != pixels {
+                    return Err(TilerError::BadRequest(format!(
+                        "RasterBuffer AlphaU8 mask length mismatch: expected {pixels}, got {}",
+                        alpha.len()
+                    )));
+                }
+            }
+        }
+        if !self.band_meta.is_empty() && self.band_meta.len() != bands {
+            return Err(TilerError::BadRequest(format!(
+                "RasterBuffer band_meta length ({}) does not match band count ({bands})",
+                self.band_meta.len()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn width(&self) -> usize {
         self.geobox.width as usize
     }

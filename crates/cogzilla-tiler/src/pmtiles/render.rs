@@ -55,6 +55,13 @@ struct PmTilesGridCenter {
     needs_neighbors: bool,
 }
 
+/// Single capability predicate deciding whether a PMTiles output dimension can take the
+/// fixed-size (`256` / `512`) SIMD/GPU dispatch path.
+#[inline]
+pub(crate) const fn pmtiles_supports_fixed_n_dim(out_dim: u32) -> bool {
+    out_dim == 256 || out_dim == 512
+}
+
 /// Maximum total decoded bytes allowed across a PMTiles center + neighbor grid (up to 3×3 tiles)
 /// before neighbor fetches or render materialization (#1689).
 pub const MAX_PMTILES_GRID_DECODED_BYTES: usize = 256 * 1024 * 1024;
@@ -311,9 +318,9 @@ where
         let needs_post_rgba = params.color_formula.is_some()
             || params.custom_cmap.is_some()
             || !params.return_mask
-            || (out_dim != 256 && out_dim != 512);
+            || !pmtiles_supports_fixed_n_dim(out_dim);
 
-        let raw_bytes = if !needs_post_rgba && (out_dim == 256 || out_dim == 512) {
+        let raw_bytes = if !needs_post_rgba && pmtiles_supports_fixed_n_dim(out_dim) {
             let terrain_params = TerrainDispatchParams {
                 src: &src,
                 bands: &bands,
@@ -436,7 +443,7 @@ where
     let needs_post_rgba = (params.color_formula.is_some() || !params.return_mask || continuous_alpha)
         && !matches!(eff_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
     let can_fast_n = params.custom_cmap.is_none()
-        && (out_dim == 256 || out_dim == 512)
+        && pmtiles_supports_fixed_n_dim(out_dim)
         && !matches!(
             bands,
             BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. }

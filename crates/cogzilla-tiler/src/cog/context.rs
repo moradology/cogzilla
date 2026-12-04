@@ -170,7 +170,21 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
-        use crate::plan::RenderPath;
+        let (bytes, receipt) = self
+            .render_tile_style_with_ortho_and_receipt(cog, req, ortho)
+            .await?;
+        Ok((bytes, receipt.to_render_path()))
+    }
+
+    /// Render a single XYZ tile directly from [`TileDispatch`] and mint an honest
+    /// [`crate::dispatch::ExecutionReceipt`].
+    pub(crate) async fn render_tile_style_with_ortho_and_receipt(
+        &self,
+        cog: &OpenedCog,
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
+        use crate::dispatch::{ExecutionReceipt, GpuDecision};
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
@@ -208,7 +222,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     },
                 ))
                 .await?;
-                return Ok((bytes, RenderPath::FusedCpu));
+                return Ok((bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
             }
         }
         let has_alpha_channel = {
@@ -219,10 +233,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         if req.format == OutputFormat::Npy {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, path) = match raw_req.tile_size {
-                256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, raw_req, ortho)).await?,
+            let (raw, receipt) = match raw_req.tile_size {
+                256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, raw_req, ortho)).await?,
                 #[cfg(not(target_arch = "wasm32"))]
-                512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, raw_req, ortho)).await?,
+                512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, raw_req, ortho)).await?,
                 other => return Err(unsupported_tile_size_err(other)),
             };
             let continuous_alpha = if has_alpha_channel {
@@ -249,7 +263,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     continuous_alpha.as_deref(),
                     true,
                 ),
-                path,
+                receipt,
             ));
         }
         if has_alpha_channel
@@ -271,16 +285,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok((
                         crate::encode::empty_tile_for_style(req.tile_size, req.format, req.style),
-                        RenderPath::FusedCpu,
+                        ExecutionReceipt::synthesized_empty(),
                     ));
                 }
                 AlphaTileSample::Continuous(alpha) => {
                     let mut rgba_req = req;
                     rgba_req.format = OutputFormat::RawRgba;
-                    let (raw, path) = match rgba_req.tile_size {
-                        256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, rgba_req, ortho)).await?,
+                    let (raw, receipt) = match rgba_req.tile_size {
+                        256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, rgba_req, ortho)).await?,
                         #[cfg(not(target_arch = "wasm32"))]
-                        512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, rgba_req, ortho)).await?,
+                        512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, rgba_req, ortho)).await?,
                         _ => unreachable!(),
                     };
                     let mut rgba = raw.to_vec();
@@ -294,16 +308,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                             req.format,
                             true,
                         ),
-                        path,
+                        receipt,
                     ));
                 }
                 AlphaTileSample::NoIntermediateAlpha => {}
             }
         }
         match req.tile_size {
-            256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, req, ortho)).await,
+            256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, req, ortho)).await,
             #[cfg(not(target_arch = "wasm32"))]
-            512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, req, ortho)).await,
+            512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, req, ortho)).await,
             other => Err(unsupported_tile_size_err(other)),
         }
     }

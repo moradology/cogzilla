@@ -341,7 +341,7 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac
 /// Evaluate an [`ExprProgram`] over planar `f32` slot planes, respecting `Op::Where` NaN-propagation.
 pub fn eval_expr_on_planes(
     prog: &ExprProgram,
-    planes: &[Vec<f32>],
+    planes: &[&[f32]],
     n: usize,
 ) -> Result<Vec<f32>, TilerError> {
     let max_b = planes.len();
@@ -532,8 +532,9 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
                 });
                 cropped
             } else {
+                let full_slices: Vec<&[f32]> = full_slots.iter().map(Vec::as_slice).collect();
                 let p = block_in_place_if_multithread(n >= 65_536, || {
-                    eval_expr_on_planes(prog, &full_slots, n)
+                    eval_expr_on_planes(prog, &full_slices, n)
                 })?;
                 if halo > 0 { crop_2d_f32(&p, w, halo, dst_w, dst_h) } else { p }
             };
@@ -746,7 +747,7 @@ mod tests {
         let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
         let p1 = vec![10.0, 0.0, f32::NAN, f32::INFINITY];
         let p2 = vec![30.0, 0.0, 20.0, 10.0];
-        let out = eval_expr_on_planes(&prog, &[p1, p2], 4).unwrap();
+        let out = eval_expr_on_planes(&prog, &[p1.as_slice(), p2.as_slice()], 4).unwrap();
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!(out[1].is_nan(), "0/0 must yield NaN");
         assert!(out[2].is_nan(), "NaN input without where must yield NaN");
@@ -763,7 +764,7 @@ mod tests {
         assert!(wprog.contains_where());
         let wout = eval_expr_on_planes(
             &wprog,
-            &[vec![5.0, f32::NAN, -1.0, f32::NAN], vec![99.0, 88.0, 77.0, f32::NAN]],
+            &[&[5.0, f32::NAN, -1.0, f32::NAN], &[99.0, 88.0, 77.0, f32::NAN]],
             4,
         )
         .unwrap();
@@ -776,7 +777,7 @@ mod tests {
     #[test]
     fn eval_expr_on_planes_rejects_out_of_range_band() {
         let prog = ExprProgram::compile("b1 + b3").unwrap();
-        let err = eval_expr_on_planes(&prog, &[vec![1.0], vec![2.0]], 1).unwrap_err();
+        let err = eval_expr_on_planes(&prog, &[&[1.0], &[2.0]], 1).unwrap_err();
         assert!(
             matches!(&err, TilerError::BadRequest(msg) if msg.contains("b3") && msg.contains("out of range")),
             "unexpected error: {err:?}"
