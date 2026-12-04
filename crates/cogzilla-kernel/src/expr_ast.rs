@@ -660,6 +660,13 @@ mod tests {
             "~where(b1 > 50, b1, b2)",
             "~(isnan(b1) | isinf(b1))",
             "~(isfinite(b1) & (b1 > 50))",
+            "~bitand(b1 > 50, b2 > 50)",
+            "~bitor(b1 > 100, b2 > 50)",
+            "~xor(b1 > 50, b2 > 50)",
+            "~bitxor(b1 > 100, b2 > 50)",
+            "~bitand(b1, b2)",
+            "~bitor(b1, b2)",
+            "~xor(b1, b2)",
             // Case-insensitive band names & multi-band indexing
             "B1 + B2 + b3 + B4",
         ];
