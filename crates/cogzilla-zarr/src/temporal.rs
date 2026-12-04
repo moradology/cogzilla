@@ -734,12 +734,15 @@ impl TileTemporalAccumulator {
 
 /// Decode one sample from native-endian Zarr bytes as `f64`, turning any matching nodata into `NaN`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_sample_f64(
     bytes: &[u8],
     elem_idx: usize,
     dtype: SampleType,
     nodata: &[f64],
     nd_f16: &[f32],
+    exact_int64_nodata: Option<&crate::reader::ExactInt64NodataList>,
+    complex_nodata: &[(f64, f64)],
     scale_offset: Option<(f64, f64)>,
     valid_range: crate::reader::ValidRangeFilter,
 ) -> f64 {
@@ -817,11 +820,13 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Int64 => {
             let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata
-                .iter()
-                .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw))
-                || valid_range.rejects_i64(raw)
-            {
+            let is_nd = match exact_int64_nodata {
+                Some(crate::reader::ExactInt64NodataList::I64(list)) => list.contains(&raw),
+                _ => nodata
+                    .iter()
+                    .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw)),
+            };
+            if is_nd || valid_range.rejects_i64(raw) {
                 f64::NAN
             } else {
                 raw as f64
@@ -829,11 +834,13 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Uint64 => {
             let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata
-                .iter()
-                .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw))
-                || valid_range.rejects_u64(raw)
-            {
+            let is_nd = match exact_int64_nodata {
+                Some(crate::reader::ExactInt64NodataList::U64(list)) => list.contains(&raw),
+                _ => nodata
+                    .iter()
+                    .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw)),
+            };
+            if is_nd || valid_range.rejects_u64(raw) {
                 f64::NAN
             } else {
                 raw as f64
@@ -851,7 +858,11 @@ pub(crate) fn decode_sample_f64(
             let off = elem_idx * 4;
             let re = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
             let im = f64::from(i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]]));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata.iter().any(|&(nr, ni)| {
+                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
+                })
+            {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -861,7 +872,11 @@ pub(crate) fn decode_sample_f64(
             let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
             let re = f64::from(i32::from_ne_bytes(re_b));
             let im = f64::from(i32::from_ne_bytes(im_b));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata
+                    .iter()
+                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
+            {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -874,6 +889,9 @@ pub(crate) fn decode_sample_f64(
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata.iter().any(|&(nr, ni)| {
+                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
+                })
             {
                 f64::NAN
             } else {
@@ -887,6 +905,9 @@ pub(crate) fn decode_sample_f64(
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+                || complex_nodata
+                    .iter()
+                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
             {
                 f64::NAN
             } else {

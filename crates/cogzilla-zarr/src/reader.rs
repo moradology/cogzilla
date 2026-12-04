@@ -998,6 +998,8 @@ impl<'a> ChunkWindowRequest<'a> {
         // The override is masked in addition to the declared sentinels (see
         // `nodata_values_with_override`).
         let exact_nodata = resolve_exact_int64_nodata(self.meta);
+        let tile_w = window.tile_w;
+        let mut cached_fill_probe: Option<Option<ExactInt64Block>> = None;
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
             &ChunkCoordsReadRequest {
@@ -1016,6 +1018,52 @@ impl<'a> ChunkWindowRequest<'a> {
             },
             dims,
             pinned,
+            |valid_w, valid_h| {
+                let probe = cached_fill_probe.get_or_insert_with(|| {
+                    if self.meta.version != ZarrVersion::V3 {
+                        return None;
+                    }
+                    let (buf, len) = encode_storage_fill_sample_bytes(self.meta, dtype)?;
+                    let p = bytes_to_exact_int64_block(
+                        &buf[..len],
+                        dtype,
+                        ChunkBlockDims {
+                            tile_w: 1,
+                            tile_h: 1,
+                            valid_w: 1,
+                            valid_h: 1,
+                        },
+                        exact_nodata.as_ref(),
+                        effective_override,
+                    );
+                    let valid = match &p.data {
+                        ExactInt64BlockData::I64 {
+                            data,
+                            nodata,
+                            nodata_override,
+                        } => {
+                            let v = data[0];
+                            !nodata.contains(&v)
+                                && *nodata_override != Some(v)
+                                && !valid_range.rejects_i64(v)
+                        }
+                        ExactInt64BlockData::U64 {
+                            data,
+                            nodata,
+                            nodata_override,
+                        } => {
+                            let v = data[0];
+                            !nodata.contains(&v)
+                                && *nodata_override != Some(v)
+                                && !valid_range.rejects_u64(v)
+                        }
+                    };
+                    valid.then_some(p)
+                });
+                let probe = probe.as_ref()?;
+                let required = required_strided_block_len(tile_w, valid_w, valid_h);
+                Some(repeat_constant_exact_int64_block(probe, required, valid_w, valid_h))
+            },
             |plane_bytes, valid_w, valid_h| {
                 bytes_to_exact_int64_block(
                     plane_bytes,
@@ -1385,11 +1433,49 @@ async fn read_chunk_coords_with_slices_and_caps(
     }
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
+    let complex_nodata = if dtype.is_complex() {
+        req.meta.complex_nodata_values()
+    } else {
+        Vec::new()
+    };
+    // In Zarr v3, `zarr.json`'s storage `fill_value` supplies valid samples for unwritten chunks
+    // (and missing inner chunks in a shard) unless masked by CF `_FillValue`/`missing_value`,
+    // `valid_range`, `nodata_override`, or `NaN` (#1878). Probe a 1x1 sample lazily (only when an
+    // absent chunk is actually encountered) and repeat the single decoded sample to the minimum
+    // strided buffer length `(valid_h - 1) * tile_w + valid_w` (avoiding padded `tile_w * tile_h`
+    // allocations on partial/edge chunks).
+    let mut cached_fill_probe: Option<Option<DecodedBand>> = None;
     read_chunk_coords_with_slices_and_caps_map(
         store,
         req,
         dims,
         pinned,
+        |valid_w, valid_h| {
+            let probe = cached_fill_probe.get_or_insert_with(|| {
+                if req.meta.version != ZarrVersion::V3 {
+                    return None;
+                }
+                let (buf, len) = encode_storage_fill_sample_bytes(req.meta, dtype)?;
+                let p = bytes_to_decoded_band_with_exact_nodata(
+                    &buf[..len],
+                    dtype,
+                    ChunkBlockDims {
+                        tile_w: 1,
+                        tile_h: 1,
+                        valid_w: 1,
+                        valid_h: 1,
+                    },
+                    &nodata_values,
+                    exact_int64_nodata.as_ref(),
+                    &complex_nodata,
+                    valid_range,
+                );
+                (!p.stats.all_nodata).then_some(p)
+            });
+            let probe = probe.as_ref()?;
+            let required = required_strided_block_len(tile_w, valid_w, valid_h);
+            Some(repeat_constant_decoded_band(probe, required, valid_w, valid_h))
+        },
         |plane_bytes, valid_w, valid_h| {
             bytes_to_decoded_band_with_exact_nodata(
                 plane_bytes,
@@ -1402,6 +1488,7 @@ async fn read_chunk_coords_with_slices_and_caps(
                 },
                 &nodata_values,
                 exact_int64_nodata.as_ref(),
+                &complex_nodata,
                 valid_range,
             )
         },
@@ -1466,16 +1553,295 @@ fn shard_key_for_inner(
     }
 }
 
-async fn read_chunk_coords_with_slices_and_caps_map<T, F>(
+/// Encode `meta`'s storage `fill_value` into native-endian bytes for a single sample of `dtype`.
+fn encode_storage_fill_sample_bytes(
+    meta: &ArrayMeta,
+    dtype: SampleType,
+) -> Option<([u8; 16], usize)> {
+    if !meta.has_fill_value() {
+        return None;
+    }
+    let fv = meta
+        .fill_value_typed
+        .map(crate::StorageFillValue::as_f64)
+        .or(meta.fill_value)?;
+    let mut buf = [0u8; 16];
+    let len = match dtype {
+        SampleType::Bool => {
+            buf[0] = u8::from(fv != 0.0 && !fv.is_nan());
+            1
+        }
+        SampleType::Uint8 | SampleType::Uint1 | SampleType::Uint4 => {
+            buf[0] = fv as u8;
+            1
+        }
+        SampleType::Int8 => {
+            buf[0] = (fv as i8) as u8;
+            1
+        }
+        SampleType::Uint16 | SampleType::Uint12 => {
+            buf[..2].copy_from_slice(&(fv as u16).to_ne_bytes());
+            2
+        }
+        SampleType::Int16 => {
+            buf[..2].copy_from_slice(&(fv as i16).to_ne_bytes());
+            2
+        }
+        SampleType::Uint32 => {
+            buf[..4].copy_from_slice(&(fv as u32).to_ne_bytes());
+            4
+        }
+        SampleType::Int32 => {
+            buf[..4].copy_from_slice(&(fv as i32).to_ne_bytes());
+            4
+        }
+        SampleType::Uint64 => {
+            let v = meta.storage_fill_u64().unwrap_or(fv as u64);
+            buf[..8].copy_from_slice(&v.to_ne_bytes());
+            8
+        }
+        SampleType::Int64 => {
+            let v = meta.storage_fill_i64().unwrap_or(fv as i64);
+            buf[..8].copy_from_slice(&v.to_ne_bytes());
+            8
+        }
+        SampleType::Float16 => {
+            buf[..2].copy_from_slice(&half::f16::from_f64(fv).to_bits().to_ne_bytes());
+            2
+        }
+        SampleType::Float32 => {
+            buf[..4].copy_from_slice(&(fv as f32).to_ne_bytes());
+            4
+        }
+        SampleType::Float64 => {
+            buf[..8].copy_from_slice(&fv.to_ne_bytes());
+            8
+        }
+        SampleType::CInt16 => {
+            let (re, im) = meta.storage_fill_complex().unwrap_or((fv, 0.0));
+            buf[..2].copy_from_slice(&(re as i16).to_ne_bytes());
+            buf[2..4].copy_from_slice(&(im as i16).to_ne_bytes());
+            4
+        }
+        SampleType::CInt32 => {
+            let (re, im) = meta.storage_fill_complex().unwrap_or((fv, 0.0));
+            buf[..4].copy_from_slice(&(re as i32).to_ne_bytes());
+            buf[4..8].copy_from_slice(&(im as i32).to_ne_bytes());
+            8
+        }
+        SampleType::CFloat32 => {
+            let (re, im) = meta.storage_fill_complex().unwrap_or((fv, 0.0));
+            buf[..4].copy_from_slice(&(re as f32).to_ne_bytes());
+            buf[4..8].copy_from_slice(&(im as f32).to_ne_bytes());
+            8
+        }
+        SampleType::CFloat64 => {
+            let (re, im) = meta.storage_fill_complex().unwrap_or((fv, 0.0));
+            buf[..8].copy_from_slice(&re.to_ne_bytes());
+            buf[8..16].copy_from_slice(&im.to_ne_bytes());
+            16
+        }
+    };
+    Some((buf, len))
+}
+
+/// Build a native-endian byte buffer repeating `sample` `count` times.
+fn fill_repeated_bytes(sample: &[u8], count: usize) -> Vec<u8> {
+    if sample.len() == 1 {
+        return vec![sample[0]; count];
+    }
+    let total = sample.len().saturating_mul(count);
+    let mut out = Vec::with_capacity(total);
+    for _ in 0..count {
+        out.extend_from_slice(sample);
+    }
+    out
+}
+
+/// Minimum backing element count required for a row-strided `(valid_w, valid_h)` block with
+/// row stride `tile_w` (matching `BandSource::try_new`'s `(valid_h - 1) * tile_w + valid_w` bound).
+#[inline]
+fn required_strided_block_len(tile_w: u32, valid_w: u32, valid_h: u32) -> usize {
+    if valid_w == 0 || valid_h == 0 {
+        0
+    } else {
+        (valid_h as usize - 1)
+            .saturating_mul(tile_w as usize)
+            .saturating_add(valid_w as usize)
+    }
+}
+
+/// Construct a constant-filled [`DecodedBand`] of length `len` and valid extent
+/// `(valid_w, valid_h)` by repeating the single valid sample from a 1×1 `probe`.
+fn repeat_constant_decoded_band(
+    probe: &DecodedBand,
+    len: usize,
+    valid_w: u32,
+    valid_h: u32,
+) -> DecodedBand {
+    let data = match &probe.data {
+        BandData::F32(s) => {
+            let mut slab = AlignedF32Slab::new_uninit(len);
+            if len > 0 {
+                slab.as_mut_slice().fill(s.as_slice()[0]);
+            }
+            BandData::F32(slab)
+        }
+        BandData::U16 { data, nodata } => BandData::U16 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: *nodata,
+        },
+        BandData::U8 { data, nodata } => BandData::U8 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: *nodata,
+        },
+        BandData::F64(data) => BandData::F64(if len > 0 {
+            vec![data[0]; len].into_boxed_slice()
+        } else {
+            Box::new([])
+        }),
+        BandData::ComplexF32 { re, im } => {
+            let mut re_slab = AlignedF32Slab::new_uninit(len);
+            let mut im_slab = AlignedF32Slab::new_uninit(len);
+            if len > 0 {
+                re_slab.as_mut_slice().fill(re.as_slice()[0]);
+                im_slab.as_mut_slice().fill(im.as_slice()[0]);
+            }
+            BandData::ComplexF32 {
+                re: re_slab,
+                im: im_slab,
+            }
+        }
+        BandData::ComplexF64 { re, im } => BandData::ComplexF64 {
+            re: if len > 0 {
+                vec![re[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            im: if len > 0 {
+                vec![im[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+        },
+        BandData::I64 {
+            data,
+            nodata,
+            valid,
+        } => BandData::I64 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: *nodata,
+            valid: valid.as_ref().map(|v| {
+                if len > 0 {
+                    vec![v[0]; len].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            }),
+        },
+        BandData::U64 {
+            data,
+            nodata,
+            valid,
+        } => BandData::U64 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: *nodata,
+            valid: valid.as_ref().map(|v| {
+                if len > 0 {
+                    vec![v[0]; len].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            }),
+        },
+        BandData::RgbU8Channel { .. } => {
+            unreachable!("Zarr chunk decoder never produces RgbU8Channel")
+        }
+    };
+    let stats = if len == 0 {
+        BlockStats::ALL_NODATA
+    } else {
+        probe.stats
+    };
+    DecodedBand {
+        data,
+        width: valid_w,
+        height: valid_h,
+        stats,
+    }
+}
+
+/// Construct a constant-filled [`ExactInt64Block`] of length `len` and valid extent
+/// `(valid_w, valid_h)` by repeating the single valid sample from a 1×1 `probe`.
+fn repeat_constant_exact_int64_block(
+    probe: &ExactInt64Block,
+    len: usize,
+    valid_w: u32,
+    valid_h: u32,
+) -> ExactInt64Block {
+    let data = match &probe.data {
+        ExactInt64BlockData::I64 {
+            data,
+            nodata,
+            nodata_override,
+        } => ExactInt64BlockData::I64 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: nodata.clone(),
+            nodata_override: *nodata_override,
+        },
+        ExactInt64BlockData::U64 {
+            data,
+            nodata,
+            nodata_override,
+        } => ExactInt64BlockData::U64 {
+            data: if len > 0 {
+                vec![data[0]; len].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            nodata: nodata.clone(),
+            nodata_override: *nodata_override,
+        },
+    };
+    ExactInt64Block {
+        data,
+        width: valid_w,
+        height: valid_h,
+    }
+}
+
+async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
+    mut fill_unwritten: U,
     decode_plane: F,
 ) -> Result<Vec<Option<T>>, ZarrError>
 where
     T: Send,
     F: Fn(&[u8], u32, u32) -> T + Send + Sync,
+    U: FnMut(u32, u32) -> Option<T>,
 {
     let ChunkCoordsReadRequest {
         array_prefix,
@@ -1955,6 +2321,21 @@ where
         }
     }
 
+    // Materialize unwritten chunks (both unsharded absent keys and missing sharded inner chunks)
+    // lazily when the caller determines that Zarr v3's storage `fill_value` is valid data (#1878).
+    if blocks.iter().any(Option::is_none) {
+        for (slot, &(tx, ty)) in coords.iter().enumerate() {
+            if blocks[slot].is_none() {
+                let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+                let Some(band) = fill_unwritten(valid_w, valid_h) else {
+                    break;
+                };
+                blocks[slot] = Some(band);
+            }
+        }
+    }
+
     Ok(blocks)
 }
 
@@ -2001,6 +2382,7 @@ pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
         &coords_req,
         req.dims,
         req.pinned,
+        |_, _| None,
         |plane_bytes, _, _| plane_bytes.to_vec(),
     )
     .await
@@ -2103,6 +2485,8 @@ pub struct TemporalChunkPlan {
     pub nodata_values: Vec<f64>,
     pub nd_f16: Option<f32>,
     pub nd_f16_values: Vec<f32>,
+    pub(crate) exact_int64_nodata: Option<ExactInt64NodataList>,
+    pub(crate) complex_nodata: Vec<(f64, f64)>,
     pub scale_offset_f64: Option<(f64, f64)>,
     pub(crate) valid_range: ValidRangeFilter,
     pub has_fill: bool,
@@ -2259,12 +2643,37 @@ impl TemporalChunkPlan {
             nodata_values
                 .iter()
                 .filter(|v| !v.is_nan())
-                .map(|&v| cogzilla_codec::quantize_f16_nodata(v as f32))
+                .map(|&v| half::f16::from_f64(v).to_f32())
                 .collect()
         } else {
             Vec::new()
         };
         let nd_f16 = nd_f16_values.first().copied();
+        let mut exact_int64_nodata = resolve_exact_int64_nodata(meta);
+        if let Some(nd) = nodata_override {
+            match dtype {
+                SampleType::Int64 => {
+                    if let Some(v) = exact_i64_from_f64(nd) {
+                        exact_int64_nodata
+                            .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
+                            .push(ExactInt64Nodata::I64(v));
+                    }
+                }
+                SampleType::Uint64 => {
+                    if let Some(v) = exact_u64_from_f64(nd) {
+                        exact_int64_nodata
+                            .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
+                            .push(ExactInt64Nodata::U64(v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let complex_nodata = if dtype.is_complex() {
+            meta.complex_nodata_values()
+        } else {
+            Vec::new()
+        };
         let scale_offset_f64 = if unscale { meta.scale_offset_f64() } else { None };
         let valid_range = ValidRangeFilter::from_meta(meta);
 
@@ -2287,6 +2696,8 @@ impl TemporalChunkPlan {
             nodata_values,
             nd_f16,
             nd_f16_values,
+            exact_int64_nodata,
+            complex_nodata,
             scale_offset_f64,
             valid_range,
             has_fill: meta.has_fill_value(),
@@ -2343,6 +2754,8 @@ impl TemporalChunkPlan {
             self.dtype,
             &self.nodata_values,
             &self.nd_f16_values,
+            self.exact_int64_nodata.as_ref(),
+            &self.complex_nodata,
             self.scale_offset_f64,
             self.valid_range,
         )
@@ -2454,6 +2867,33 @@ pub async fn read_timeseries_tz_slab(
     for result in results {
         let (slot, decoded) = result?;
         chunks[slot] = Some(decoded);
+    }
+
+    // Materialize unwritten Zarr v3 chunks when storage `fill_value` is valid data (#1878).
+    if meta.version == ZarrVersion::V3
+        && chunks.iter().any(Option::is_none)
+        && let Some((buf, len)) = encode_storage_fill_sample_bytes(meta, plan.dtype)
+    {
+        let sample = &buf[..len];
+        let y = decode_sample_f64(
+            sample,
+            0,
+            plan.dtype,
+            &plan.nodata_values,
+            &plan.nd_f16_values,
+            plan.exact_int64_nodata.as_ref(),
+            &plan.complex_nodata,
+            plan.scale_offset_f64,
+            plan.valid_range,
+        );
+        if y.is_finite() {
+            let elem_count = plan.expected_bytes / len;
+            for slot in &mut chunks {
+                if slot.is_none() {
+                    *slot = Some(fill_repeated_bytes(sample, elem_count));
+                }
+            }
+        }
     }
 
     Ok(TimeseriesTzSlab {
@@ -2825,8 +3265,88 @@ impl<'a> TemporalWindowRequest<'a> {
         let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
         let is_harmonic = op.is_harmonic();
 
+        // In Zarr v3, unwritten chunks (unsharded or missing sharded inner chunks) supply the
+        // declared storage `fill_value` unless masked by CF nodata, `valid_range`, override, or
+        // `NaN` (#1878). Probe lazily on the first absent chunk so present-only reads do zero
+        // extra work, and stream the constant value directly without allocating an N-D buffer.
+        let mut v3_unwritten_fill_y: Option<Option<f64>> = None;
+
         while let Some(res) = chunk_stream.next().await {
-            let (tz_pos, slot, Some(bytes)) = res? else {
+            let (tz_pos, slot, decoded) = res?;
+            let (_, _, vw, vh) = slot_dims[slot];
+            let Some(bytes) = decoded else {
+                let y_opt = *v3_unwritten_fill_y.get_or_insert_with(|| {
+                    (meta.version == ZarrVersion::V3)
+                        .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
+                        .flatten()
+                        .and_then(|(buf, len)| {
+                            let y = decode_sample_f64(
+                                &buf[..len],
+                                0,
+                                plan.dtype,
+                                &plan.nodata_values,
+                                &plan.nd_f16_values,
+                                plan.exact_int64_nodata.as_ref(),
+                                &plan.complex_nodata,
+                                plan.scale_offset_f64,
+                                plan.valid_range,
+                            );
+                            y.is_finite().then_some(y)
+                        })
+                });
+                let Some(y) = y_opt else {
+                    continue;
+                };
+                if let Some(session) = gpu_session.as_mut() {
+                    let tz_slices = &plan.tz_groups[tz_pos].1;
+                    let slice_elems = vw.saturating_mul(vh);
+                    // Keep each host staging buffer <= 64 MiB (16M f32s) per GPU push.
+                    let max_batch_t = (16 * 1024 * 1024 / slice_elems.max(1)).max(1);
+                    for sub in tz_slices.chunks(max_batch_t) {
+                        let batch_f32 = vec![y as f32; sub.len() * slice_elems];
+                        let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
+                        let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
+                        session
+                            .push_slot_batch(TemporalGpuSlotBatch {
+                                state_base: (slot * slot_plane) as u32,
+                                state_row_stride: tw as u32,
+                                vw: vw as u32,
+                                vh: vh as u32,
+                                slices_f32: &batch_f32,
+                                t_vals: &t_vals_f32,
+                                is_last: &last_flags,
+                                merge: slot_started[slot],
+                            })
+                            .map_err(|detail| ZarrError::Codec {
+                                codec: "gpu-temporal".into(),
+                                chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                                detail,
+                            })?;
+                        slot_started[slot] = true;
+                    }
+                } else {
+                    let acc = &mut accumulators[slot];
+                    for s in &plan.tz_groups[tz_pos].1 {
+                        let (sin_wt, cos_wt) = if is_harmonic {
+                            (omega * s.t_val).sin_cos()
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        for r in 0..vh {
+                            let px_row = r * tw;
+                            for c in 0..vw {
+                                acc.update_pixel_with_trig(
+                                    px_row + c,
+                                    y,
+                                    s.t_val,
+                                    cos_wt,
+                                    sin_wt,
+                                    s.is_last,
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             };
             if bytes.len() < plan.expected_bytes {
@@ -2840,7 +3360,6 @@ impl<'a> TemporalWindowRequest<'a> {
                     ),
                 });
             }
-            let (_, _, vw, vh) = slot_dims[slot];
             if let Some(session) = gpu_session.as_mut() {
                 let tz_slices = &plan.tz_groups[tz_pos].1;
                 let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
@@ -3206,6 +3725,7 @@ fn bytes_to_decoded_band(
         },
         nodata_slice,
         None,
+        &[],
         ValidRangeFilter::default(),
     )
 }
@@ -3219,6 +3739,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
     dims: ChunkBlockDims,
     nodata_values: &[f64],
     exact_int64_nodata: Option<&ExactInt64NodataList>,
+    complex_nodata: &[(f64, f64)],
     valid_range: ValidRangeFilter,
 ) -> DecodedBand {
     let ChunkBlockDims {
@@ -3561,9 +4082,10 @@ fn bytes_to_decoded_band_with_exact_nodata(
                             }
                         }
                         SampleType::Float16 => {
-                            let nd_f16s: Vec<f32> = nd_f32s
+                            let nd_f16s: Vec<f32> = nodata_values
                                 .iter()
-                                .map(|&v| cogzilla_codec::quantize_f16_nodata(v))
+                                .filter(|v| !v.is_nan())
+                                .map(|&v| half::f16::from_f64(v).to_f32())
                                 .collect();
                             for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
                                 let v = half::f16::from_bits(u16::from_ne_bytes([c[0], c[1]])).to_f32();
@@ -3799,6 +4321,9 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         if !rv.is_finite()
                             || !iv.is_finite()
                             || nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || complex_nodata.iter().any(|&(nr, ni)| {
+                                !nr.is_nan() && !ni.is_nan() && rv == (nr as f32) && iv == (ni as f32)
+                            })
                         {
                             *r_slot = f32::NAN;
                             *i_slot = f32::NAN;
@@ -3816,7 +4341,11 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     {
                         let rv = i16::from_ne_bytes([c[0], c[1]]) as f32;
                         let iv = i16::from_ne_bytes([c[2], c[3]]) as f32;
-                        if nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                        if nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || complex_nodata.iter().any(|&(nr, ni)| {
+                                !nr.is_nan() && !ni.is_nan() && rv == (nr as f32) && iv == (ni as f32)
+                            })
+                        {
                             *r_slot = f32::NAN;
                             *i_slot = f32::NAN;
                         } else {
@@ -3854,6 +4383,9 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         if !rv.is_finite()
                             || !iv.is_finite()
                             || nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || complex_nodata
+                                .iter()
+                                .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && rv == nr && iv == ni)
                         {
                             re_vec.push(f64::NAN);
                             im_vec.push(f64::NAN);
@@ -3867,7 +4399,11 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     for &[re_b, im_b] in bytes[..total * 8].as_chunks::<4>().0.as_chunks::<2>().0 {
                         let rv = f64::from(i32::from_ne_bytes(re_b));
                         let iv = f64::from(i32::from_ne_bytes(im_b));
-                        if nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                        if nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || complex_nodata
+                                .iter()
+                                .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && rv == nr && iv == ni)
+                        {
                             re_vec.push(f64::NAN);
                             im_vec.push(f64::NAN);
                         } else {
@@ -4173,6 +4709,7 @@ mod tests {
                 "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
                 "dimension_names": ["y", "x"],
                 "fill_value": -9999.0,
+                "attributes": {"_FillValue": -9999.0},
                 "codecs": codecs,
             }))
             .unwrap()
@@ -5519,7 +6056,8 @@ mod tests {
         // Chunk (0, 0) written with [0, 1, 2, 255]; chunk (0, 1) left unwritten.
         store.insert("cls/c/0/0", vec![0u8, 1, 2, 255]);
 
-        // 1) No CF attributes: written 0 is valid, unwritten chunk (0, 1) is allowed (None block).
+        // 1) No CF attributes: written 0 is valid, and unwritten chunk (0, 1) materializes valid
+        //    storage fill 0 (#1878).
         let meta_no_cf = make_v3("uint8", serde_json::json!({}));
         let wb = read_chunk_window(&store, "cls", &meta_no_cf, 0, 0, 4, 2)
             .await
@@ -5528,15 +6066,25 @@ mod tests {
         assert_eq!(wb.sample_f64_checked(1, 0), 1.0);
         assert_eq!(wb.sample_f64_checked(0, 1), 2.0);
         assert_eq!(wb.sample_f64_checked(1, 1), 255.0);
-        assert!(wb.blocks[1].is_none(), "unwritten chunk remains absent/masked");
+        assert!(
+            wb.blocks[1].is_some(),
+            "unwritten v3 chunk with valid storage fill must materialize fill samples"
+        );
+        assert_eq!(wb.sample_f64_checked(2, 0), 0.0);
+        assert_eq!(wb.sample_f64_checked(3, 1), 0.0);
 
-        // 2) CF _FillValue = 0: written 0 IS masked.
+        // 2) CF _FillValue = 0: written 0 AND unwritten chunk (0, 1) ARE masked.
         let meta_cf_fill = make_v3("uint8", serde_json::json!({"_FillValue": 0}));
-        let wb_fill = read_chunk_window(&store, "cls", &meta_cf_fill, 0, 0, 2, 2)
+        let wb_fill = read_chunk_window(&store, "cls", &meta_cf_fill, 0, 0, 4, 2)
             .await
             .unwrap();
         assert!(wb_fill.sample_f64_checked(0, 0).is_nan());
         assert_eq!(wb_fill.sample_f64_checked(1, 0), 1.0);
+        assert!(
+            wb_fill.blocks[1].is_none(),
+            "unwritten v3 chunk masked by CF _FillValue remains absent/masked"
+        );
+        assert!(wb_fill.sample_f64_checked(2, 0).is_nan());
 
         // 3) CF missing_value = 255: 255 IS masked, 0 remains valid.
         let meta_cf_miss = make_v3("uint8", serde_json::json!({"missing_value": 255}));
@@ -6226,8 +6774,9 @@ mod tests {
             "overlong raw chunk must fail pushdown identically to full decode"
         );
 
-        // 5) Unwritten chunk exceeding 128 MiB decode cap with fill_value must return None
-        //    without tripping planner errors when nothing needs to be decoded.
+        // 5) Unwritten chunk exceeding 128 MiB decode cap with fill_value must succeed without
+        //    tripping planner errors: valid v3 storage fill materializes the 2-D plane, while
+        //    masked (NaN) storage fill returns None.
         let mut huge_meta = mk_meta(
             vec![48, 1024, 1024],
             Endianness::Little,
@@ -6245,7 +6794,15 @@ mod tests {
             .read_chunk_window(&empty_store)
             .await
             .unwrap();
-        assert!(huge_wb.blocks[0].is_none());
+        assert!(huge_wb.blocks[0].is_some());
+        assert_eq!(huge_wb.sample_f64_checked(0, 0), 0.0);
+        huge_meta.fill_value = Some(f64::NAN);
+        let huge_nan_wb = ChunkWindowRequest::new("empty", &huge_meta, 0, 0, 1024, 1024)
+            .with_slices(&huge_dims, &[(0usize, 0)])
+            .read_chunk_window(&empty_store)
+            .await
+            .unwrap();
+        assert!(huge_nan_wb.blocks[0].is_none());
 
         // 6) Repeated `bytes` stage must be declined by PlaneSlicePlan::try_compile.
         let double_bytes = vec![
@@ -6858,5 +7415,448 @@ mod tests {
             win.check_caps(&u8_meta, &tight_caps),
             Err(ZarrError::CapExceeded { kind: "decoded window bytes", computed: 64, cap: 32 })
         ));
+    }
+
+    #[tokio::test]
+    async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
+        let u16_bytes = |vals: &[u16]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
+            let mut shard = Vec::new();
+            let mut index = Vec::new();
+            for chunk in inner_chunks {
+                match chunk {
+                    Some(raw) => {
+                        let off = shard.len() as u64;
+                        let len = raw.len() as u64;
+                        index.extend_from_slice(&off.to_le_bytes());
+                        index.extend_from_slice(&len.to_le_bytes());
+                        shard.extend_from_slice(raw);
+                    }
+                    None => {
+                        index.extend_from_slice(&u64::MAX.to_le_bytes());
+                        index.extend_from_slice(&u64::MAX.to_le_bytes());
+                    }
+                }
+            }
+            shard.extend_from_slice(&index);
+            shard
+        };
+
+        let left = u16_bytes(&[1, 3, 2, 4]);
+        let fill_chunk = u16_bytes(&[7, 7, 7, 7]);
+
+        // 1. Unsharded 2D uint16 [2, 4], chunk [2, 2], storage fill_value=7:
+        //    sparse (right chunk unwritten) vs explicit (right chunk physically written [7,7,7,7]).
+        let make_unsharded = |attrs: serde_json::Value| {
+            ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 7,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            }))
+            .unwrap()
+        };
+        let make_sharded = |attrs: serde_json::Value| {
+            ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 7,
+                "codecs": [{
+                    "name": "sharding_indexed",
+                    "configuration": {
+                        "chunk_shape": [2, 2],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_location": "end"
+                    }
+                }],
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            }))
+            .unwrap()
+        };
+
+        let mut sparse_unsharded = MemoryStore::new();
+        sparse_unsharded.insert("elev/c/0/0", left.clone());
+        let mut explicit_unsharded = MemoryStore::new();
+        explicit_unsharded.insert("elev/c/0/0", left.clone());
+        explicit_unsharded.insert("elev/c/0/1", fill_chunk.clone());
+
+        let mut sparse_sharded = MemoryStore::new();
+        sparse_sharded.insert("elev/c/0/0", build_shard(&[Some(&left), None]));
+        let mut explicit_sharded = MemoryStore::new();
+        explicit_sharded.insert("elev/c/0/0", build_shard(&[Some(&left), Some(&fill_chunk)]));
+
+        let expected_valid = [1.0, 3.0, 7.0, 7.0, 2.0, 4.0, 7.0, 7.0];
+        for (meta_no_cf, meta_cf_fill, sparse, explicit, label) in [
+            (
+                make_unsharded(serde_json::json!({})),
+                make_unsharded(serde_json::json!({"_FillValue": 7})),
+                &sparse_unsharded,
+                &explicit_unsharded,
+                "unsharded",
+            ),
+            (
+                make_sharded(serde_json::json!({})),
+                make_sharded(serde_json::json!({"_FillValue": 7})),
+                &sparse_sharded,
+                &explicit_sharded,
+                "sharded",
+            ),
+        ] {
+            let wb_sparse = read_chunk_window(sparse, "elev", &meta_no_cf, 0, 0, 4, 2)
+                .await
+                .unwrap();
+            let wb_explicit = read_chunk_window(explicit, "elev", &meta_no_cf, 0, 0, 4, 2)
+                .await
+                .unwrap();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let want = expected_valid[(y * 4 + x) as usize];
+                    assert_eq!(
+                        wb_sparse.sample_f64_checked(x, y),
+                        want,
+                        "{label} sparse ({x},{y})"
+                    );
+                    assert_eq!(
+                        wb_explicit.sample_f64_checked(x, y),
+                        want,
+                        "{label} explicit ({x},{y})"
+                    );
+                }
+            }
+
+            // Control: explicit CF `_FillValue: 7` masks the fill chunk in BOTH stores.
+            let wb_cf_sparse = read_chunk_window(sparse, "elev", &meta_cf_fill, 0, 0, 4, 2)
+                .await
+                .unwrap();
+            let wb_cf_explicit = read_chunk_window(explicit, "elev", &meta_cf_fill, 0, 0, 4, 2)
+                .await
+                .unwrap();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let s = wb_cf_sparse.sample_f64_checked(x, y);
+                    let e = wb_cf_explicit.sample_f64_checked(x, y);
+                    if x >= 2 {
+                        assert!(s.is_nan(), "{label} CF sparse ({x},{y}) should be NaN");
+                        assert!(e.is_nan(), "{label} CF explicit ({x},{y}) should be NaN");
+                    } else {
+                        assert_eq!(s, expected_valid[(y * 4 + x) as usize]);
+                        assert_eq!(e, expected_valid[(y * 4 + x) as usize]);
+                    }
+                }
+            }
+        }
+
+        // 2. Exact uint64 path: unwritten chunk with storage fill > 2^53 materializes exact value,
+        //    and explicit CF `_FillValue` masks it.
+        let big_fill: u64 = (1u64 << 53) + 77;
+        let meta_u64_valid = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 4],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": big_fill,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {},
+        }))
+        .unwrap();
+        let meta_u64_masked = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 4],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": big_fill,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": big_fill},
+        }))
+        .unwrap();
+        let mut u64_store = MemoryStore::new();
+        let u64_left: Vec<u8> = [10u64, 20, 30, 40]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        u64_store.insert("u64v/c/0/0", u64_left);
+        let win_valid = ChunkWindowRequest::new("u64v", &meta_u64_valid, 0, 0, 4, 2)
+            .read_chunk_window_exact_int64(&u64_store, None)
+            .await
+            .unwrap();
+        assert_eq!(win_valid.sample_u64_checked(0, 0), Some(10));
+        assert_eq!(win_valid.sample_u64_checked(2, 0), Some(big_fill));
+        let win_masked = ChunkWindowRequest::new("u64v", &meta_u64_masked, 0, 0, 4, 2)
+            .read_chunk_window_exact_int64(&u64_store, None)
+            .await
+            .unwrap();
+        assert_eq!(win_masked.sample_u64_checked(0, 0), Some(10));
+        assert_eq!(win_masked.sample_u64_checked(2, 0), None);
+
+        // 3. 3D temporal reduction and timeseries slab: unwritten time chunk matches written fill chunk.
+        let make_3d = |attrs: serde_json::Value| {
+            ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 2, 2],
+                "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 7,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["time", "y", "x"],
+                "attributes": attrs,
+            }))
+            .unwrap()
+        };
+        let meta_3d_valid = make_3d(serde_json::json!({}));
+        let meta_3d_masked = make_3d(serde_json::json!({"_FillValue": 7}));
+        let dims_3d = crate::select::arrange_dims(&meta_3d_valid).unwrap();
+        let t0 = u16_bytes(&[1, 3, 2, 4]);
+        let mut sparse_3d = MemoryStore::new();
+        sparse_3d.insert("t3/c/0/0/0", t0.clone());
+        let mut explicit_3d = MemoryStore::new();
+        explicit_3d.insert("t3/c/0/0/0", t0);
+        explicit_3d.insert("t3/c/1/0/0", fill_chunk.clone());
+
+        let slices = [
+            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: true },
+        ];
+        let tr_sparse = TemporalWindowRequest::new(
+            "t3",
+            &meta_3d_valid,
+            &dims_3d,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&sparse_3d)
+        .await
+        .unwrap();
+        let tr_explicit = TemporalWindowRequest::new(
+            "t3",
+            &meta_3d_valid,
+            &dims_3d,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&explicit_3d)
+        .await
+        .unwrap();
+        // Mean of [1, 7] = 4.0, [3, 7] = 5.0, [2, 7] = 4.5, [4, 7] = 5.5
+        for (x, y, want) in [(0, 0, 4.0), (1, 0, 5.0), (0, 1, 4.5), (1, 1, 5.5)] {
+            assert_eq!(tr_sparse.sample_f64_checked(x, y), want);
+            assert_eq!(tr_explicit.sample_f64_checked(x, y), want);
+        }
+
+        // Control: CF `_FillValue: 7` masks t=1 in BOTH sparse and explicit 3D stores -> mean equals t=0.
+        let tr_cf_sparse = TemporalWindowRequest::new(
+            "t3",
+            &meta_3d_masked,
+            &dims_3d,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&sparse_3d)
+        .await
+        .unwrap();
+        let tr_cf_explicit = TemporalWindowRequest::new(
+            "t3",
+            &meta_3d_masked,
+            &dims_3d,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&explicit_3d)
+        .await
+        .unwrap();
+        for (x, y, want) in [(0, 0, 1.0), (1, 0, 3.0), (0, 1, 2.0), (1, 1, 4.0)] {
+            assert_eq!(tr_cf_sparse.sample_f64_checked(x, y), want);
+            assert_eq!(tr_cf_explicit.sample_f64_checked(x, y), want);
+        }
+
+        // Timeseries tz slab for tz=1 (unwritten in sparse_3d) materializes 7 when valid, None when CF-masked.
+        let plan_valid =
+            TemporalChunkPlan::new(&meta_3d_valid, &dims_3d, 0, &[], &slices, None, false).unwrap();
+        let plan_masked =
+            TemporalChunkPlan::new(&meta_3d_masked, &dims_3d, 0, &[], &slices, None, false)
+                .unwrap();
+        let idx_cache = ShardIndexCache::new();
+        let slab_valid = read_timeseries_tz_slab(
+            &sparse_3d,
+            &TimeseriesTzSlabRequest {
+                array_prefix: "t3",
+                meta: &meta_3d_valid,
+                plan: &plan_valid,
+                index_cache: &idx_cache,
+                tz_pos: 1,
+                spatial_coords: &[(0, 0)],
+                max_concurrency: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let bytes = slab_valid.chunks[0].as_deref().expect("unwritten v3 slab chunk must materialize");
+        assert_eq!(plan_valid.decode_sample(bytes, 0, 0, 0), 7.0);
+        let slab_masked = read_timeseries_tz_slab(
+            &sparse_3d,
+            &TimeseriesTzSlabRequest {
+                array_prefix: "t3",
+                meta: &meta_3d_masked,
+                plan: &plan_masked,
+                index_cache: &idx_cache,
+                tz_pos: 1,
+                spatial_coords: &[(0, 0)],
+                max_concurrency: 2,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(slab_masked.chunks[0].is_none(), "CF-masked unwritten v3 slab chunk must stay None");
+
+        // 4. Zarr v2 control: storage `fill_value: 7` IS nodata, so unwritten chunk stays masked.
+        let meta_v2 = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,4],"chunks":[2,2],"dtype":"<u2","compressor":null,"fill_value":7,"order":"C","filters":null}"#,
+            None,
+        )
+        .unwrap();
+        let mut v2_store = MemoryStore::new();
+        v2_store.insert("v2/0.0", left);
+        let wb_v2 = read_chunk_window(&v2_store, "v2", &meta_v2, 0, 0, 4, 2)
+            .await
+            .unwrap();
+        assert_eq!(wb_v2.sample_f64_checked(0, 0), 1.0);
+        assert!(wb_v2.blocks[1].is_none());
+        assert!(wb_v2.sample_f64_checked(2, 0).is_nan());
+
+        // 5. complex64 unwritten chunk with `fill_value = _FillValue = [3, 4]` stays masked (None).
+        let meta_c64_masked = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "complex64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": [3.0, 4.0],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": [3.0, 4.0]},
+        }))
+        .unwrap();
+        let empty = MemoryStore::new();
+        let wb_c64 = read_chunk_window(&empty, "c64", &meta_c64_masked, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(
+            wb_c64.blocks[0].is_none(),
+            "complex64 unwritten chunk with fill_value == _FillValue == [3, 4] must stay masked"
+        );
+
+        // 6. uint64 unwritten chunk with `fill_value = _FillValue = 9007199254740993` (2^53 + 1)
+        //    stays masked in temporal reduction (exact u64 comparison, no f64 rounding collision).
+        let meta_u64_t = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2, 2],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9007199254740993u64,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["time", "y", "x"],
+            "attributes": {"_FillValue": 9007199254740993u64},
+        }))
+        .unwrap();
+        let dims_u64_t = crate::select::arrange_dims(&meta_u64_t).unwrap();
+        let mut u64_t_store = MemoryStore::new();
+        let u64_t0: Vec<u8> = [10u64, 20, 30, 40]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        u64_t_store.insert("u64t/c/0/0/0", u64_t0);
+        let tr_u64 = TemporalWindowRequest::new(
+            "u64t",
+            &meta_u64_t,
+            &dims_u64_t,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&u64_t_store)
+        .await
+        .unwrap();
+        assert_eq!(tr_u64.sample_f64_checked(0, 0), 10.0);
+        assert_eq!(tr_u64.sample_f64_checked(1, 1), 40.0);
+
+        // 7. Float16 unwritten chunk with `fill_value = _FillValue = 1.00048830` stays masked
+        //    in both spatial and temporal reads (unified half::f16::from_f64 rounding).
+        let meta_f16_2d = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "float16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 1.00048830,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 1.00048830},
+        }))
+        .unwrap();
+        let wb_f16 = read_chunk_window(&empty, "f16", &meta_f16_2d, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(
+            wb_f16.blocks[0].is_none(),
+            "Float16 unwritten chunk with fill_value == _FillValue == 1.00048830 must stay masked"
+        );
+        let meta_f16_3d = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2, 2],
+            "data_type": "float16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 1.00048830,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["time", "y", "x"],
+            "attributes": {"_FillValue": 1.00048830},
+        }))
+        .unwrap();
+        let dims_f16_3d = crate::select::arrange_dims(&meta_f16_3d).unwrap();
+        let tr_f16 = TemporalWindowRequest::new(
+            "f16t",
+            &meta_f16_3d,
+            &dims_f16_3d,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 2, 2),
+        )
+        .read_temporal_window(&empty)
+        .await
+        .unwrap();
+        assert!(
+            tr_f16.blocks[0].is_none(),
+            "Float16 temporal unwritten chunks with fill_value == _FillValue == 1.00048830 must stay masked"
+        );
     }
 }
