@@ -52,6 +52,7 @@ S3, GCS, Azure, and HTTP behavior is set through the same environment variables 
 | `COGZILLA_CACHE_MB` | Decoded-block cache size in MiB (Tier 1, RAM; default `256`; overridden by `--cache-mb`). |
 | `COGZILLA_TILE_CACHE_MB` | Encoded-tile LRU micro-cache size in MiB (Tier 0, RAM; default `0`; overridden by `--tile-cache-mb`). |
 | `COGZILLA_DISK_CACHE_DIR`, `COGZILLA_DISK_CACHE_MB` | Tier 2 persistent compressed-block disk cache directory and cap in MiB (default `0` = disabled; overridden by `--disk-cache-dir` / `--disk-cache-mb`). |
+| `COGZILLA_MAX_WORKING_MEM_MB` | Process-wide transient working-memory budget in MiB (`0` disables the cap / unlimited). When unset, auto-sizes from detected RAM (`AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, then on Linux the tightest cgroup v2 `memory.max` / cgroup v1 `memory.limit_in_bytes` ancestor or `/proc/meminfo` `MemTotal`): `headroom = ram - (cache_mb + tile_cache_mb + 128 MiB)`, `floor = clamp(ram / 4, 64 MiB, 256 MiB).min(max(headroom, 32 MiB))`, `budget = clamp(headroom / 2, floor, 16 GiB)`. On non-Linux hosts (macOS / Windows) without `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, falls back to a fixed `2 GiB` (`2048 MiB`). Requests whose estimated working set exceeds the total budget fail with `413 Payload Too Large`; when concurrent requests temporarily exhaust the budget, new heavy requests fail with `503 Service Unavailable` and `Retry-After: 1`. |
 | `COGZILLA_MOSAIC` | Pre-registered spatial mosaic catalogs as comma-separated `name=path` entries (overridden by `--mosaic`). Startup catalogs are protected from HTTP `POST /mosaic/register` overwrites and `DELETE /mosaic/{name}` (`403`) unless `COGZILLA_ALLOW_OVERWRITE_STARTUP_MOSAICS=true`. |
 | `COGZILLA_ALLOW_OVERWRITE_STARTUP_MOSAICS` | Set to `true` or `1` to allow HTTP `POST /mosaic/register` and `DELETE /mosaic/{name}` to overwrite or remove startup `--mosaic` / `COGZILLA_MOSAIC` catalogs (default `false`). |
 | `COGZILLA_MAX_REGISTERED_MOSAIC_BYTES` | Maximum cumulative memory bytes held by dynamically registered mosaic catalogs via `POST /mosaic/register` (default `67108864` / 64 MiB; requests exceeding the cap return `507 Insufficient Storage`). |
@@ -91,6 +92,24 @@ S3, GCS, Azure, and HTTP behavior is set through the same environment variables 
 | `COGZILLA_SHUTDOWN_TIMEOUT_SECS` | Maximum seconds to wait for in-flight HTTP connections to drain on `SIGINT`/`SIGTERM` before forcing exit (default `15`). |
 | `COGZILLA_GIT_SHA` | Optional git commit SHA (≥ 7 hex characters) baked into container builds and surfaced in server build metadata. |
 | `RUST_LOG` | Log level, for example `info` (the default) or `cogzilla_api=debug` for per-request structured access logs (`request_id`, `method`, `path`, `status`, `dur_ms`). `5xx` failures are always logged at `warn`, and every response carries `X-Request-Id` (echoing a valid caller header or generating one). |
+
+### Built-in safety limits
+
+In addition to the configurable environment variables above, `cogzilla` enforces the following fixed safety caps to prevent unbounded memory or metadata fan-out:
+
+| Limit | Value | When hit (client response / behavior) |
+| :--- | :--- | :--- |
+| Working-memory reserve threshold | `8 MiB` | Requests with estimated working memory `< 8 MiB` (such as standard 256×256 and 512×512 tiles) bypass `COGZILLA_MAX_WORKING_MEM_MB` admission so normal tile traffic is not shed by heavy `/bbox`, `/feature`, or `/statistics` bursts. |
+| Working-memory overload retry hint | `Retry-After: 1` | Returned on `503 Service Unavailable` when concurrent requests temporarily exhaust `COGZILLA_MAX_WORKING_MEM_MB`. |
+| `FeatureCollection` `/statistics` busy retries | `2` retries / feature | When a parallel feature worker hits working-memory exhaustion, parallelism is throttled and the feature is retried up to `2` times before returning `503 Service Unavailable` (`Retry-After: 1`). |
+| Zarr unconsolidated hierarchy node cap | `4,096` nodes | `400 Bad Request` (`{"detail": "..."}`) during unconsolidated directory-walk discovery. |
+| Zarr unconsolidated hierarchy metadata cap | `64 MiB` | `400 Bad Request` (`{"detail": "..."}`) when cumulative raw metadata during unconsolidated discovery exceeds 64 MiB. |
+| Zarr implicit time-slice cap | `65,536` slices | `400 Bad Request` (`{"detail": "..."}`) when an implicit coordinate-free time axis exceeds 65,536 slices. |
+| `f64` `First` mosaic working-set cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`); reduce output width, height, or band count. |
+| Mosaic / pgSTAC pixel-selection working cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`) for pixel-selection accumulators exceeding 512 MiB. |
+| Mosaic / pgSTAC held-scene buffer cap | `256 MiB` | `400 Bad Request` (`{"detail": "..."}`) for stateful selections (`median`, `percentile`, `medoid`, etc.) holding > 256 MiB of scene buffers. |
+| Mosaic wide-dtype prescan scene cap | `63` additional scenes | No error; up to 63 scenes after the first (64 total, 8 concurrent opens) are probed when inferring widened output sample types (`f32`/`f64`/`u16` PNG). |
+| Thread-local scratch retention trims | `8 MiB` (expression VM), `4 MiB` (focal / encoder) | No client error; thread-local scratch buffers exceeding these thresholds are dropped after the render rather than retained in TLS. |
 
 ### pgSTAC database
 
