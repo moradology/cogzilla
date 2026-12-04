@@ -1,6 +1,6 @@
 //! Thin `/stac/asset_statistics` and `GET /stac/statistics` handlers delegating to [`cogzilla_tiler::stac`].
 
-use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_poly, target_grid_asset};
+use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_multi_epoch_raw, resolve_stac_poly, target_grid_asset};
 use crate::stac::ResolvedAssets;
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -14,7 +14,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_asset_selected_bands, stac_entry_options, stac_stats_band_math};
 use crate::stac::StacSource;
 use std::sync::Arc;
-use cogzilla_tiler::stac::route_ops::{assemble_asset_statistics_map, describe_multi_epoch_expr_parts};
+use cogzilla_tiler::stac::route_ops::{ResolvedStacRaw, assemble_asset_statistics_map, describe_multi_epoch_expr_parts};
 use cogzilla_tiler::stac::server_helpers::{
     check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map,
 };
@@ -30,12 +30,18 @@ pub(super) async fn handle_asset_statistics(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, None, pq.nodata, true).await?;
     let stats_opts = build_stats_options(pq, false)?;
-    let entry_opts: Vec<_> = match raw.plan {
-        Some(ref plan) => plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect(),
-        None => stac_entry_options(pq, &raw.names),
+    let (names, assets, entry_opts) = match raw {
+        ResolvedStacRaw::Multi(multi) => {
+            let entry_opts = multi.selection_opts();
+            (multi.plan.qualified_names, multi.resolved.as_polymorphic(), entry_opts)
+        }
+        ResolvedStacRaw::Single { names, resolved, .. } => {
+            let entry_opts = stac_entry_options(pq, &names);
+            (names, resolved.as_polymorphic(), entry_opts)
+        }
     };
-    let ordered = fanout_per_asset_stats_native(&engine.tiler, raw.resolved.as_polymorphic(), &entry_opts, &stats_opts, pq.max_size, None, false, pq.unscale, pq.nodata, None, true).await?;
-    Ok((Bytes::from(assemble_asset_statistics_map(raw.names, ordered, &entry_opts, |name| stac_asset_selected_bands(pq, name)).to_string()), "application/json"))
+    let ordered = fanout_per_asset_stats_native(&engine.tiler, assets, &entry_opts, &stats_opts, pq.max_size, None, false, pq.unscale, pq.nodata, None, true).await?;
+    Ok((Bytes::from(assemble_asset_statistics_map(names, ordered, &entry_opts, |name| stac_asset_selected_bands(pq, name)).to_string()), "application/json"))
 }
 
 pub(super) async fn handle_get_statistics(
@@ -97,14 +103,11 @@ async fn handle_get_statistics_multi_epoch(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let (_, is_spatial_alg) = check_stats_algorithm(pq_stac.algorithm.as_deref(), true)?;
     if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
-        let raw = resolve_stac_epochs_raw(engine, stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
-        let plan = raw.plan.ok_or_else(|| {
-            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
-        })?;
-        let entry_opts: Vec<_> = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
-        let ordered = fanout_per_asset_stats_native(&engine.tiler, raw.resolved.as_polymorphic(), &entry_opts, &build_stats_options(&pq_stac, false)?, pq_stac.max_size, None, false, pq_stac.unscale, pq_stac.nodata, None, false).await?;
+        let multi = resolve_stac_multi_epoch_raw(engine, stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
+        let entry_opts = multi.selection_opts();
+        let ordered = fanout_per_asset_stats_native(&engine.tiler, multi.resolved.as_polymorphic(), &entry_opts, &build_stats_options(&pq_stac, false)?, pq_stac.max_size, None, false, pq_stac.unscale, pq_stac.nodata, None, false).await?;
         let fallback_bidx: &[u16] = if pq_stac.asset_entries.len() > 1 { &pq_stac.bidx } else { &[] };
-        return Ok((Bytes::from(merge_per_asset_stats(&raw.names, ordered, &entry_opts, pq_stac.asset_as_band, fallback_bidx).to_string()), "application/json"));
+        return Ok((Bytes::from(merge_per_asset_stats(&multi.plan.qualified_names, ordered, &entry_opts, pq_stac.asset_as_band, fallback_bidx).to_string()), "application/json"));
     }
 
     let ortho_def = cogzilla_tiler::ortho::OrthoOptions::default();

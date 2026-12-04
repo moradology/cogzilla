@@ -346,17 +346,82 @@ pub fn describe_multi_epoch_expr_parts(
         .collect()
 }
 
-/// Resolved raw STAC items, assets, and optional multi-epoch plan before band/slot expansion.
+/// Resolved multi-epoch STAC items, opened assets, and their validated plan.
 #[derive(Debug)]
-pub struct ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
+pub struct ResolvedMultiEpoch<S: ByteStore = cogzilla_io::CogStore> {
     pub items: Vec<Arc<crate::stac::StacItem>>,
-    pub names: Vec<String>,
     pub resolved: crate::stac::native_assets::NativeResolvedAssets<S>,
-    pub rewritten_expr: Option<String>,
-    pub plan: Option<crate::stac::MultiEpochPlan>,
-    pub slot_epochs: Vec<usize>,
-    pub referenced_epochs: Vec<usize>,
-    pub footprint_mode: EpochFootprintMode,
+    pub plan: crate::stac::MultiEpochPlan,
+}
+
+impl<S: ByteStore> ResolvedMultiEpoch<S> {
+    pub fn slot_epochs(&self) -> Vec<usize> {
+        self.plan.selections.iter().map(|s| s.epoch_1based).collect()
+    }
+
+    pub fn selection_opts(&self) -> Vec<(Option<String>, Option<Vec<u16>>)> {
+        self.plan
+            .selections
+            .iter()
+            .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
+            .collect()
+    }
+}
+
+/// Resolved raw STAC items and opened assets before band/slot expansion.
+#[derive(Debug)]
+pub enum ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
+    Single {
+        item: Arc<crate::stac::StacItem>,
+        names: Vec<String>,
+        resolved: crate::stac::native_assets::NativeResolvedAssets<S>,
+        rewritten_expr: Option<String>,
+    },
+    Multi(ResolvedMultiEpoch<S>),
+}
+
+impl<S: ByteStore> ResolvedStacRaw<S> {
+    pub fn items(&self) -> &[Arc<crate::stac::StacItem>] {
+        match self {
+            Self::Single { item, .. } => std::slice::from_ref(item),
+            Self::Multi(m) => &m.items,
+        }
+    }
+
+    pub fn names(&self) -> &[String] {
+        match self {
+            Self::Single { names, .. } => names,
+            Self::Multi(m) => &m.plan.qualified_names,
+        }
+    }
+
+    pub fn resolved(&self) -> &crate::stac::native_assets::NativeResolvedAssets<S> {
+        match self {
+            Self::Single { resolved, .. } => resolved,
+            Self::Multi(m) => &m.resolved,
+        }
+    }
+
+    pub fn slot_epochs(&self) -> Vec<usize> {
+        match self {
+            Self::Single { names, .. } => vec![1usize; names.len()],
+            Self::Multi(m) => m.slot_epochs(),
+        }
+    }
+
+    pub fn referenced_epochs(&self) -> &[usize] {
+        match self {
+            Self::Single { .. } => &[1],
+            Self::Multi(m) => &m.plan.referenced_epochs,
+        }
+    }
+
+    pub fn footprint_mode(&self) -> EpochFootprintMode {
+        match self {
+            Self::Single { .. } => EpochFootprintMode::Union,
+            Self::Multi(m) => m.plan.footprint_mode,
+        }
+    }
 }
 
 /// Resolved and band-expanded STAC assets ready for rendering or statistics.
@@ -372,6 +437,15 @@ pub struct ResolvedStacExpanded<S: ByteStore = cogzilla_io::CogStore> {
     pub slot_descriptions: Option<Vec<String>>,
     pub selection_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
     pub rewritten_expr: Option<String>,
+}
+
+impl<S: ByteStore> ResolvedStacExpanded<S> {
+    /// Whether global `bidx` selectors were superseded by a rewritten expression or per-asset
+    /// `bidx` selections during expansion.
+    pub fn clears_global_bidx(&self) -> bool {
+        self.rewritten_expr.is_some()
+            || self.selection_opts.iter().any(|(_, bidx)| bidx.is_some())
+    }
 }
 
 fn collect_cached_items(
@@ -508,47 +582,32 @@ pub fn build_stac_info_geojson(
     serde_json::json!({ "type": "Feature", "geometry": geom, "properties": props })
 }
 
-/// Finalize a multi-epoch [`ResolvedStacRaw`] into a [`ResolvedStacExpanded`] and return whether
-/// `pq.bidx` should be cleared.
+/// Finalize a [`ResolvedMultiEpoch`] into a [`ResolvedStacExpanded`].
 pub fn finalize_multi_epoch_render(
-    raw: ResolvedStacRaw,
+    raw: ResolvedMultiEpoch,
     expr_orig: Option<&str>,
     asset_as_band: bool,
-) -> Result<(ResolvedStacExpanded, bool), TilerError> {
-    let Some(plan) = raw.plan else {
-        return Err(TilerError::BadRequest(
-            "internal error: multi-epoch plan missing".into(),
-        ));
-    };
-    let selection_opts = plan
-        .selections
-        .iter()
-        .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
-        .collect();
+) -> Result<ResolvedStacExpanded, TilerError> {
+    let selection_opts = raw.selection_opts();
     let pre_assets = raw.resolved.as_polymorphic();
     let tiler_assets: Vec<_> = pre_assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &tiler_assets, asset_as_band);
+    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&raw.plan, &tiler_assets, asset_as_band);
     let (assets, slot_bands, rewritten_expr, slot_descriptions) =
         crate::stac::native_assets::finalize_multi_epoch_expr_native(
-            &raw.items, &plan, pre_assets, expr_orig, asset_as_band,
+            &raw.items, &raw.plan, pre_assets, expr_orig, asset_as_band,
         )?;
-    let clear_bidx = rewritten_expr.is_some()
-        || plan.selections.iter().any(|s| s.explicit_bidx.is_some());
-    Ok((
-        ResolvedStacExpanded {
-            items: raw.items,
-            names: raw.names,
-            assets,
-            slot_bands,
-            slot_epochs,
-            referenced_epochs: raw.referenced_epochs,
-            footprint_mode: raw.footprint_mode,
-            slot_descriptions: Some(slot_descriptions),
-            selection_opts,
-            rewritten_expr,
-        },
-        clear_bidx,
-    ))
+    Ok(ResolvedStacExpanded {
+        items: raw.items,
+        names: raw.plan.qualified_names,
+        assets,
+        slot_bands,
+        slot_epochs,
+        referenced_epochs: raw.plan.referenced_epochs,
+        footprint_mode: raw.plan.footprint_mode,
+        slot_descriptions: Some(slot_descriptions),
+        selection_opts,
+        rewritten_expr,
+    })
 }
 
 #[cfg(test)]
@@ -1380,25 +1439,7 @@ mod tests {
         let item1 = make_stac_item("e1", None, None, &["red"]);
         let item2 = make_stac_item("e2", None, None, &["red"]);
 
-        // 1. Missing plan -> BadRequest.
-        let raw_no_plan = ResolvedStacRaw {
-            items: vec![Arc::clone(&item1), Arc::clone(&item2)],
-            names: vec!["t1:red".into(), "t2:red".into()],
-            resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog), Arc::clone(&cog)]),
-            rewritten_expr: None,
-            plan: None,
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Intersection,
-        };
-        let err = finalize_multi_epoch_render(raw_no_plan, None, false)
-            .expect_err("missing plan must fail");
-        assert!(
-            matches!(err, TilerError::BadRequest(ref msg) if msg.contains("multi-epoch plan missing")),
-            "got {err:?}"
-        );
-
-        // 2. Asset count mismatch between plan.selections (2) and resolved (1) -> BadRequest.
+        // Asset count mismatch between plan.selections (2) and resolved (1) -> BadRequest.
         let specs = vec![AssetSpec::named("t1_red"), AssetSpec::named("t2_red")];
         let plan = plan_multi_epoch_stac(
             &[Arc::clone(&item1), Arc::clone(&item2)],
@@ -1408,15 +1449,10 @@ mod tests {
             &[],
         )
         .expect("plan");
-        let raw_mismatch = ResolvedStacRaw {
+        let raw_mismatch = ResolvedMultiEpoch {
             items: vec![item1, item2],
-            names: plan.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![cog]),
-            rewritten_expr: None,
-            plan: Some(plan),
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Intersection,
+            plan,
         };
         let err_mismatch = finalize_multi_epoch_render(raw_mismatch, None, false)
             .expect_err("asset count mismatch must fail");
@@ -1445,7 +1481,7 @@ mod tests {
         let item1 = make_stac_item("e1", None, None, &["rgb"]);
         let item2 = make_stac_item("e2", None, None, &["rgb"]);
 
-        // Case A: Multi-epoch expression rewriting sets rewritten_expr and clear_bidx = true.
+        // Case A: Multi-epoch expression rewriting sets rewritten_expr and clears_global_bidx().
         let expr = "t2_rgb_b2 - t1_rgb_b1";
         let plan_expr = plan_multi_epoch_stac(
             &[Arc::clone(&item1), Arc::clone(&item2)],
@@ -1455,19 +1491,14 @@ mod tests {
             &[],
         )
         .expect("plan expr");
-        let raw_expr = ResolvedStacRaw {
+        let raw_expr = ResolvedMultiEpoch {
             items: vec![Arc::clone(&item1), Arc::clone(&item2)],
-            names: plan_expr.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog1), Arc::clone(&cog2)]),
-            rewritten_expr: None,
-            plan: Some(plan_expr),
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Intersection,
+            plan: plan_expr,
         };
-        let (exp_expr, clear_bidx) =
+        let exp_expr =
             finalize_multi_epoch_render(raw_expr, Some(expr), false).expect("finalize expr");
-        assert!(clear_bidx, "rewritten expression must set clear_bidx");
+        assert!(exp_expr.clears_global_bidx(), "rewritten expression must clear global bidx");
         assert!(exp_expr.rewritten_expr.is_some());
         assert_eq!(exp_expr.assets.len(), 4);
         assert_eq!(exp_expr.slot_bands, Some(vec![1, 2, 1, 2]));
@@ -1487,15 +1518,10 @@ mod tests {
             &[],
         )
         .expect("plan aab err");
-        let raw_aab_err = ResolvedStacRaw {
+        let raw_aab_err = ResolvedMultiEpoch {
             items: vec![Arc::clone(&item1), Arc::clone(&item2)],
-            names: plan_aab_err.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog1), Arc::clone(&cog2)]),
-            rewritten_expr: None,
-            plan: Some(plan_aab_err),
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Union,
+            plan: plan_aab_err,
         };
         let err_aab = finalize_multi_epoch_render(raw_aab_err, None, true)
             .expect_err("asset_as_band on multiband assets must fail");
@@ -1504,7 +1530,7 @@ mod tests {
             "got {err_aab:?}"
         );
 
-        // Case B2: asset_as_band = true on single-band assets -> 1 slot per asset, clear_bidx = false.
+        // Case B2: asset_as_band = true on single-band assets -> 1 slot per asset, clears_global_bidx = false.
         let uri_1b = "mem://fin_1band.tif";
         let store_1b = MemoryByteStore::new();
         store_1b.insert(
@@ -1521,25 +1547,20 @@ mod tests {
             &[],
         )
         .expect("plan aab");
-        let raw_aab = ResolvedStacRaw {
+        let raw_aab = ResolvedMultiEpoch {
             items: vec![Arc::clone(&item1), Arc::clone(&item2)],
-            names: plan_aab.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog_1b), cog_1b]),
-            rewritten_expr: None,
-            plan: Some(plan_aab),
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Union,
+            plan: plan_aab,
         };
-        let (exp_aab, clear_aab) =
+        let exp_aab =
             finalize_multi_epoch_render(raw_aab, None, true).expect("finalize asset_as_band");
-        assert!(!clear_aab);
+        assert!(!exp_aab.clears_global_bidx());
         assert!(exp_aab.rewritten_expr.is_none());
         assert_eq!(exp_aab.assets.len(), 2);
         assert_eq!(exp_aab.slot_epochs, vec![1, 2]);
-        assert_eq!(exp_aab.footprint_mode, EpochFootprintMode::Union);
+        assert_eq!(exp_aab.footprint_mode, EpochFootprintMode::Intersection);
 
-        // Case C: No expression, explicit per-asset bidx -> clear_bidx = true and selection_opts preserved.
+        // Case C: No expression, explicit per-asset bidx -> clears_global_bidx = true and selection_opts preserved.
         let specs_bidx = vec![
             AssetSpec {
                 name: "t1_rgb".to_string(),
@@ -1556,19 +1577,14 @@ mod tests {
             &[],
         )
         .expect("plan explicit bidx");
-        let raw_bidx = ResolvedStacRaw {
+        let raw_bidx = ResolvedMultiEpoch {
             items: vec![Arc::clone(&item1), Arc::clone(&item2)],
-            names: plan_bidx.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog1), Arc::clone(&cog2)]),
-            rewritten_expr: None,
-            plan: Some(plan_bidx),
-            slot_epochs: vec![1, 2],
-            referenced_epochs: vec![1, 2],
-            footprint_mode: EpochFootprintMode::Intersection,
+            plan: plan_bidx,
         };
-        let (exp_bidx, clear_bidx_flag) =
+        let exp_bidx =
             finalize_multi_epoch_render(raw_bidx, None, false).expect("finalize explicit bidx");
-        assert!(clear_bidx_flag, "explicit_bidx must set clear_bidx");
+        assert!(exp_bidx.clears_global_bidx(), "explicit_bidx must clear global bidx");
         assert!(exp_bidx.rewritten_expr.is_none());
         assert_eq!(exp_bidx.selection_opts[0], (None, Some(vec![2])));
         assert_eq!(exp_bidx.selection_opts[1], (None, None));
@@ -1580,19 +1596,14 @@ mod tests {
         let plan_single =
             plan_multi_epoch_stac(std::slice::from_ref(&item1), &single_spec, &[], None, &[])
                 .expect("single-epoch plan");
-        let raw_single = ResolvedStacRaw {
+        let raw_single = ResolvedMultiEpoch {
             items: vec![item1],
-            names: plan_single.qualified_names.clone(),
             resolved: NativeResolvedAssets::AllCog(vec![cog1]),
-            rewritten_expr: None,
-            plan: Some(plan_single),
-            slot_epochs: vec![1],
-            referenced_epochs: vec![1],
-            footprint_mode: EpochFootprintMode::Intersection,
+            plan: plan_single,
         };
-        let (exp_single, clear_single) =
+        let exp_single =
             finalize_multi_epoch_render(raw_single, None, false).expect("finalize single epoch");
-        assert!(!clear_single);
+        assert!(!exp_single.clears_global_bidx());
         assert_eq!(exp_single.assets.len(), 2);
         assert_eq!(exp_single.slot_bands, Some(vec![1, 2]));
         assert_eq!(exp_single.slot_epochs, vec![1, 1]);
