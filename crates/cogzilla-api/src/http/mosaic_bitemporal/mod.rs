@@ -41,8 +41,8 @@ use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
-pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, raw_query: &str) -> Result<Arc<dyn SceneCatalog>, EngineError> {
-    let opts = super::mosaic_render::geoparquet_opts_from_query(raw_query);
+pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, pq: &ParsedQuery) -> Result<Arc<dyn SceneCatalog>, EngineError> {
+    let opts = super::mosaic_render::geoparquet_opts_from_pq(pq);
     resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await
 }
 

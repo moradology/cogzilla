@@ -149,11 +149,11 @@ where
     if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) { return to_http_response(engine, Err(e), if_none_match); }
     let (cat_res, sub): (Result<Arc<dyn SceneCatalog>, EngineError>, &[&str]) = match segs {
         ["mosaicjson", rest @ ..] => (match pq.urls.first() {
-            Some(u) => super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, u, raw_query).await,
+            Some(u) => super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, u, &pq).await,
             None => Err(EngineError::BadRequest("missing ?url=".into())),
         }, rest),
         ["mosaic", "tiles", ..] => (if pq.urls.len() == 1 {
-            super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, &pq.urls[0], raw_query).await
+            super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, &pq.urls[0], &pq).await
         } else { Err(EngineError::BadRequest("temporal mosaic differencing requires a single ?url= catalog".into())) }, &segs[1..]),
         ["mosaic", cat_name, rest @ ..] => (
             engine

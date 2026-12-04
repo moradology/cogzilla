@@ -3,7 +3,7 @@ use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
-use crate::http::query::push_sel_spec;
+use crate::http::query::{ZarrParams, apply_zarr_param, push_sel_spec};
 use crate::http::query::parse_ext::parse_extended_param;
 use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
@@ -177,13 +177,28 @@ fn apply_algorithm_params_obj(
 }
 
 pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
+    parse_query_inner(q, None)
+}
+
+pub(super) fn parse_query_with_zarr(q: Option<&str>, zarr: &mut ZarrParams) -> ParsedQuery {
+    parse_query_inner(q, Some(zarr))
+}
+
+fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
     let mut pq_errors: Vec<QueryParseError> = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
-        let Some((k, v)) = pair.split_once('=') else { continue };
+        let kv = pair.split_once('=');
+        let (k, v) = kv.unwrap_or((pair, ""));
         let k = query_key(k);
         let k = k.as_ref();
+        if let Some(zp) = zarr.as_deref_mut() {
+            apply_zarr_param(zp, k, v);
+        }
+        if kv.is_none() {
+            continue;
+        }
         pq.keys.push(k.to_string());
         let mut bad = |what: &str| {
             pq_errors.push(QueryParseError::invalid_value(

@@ -28,33 +28,8 @@ pub(super) struct ZarrQuery {
     pub(super) stats_opts: Result<crate::stats::StatsOptions, Arc<crate::engine::EngineError>>,
 }
 
-/// Split comma-separated `dim1=val1,dim2=val2` selector strings when every comma-separated
-/// component contains `=` while preserving single-dim selectors (matching STAC `push_sel_spec`).
-fn expand_sel_specs(raw: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(raw.len());
-    for spec in raw {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.contains(',') && trimmed.split(',').all(|part| part.contains('=')) {
-            out.extend(
-                trimmed
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string),
-            );
-        } else {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
 impl ZarrQuery {
-    pub(super) fn from_parts(common: RequestParams, mut zp: ZarrParams) -> Self {
-        zp.sel = expand_sel_specs(zp.sel);
+    pub(super) fn from_parts(common: RequestParams, zp: ZarrParams) -> Self {
         let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(Arc::new);
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
@@ -140,7 +115,7 @@ impl ZarrQuery {
             .or(self.zp.bidx);
         Ok(ZarrOpenOpts {
             icechunk_ref,
-            sel: if require_pinned { self.zp.sel.clone() } else { Vec::new() },
+            sel: if require_pinned { self.common.zarr_sel.clone() } else { Vec::new() },
             bidx_0based: if require_pinned { first_bidx } else { None },
             decode_times: self.zp.decode_times,
             temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
@@ -172,7 +147,7 @@ pub(super) fn resolve_zarr_band_selections(
             return Ok(vec![("b1".to_string(), reader.selection.clone())]);
         }
         if sel_var.dims.non_spatial.len() == 1 {
-            if !q.zp.sel.is_empty() {
+            if !q.common.zarr_sel.is_empty() {
                 if q.common.bidx.len() > 1 || q.common.bidx[0] != 1 {
                     return Err(ZarrError::InvalidSelection {
                         detail: "cannot combine sel= with multiple or >1 bidx on a single non-spatial dimension"
@@ -200,7 +175,7 @@ pub(super) fn resolve_zarr_band_selections(
     if let Some(expr_raw) = q.common.expr_raw.as_deref()
         && !reader.selection.is_temporal()
         && sel_var.dims.non_spatial.len() == 1
-        && q.zp.sel.is_empty()
+        && q.common.zarr_sel.is_empty()
     {
         let max_band = zarr_expression_max_band(expr_raw);
         if max_band > 1 {
@@ -434,7 +409,7 @@ pub(super) async fn resolve_temporal_axis_and_slices(
     require_numeric_time: bool,
 ) -> Result<ResolvedTemporalAxis, ZarrError> {
     cogzilla_tiler::zarr::resolve_temporal_axis_and_slices(
-        store, hierarchy, group, sel_var, &q.zp.sel, q.zp.decode_times, require_numeric_time,
+        store, hierarchy, group, sel_var, &q.common.zarr_sel, q.zp.decode_times, require_numeric_time,
     )
     .await
 }
@@ -528,5 +503,38 @@ mod tests {
             zarr_render_spec_from_query(&q_tiff),
             Err(ZarrError::InvalidSelection { detail }) if detail == "bad tiff tile size"
         ));
+    }
+
+    #[test]
+    fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx() {
+        use crate::http::query::{FamilyParams, parse_zarr_request};
+        use cogzilla_tiler::deps::kernel::ResampleMode;
+
+        let to_zq = |qs: &str| {
+            let req = parse_zarr_request(qs);
+            let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+            ZarrQuery::from_parts(req.common, *zp)
+        };
+
+        let omitted = to_zq("url=/tmp/a.zarr");
+        assert_eq!(omitted.zp.resample, ResampleMode::Nearest);
+        assert!(!omitted.resample_explicit());
+
+        let explicit_nearest = to_zq("url=/tmp/a.zarr&resample=nearest");
+        assert_eq!(explicit_nearest.zp.resample, ResampleMode::Nearest);
+        assert!(explicit_nearest.resample_explicit());
+
+        let last_wins = to_zq("url=/tmp/a.zarr&resample=bilinear&reproject=cubic");
+        assert_eq!(last_wins.zp.resample, ResampleMode::Cubic);
+        assert!(last_wins.resample_explicit());
+
+        let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
+        let open_opts = wide_bidx.to_open_opts(true, false).unwrap();
+        assert_eq!(open_opts.bidx_0based, Some(70_000));
+
+        let normal_bidx = to_zq("url=/tmp/a.zarr&bidx=2&sel=time=2024-01-01,level=500");
+        let open_opts2 = normal_bidx.to_open_opts(true, false).unwrap();
+        assert_eq!(open_opts2.bidx_0based, Some(1));
+        assert_eq!(open_opts2.sel, vec!["time=2024-01-01", "level=500"]);
     }
 }

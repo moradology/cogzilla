@@ -109,23 +109,30 @@
         assert_eq!(c.format_param.as_deref(), Some("webp"));
         let FamilyParams::Zarr(zp) = zarr.family else { panic!("expected FamilyParams::Zarr") };
         assert_eq!((zp.variable.as_deref(), zp.group.as_deref()), (Some("temperature"), Some("surface")));
-        assert_eq!(zp.sel, vec!["time=2024-01-01", "level=500"]);
+        assert_eq!(c.zarr_sel, vec!["time=2024-01-01", "level=500"]);
         assert!(!zp.decode_times && zp.show_times);
     }
 
     #[test]
     fn zarr_request_preserves_error_inputs_precedence_and_u64_bidx() {
-        for (qs, want) in [("tilesize=0", Some(0)), ("tilesize=9999", Some(9999)), ("tilesize=abc", None)] {
-            assert_eq!(zarr_params(qs).tilesize, want, "{qs}");
+        for qs in ["tilesize=0", "tilesize=9999", "tilesize=abc"] {
+            let req = parse_zarr_request(qs);
+            assert!(
+                req.common.errors.iter().any(|e| e.is_invalid_param("tilesize")),
+                "expected invalid tilesize error for {qs}, got {:?}",
+                req.common.errors
+            );
         }
         assert_eq!(zarr_params("coord_crs=EPSG:9999").coord_crs_raw_epsg, Some(9999));
+        assert_eq!(zarr_params("dst_crs=32610").dst_crs_raw_epsg, Some(32610));
         assert_eq!(zarr_params("resampling=bilinear&reproject=cubic").resample, ResampleMode::Cubic);
         assert_eq!(zarr_params("reproject=bilinear&resampling=nearest").resample, ResampleMode::Nearest);
 
-        // bidx supports > u16::MAX (e.g. hourly ERA5) and is last-wins; rescale is last-wins.
+        // bidx supports > u16::MAX (e.g. hourly ERA5), float-formatted integers, and is last-wins; rescale is last-wins.
         let req = parse_zarr_request("bidx=1&bidx=70001&rescale=0,100&rescale=250,310");
         let FamilyParams::Zarr(zb) = req.family else { unreachable!() };
         assert_eq!(zb.bidx, Some(70_000));
+        assert_eq!(zarr_params("bidx=2.0").bidx, Some(1));
         assert_eq!(req.common.rescale.last().copied(), Some(RescaleSpec::Numeric(250.0, 310.0)));
 
         // Auto / percentile rescale tokens parse cleanly into RescaleSpec::Percentile and validate bounds.
@@ -266,4 +273,63 @@
         assert!(checked_scale_tilesize(4, 512).unwrap_err().to_string().contains("exceeding maximum 512"));
         assert!(checked_scale_tilesize(0, 2048).is_err());
         assert!(checked_scale_tilesize(5, 2048).is_err());
+    }
+
+    #[test]
+    fn zarr_single_pass_preserves_bare_keys_plus_sel_scale_and_crs() {
+        // Bare keys: common parsing skips them (not in keys), Zarr treats them as empty value.
+        // Literal '+' in assets is preserved via per-key decoding.
+        let req = parse_zarr_request(
+            "variable&group&assets=a+b&sel=time=2024-01-01,level=500&sel=band=1,2",
+        );
+        let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+        assert_eq!(zp.variable.as_deref(), Some(""));
+        assert_eq!(zp.group.as_deref(), Some(""));
+        assert_eq!(req.common.keys, vec!["assets", "sel", "sel"]);
+        assert_eq!(req.common.assets, vec!["a+b"]);
+        assert_eq!(
+            req.common.zarr_sel,
+            vec!["time=2024-01-01", "level=500", "band=1,2"]
+        );
+
+        // Scale vs tilesize precedence: last valid setting wins.
+        let s2 = parse_zarr_request("scale=2");
+        assert!(s2.common.has_explicit_tile_size());
+        assert_eq!(s2.common.tile_size, 512);
+
+        let s2_then_ts = parse_zarr_request("scale=2&tilesize=128");
+        assert_eq!(s2_then_ts.common.tile_size, 128);
+
+        let ts_then_s2 = parse_zarr_request("tilesize=128&scale=2");
+        assert_eq!(ts_then_s2.common.tile_size, 512);
+
+        // Numeric EPSG fallback for both coord_crs and dst_crs.
+        let crs_req = parse_zarr_request("coord_crs=EPSG:32610&dst_crs=4326");
+        let FamilyParams::Zarr(zc) = crs_req.family else { unreachable!() };
+        assert_eq!(zc.coord_crs_raw_epsg, Some(32610));
+        assert_eq!(zc.dst_crs_raw_epsg, Some(4326));
+    }
+
+    #[tokio::test]
+    async fn invalid_algorithm_params_422_matches_fastapi_json_shape() {
+        use http_body_util::BodyExt;
+        let resp = invalid_algorithm_params_422("{bad-json");
+        assert_eq!(resp.status(), hyper::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers().get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!({
+                "detail": [{
+                    "type": "value_error",
+                    "loc": ["query", "algorithm_params"],
+                    "msg": "Value error, invalid JSON content",
+                    "input": "{bad-json",
+                }]
+            })
+        );
     }

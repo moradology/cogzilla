@@ -41,16 +41,13 @@ pub(super) fn catalog_query_from_pq(
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }
 
-pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
-    let (pq, mut opts) = (
-        super::query::parse_query(Some(raw_query)),
-        cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
-    );
+pub(super) fn geoparquet_opts_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
+    let mut opts = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
     if !pq.assets.is_empty() {
-        opts.assets = pq.assets;
+        opts.assets = pq.assets.clone();
     }
     if !pq.collections.is_empty() {
-        opts.collections = pq.collections;
+        opts.collections = pq.collections.clone();
     }
     if let Some(n) = pq.scan_limit {
         opts.scan_limit = n;
@@ -212,21 +209,29 @@ mod tests {
     }
 
     #[test]
-    fn geoparquet_opts_from_query_parses_overrides_and_keeps_defaults() {
-        let def = geoparquet_opts_from_query("");
+    fn geoparquet_opts_from_pq_applies_overrides_and_keeps_defaults() {
+        let def = geoparquet_opts_from_pq(&parse_query(None));
         let expected_def = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
         assert_eq!(def.assets, expected_def.assets);
         assert_eq!(def.collections, expected_def.collections);
         assert_eq!(def.scan_limit, expected_def.scan_limit);
         assert_eq!(def.sort_by_datetime, expected_def.sort_by_datetime);
 
-        let opts = geoparquet_opts_from_query(
+        let pq = parse_query(Some(
             "assets=red,nir&collections=landsat&scan_limit=77&sort_by_datetime=false",
-        );
+        ));
+        let opts = geoparquet_opts_from_pq(&pq);
         assert_eq!(opts.assets, vec!["red", "nir"]);
         assert_eq!(opts.collections, vec!["landsat"]);
         assert_eq!(opts.scan_limit, 77);
         assert!(!opts.sort_by_datetime);
+
+        // Partial overrides leave untouched fields at GeoparquetOptions::default().
+        let partial = geoparquet_opts_from_pq(&parse_query(Some("scan_limit=15")));
+        assert_eq!(partial.assets, expected_def.assets);
+        assert_eq!(partial.collections, expected_def.collections);
+        assert_eq!(partial.scan_limit, 15);
+        assert_eq!(partial.sort_by_datetime, expected_def.sort_by_datetime);
     }
 
     #[test]

@@ -47,7 +47,6 @@ fn parse_zarr_epsg(v: &str) -> Option<u16> {
 pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
     pub(super) group: Option<String>,
-    pub(super) sel: Vec<String>,
     pub(super) snapshot: Option<String>,
     pub(super) branch: Option<String>,
     pub(super) tag: Option<String>,
@@ -58,7 +57,6 @@ pub(super) struct ZarrParams {
     pub(super) threshold_explicit: Option<f64>,
     pub(super) bidx: Option<u64>,
     pub(super) resample: ResampleMode,
-    pub(super) tilesize: Option<u32>,
     pub(super) coord_crs_raw_epsg: Option<u16>,
     pub(super) dst_crs_raw_epsg: Option<u16>,
 }
@@ -66,11 +64,49 @@ pub(super) struct ZarrParams {
 impl Default for ZarrParams {
     fn default() -> Self {
         Self {
-            variable: None, group: None, sel: Vec::new(), snapshot: None, branch: None, tag: None,
+            variable: None, group: None, snapshot: None, branch: None, tag: None,
             decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
             threshold_explicit: None, bidx: None, resample: ResampleMode::Nearest,
-            tilesize: None, coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
+            coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
         }
+    }
+}
+
+pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
+    match k {
+        "variable" => zp.variable = Some(percent_decode(v)),
+        "group" => zp.group = Some(percent_decode(v)),
+        "snapshot" => zp.snapshot = Some(percent_decode(v)),
+        "branch" => zp.branch = Some(percent_decode(v)),
+        "tag" => zp.tag = Some(percent_decode(v)),
+        "decode_times" => if let Some(b) = parse_bool_encoded(v) { zp.decode_times = b; },
+        "show_times" => if let Some(b) = parse_bool_encoded(v) { zp.show_times = b; },
+        "temporal_op" => if let Some(s) = decode_non_empty(v) { zp.temporal_op = Some(s); },
+        "trend_unit" => if let Some(s) = decode_non_empty(v) { zp.trend_unit = Some(s); },
+        "threshold" => {
+            zp.threshold_explicit = percent_decode(v).trim().parse::<f64>().ok().filter(|t| t.is_finite());
+        }
+        "bidx" | "indexes" => {
+            for part in percent_decode(v).split(',') {
+                if let Some(b) = part
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from))
+                    && b >= 1
+                {
+                    zp.bidx = Some(b - 1);
+                }
+            }
+        }
+        "resample" | "resampling" | "reproject" => {
+            if let Some(m) = parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
+                zp.resample = m;
+            }
+        }
+        "coord_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.coord_crs_raw_epsg = Some(c); },
+        "dst_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.dst_crs_raw_epsg = Some(c); },
+        _ => {}
     }
 }
 
@@ -173,54 +209,26 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
 }
 
 pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
-    let common = parse_query(Some(raw_query));
     let mut zp = ZarrParams::default();
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match query_key(k).as_ref() {
-            "variable" => zp.variable = Some(percent_decode(v)),
-            "group" => zp.group = Some(percent_decode(v)),
-            "sel" => zp.sel.push(percent_decode(v)),
-            "snapshot" => zp.snapshot = Some(percent_decode(v)),
-            "branch" => zp.branch = Some(percent_decode(v)),
-            "tag" => zp.tag = Some(percent_decode(v)),
-            "decode_times" => if let Some(b) = parse_bool_encoded(v) { zp.decode_times = b; },
-            "show_times" => if let Some(b) = parse_bool_encoded(v) { zp.show_times = b; },
-            "temporal_op" => if let Some(s) = decode_non_empty(v) { zp.temporal_op = Some(s); },
-            "trend_unit" => if let Some(s) = decode_non_empty(v) { zp.trend_unit = Some(s); },
-            "threshold" => {
-                zp.threshold_explicit = percent_decode(v).trim().parse::<f64>().ok().filter(|t| t.is_finite());
-            }
-            "bidx" | "indexes" => {
-                for part in percent_decode(v).split(',') {
-                    if let Ok(b) = part.trim().parse::<u64>() && b >= 1 {
-                        zp.bidx = Some(b - 1);
-                    }
-                }
-            }
-            "resample" | "resampling" | "reproject" => {
-                if let Some(m) = parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
-                    zp.resample = m;
-                }
-            }
-            "tilesize" | "tile_size" | "size" => {
-                if let Some(sz) = crate::http::parsing::parse_u32_like(&percent_decode(v)) {
-                    zp.tilesize = Some(sz);
-                }
-            }
-            "scale" => {
-                if let Some(sc) = crate::http::parsing::parse_u32_like(&percent_decode(v))
-                    && (1..=4).contains(&sc)
-                {
-                    zp.tilesize = Some(sc * 256);
-                }
-            }
-            "coord_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.coord_crs_raw_epsg = Some(c); },
-            "dst_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.dst_crs_raw_epsg = Some(c); },
-            _ => {}
-        }
-    }
+    let common = parse::parse_query_with_zarr(Some(raw_query), &mut zp);
     FamilyRequestParams { common, family: FamilyParams::Zarr(Box::new(zp)) }
+}
+
+/// FastAPI-compatible 422 response for syntactically invalid `algorithm_params` JSON.
+pub(in crate::http) fn invalid_algorithm_params_422(input: &str) -> super::Resp {
+    let body = serde_json::json!({
+        "detail": [{
+            "type": "value_error",
+            "loc": ["query", "algorithm_params"],
+            "msg": "Value error, invalid JSON content",
+            "input": input,
+        }]
+    });
+    super::request_helpers::plain_resp(
+        hyper::StatusCode::UNPROCESSABLE_ENTITY,
+        body.to_string(),
+        "application/json",
+    )
 }
 
 mod parse;
