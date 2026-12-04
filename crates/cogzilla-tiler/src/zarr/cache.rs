@@ -857,7 +857,14 @@ impl ZarrRemoteChunkCache {
     }
 
     pub fn clear_epoch(&self) -> u64 {
-        self.inner.clear_epoch()
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.clear_epoch.load(Ordering::Acquire)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.clear_epoch()
+        }
     }
 
     pub fn size_clear_epoch(&self) -> u64 {
@@ -866,7 +873,20 @@ impl ZarrRemoteChunkCache {
 
     pub fn put_if_epoch(&self, uri: Arc<str>, bytes: Bytes, expected_epoch: u64) {
         let len = bytes.len() as u64;
-        self.inner.put_if_epoch(uri, bytes, len, expected_epoch);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let _publish_guard = self
+                .publish_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.clear_epoch.load(Ordering::Acquire) == expected_epoch {
+                self.inner.put(uri, bytes, len);
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.put_if_epoch(uri, bytes, len, expected_epoch);
+        }
     }
 
     pub fn cached_size(&self, uri: &str) -> Option<u64> {
@@ -978,12 +998,25 @@ impl OwnedTailFlight<'_> {
         total_size: u64,
         validator: Option<String>,
     ) {
+        // Guard ready-cache publication with `publish_lock.read()` + BOTH active flight identity
+        // in `self.stripe` AND generation (matching `clear()`'s `publish_lock.write()` -> stripe
+        // lock order, same as `OwnedRangeFlight::finish_ok`), so a detached leader can never
+        // overwrite a replacement flight's cached shard index.
         let _publish_guard = self
             .cache
             .publish_lock
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch {
+        let stripe_guard = self
+            .stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_active_leader = stripe_guard
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
+        if is_active_leader
+            && self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch
+        {
             self.cache
                 .put_with_validator(key, bytes, total_size, validator);
         }
@@ -1969,5 +2002,124 @@ mod tests {
             Some(Bytes::from_static(b"fresh_v2")),
             "detached pre-clear leader must not overwrite post-clear cached bytes"
         );
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn remote_chunk_cache_clear_epoch_tracks_own_epoch_and_gates_put_if_epoch() {
+        let cache = ZarrRemoteChunkCache::new(1024 * 1024);
+        let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0#tail");
+
+        let epoch_0 = cache.clear_epoch();
+        assert_eq!(epoch_0, cache.clear_epoch.load(Ordering::Acquire));
+
+        // Simulate `self.clear_epoch` advancing independently of `self.inner.clear_epoch()` (as
+        // occurs mid-clear before `self.inner.clear()` runs) to verify `clear_epoch()` and
+        // `put_if_epoch()` both observe `self.clear_epoch`, not `self.inner.clear_epoch()`.
+        cache.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch_1 = cache.clear_epoch();
+        assert_eq!(epoch_1, epoch_0 + 1);
+
+        // Stale epoch_0 write must be rejected against `self.clear_epoch`.
+        cache.put_if_epoch(Arc::clone(&key), Bytes::from_static(b"stale_v0"), epoch_0);
+        assert_eq!(cache.get(&key), None);
+
+        // Current epoch_1 write must succeed even though `self.inner.clear_epoch()` is still 0.
+        cache.put_if_epoch(Arc::clone(&key), Bytes::from_static(b"fresh_v1"), epoch_1);
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"fresh_v1")));
+
+        // Full `clear()` advances `clear_epoch()` and rejects writes carrying `epoch_1`.
+        cache.clear();
+        let epoch_2 = cache.clear_epoch();
+        assert_eq!(epoch_2, epoch_1 + 1);
+        cache.put_if_epoch(Arc::clone(&key), Bytes::from_static(b"stale_v1"), epoch_1);
+        assert_eq!(cache.get(&key), None);
+        cache.put_if_epoch(Arc::clone(&key), Bytes::from_static(b"fresh_v2"), epoch_2);
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"fresh_v2")));
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn shard_index_cache_detached_leader_put_index_if_fresh_cannot_overwrite() {
+        let cache = ZarrShardIndexCache::new(1024 * 1024);
+        let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0");
+
+        // 1. Pre-clear leader 1 claims ownership of the shard tail flight.
+        let leader_1 = match cache.claim_tail_flight(&key) {
+            TailClaim::Owner(owner) => owner,
+            TailClaim::Follower(_) => panic!("expected Owner for leader 1"),
+        };
+        assert_eq!(cache.inflight_len(), 1);
+
+        // 2. `clear()` advances epoch and detaches leader 1 from its stripe.
+        cache.clear();
+        assert_eq!(cache.inflight_len(), 0);
+
+        // 3. Post-clear leader 2 claims the same key and publishes fresh_v2.
+        let leader_2 = match cache.claim_tail_flight(&key) {
+            TailClaim::Owner(owner) => owner,
+            TailClaim::Follower(_) => panic!("expected Owner for leader 2 after clear"),
+        };
+        leader_2.put_index_if_fresh(
+            Arc::clone(&key),
+            Bytes::from_static(b"fresh_v2"),
+            100,
+            Some("v2".to_string()),
+        );
+        leader_2.finish(Ok(None));
+        assert_eq!(
+            cache.get_with_validator(&key),
+            Some((Bytes::from_static(b"fresh_v2"), 100, Some("v2".to_string())))
+        );
+
+        // 4. Stale pre-clear leader 1 attempts `put_index_if_fresh` — must NOT overwrite fresh_v2.
+        leader_1.put_index_if_fresh(
+            Arc::clone(&key),
+            Bytes::from_static(b"stale_v1"),
+            50,
+            Some("v1".to_string()),
+        );
+        assert_eq!(
+            cache.get_with_validator(&key),
+            Some((Bytes::from_static(b"fresh_v2"), 100, Some("v2".to_string()))),
+            "pre-clear detached leader must not overwrite post-clear shard index"
+        );
+        leader_1.finish(Ok(None));
+
+        // 5. Same-epoch detachment check: verify `Arc::ptr_eq` active-leader identity guard
+        //    independently of `clear_epoch` by detaching leader 3 from its stripe without
+        //    bumping `clear_epoch`, then letting replacement leader 4 publish.
+        let leader_3 = match cache.claim_tail_flight(&key) {
+            TailClaim::Owner(owner) => owner,
+            TailClaim::Follower(_) => panic!("expected Owner for leader 3"),
+        };
+        leader_3.remove_from_stripe();
+        assert_eq!(cache.inflight_len(), 0);
+
+        let leader_4 = match cache.claim_tail_flight(&key) {
+            TailClaim::Owner(owner) => owner,
+            TailClaim::Follower(_) => panic!("expected Owner for leader 4 after detachment"),
+        };
+        leader_4.put_index_if_fresh(
+            Arc::clone(&key),
+            Bytes::from_static(b"fresh_v4"),
+            200,
+            Some("v4".to_string()),
+        );
+        // Detached leader 3 still has the same `start_epoch`, but fails `Arc::ptr_eq`.
+        leader_3.put_index_if_fresh(
+            Arc::clone(&key),
+            Bytes::from_static(b"detached_v3"),
+            150,
+            Some("v3".to_string()),
+        );
+        assert_eq!(
+            cache.get_with_validator(&key),
+            Some((Bytes::from_static(b"fresh_v4"), 200, Some("v4".to_string()))),
+            "same-epoch detached leader must fail active-leader identity check"
+        );
+        leader_4.finish(Ok(None));
+        leader_3.finish(Ok(None));
+        assert_eq!(cache.inflight_len(), 0);
     }
 }
