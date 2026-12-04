@@ -364,17 +364,6 @@ impl<T: Sample> Fold<T> {
         })
     }
 
-    /// Convenience constructor for non-quality [`Selection`] methods.
-    ///
-    /// # Panics
-    /// Panics if `method` is [`Selection::QualityHigh`] or [`Selection::QualityLow`];
-    /// use [`Fold::try_new`] with a `quality_expr` instead.
-    pub fn new(method: Selection, bands: usize, pixels: usize, integer: bool) -> Self {
-        Self::try_new(method, bands, pixels, integer, None).unwrap_or_else(|e| {
-            panic!("Fold::new cannot construct {}: {e}; use Fold::try_new", method.name())
-        })
-    }
-
     /// The number a last band holds where it has no data, which the last-band methods
     /// compare by: the raster's own no-data value, zero in most, or the one the request
     /// named in its place.
@@ -871,7 +860,7 @@ mod tests {
 
     /// `method` over `scenes`, taken in order.
     fn select(method: Selection, scenes: &[Vec<u8>], bands: usize, pixels: usize, integer: bool) -> Option<Selected> {
-        let mut fold = Fold::new(method, bands, pixels, integer);
+        let mut fold = Fold::try_new(method, bands, pixels, integer, None).expect("valid fold");
         scenes.iter().for_each(|s| fold.add_le_bytes(s));
         fold.finish()
     }
@@ -960,7 +949,7 @@ mod tests {
         let got = select(Selection::Stdev, &[scene(&[41.0])], 1, 1, true).unwrap();
         assert_eq!(got.values, [0.0]);
         // A small spread around a large value is kept.
-        let mut fold = Fold::<f64>::new(Selection::Stdev, 1, 1, false);
+        let mut fold = Fold::<f64>::try_new(Selection::Stdev, 1, 1, false, None).expect("valid fold");
         fold.add([1_000_000_001.0].into_iter());
         fold.add([1_000_000_002.0].into_iter());
         assert_eq!(fold.finish().unwrap().values, [0.5]);
@@ -992,7 +981,7 @@ mod tests {
 
     #[test]
     fn first_keeps_the_first_value_and_knows_when_it_is_done() {
-        let mut fold = Fold::<f32>::new(Selection::First, 1, 4, true);
+        let mut fold = Fold::<f32>::try_new(Selection::First, 1, 4, true, None).expect("valid fold");
         assert!(!fold.is_done());
         fold.add_le_bytes(&scene(&[3.0, N, 7.0, N]));
         assert!(!fold.is_done());
@@ -1002,7 +991,7 @@ mod tests {
         assert!(fold.is_done());
         assert_eq!(fold.finish().unwrap(), Selected { bands: 1, values: vec![3.0, 2.0, 7.0, 1.0] });
         // The other methods are never done before the scenes are.
-        let mut fold = Fold::<f32>::new(Selection::Highest, 1, 1, true);
+        let mut fold = Fold::<f32>::try_new(Selection::Highest, 1, 1, true, None).expect("valid fold");
         fold.add_le_bytes(&scene(&[3.0]));
         assert!(!fold.is_done());
     }
@@ -1027,7 +1016,7 @@ mod tests {
     fn statistics_are_worked_out_in_double_precision() {
         let scenes = [vec![0.1f64, f64::NAN, 3.0], vec![0.2, 5.0, 4.0], vec![0.4, 7.0, f64::NAN]];
         let run = |method, integer| {
-            let mut fold = Fold::<f64>::new(method, 1, 3, integer);
+            let mut fold = Fold::<f64>::try_new(method, 1, 3, integer, None).expect("valid fold");
             scenes.iter().for_each(|s| fold.add(s.iter().copied()));
             fold.finish().unwrap().values
         };
@@ -1057,7 +1046,7 @@ mod tests {
             vec![vec![f32::INFINITY]],
             vec![vec![f32::NEG_INFINITY], vec![2.0f32]],
         ] {
-            let mut fold = Fold::<f32>::new(Selection::Stdev, 1, 1, false);
+            let mut fold = Fold::<f32>::try_new(Selection::Stdev, 1, 1, false, None).expect("valid fold");
             for s in &scenes {
                 fold.add(s.iter().copied());
             }
@@ -1191,8 +1180,8 @@ mod tests {
         assert!((got.values[0] - 1.5).abs() < 1e-6, "{got:?}");
 
         // GPU eligibility: integers block Median/Percentile (truncation), allow Iqr (always float).
-        let mut fold_med = Fold::<f32>::new(Selection::Median, 1, 1, true);
-        let mut fold_iqr = Fold::<f32>::new(Selection::Iqr, 1, 1, true);
+        let mut fold_med = Fold::<f32>::try_new(Selection::Median, 1, 1, true, None).expect("valid fold");
+        let mut fold_iqr = Fold::<f32>::try_new(Selection::Iqr, 1, 1, true, None).expect("valid fold");
         for s in [&scene(&[1.0]), &scene(&[2.0]), &scene(&[3.0])] {
             fold_med.add_le_bytes(s);
             fold_iqr.add_le_bytes(s);
@@ -1205,9 +1194,9 @@ mod tests {
     fn big_stack_percentiles_and_iqr_match_full_sort() {
         // Exercises both <= 64 and > 64 O(n) select_nth paths across varying lengths and ties.
         for n in [2usize, 3, 4, 17, 64, 65, 83, 120] {
-            let mut fold_p10 = Fold::<f64>::new(Selection::Percentile(10), 1, 1, false);
-            let mut fold_p90 = Fold::<f64>::new(Selection::Percentile(90), 1, 1, false);
-            let mut fold_iqr = Fold::<f64>::new(Selection::Iqr, 1, 1, false);
+            let mut fold_p10 = Fold::<f64>::try_new(Selection::Percentile(10), 1, 1, false, None).expect("valid fold");
+            let mut fold_p90 = Fold::<f64>::try_new(Selection::Percentile(90), 1, 1, false, None).expect("valid fold");
+            let mut fold_iqr = Fold::<f64>::try_new(Selection::Iqr, 1, 1, false, None).expect("valid fold");
             let mut raw = Vec::with_capacity(n);
             for i in 0..n {
                 // Deterministic non-monotone sequence with duplicates.
@@ -1328,21 +1317,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "use Fold::try_new")]
-    fn fold_new_panics_on_quality_selection() {
-        let _ = Fold::<f32>::new(Selection::QualityHigh, 2, 1, false);
-    }
-
-    #[test]
     fn fold_set_non_integer_prevents_order_dependent_truncation() {
         // Scene 0 is integer (1.0), scene 1 is float (2.5); mean must be 1.75 in both orders.
-        let mut int_first = Fold::<f32>::new(Selection::Mean, 1, 1, true);
+        let mut int_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, true, None).expect("valid fold");
         int_first.add([1.0f32].into_iter());
         int_first.set_non_integer();
         int_first.add([2.5f32].into_iter());
         let got_int_first = int_first.finish().unwrap();
 
-        let mut float_first = Fold::<f32>::new(Selection::Mean, 1, 1, false);
+        let mut float_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, false, None).expect("valid fold");
         float_first.add([2.5f32].into_iter());
         float_first.add([1.0f32].into_iter());
         let got_float_first = float_first.finish().unwrap();
