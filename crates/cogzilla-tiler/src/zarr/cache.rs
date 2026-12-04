@@ -9,8 +9,8 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 use cogzilla_io::{
-    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
-    SingleflightLruCache, StampedMapEvictTarget, SyncMap,
+    ByteBudget, FlightLockGuard, FlightLockRegistry, SingleflightLruCache, StampedMapEvictTarget,
+    SyncMap,
 };
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
@@ -121,8 +121,6 @@ pub struct ZarrGeoCache {
     inflight: FlightLockRegistry<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
-    clear_epoch: AtomicU64,
-    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
 }
 
@@ -150,8 +148,6 @@ impl ZarrGeoCache {
             map: SyncMap::new(),
             inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
     }
@@ -159,11 +155,6 @@ impl ZarrGeoCache {
     #[cfg(test)]
     pub(crate) fn inflight_len(&self) -> usize {
         self.inflight.len()
-    }
-
-    #[inline(always)]
-    pub(crate) fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
     }
 
     pub fn len(&self) -> usize {
@@ -175,8 +166,6 @@ impl ZarrGeoCache {
     }
 
     pub fn clear(&self) {
-        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
         self.inflight.clear();
         self.multiscales.clear();
@@ -202,76 +191,6 @@ impl ZarrGeoCache {
             let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
             self.budget.evict_to_budget(&target);
         }
-    }
-
-    pub(crate) fn insert_if_epoch(
-        &self,
-        expected_epoch: u64,
-        key: (String, String),
-        value: Arc<ZarrGeo>,
-    ) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        self.insert(key, value);
-        true
-    }
-
-    pub(crate) fn insert_multiscale_if_epoch(
-        &self,
-        expected_epoch: u64,
-        var_key: String,
-        value: Option<Arc<MultiscalePyramid>>,
-    ) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        if self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
-            self.multiscales.insert(var_key, value);
-        }
-        true
-    }
-
-    pub(crate) fn enroll_inflight(
-        &self,
-        key: (String, String),
-    ) -> (u64, FlightLockGuard<'_, (String, String)>) {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let flight = self.inflight.enroll(key);
-        (epoch, flight)
-    }
-}
-
-impl EvictTarget for ZarrGeoCache {
-    type Key = (String, String);
-
-    fn current_usage(&self) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
-    }
-
-    fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Self::Key>> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
     }
 }
 
@@ -440,36 +359,6 @@ impl ZarrRefCache {
     }
 }
 
-impl EvictTarget for ZarrRefCache {
-    type Key = String;
-
-    fn current_usage(&self) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
-    }
-
-    fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Self::Key>> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
-    }
-}
-
 /// `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
@@ -624,36 +513,6 @@ impl ZarrHierarchyCache {
     }
 }
 
-impl EvictTarget for ZarrHierarchyCache {
-    type Key = String;
-
-    fn current_usage(&self) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).current_usage()
-    }
-
-    fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Self::Key>> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used)
-            .remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used).remove_now(key)
-    }
-}
-
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) type RangeFlightOutcome = Result<Option<Bytes>, Arc<cogzilla_io::IoError>>;
 
@@ -736,18 +595,20 @@ impl ZarrRemoteChunkCache {
     /// without fragmenting identical multi-range misses across leaders.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn claim_many(&self, uri: &str, keys: &[Arc<str>]) -> Vec<RangeClaim<'_>> {
-        self.range_flights
-            .claim_many(uri, keys, || self.inner.clear_epoch(), |k| self.inner.get(k))
-            .into_iter()
-            .map(|claim| match claim {
+        self.range_flights.claim_many(
+            uri,
+            keys,
+            || self.inner.clear_epoch(),
+            |k| self.inner.get(k),
+            |claim| match claim {
                 FlightClaim::Hit(hit) => RangeClaim::Hit(hit),
                 FlightClaim::Follower(rx) => RangeClaim::Follower(rx),
                 FlightClaim::Owner(owner) => RangeClaim::Owner(OwnedRangeFlight {
                     owner,
                     cache: self,
                 }),
-            })
-            .collect()
+            },
+        )
     }
 
     pub fn get(&self, uri: &str) -> Option<Bytes> {
@@ -1071,9 +932,13 @@ impl ZarrShardIndexCache {
     }
 
     /// Resize the shard-index cache budget in place, evicting excess `Ready` entries while
-    /// preserving in-flight singleflight locks.
+    /// preserving in-flight singleflight locks (or clearing entries and detaching tail flights
+    /// when `max_bytes == 0`).
     pub fn set_max_bytes(&self, max_bytes: u64) {
         self.inner.set_max_bytes(max_bytes);
+        if max_bytes == 0 {
+            self.clear();
+        }
     }
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
@@ -1336,13 +1201,14 @@ impl ZarrCaches {
             if let Some(hit) = gc.multiscales.with_value(var_key, Clone::clone) {
                 return hit;
             }
-            let start_epoch = gc.clear_epoch();
             let discovered = hierarchy
                 .group(None)
                 .ok()
                 .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
                 .map(Arc::new);
-            gc.insert_multiscale_if_epoch(start_epoch, var_key.to_string(), discovered.clone());
+            if gc.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+                gc.multiscales.insert(var_key.to_string(), discovered.clone());
+            }
             return discovered;
         }
         hierarchy
@@ -1382,10 +1248,7 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        // Bind `start_epoch` capture and flight-slot enrollment atomically under
-        // `gc.publish_lock.read()`, then drop the read guard BEFORE awaiting the per-key mutex.
-        let (start_epoch, mut guard) = gc.enroll_inflight(key.clone());
-        guard.acquire().await;
+        let _guard = gc.inflight.lock(key.clone()).await;
         if let Some(hit) = gc.get(&key) {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
@@ -1397,7 +1260,7 @@ impl ZarrCaches {
         match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
-                gc.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
+                gc.insert(key, Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
@@ -1919,76 +1782,28 @@ mod tests {
         assert_eq!(cache.inflight_len(), 0);
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[test]
-    fn geo_cache_clear_epoch_fences_geo_and_multiscale_insertions() {
-        let gc = ZarrGeoCache::new();
-        let mk_geo = |width: u32| {
-            Arc::new(ZarrGeo {
-                crs: cogzilla_zarr::ZarrCrs {
-                    model: cogzilla_proj::CrsModel::Geographic,
-                    epsg: Some(4326),
-                    description: "EPSG:4326".into(),
-                },
-                grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
-                    0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
-                ])),
-                width,
-                height: 16,
-                bounds: [0.0, -16.0, width as f64, 0.0],
-                x_dim: "x".into(),
-                y_dim: "y".into(),
-                lon_0_360: false,
-                lon_wrap_shift: 0,
-            })
+    fn shard_index_cache_set_max_bytes_zero_detaches_tail_flights() {
+        let cache = ZarrShardIndexCache::new(1024 * 1024);
+        let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0");
+        cache.put(Arc::clone(&key), Bytes::from_static(b"cached"), 64);
+        let leader = match cache.claim_tail_flight(&key) {
+            TailClaim::Owner(owner) => owner,
+            TailClaim::Follower(_) => panic!("expected Owner for leader"),
         };
+        assert_eq!(cache.inflight_len(), 1);
+        assert_eq!(cache.len(), 1);
 
-        let key = ("".to_string(), "temp".to_string());
-        let epoch_0 = gc.clear_epoch();
+        cache.set_max_bytes(0);
+        assert_eq!(cache.max_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.inflight_len(), 0);
 
-        // Clear advances epoch from 0 -> 1.
-        gc.clear();
-        let epoch_1 = gc.clear_epoch();
-        assert_eq!(epoch_1, epoch_0 + 1);
-
-        // Stale pre-clear geo insertion is rejected.
-        assert!(!gc.insert_if_epoch(epoch_0, key.clone(), mk_geo(16)));
-        assert!(gc.get(&key).is_none());
-
-        // Post-clear geo insertion succeeds and cannot be clobbered by stale epoch_0.
-        assert!(gc.insert_if_epoch(epoch_1, key.clone(), mk_geo(32)));
-        assert!(!gc.insert_if_epoch(epoch_0, key.clone(), mk_geo(16)));
-        assert_eq!(gc.get(&key).unwrap().width, 32);
-
-        // Stale pre-clear positive AND negative multiscale insertions are rejected.
-        assert!(!gc.insert_multiscale_if_epoch(epoch_0, "temp".into(), None));
-        assert!(gc.multiscales.with_value("temp", Clone::clone).is_none());
-
-        let pyramid = Arc::new(MultiscalePyramid { levels: Vec::new() });
-        assert!(!gc.insert_multiscale_if_epoch(
-            epoch_0,
-            "temp".into(),
-            Some(Arc::clone(&pyramid))
-        ));
-        assert!(gc.multiscales.with_value("temp", Clone::clone).is_none());
-
-        // Post-clear negative and positive multiscale insertions succeed.
-        assert!(gc.insert_multiscale_if_epoch(epoch_1, "neg".into(), None));
-        assert_eq!(
-            gc.multiscales
-                .with_value("neg", |v| v.is_none()),
-            Some(true)
-        );
-        assert!(gc.insert_multiscale_if_epoch(epoch_1, "pos".into(), Some(pyramid)));
-        assert_eq!(
-            gc.multiscales
-                .with_value("pos", |v| v.is_some()),
-            Some(true)
-        );
-
-        // Clear wipes both geo entries and multiscale entries and bumps epoch again.
-        gc.clear();
-        assert_eq!(gc.clear_epoch(), epoch_1 + 1);
-        assert!(gc.is_empty());
-        assert!(gc.multiscales.is_empty());
+        // Detached leader cannot publish even if budget is raised back later.
+        cache.set_max_bytes(1024);
+        leader.put_index_if_fresh(Arc::clone(&key), Bytes::from_static(b"stale"), 64, None);
+        assert!(cache.get(&key).is_none());
+        leader.finish(Ok(None));
     }
 }
