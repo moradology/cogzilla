@@ -102,6 +102,12 @@ pub struct GeoKeys {
     pub straight_vert_pole_long: Option<f64>,
     /// ProjRectifiedGridAngleGeoKey (3096).
     pub rectified_grid_angle: Option<f64>,
+    /// GTCitationGeoKey (1026), decoded from GeoAsciiParamsTag (34737).
+    pub gt_citation: Option<String>,
+    /// PCSCitationGeoKey (3073), decoded from GeoAsciiParamsTag (34737).
+    /// GDAL writes `ESRI PE String = PROJCS[...]` here for projections without
+    /// a GeoTIFF EPSG code or CT transform method (such as `ESRI:54009` World Mollweide).
+    pub pcs_citation: Option<String>,
 }
 
 /// Maximum pixel residual (in pixels) below which a GCP set is represented as an exact

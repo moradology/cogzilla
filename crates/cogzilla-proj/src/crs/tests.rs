@@ -1368,3 +1368,60 @@ fn proj_error_kind_classifies_every_variant() {
     let root_kind: crate::ErrorKind = ErrorKind::InvalidInput;
     assert_eq!(root_kind, ErrorKind::InvalidInput);
 }
+
+#[test]
+fn mollweide_from_geo_keys_esri_pe_string_and_bounds() {
+    // Exact GeoKeys written by GDAL for `CRS.from_string("ESRI:54009")`:
+    // GTModelTypeGeoKey=32767, no ProjectedCSTypeGeoKey, no ProjCoordTransGeoKey,
+    // and `ESRI PE String = PROJCS[...]` in PCSCitationGeoKey (3073).
+    let pe_string = r#"ESRI PE String = PROJCS["World_Mollweide",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]"#;
+    let gk = GeoKeys {
+        model_type: Some(32767),
+        raster_type: Some(1),
+        gt_citation: Some("World_Mollweide".to_string()),
+        geographic_type: Some(32767),
+        geodetic_datum: Some(6326),
+        geog_angular_units: Some(9102),
+        semi_major_axis: Some(6_378_137.0),
+        inv_flattening: Some(298.257_223_563),
+        prime_meridian_long: Some(0.0),
+        pcs_citation: Some(pe_string.to_string()),
+        proj_linear_units: Some(9001),
+        ..Default::default()
+    };
+
+    let crs = CrsModel::from_geo_keys(&gk).expect("GDAL ESRI:54009 GeoKeys should parse");
+    assert_eq!(crs, CrsModel::world_mollweide());
+    assert_eq!(crs.epsg(), None);
+    assert_eq!(crs.linear_unit_metres(), 1.0);
+
+    // Regional bounds from issue #1824 reproducer: (-1e6, -1e6, 1e6, 1e6)
+    let wgs_regional = crs
+        .wgs84_bounds_of(Bounds::new(-1e6, -1e6, 1e6, 1e6))
+        .expect("regional Mollweide bounds must resolve");
+    assert!(wgs_regional.min_x < -9.5 && wgs_regional.max_x > 9.5);
+    assert!(wgs_regional.min_y < -8.0 && wgs_regional.max_y > 8.0);
+
+    // Global Mollweide raster bounds (corners lie outside ellipse, poles at top/bottom)
+    let x_max = 2.0 * std::f64::consts::SQRT_2 * Ellipsoid::WGS84.a;
+    let y_max = std::f64::consts::SQRT_2 * Ellipsoid::WGS84.a;
+    let wgs_global = crs
+        .wgs84_bounds_of(Bounds::new(-x_max, -y_max, x_max, y_max))
+        .expect("global Mollweide bounds must resolve");
+    assert!((wgs_global.min_x + 180.0).abs() < 1e-3);
+    assert!((wgs_global.max_x - 180.0).abs() < 1e-3);
+    assert!((wgs_global.min_y + 90.0).abs() < 1e-3);
+    assert!((wgs_global.max_y - 90.0).abs() < 1e-3);
+
+    // Conflicting linear units override (feet vs Meter in PE string) must be rejected
+    let mut bad_unit = gk.clone();
+    bad_unit.proj_linear_units = Some(9002);
+    assert!(CrsModel::from_geo_keys(&bad_unit).is_err());
+
+    // Non-WGS84 datum in ESRI PE String must be rejected
+    let mut bad_datum = gk;
+    bad_datum.pcs_citation = Some(
+        r#"ESRI PE String = PROJCS["NAD27_Mollweide",GEOGCS["GCS_North_American_1927",DATUM["D_North_American_1927",SPHEROID["Clarke_1866",6378206.4,294.9786982]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]"#.to_string(),
+    );
+    assert!(CrsModel::from_geo_keys(&bad_datum).is_err());
+}

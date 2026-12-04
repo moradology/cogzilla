@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
-    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
-    RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
+    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide,
+    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
     validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
     validate_wkt_against_model_with_ellipsoid,
 };
@@ -358,6 +358,14 @@ fn crs_from_cf_grid_mapping(
             let mut ee = EqualEarth::new(ellip, lon0, fe, fn_);
             ee.unit = coord_unit;
             CrsModel::EqualEarth(ee)
+        }
+        "mollweide" => {
+            let lon0 = attr_f64(attrs, "longitude_of_central_meridian")
+                .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
+                .unwrap_or(0.0);
+            let mut moll = Mollweide::new(ellip, lon0, fe, fn_);
+            moll.unit = coord_unit;
+            CrsModel::Mollweide(moll)
         }
         "mercator" => {
             let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
@@ -881,6 +889,10 @@ fn rescale_model_to_unit(model: CrsModel, new_unit: f64) -> CrsModel {
         CrsModel::EqualEarth(mut p) => {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
             CrsModel::EqualEarth(p)
+        }
+        CrsModel::Mollweide(mut p) => {
+            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
+            CrsModel::Mollweide(p)
         }
         CrsModel::Equirectangular(mut p) => {
             scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);

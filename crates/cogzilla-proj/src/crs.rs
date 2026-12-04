@@ -5,7 +5,7 @@ use thiserror::Error;
 use crate::ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
     HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
-    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, ObliqueStereographic,
+    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide, ObliqueStereographic,
     PolarStereographic, RotatedPole, Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };
 use crate::epsg_def::{EpsgDef, Method, unit_metres};
@@ -158,6 +158,7 @@ pub enum CrsModel {
     Sinusoidal(Sinusoidal),
     CylindricalEqualArea(CylindricalEqualArea),
     EqualEarth(EqualEarth),
+    Mollweide(Mollweide),
     Equirectangular(Equirectangular),
     Mercator(Mercator),
     ObliqueStereographic(ObliqueStereographic),
@@ -376,8 +377,17 @@ impl CrsModel {
             Self::ObliqueStereographic(_) | Self::SwissObliqueMercator(_) => {
                 crate::epsg_extended::reverse_lookup(self)
             }
-            Self::Geostationary(_) | Self::RotatedPole(_) | Self::Krovak(_) => None,
+            Self::Geostationary(_)
+            | Self::RotatedPole(_)
+            | Self::Krovak(_)
+            | Self::Mollweide(_) => None,
         }
+    }
+
+    /// Canonical World Mollweide (`ESRI:54009`) model on the WGS84 semi-major axis.
+    #[inline]
+    pub fn world_mollweide() -> Self {
+        Self::Mollweide(Mollweide::new(Ellipsoid::WGS84, 0.0, 0.0, 0.0))
     }
 
     /// Construct a `CrsModel` from a canonical [`Crs`] identifier (EPSG code, WKT1/WKT2, or PROJ4).
@@ -460,6 +470,7 @@ impl CrsModel {
             Self::Sinusoidal(p) => p.unit,
             Self::CylindricalEqualArea(p) => p.unit,
             Self::EqualEarth(p) => p.unit,
+            Self::Mollweide(p) => p.unit,
             Self::Equirectangular(p) => p.unit,
             Self::Mercator(p) => p.unit,
             Self::ObliqueStereographic(p) => p.unit,
@@ -589,7 +600,16 @@ impl CrsModel {
             }
         }
 
-        let sphere_ok = matches!(gk.proj_coord_trans, Some(7 | 10 | 17 | 24 | 28));
+        let esri_pe_wkt = if gk.proj_coord_trans.is_none() && gk.model_type != Some(2) {
+            gk.pcs_citation
+                .as_deref()
+                .and_then(extract_esri_pe_wkt)
+                .or_else(|| gk.gt_citation.as_deref().and_then(extract_esri_pe_wkt))
+        } else {
+            None
+        };
+        let sphere_ok =
+            matches!(gk.proj_coord_trans, Some(7 | 10 | 17 | 24 | 28)) || esri_pe_wkt.is_some();
         let ellip = Self::wgs84_compatible_ellipsoid(gk, sphere_ok).map_err(unsupported)?;
 
         // 2. User-defined projection parameters via ProjCoordTransGeoKey.
@@ -913,6 +933,38 @@ impl CrsModel {
             };
         }
 
+        // 2b. ESRI PE String fallback in PCSCitationGeoKey (3073) or GTCitationGeoKey (1026).
+        // GDAL encodes projections without an EPSG code or GeoTIFF CT method (notably ESRI:54009
+        // World Mollweide) with GTModelTypeGeoKey=32767, no ProjectedCSTypeGeoKey /
+        // ProjCoordTransGeoKey, and `ESRI PE String = PROJCS[...]` in GeoAsciiParamsTag (34737).
+        if let Some(pe_wkt) = esri_pe_wkt {
+            let root = crate::wkt::parse_wkt(pe_wkt)
+                .map_err(|detail| unsupported(&format!("invalid ESRI PE String WKT: {detail}")))?;
+            if let Some((model, _code)) = crate::wkt::model_from_wkt_node(&root)
+                .map_err(|detail| unsupported(&detail))?
+            {
+                if let Some(u_code) = gk.proj_linear_units
+                    && u_code != 32767
+                {
+                    let gk_unit = match u_code {
+                        9001 => Some(1.0),
+                        9002 => Some(0.3048),
+                        9003 => Some(1200.0 / 3937.0),
+                        _ => None,
+                    };
+                    let model_unit = model.linear_unit_metres();
+                    if let Some(u) = gk_unit
+                        && (u - model_unit).abs() / u.max(model_unit) > 1e-6
+                    {
+                        return Err(unsupported(
+                            "projected CRS linear units override conflicts with ESRI PE String",
+                        ));
+                    }
+                }
+                return Ok(model);
+            }
+        }
+
         // 3. Geographic CRS in degrees.
         if gk.model_type == Some(2) || (gk.model_type.is_none() && gk.geographic_type.is_some()) {
             return Ok(Self::Geographic);
@@ -1016,6 +1068,10 @@ impl CrsModel {
                 let (lon, lat) = mercator_to_lonlat_rad(mx, my);
                 p.forward(lon, lat)
             }
+            Self::Mollweide(p) => {
+                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+                p.forward(lon, lat)
+            }
             Self::Equirectangular(p) => {
                 let (lon, lat) = mercator_to_lonlat_rad(mx, my);
                 p.forward(lon, lat)
@@ -1114,6 +1170,7 @@ impl CrsModel {
                 p.forward(lon_deg.to_radians(), lat_deg.to_radians())
             }
             Self::EqualEarth(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            Self::Mollweide(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::Equirectangular(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::Mercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::ObliqueStereographic(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
@@ -1169,6 +1226,10 @@ impl CrsModel {
                 (lon.to_degrees(), lat.to_degrees())
             }
             Self::EqualEarth(p) => {
+                let (lon, lat) = p.inverse(x, y);
+                (lon.to_degrees(), lat.to_degrees())
+            }
+            Self::Mollweide(p) => {
                 let (lon, lat) = p.inverse(x, y);
                 (lon.to_degrees(), lat.to_degrees())
             }
@@ -2101,6 +2162,27 @@ fn lookup_special_epsg(model: &CrsModel) -> Option<u16> {
         .iter()
         .copied()
         .find(|&code| well_known_special_geographic_epsg(code).as_ref() == Some(model))
+}
+
+/// Extract the WKT payload from a GDAL GeoTIFF citation containing `ESRI PE String = PROJCS[...]`.
+///
+/// GDAL separates multiple citation fields with `|`, so we inspect each pipe-delimited segment
+/// case-insensitively for the `ESRI PE String` key.
+fn extract_esri_pe_wkt(citation: &str) -> Option<&str> {
+    for segment in citation.split('|') {
+        let trimmed = segment.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("esri pe string") {
+            let after_prefix = &trimmed[trimmed.len() - rest.len()..];
+            if let Some(wkt) = after_prefix.trim_start().strip_prefix('=') {
+                let wkt = wkt.trim();
+                if !wkt.is_empty() {
+                    return Some(wkt);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! definition in `cogzilla-proj` rather than silently trusting the code alone.
 
 use crate::crs::CrsModel;
-use crate::ellipsoid::{Ellipsoid, HelmertTransform};
+use crate::ellipsoid::{Ellipsoid, HelmertTransform, Mollweide};
 use crate::epsg_def::{Method, unit_metres};
 
 /// Explicit CRS parameters extracted from a WKT1, WKT2, or PROJJSON definition
@@ -454,6 +454,7 @@ enum ExpectedMethod {
     Sinusoidal,
     CylindricalEqualArea,
     EqualEarth,
+    Mollweide,
     Equirectangular,
     ObliqueStereographic,
     SwissObliqueMercator,
@@ -475,6 +476,7 @@ impl ExpectedMethod {
             Self::Sinusoidal => "Sinusoidal",
             Self::CylindricalEqualArea => "Cylindrical Equal Area",
             Self::EqualEarth => "Equal Earth",
+            Self::Mollweide => "Mollweide",
             Self::Equirectangular => "Equirectangular",
             Self::ObliqueStereographic => "Oblique Stereographic",
             Self::SwissObliqueMercator => "Swiss Oblique Cylindrical",
@@ -505,6 +507,7 @@ impl ExpectedMethod {
                     DeclaredMethod::CylindricalEqualArea
                 )
                 | (Self::EqualEarth, DeclaredMethod::EqualEarth)
+                | (Self::Mollweide, DeclaredMethod::Mollweide)
                 | (Self::Equirectangular, DeclaredMethod::Equirectangular)
                 | (
                     Self::ObliqueStereographic,
@@ -536,6 +539,7 @@ enum DeclaredMethod {
     Sinusoidal,
     CylindricalEqualArea,
     EqualEarth,
+    Mollweide,
     Equirectangular,
     ObliqueStereographic,
     SwissObliqueMercator,
@@ -620,6 +624,7 @@ impl ExpectedEpsgParams {
             CrsModel::Sinusoidal(_) => Some(ExpectedMethod::Sinusoidal),
             CrsModel::CylindricalEqualArea(_) => Some(ExpectedMethod::CylindricalEqualArea),
             CrsModel::EqualEarth(_) => Some(ExpectedMethod::EqualEarth),
+            CrsModel::Mollweide(_) => Some(ExpectedMethod::Mollweide),
             CrsModel::Equirectangular(_) => Some(ExpectedMethod::Equirectangular),
             CrsModel::ObliqueStereographic(_) => Some(ExpectedMethod::ObliqueStereographic),
             CrsModel::SwissObliqueMercator(_) => Some(ExpectedMethod::SwissObliqueMercator),
@@ -794,12 +799,19 @@ impl ExpectedEpsgParams {
             _ if code != 0 => Some(ellipsoid_to_a_rf(Ellipsoid::WGS84)),
             _ => None,
         };
-        let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857);
+        let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857 | CrsModel::Mollweide(_));
 
         let (lon0_deg, lat0_deg, k0, fe, fn_) = match model.unshifted() {
             CrsModel::Epsg3857 | CrsModel::WorldMercator => {
                 (Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0))
             }
+            CrsModel::Mollweide(m) => (
+                Some(m.lon0.to_degrees()),
+                None,
+                None,
+                Some(m.false_easting * m.unit),
+                Some(m.false_northing * m.unit),
+            ),
             CrsModel::TransverseMercator(tm) => (
                 Some(tm.lon0.to_degrees()),
                 None,
@@ -1128,6 +1140,8 @@ fn classify_projection_method(name: &str) -> DeclaredMethod {
         DeclaredMethod::CylindricalEqualArea
     } else if norm.contains("equal earth") {
         DeclaredMethod::EqualEarth
+    } else if norm.contains("mollweide") || norm == "moll" {
+        DeclaredMethod::Mollweide
     } else if norm.contains("equirectangular")
         || norm.contains("equidistant cylindrical")
         || norm.contains("plate carree")
@@ -1214,6 +1228,14 @@ impl<'a> WktNode<'a> {
     }
 
     pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
+        self.top_level_authority_code("EPSG")
+    }
+
+    pub(crate) fn top_level_esri_code(&self) -> Option<u16> {
+        self.top_level_authority_code("ESRI")
+    }
+
+    fn top_level_authority_code(&self, authority: &str) -> Option<u16> {
         let mut last = None;
         for child in self.children() {
             if child.keyword.eq_ignore_ascii_case("AUTHORITY")
@@ -1222,7 +1244,7 @@ impl<'a> WktNode<'a> {
                 let Some(auth) = child.first_str() else {
                     continue;
                 };
-                if !auth.eq_ignore_ascii_case("EPSG") {
+                if !auth.eq_ignore_ascii_case(authority) {
                     continue;
                 }
                 let code = match child.args.get(1) {
@@ -1237,6 +1259,122 @@ impl<'a> WktNode<'a> {
         }
         last
     }
+}
+
+/// Construct a [`CrsModel`] directly from a parsed WKT node for projection methods
+/// that commonly appear without an EPSG authority code (such as `PROJECTION["Mollweide"]`
+/// / `METHOD["Mollweide"]` in GDAL's `ESRI PE String` or WKT1/WKT2).
+///
+/// Returns `Ok(None)` if the WKT is not a supported authority-free projection method,
+/// `Err(reason)` if it is a recognized method (e.g. Mollweide) with invalid or
+/// unsupported datum/ellipsoid/prime-meridian/unit parameters.
+pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel, u16)>, String> {
+    let params = extract_params_from_wkt_node(root);
+    if params.is_geographic != Some(false) {
+        return Ok(None);
+    }
+    let Some(method_name) = params.projection_method.as_deref() else {
+        return Ok(None);
+    };
+    if classify_projection_method(method_name) != DeclaredMethod::Mollweide {
+        return Ok(None);
+    }
+
+    // Validate datum compatibility with WGS84.
+    if let Some(ref datum_name) = params.datum_name
+        && let Some(declared_datum) = classify_datum_name(datum_name)
+        && !declared_datum.matches(ExpectedDatum::Wgs84Like)
+    {
+        return Err(format!(
+            "unsupported non-WGS84 datum '{}' ({}) for Mollweide projection",
+            datum_name,
+            declared_datum.label()
+        ));
+    }
+    if let Some(datum_epsg) = params.datum_epsg
+        && let Some(declared_datum) = classify_datum_epsg(datum_epsg)
+        && !declared_datum.matches(ExpectedDatum::Wgs84Like)
+    {
+        return Err(format!(
+            "unsupported non-WGS84 datum EPSG:{datum_epsg} ({}) for Mollweide projection",
+            declared_datum.label()
+        ));
+    }
+    if let Some(base_geog) = params.base_geog_epsg {
+        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
+            Some(DeclaredDatum::from_expected(datum_from_model(
+                base_geog,
+                &geog_model,
+            )))
+        } else {
+            classify_geog_epsg(base_geog)
+        };
+        if let Some(d) = declared_datum
+            && !d.matches(ExpectedDatum::Wgs84Like)
+        {
+            return Err(format!(
+                "unsupported base geographic CRS EPSG:{base_geog} ({}) for Mollweide projection",
+                d.label()
+            ));
+        }
+    }
+    if let Some((dx, dy, dz)) = params.towgs84_xyz
+        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
+    {
+        return Err(format!(
+            "unsupported non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift for Mollweide projection"
+        ));
+    }
+    if let Some(pm_deg) = params.prime_meridian_deg
+        && pm_deg.abs() > 1e-4
+    {
+        return Err(format!(
+            "unsupported non-Greenwich prime meridian ({pm_deg}°) for Mollweide projection"
+        ));
+    }
+
+    // Resolve ellipsoid (WGS84/GRS80 or Earth-radius sphere).
+    let ellip = if let Some((a, rf)) = params.ellipsoid {
+        if !a.is_finite() || a <= 0.0 || !rf.is_finite() || rf < 0.0 {
+            return Err(format!("invalid ellipsoid (a={a}, 1/f={rf})"));
+        }
+        if rf == 0.0 {
+            if !(6.35e6..=6.40e6).contains(&a) {
+                return Err(format!("sphere radius {a} m is outside Earth range"));
+            }
+            Ellipsoid::sphere(a)
+        } else if (a - Ellipsoid::WGS84.a).abs() <= 1.0 && (rf - 298.257_223_563).abs() <= 0.01 {
+            Ellipsoid::WGS84
+        } else {
+            return Err(format!(
+                "unsupported ellipsoid (a={a}, 1/f={rf}) for Mollweide projection"
+            ));
+        }
+    } else {
+        Ellipsoid::WGS84
+    };
+
+    let unit = params.linear_unit_m.unwrap_or(1.0);
+    if !unit.is_finite() || unit <= 0.0 {
+        return Err(format!("invalid linear unit ({unit} m)"));
+    }
+
+    let lon0 = params.lon0_deg.unwrap_or(0.0);
+    let fe_m = params.false_easting_m.unwrap_or(0.0);
+    let fn_m = params.false_northing_m.unwrap_or(0.0);
+    if !lon0.is_finite() || !fe_m.is_finite() || !fn_m.is_finite() {
+        return Err("non-finite Mollweide projection parameter".to_string());
+    }
+
+    let mut m = Mollweide::new(ellip, lon0, fe_m / unit, fn_m / unit);
+    m.unit = unit;
+    let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
+        && lon0.abs() <= 1e-9
+        && fe_m.abs() <= 1e-6
+        && fn_m.abs() <= 1e-6
+        && (unit - 1.0).abs() <= 1e-9;
+    let code = if is_world_mollweide { 54009 } else { 0 };
+    Ok(Some((CrsModel::Mollweide(m), code)))
 }
 
 fn is_inner_epsg_component(code: u16) -> bool {
@@ -2679,6 +2817,10 @@ mod tests {
         );
         assert_eq!(
             classify_projection_method("Mollweide"),
+            DeclaredMethod::Mollweide
+        );
+        assert_eq!(
+            classify_projection_method("Robinson"),
             DeclaredMethod::Other
         );
     }
