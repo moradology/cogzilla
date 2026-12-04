@@ -87,6 +87,11 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
 }
 
 pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, EngineError> {
+    if pq.algorithm.is_some() {
+        return Err(EngineError::BadRequest(
+            "algorithm is not supported on dual-window mosaic differencing".into(),
+        ));
+    }
     let raw: Vec<_> = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
     validate_bitemporal_quality_selection(pq, raw.len()).map_err(EngineError::BadRequest)?;
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
@@ -175,7 +180,6 @@ pub(super) async fn render_temporal_mosaic_tile(
     let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async move {
         let mut pq_fmt = pq_owned.clone();
         pq_fmt.expr_raw = None;
-        pq_fmt.algorithm = None;
         let (treq, ct) = build_tile_request(
             Some(engine),
             &pq_fmt,
@@ -407,6 +411,18 @@ mod tests {
         ));
         let err_dt = parse_window_specs(&pq_bad_dt).unwrap_err();
         assert!(matches!(err_dt, EngineError::BadRequest(_)), "expected BadRequest, got {err_dt:?}");
+    }
+
+    #[test]
+    fn parse_window_specs_rejects_algorithm() {
+        let pq = parse_query(Some(
+            "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&datetime_b=2024-06-01T00:00:00Z/2024-06-30T00:00:00Z&expression=t2_b1-t1_b1&algorithm=hillshade",
+        ));
+        let err = parse_window_specs(&pq).unwrap_err();
+        assert!(
+            matches!(err, EngineError::BadRequest(ref msg) if msg.contains("algorithm is not supported")),
+            "expected BadRequest rejecting algorithm, got {err:?}"
+        );
     }
 
     #[test]
