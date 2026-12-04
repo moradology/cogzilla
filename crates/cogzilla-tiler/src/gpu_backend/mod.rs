@@ -1287,10 +1287,16 @@ impl GpuBackend {
                                     dst_w as u32,
                                 );
                                 let hdr_len = hdr.len();
-                                let mut out = vec![0u8; hdr_len + out_bands * plane_bytes];
-                                out[..hdr_len].copy_from_slice(&hdr);
-                                let valid_le = 255.0f32.to_le_bytes();
-                                let zero_le = 0.0f32.to_le_bytes();
+                                let out_len = hdr_len + out_bands * plane_bytes;
+                                // Allocate and zero-fill the 256 MiB output buffer on a blocking
+                                // thread so 65k kernel page faults never stall Tokio async workers.
+                                let mut out = tokio::task::spawn_blocking(move || {
+                                    let mut buf = vec![0u8; out_len];
+                                    buf[..hdr_len].copy_from_slice(&hdr);
+                                    buf
+                                })
+                                .await
+                                .ok()?;
                                 let mut y0 = 0usize;
                                 while y0 < dst_h {
                                     let y1 = (y0 + strip_rows).min(dst_h);
@@ -1307,44 +1313,54 @@ impl GpuBackend {
                                     if strip_raw.len() != strip_plane_bytes * nb {
                                         return None;
                                     }
-                                    for b in 0..nb {
-                                        let src_off = b * strip_plane_bytes;
-                                        let dst_off = hdr_len + b * plane_bytes + y0 * row_bytes;
-                                        out[dst_off..dst_off + strip_plane_bytes].copy_from_slice(
-                                            &strip_raw[src_off..src_off + strip_plane_bytes],
-                                        );
-                                    }
-                                    if return_mask {
-                                        // Compute validity mask while the 12 MiB strip is hot in L3.
-                                        let mask_dst_off =
-                                            hdr_len + nb * plane_bytes + y0 * row_bytes;
-                                        let mask_slice =
-                                            &mut out[mask_dst_off..mask_dst_off + strip_plane_bytes];
-                                        for (px, dst_slot) in
-                                            mask_slice.chunks_exact_mut(4).enumerate()
-                                        {
-                                            let px_off = px * 4;
-                                            let mut any_valid = false;
-                                            for b in 0..nb {
-                                                let off = b * strip_plane_bytes + px_off;
-                                                let bits = u32::from_le_bytes([
-                                                    strip_raw[off],
-                                                    strip_raw[off + 1],
-                                                    strip_raw[off + 2],
-                                                    strip_raw[off + 3],
-                                                ]);
-                                                if (bits & 0x7f80_0000) != 0x7f80_0000 {
-                                                    any_valid = true;
-                                                    break;
-                                                }
-                                            }
-                                            dst_slot.copy_from_slice(if any_valid {
-                                                &valid_le
-                                            } else {
-                                                &zero_le
-                                            });
+                                    // Scatter bands + compute cache-hot mask on a blocking thread
+                                    // so Tokio async workers stay 100% non-blocking for tiles.
+                                    out = tokio::task::spawn_blocking(move || {
+                                        let valid_le = 255.0f32.to_le_bytes();
+                                        let zero_le = 0.0f32.to_le_bytes();
+                                        for b in 0..nb {
+                                            let src_off = b * strip_plane_bytes;
+                                            let dst_off =
+                                                hdr_len + b * plane_bytes + y0 * row_bytes;
+                                            out[dst_off..dst_off + strip_plane_bytes]
+                                                .copy_from_slice(
+                                                    &strip_raw[src_off..src_off + strip_plane_bytes],
+                                                );
                                         }
-                                    }
+                                        if return_mask {
+                                            let mask_dst_off =
+                                                hdr_len + nb * plane_bytes + y0 * row_bytes;
+                                            let mask_slice = &mut out
+                                                [mask_dst_off..mask_dst_off + strip_plane_bytes];
+                                            for (px, dst_slot) in
+                                                mask_slice.chunks_exact_mut(4).enumerate()
+                                            {
+                                                let px_off = px * 4;
+                                                let mut any_valid = false;
+                                                for b in 0..nb {
+                                                    let off = b * strip_plane_bytes + px_off;
+                                                    let bits = u32::from_le_bytes([
+                                                        strip_raw[off],
+                                                        strip_raw[off + 1],
+                                                        strip_raw[off + 2],
+                                                        strip_raw[off + 3],
+                                                    ]);
+                                                    if (bits & 0x7f80_0000) != 0x7f80_0000 {
+                                                        any_valid = true;
+                                                        break;
+                                                    }
+                                                }
+                                                dst_slot.copy_from_slice(if any_valid {
+                                                    &valid_le
+                                                } else {
+                                                    &zero_le
+                                                });
+                                            }
+                                        }
+                                        out
+                                    })
+                                    .await
+                                    .ok()?;
                                     y0 = y1;
                                 }
                                 return Some(CompletedGpuBboxJob {
