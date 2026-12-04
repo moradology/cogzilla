@@ -528,7 +528,15 @@ mod tests {
         assert_eq!(last_wins.zp.resample, ResampleMode::Cubic);
         assert!(last_wins.resample_explicit());
 
+        // Values > u16::MAX record a `bidx` error in `common.errors` (which HTTP dispatch
+        // turns into 422 before opening the reader), while `to_open_opts` preserves the
+        // `zp.bidx` fallback for callers constructing `ZarrQuery` directly.
         let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
+        assert!(
+            wide_bidx.common.errors.iter().any(|e| e.is_invalid_param("bidx")),
+            "expected invalid bidx u16 error in common.errors, got {:?}",
+            wide_bidx.common.errors
+        );
         let open_opts = wide_bidx.to_open_opts(true, false).unwrap();
         assert_eq!(open_opts.bidx_0based, Some(70_000));
 
