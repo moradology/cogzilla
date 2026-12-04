@@ -1228,7 +1228,7 @@ impl GpuBackend {
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
     /// `COGZILLA_GPU_POLICY != never`.
     ///
-    /// Runs initialization on a dedicated thread bounded by [`DEFAULT_GPU_INIT_TIMEOUT`] so a
+    /// Runs initialization on a dedicated thread bounded by `DEFAULT_GPU_INIT_TIMEOUT` so a
     /// wedged driver (or a thread waiting behind one on `GPU_INIT_LOCK`) falls back to CPU
     /// instead of hanging indefinitely.
     pub fn try_init(slab_cache_bytes: usize) -> Option<Arc<Self>> {
