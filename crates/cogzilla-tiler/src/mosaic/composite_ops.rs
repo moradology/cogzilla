@@ -24,7 +24,7 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldF64Params, RawSceneFoldParams, SceneCrsBboxParams,
+    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams,
     SceneRenderStep, classify_scene_render_result, default_raw_band_count,
     push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold, reads_whole_numbers,
     render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
@@ -397,10 +397,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             if !push_raw_f64_scene_to_fold(
                 &mut fold_f64,
                 &mut taken,
-                &RawSceneFoldF64Params {
+                bands.output_bands().max(1),
+                &RawSceneFoldParams {
                     raw: &raw,
                     score_raw: None,
-                    expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
                     integer,
@@ -1041,10 +1041,10 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             if !push_raw_f64_scene_to_fold(
                 &mut fold_f64,
                 &mut taken,
-                &RawSceneFoldF64Params {
+                bands.output_bands().max(1),
+                &RawSceneFoldParams {
                     raw: &raw,
                     score_raw: None,
-                    expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
                     integer,
