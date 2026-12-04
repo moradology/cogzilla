@@ -1749,8 +1749,9 @@ pub mod tests {
         out.extend_from_slice(&impl_name);
         out.push(1); // spec_version = V1
         out.push(file_type);
-        out.push(if zstd { COMP_ZSTD } else { COMP_NONE });
-        if zstd {
+        let use_zstd = zstd && cfg!(all(feature = "c-codecs", not(target_arch = "wasm32")));
+        out.push(if use_zstd { COMP_ZSTD } else { COMP_NONE });
+        if use_zstd {
             let comp = cogzilla_codec::compress_zstd(fb_payload, 3).unwrap();
             out.extend_from_slice(&comp);
         } else {
