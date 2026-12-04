@@ -43,7 +43,9 @@ build_one() {
   esac
 
   echo "==> Building cogzilla-wasm ($variant, profile=$PROFILE) -> $out_dir"
+  # In debug builds zlib-rs needs optimization to eliminate its unreachable SIMD paths.
   RUSTFLAGS="$rustflags" cargo build \
+    --config 'profile.dev.package.zlib-rs.opt-level=1' \
     --target wasm32-unknown-unknown \
     --profile "$PROFILE" \
     --locked \
@@ -56,6 +58,45 @@ build_one() {
 
   mkdir -p "$out_dir"
   wasm-bindgen --target web --out-dir "$out_dir" "$wasm_in"
+
+  # Build the app-facing entry point from the binding signatures. wasm-bindgen
+  # shares the in-flight initialization and allows a retry if loading fails.
+  if [ "$VARIANT/$variant" = "dual/simd128" ]; then
+    cp examples/wasm-demo/wasm-features.js "$out_dir/"
+    cat > "$out_dir/cogzilla.js" <<'JS'
+import { supportsSimd128 } from './wasm-features.js';
+
+const loadBindings = () => supportsSimd128()
+  ? import('./cogzilla_wasm.js')
+  : import('../pkg-scalar/cogzilla_wasm.js');
+JS
+  else
+    printf "const loadBindings = () => import('./cogzilla_wasm.js');\n" > "$out_dir/cogzilla.js"
+  fi
+  cat >> "$out_dir/cogzilla.js" <<'JS'
+
+let selectedBindings;
+const lazy = (name) => async (...args) => {
+  const bindings = await (selectedBindings ??= loadBindings().catch((e) => {
+    selectedBindings = undefined;
+    throw e;
+  }));
+  await bindings.default();
+  return bindings[name](...args);
+};
+JS
+  cat > "$out_dir/cogzilla.d.ts" <<'TS'
+import type * as bindings from './cogzilla_wasm.js';
+
+type Lazy<F extends (...args: any[]) => unknown> =
+  (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
+TS
+  sed -n 's/^export function \([a-zA-Z_][a-zA-Z0-9_]*\)(.*/\1/p' "$out_dir/cogzilla_wasm.d.ts" |
+    while IFS= read -r name; do
+      [ "$name" != initSync ] || continue
+      printf "export const %s = lazy('%s');\n" "$name" "$name" >> "$out_dir/cogzilla.js"
+      printf 'export const %s: Lazy<typeof bindings.%s>;\n' "$name" "$name" >> "$out_dir/cogzilla.d.ts"
+    done
 
   local wasm_out="$out_dir/cogzilla_wasm_bg.wasm"
   if command -v wasm-opt >/dev/null 2>&1; then

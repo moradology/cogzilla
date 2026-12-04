@@ -17,6 +17,21 @@ python3 -m http.server 8090 --directory examples/wasm-demo
 # Open http://localhost:8090/
 ```
 
+## Use from JavaScript
+
+With a dual build, import `pkg/cogzilla.js` and serve `pkg-scalar` alongside
+`pkg`. On the first call, it checks for SIMD and loads the scalar build when
+SIMD is unavailable. A single-variant build loads the WASM binary next to it.
+
+```js
+import { register_local_file, render_tile } from './pkg/cogzilla.js';
+
+await register_local_file('local://scene.tif', file);
+const png = await render_tile('local://scene.tif', z, x, y, '{}');
+```
+
+The worker pool uses `cogzilla_wasm.js` to share a precompiled module across workers.
+
 ## Capabilities
 - **Persistent Web Worker pool** (`worker-pool.js` + `worker.js`): Compiles the `.wasm` module once via `WebAssembly.compileStreaming`, shares it across a pool of module workers (up to 4, zero COOP/COEP headers required), routes tiles with 2×2 super-block spatial affinity `(url, z, x >> 1, y >> 1)` for high per-worker decoded-block cache locality, and transfers rendered PNG `ArrayBuffer`s back via zero-copy `Transferable`s (falling back cleanly to main-thread execution if Workers are unavailable).
 - **Direct cloud range reads**: Fetches only the COG header + intersecting TIFF tiles via browser `fetch()` with `Range:` headers (requires CORS-enabled buckets such as Copernicus DEM, Sentinel-2 AWS, Sentinel-1 RTC).
