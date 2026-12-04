@@ -68,7 +68,7 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
     {
         return Err(format!("pixel_selection={} requires ?quality_expr=...", sel.name()));
     }
-    if pq.quality_expr.is_some() && !any_accepts {
+    if (pq.quality_expr.is_some() || pq.keys.iter().any(|k| k == "quality_expr")) && !any_accepts {
         return Err(format!(
             "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
             pq.pixel_selection.name()
@@ -668,10 +668,12 @@ mod tests {
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
         assert!(validate_bitemporal_quality_selection(&pq, 3).is_ok());
 
-        // Plain non-quality selections without quality_expr -> ok; with quality_expr -> error.
+        // Plain non-quality selections without quality_expr -> ok; with quality_expr (including blank) -> error.
         let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median"));
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
         let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median&quality_expr=b1"));
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
+        let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
+        assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
     }
 }

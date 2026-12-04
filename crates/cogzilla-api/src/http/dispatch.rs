@@ -669,10 +669,13 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
     }
     if supports_ps {
         if pq.has_temporal_windows() {
-            if let Ok(windows) = pq.temporal_windows()
-                && let Err(msg) = super::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, windows.len())
-            {
-                return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+            match pq.temporal_windows() {
+                Ok(windows) => {
+                    if let Err(msg) = super::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, windows.len()) {
+                        return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+                    }
+                }
+                Err(e) => return Some(json_error_resp(StatusCode::BAD_REQUEST, &e.to_string())),
             }
         } else if pq.quality_expr.is_none() && pq.pixel_selection.requires_quality_expr() {
             return Some(json_error_resp(

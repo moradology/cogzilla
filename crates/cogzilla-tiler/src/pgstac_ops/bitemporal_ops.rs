@@ -382,7 +382,8 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                         ));
                     }
                     raw_nb_opt = Some(nb);
-                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, quality_expr)
+                    let win_qe = quality_expr.filter(|_| win.selection.accepts_quality_expr());
+                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, win_qe)
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
