@@ -145,6 +145,32 @@ pub(crate) fn parse_proj_sweep(val: &str) -> Option<SweepAxis> {
     }
 }
 
+fn canonical_proj_unit(u: &str) -> &str {
+    match u {
+        "m" | "metre" | "meter" => "m",
+        "km" | "kilometre" | "kilometer" => "km",
+        "ft" | "foot" => "ft",
+        other => other,
+    }
+}
+
+fn set_unique<T: PartialEq>(
+    slot: &mut Option<T>,
+    val: T,
+    label: &str,
+    invalid: &impl Fn(String) -> ProjError,
+) -> Result<(), ProjError> {
+    if let Some(prev) = slot.as_ref()
+        && *prev != val
+    {
+        return Err(invalid(format!(
+            "conflicting +{label} parameters in PROJ string"
+        )));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
 fn parse_proj_unit_metres(
     u: &str,
     invalid: &impl Fn(String) -> ProjError,
@@ -198,6 +224,9 @@ fn parse_proj4(
             .filter(|v| v.is_finite())
             .ok_or_else(|| invalid(format!("invalid '+{label}={val}' in PROJ string")))
     };
+    let set_finite = |slot: &mut Option<f64>, label: &str, val: &str| -> Result<(), ProjError> {
+        set_unique(slot, parse_finite(label, val)?, label, invalid)
+    };
     let mut init_epsg: Option<&str> = None;
     let mut proj_name: Option<&str> = None;
     let mut zone: Option<&str> = None;
@@ -241,17 +270,10 @@ fn parse_proj4(
                 let digits = val
                     .strip_prefix("epsg:")
                     .ok_or_else(|| invalid(format!("unsupported '+init={val}' in PROJ string")))?;
-                if let Some(prev) = init_epsg
-                    && prev != digits
-                {
-                    return Err(invalid(
-                        "conflicting +init parameters in PROJ string".into(),
-                    ));
-                }
-                init_epsg = Some(digits);
+                set_unique(&mut init_epsg, digits, "init", invalid)?;
             }
-            "proj" => proj_name = Some(val),
-            "zone" => zone = Some(val),
+            "proj" => set_unique(&mut proj_name, val, "proj", invalid)?,
+            "zone" => set_unique(&mut zone, val, "zone", invalid)?,
             "type" => {
                 if val != "crs" {
                     return Err(invalid(format!(
@@ -270,14 +292,7 @@ fn parse_proj4(
                         )));
                     }
                 };
-                if let Some(prev) = datum
-                    && prev != parsed
-                {
-                    return Err(invalid(
-                        "conflicting +datum parameters in PROJ string".into(),
-                    ));
-                }
-                datum = Some(parsed);
+                set_unique(&mut datum, parsed, "datum", invalid)?;
             }
             "ellps" => {
                 let parsed = match val {
@@ -289,14 +304,7 @@ fn parse_proj4(
                         )));
                     }
                 };
-                if let Some(prev) = ellps
-                    && prev != parsed
-                {
-                    return Err(invalid(
-                        "conflicting +ellps parameters in PROJ string".into(),
-                    ));
-                }
-                ellps = Some(parsed);
+                set_unique(&mut ellps, parsed, "ellps", invalid)?;
             }
             "towgs84" => {
                 let parts: Vec<&str> = val.split(',').collect();
@@ -314,16 +322,7 @@ fn parse_proj4(
                 }
                 has_zero_towgs84 = true;
             }
-            "nadgrids" => {
-                if let Some(prev) = nadgrids
-                    && prev != val
-                {
-                    return Err(invalid(
-                        "conflicting +nadgrids parameters in PROJ string".into(),
-                    ));
-                }
-                nadgrids = Some(val);
-            }
+            "nadgrids" => set_unique(&mut nadgrids, val, "nadgrids", invalid)?,
             "pm" => {
                 let is_greenwich = val == "greenwich"
                     || val
@@ -338,54 +337,39 @@ fn parse_proj4(
                 }
                 has_pm = true;
             }
-            "a" => a = Some(parse_finite("a", val)?),
-            "b" => b = Some(parse_finite("b", val)?),
-            "r" => r = Some(parse_finite("R", val)?),
+            "a" => set_finite(&mut a, "a", val)?,
+            "b" => set_finite(&mut b, "b", val)?,
+            "r" => set_finite(&mut r, "R", val)?,
             "rf" => {
-                rf = Some(parse_finite("rf", val)?);
+                set_finite(&mut rf, "rf", val)?;
                 has_custom_ellps_param = true;
             }
             "f" | "es" | "e" => {
                 has_custom_ellps_param = true;
             }
-            "units" => units = Some(val),
+            "units" => set_unique(&mut units, canonical_proj_unit(val), "units", invalid)?,
             "to_meter" => {
                 let v = val
                     .parse::<f64>()
                     .ok()
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .ok_or_else(|| invalid(format!("invalid '+to_meter={val}' in PROJ string")))?;
-                to_meter = Some(v);
+                set_unique(&mut to_meter, v, "to_meter", invalid)?;
             }
-            "h" => {
-                let v = parse_finite("h", val)?;
-                if let Some(prev) = h
-                    && (prev - v).abs() > 1e-6
-                {
-                    return Err(invalid("conflicting +h parameters in PROJ string".into()));
-                }
-                h = Some(v);
-            }
+            "h" => set_finite(&mut h, "h", val)?,
             "sweep" => {
                 let parsed = parse_proj_sweep(val).ok_or_else(|| {
                     invalid(format!(
                         "unsupported '+sweep={val}' in PROJ string (expected 'x' or 'y')"
                     ))
                 })?;
-                if let Some(prev) = sweep
-                    && prev != parsed
-                {
-                    return Err(invalid(
-                        "conflicting +sweep parameters in PROJ string".into(),
-                    ));
-                }
-                sweep = Some(parsed);
+                set_unique(&mut sweep, parsed, "sweep", invalid)?;
             }
-            "lon_0" => lon_0 = Some(parse_finite("lon_0", val)?),
-            "lat_ts" => lat_ts = Some(parse_finite("lat_ts", val)?),
-            "x_0" => x_0 = Some(parse_finite("x_0", val)?),
-            "y_0" => y_0 = Some(parse_finite("y_0", val)?),
-            "k" | "k_0" => k = Some(parse_finite(key, val)?),
+            "lon_0" => set_finite(&mut lon_0, "lon_0", val)?,
+            "lat_ts" => set_finite(&mut lat_ts, "lat_ts", val)?,
+            "x_0" => set_finite(&mut x_0, "x_0", val)?,
+            "y_0" => set_finite(&mut y_0, "y_0", val)?,
+            "k" | "k_0" => set_finite(&mut k, key, val)?,
             other => {
                 return Err(invalid(format!(
                     "unsupported PROJ parameter '+{other}={val}' in PROJ string"
@@ -1886,6 +1870,68 @@ mod tests {
         assert_eq!(
             CrsModel::from_crs(&crate::Crs::Epsg(4979)).unwrap(),
             CrsModel::Geographic
+        );
+    }
+
+    #[test]
+    fn proj4_rejects_conflicting_repeated_params_and_accepts_identical_issue_1964() {
+        // Conflicting repeats must be rejected with InvalidCrsString (all 6 examples from #1964
+        // plus +proj, +y_0, +lat_ts, +k/+k_0, +a, +b, +rf, and +to_meter).
+        let conflicting = [
+            "+proj=geos +h=35785831 +lon_0=0 +lon_0=75 +datum=WGS84 +units=m +no_defs",
+            "+proj=moll +lon_0=0 +lon_0=75 +datum=WGS84 +units=m +no_defs",
+            "+proj=moll +x_0=0 +x_0=500000 +datum=WGS84 +units=m +no_defs",
+            "+proj=moll +units=m +units=km +datum=WGS84 +no_defs",
+            "+proj=moll +R=6371007 +R=6378137",
+            "+proj=utm +zone=10 +zone=11 +datum=WGS84 +units=m +no_defs",
+            "+proj=utm +proj=merc +zone=10",
+            "+proj=moll +y_0=0 +y_0=500000 +datum=WGS84",
+            "+proj=merc +lat_ts=0 +lat_ts=30 +a=6378137 +b=6378137 +nadgrids=@null",
+            "+proj=merc +k=1 +k=0.9996 +a=6378137 +b=6378137 +nadgrids=@null",
+            "+proj=merc +k=0.9996 +k_0=1.0 +a=6378137 +b=6378137 +nadgrids=@null",
+            "+proj=merc +k_0=1 +k_0=0.9996 +a=6378137 +b=6378137 +nadgrids=@null",
+            "+proj=geos +h=35786023 +a=6378137 +a=6378206.4 +b=6356752.31414",
+            "+proj=geos +h=35786023 +a=6378137 +b=6356752.31414 +b=6356752.314245",
+            "+proj=geos +h=35786023 +a=6378137 +rf=298.257223563 +rf=298.257222101",
+            "+proj=geos +h=35786023 +to_meter=1 +to_meter=1000 +datum=WGS84",
+        ];
+        for s in conflicting {
+            let err = CrsModel::from_user_str(s).expect_err(&format!(
+                "expected conflicting repeated PROJ param to be rejected: {s}"
+            ));
+            assert!(
+                matches!(err, ProjError::InvalidCrsString { ref reason, .. } if reason.contains("conflicting")),
+                "expected InvalidCrsString mentioning conflict for {s:?}, got {err:?}"
+            );
+        }
+
+        // Identical repeats (including equivalent unit aliases like m/metre/meter) stay accepted.
+        let identical = [
+            "+proj=geos +proj=geos +h=35785831 +h=35785831.0 +lon_0=0 +lon_0=0.0 +x_0=0 +x_0=0 +y_0=0 +y_0=0 +sweep=y +sweep=y +to_meter=1 +to_meter=1.0 +datum=WGS84 +datum=WGS84 +units=m +units=metre +no_defs",
+            "+proj=geos +h=35786023 +a=6378137 +a=6378137.0 +b=6356752.31414 +b=6356752.31414 +units=m +units=meter",
+            "+proj=geos +h=35786023 +a=6378137 +rf=298.257222101 +rf=298.257222101 +units=km +units=kilometre",
+            "+proj=moll +lon_0=15 +lon_0=15 +x_0=100 +x_0=100 +y_0=-50 +y_0=-50 +R=6371007 +R=6371007 +units=m +units=m",
+            "+proj=utm +proj=utm +zone=10 +zone=10 +datum=WGS84 +units=m +units=m +no_defs",
+            "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lat_ts=0 +lon_0=0 +lon_0=-0 +k=1 +k_0=1.0 +units=m +nadgrids=@null +nadgrids=@null",
+        ];
+        for s in identical {
+            assert!(
+                CrsModel::from_user_str(s).is_ok(),
+                "expected identical repeated PROJ param to be accepted: {s}"
+            );
+        }
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=10 +zone=10 +datum=WGS84")
+                .unwrap()
+                .1,
+            32610
+        );
+        assert_eq!(
+            CrsModel::from_user_str(
+                "+proj=merc +a=6378137 +b=6378137 +k=1 +k_0=1.0 +nadgrids=@null"
+            )
+            .unwrap(),
+            (CrsModel::Epsg3857, 3857)
         );
     }
 }
