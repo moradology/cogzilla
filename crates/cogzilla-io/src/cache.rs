@@ -335,7 +335,7 @@ impl std::fmt::Debug for SingleflightBlockCache {
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
     /// Caller owns the miss and MUST wrap the returned flight in [`SingleflightBlockCache::guard`]
-    /// (or call `complete`, `fail`, or `abort`).
+    /// so completion, failure, and cancellation are flight-identity and epoch checked.
     Owner(Arc<InFlightBlock>),
     /// Another worker is currently fetching/decoding this block; await this flight and check its outcome.
     Wait(Arc<InFlightBlock>),
@@ -449,17 +449,16 @@ impl SingleflightBlockCache {
         )
     }
 
-    /// Complete an in-flight fetch, storing the decoded tile and waking all singleflight waiters.
-    pub fn complete(&self, key: BlockKey, tile: Arc<DecodedTile>) {
+    /// Insert a ready tile directly (for non-singleflight paths such as synthetic sparse/fill
+    /// blocks). Singleflight owners MUST use [`Self::guard`] so publication is flight-identity and
+    /// `clear_epoch` checked.
+    pub fn insert_ready(&self, key: BlockKey, tile: Arc<DecodedTile>) {
         let new_bytes = tile_bytes(&tile) as u64;
         let (flight, now_bytes) = {
             let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-            // Account for `new_bytes` *before* making the entry visible in `self.map` so a
-            // concurrent eviction can never subtract `new_bytes` before we add it (which would
-            // clamp `saturating_sub` to 0 and permanently leak `new_bytes` into `current_bytes`).
             let mut now_bytes = self.budget.add(new_bytes);
             let entry = CacheEntry::Ready {
-                tile: tile.clone(),
+                tile,
                 last_used: AtomicU64::new(self.tick()),
             };
             let (flight, old_bytes) = match self.map.insert(key, entry) {
@@ -467,9 +466,6 @@ impl SingleflightBlockCache {
                 Some(CacheEntry::Ready { tile: old, .. }) => (None, tile_bytes(&old) as u64),
                 None => (None, 0),
             };
-            if let Some(ref f) = flight {
-                f.set_outcome(Ok(tile));
-            }
             if old_bytes > 0 {
                 now_bytes = self.budget.sub(old_bytes);
             }
@@ -481,32 +477,6 @@ impl SingleflightBlockCache {
         let limit = self.effective_limit();
         if now_bytes > limit {
             self.budget.evict_to_limit(self, limit);
-        }
-    }
-
-    /// Fail an in-flight fetch with an explicit upstream/decode error, broadcasting the shared
-    /// error to all parked waiters so they fail in 1 RTT instead of retrying serially.
-    pub fn fail(&self, key: &BlockKey, err: Arc<IoError>) {
-        // Set outcome *inside* `remove_if` while holding the shard write lock so no waiter can
-        // observe the key removed before `take_outcome()` is populated.
-        if let Some((_, CacheEntry::InFlight(f))) = self.map.remove_if(key, |_, v| {
-            if let CacheEntry::InFlight(f) = v {
-                f.set_outcome(Err(err.clone()));
-                true
-            } else {
-                false
-            }
-        }) {
-            f.notify.notify_waiters();
-        }
-    }
-
-    /// Abort an in-flight fetch on leader cancellation so parked waiters can take over cleanly.
-    pub fn abort(&self, key: &BlockKey) {
-        if let Some((_, CacheEntry::InFlight(f))) =
-            self.map.remove_if(key, |_, v| matches!(v, CacheEntry::InFlight(_)))
-        {
-            f.notify.notify_waiters();
         }
     }
 
@@ -969,8 +939,7 @@ mod tests {
     }
 
     fn insert(cache: &SingleflightBlockCache, i: u32) {
-        assert!(matches!(cache.acquire(key(i)), LookupResult::Owner(_)));
-        cache.complete(key(i), block());
+        cache.insert_ready(key(i), block());
     }
 
     fn contains(cache: &SingleflightBlockCache, i: u32) -> bool {
@@ -1160,10 +1129,14 @@ mod tests {
         let ds2_inflight = key_for_dataset(2, 2);
 
         // Seed ready tiles in both datasets.
-        assert!(matches!(cache.acquire(ds1_ready), LookupResult::Owner(_)));
-        cache.complete(ds1_ready, block_with_value(1.0));
-        assert!(matches!(cache.acquire(ds2_ready), LookupResult::Owner(_)));
-        cache.complete(ds2_ready, block_with_value(2.0));
+        let LookupResult::Owner(f_ds1) = cache.acquire(ds1_ready) else {
+            panic!("expected Owner");
+        };
+        cache.guard(ds1_ready, f_ds1).complete(block_with_value(1.0));
+        let LookupResult::Owner(f_ds2) = cache.acquire(ds2_ready) else {
+            panic!("expected Owner");
+        };
+        cache.guard(ds2_ready, f_ds2).complete(block_with_value(2.0));
         assert_eq!(cache.current_bytes(), 2 * BLOCK_BYTES);
 
         // Start in-flight leaders in both datasets, plus a waiter on dataset 1.

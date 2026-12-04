@@ -693,7 +693,10 @@ impl<V> SingleflightLruCache<V> {
     {
         self.get_or_try_fetch_opt(key, size_of, || async move { fetch().await.map(Some) })
             .await
-            .map(|opt| opt.expect("get_or_try_fetch always wraps Ok values in Some"))
+            .map(|opt| match opt {
+                Some(v) => v,
+                None => unreachable!("get_or_try_fetch always wraps Ok values in Some"),
+            })
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and

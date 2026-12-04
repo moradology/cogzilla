@@ -1071,7 +1071,7 @@ pub(crate) fn sparse_tile_for_cog(
     let tile = Arc::new(DecodedTile {
         bands: (0..bands).map(|_| band()).collect(),
     });
-    cache.complete(key, tile.clone());
+    cache.insert_ready(key, tile.clone());
     Some(tile)
 }
 
