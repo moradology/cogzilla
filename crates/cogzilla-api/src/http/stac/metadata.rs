@@ -12,6 +12,7 @@ use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query,
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
 use crate::stats::{WmtsParams, build_wmts_capabilities, build_wmts_capabilities_multi};
+use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;
 use cogzilla_tiler::stac::server_helpers::{combined_item_id, list_item_asset_keys};
 
 
@@ -37,18 +38,22 @@ pub(super) async fn handle_bounds(engine: &TileEngine, stac_source: &StacSource,
 pub(super) async fn handle_info(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery, as_geojson: bool) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, None, None, false).await?;
-    let assets = raw.resolved.as_polymorphic();
+    let assets = raw.resolved().as_polymorphic();
     let mut map = serde_json::Map::new();
-    for (name, asset) in raw.names.iter().zip(&assets) {
+    for (name, asset) in raw.names().iter().zip(&assets) {
         map.insert(name.clone(), asset_info_json(engine, asset, pq.bounds_crs.as_ref(), &ortho)?);
     }
     if !as_geojson {
         return Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"));
     }
-    let multi_bounds = if raw.items.len() > 1 {
-        Some(compute_epochs_wgs84_bounds(engine, &raw.items, Some((&assets, &raw.slot_epochs, &raw.referenced_epochs, raw.footprint_mode)), pq).await?)
-    } else { None };
-    let feat = cogzilla_tiler::stac::route_ops::build_stac_info_geojson(&raw.items, map, multi_bounds);
+    let multi_bounds = match &raw {
+        ResolvedStacRaw::Multi(m) => {
+            let slot_epochs = m.slot_epochs();
+            Some(compute_epochs_wgs84_bounds(engine, &m.items, Some((&assets, &slot_epochs, &m.plan.referenced_epochs, m.plan.footprint_mode)), pq).await?)
+        }
+        ResolvedStacRaw::Single { .. } => None,
+    };
+    let feat = cogzilla_tiler::stac::route_ops::build_stac_info_geojson(raw.items(), map, multi_bounds);
     Ok((Bytes::from(feat.to_string()), "application/geo+json"))
 }
 
@@ -81,14 +86,15 @@ pub(super) async fn handle_tileset(engine: &TileEngine, stac_source: &StacSource
 pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery, host: &str, stac_prefix: &str, tms: &str, raw_query: &str) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), None, false).await?;
-    let assets = raw.resolved.as_polymorphic();
+    let assets = raw.resolved().as_polymorphic();
+    let items = raw.items();
     let mut tj = match &assets[0] {
         StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
         StacRasterAsset::Zarr(z) => {
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
             build_stac_zarr_tilejson(&StacZarrTileJsonParams {
-                item_id: &raw.items[0].id,
+                item_id: &items[0].id,
                 host,
                 stac_prefix,
                 tms,
@@ -99,15 +105,16 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
             })
         }
     };
-    if raw.items.len() > 1 {
-        let bounds = compute_epochs_wgs84_bounds(engine, &raw.items, Some((&assets, &raw.slot_epochs, &raw.referenced_epochs, raw.footprint_mode)), pq).await?;
+    if let ResolvedStacRaw::Multi(m) = &raw {
+        let slot_epochs = m.slot_epochs();
+        let bounds = compute_epochs_wgs84_bounds(engine, &m.items, Some((&assets, &slot_epochs, &m.plan.referenced_epochs, m.plan.footprint_mode)), pq).await?;
         let minz = tj["minzoom"].as_u64().unwrap_or(0);
         tj["bounds"] = serde_json::json!(bounds);
         tj["center"] = serde_json::json!([0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minz]);
     }
     apply_tilejson_overrides(&mut tj, pq, host, stac_prefix, tms, raw_query);
-    tj["name"] = serde_json::json!(combined_item_id(&raw.items));
-    if raw.items.len() == 1 && !raw.items[0].renders.is_empty() { tj["raster_layers"] = serde_json::json!(&raw.items[0].renders); }
+    tj["name"] = serde_json::json!(combined_item_id(items));
+    if let ResolvedStacRaw::Single { item, .. } = &raw && !item.renders.is_empty() { tj["raster_layers"] = serde_json::json!(&item.renders); }
     Ok((Bytes::from(tj.to_string()), "application/json"))
 }
 
@@ -136,10 +143,11 @@ pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, p
         return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
     }
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), None, false).await?;
-    let assets = raw.resolved.as_polymorphic();
+    let assets = raw.resolved().as_polymorphic();
     let _ = assets[0].crs_and_bounds_with_ortho(&engine.tiler, &ortho)?;
-    let bounds = compute_epochs_wgs84_bounds(engine, &raw.items, Some((&assets, &raw.slot_epochs, &raw.referenced_epochs, raw.footprint_mode)), pq).await?;
-    let (item_id, fmt, scale, tile_q) = (combined_item_id(&raw.items), pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
+    let slot_epochs = raw.slot_epochs();
+    let bounds = compute_epochs_wgs84_bounds(engine, raw.items(), Some((&assets, &slot_epochs, raw.referenced_epochs(), raw.footprint_mode())), pq).await?;
+    let (item_id, fmt, scale, tile_q) = (combined_item_id(raw.items()), pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
     let wmts_params = WmtsParams {
         host,
         family: "stac",

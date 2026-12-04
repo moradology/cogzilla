@@ -1,6 +1,6 @@
 //! Thin `POST /stac/statistics` and `zones_url` zonal statistics handler delegating to [`cogzilla_tiler::stac`].
 
-use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_poly};
+use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_multi_epoch_raw, resolve_stac_poly};
 use crate::stac::{EpochFootprintMode, StacRasterAsset};
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::ExprProgram;
@@ -46,17 +46,15 @@ async fn prepare_post_stats(
     if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
         let mut pq_stac = pq;
         if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
-            let raw = resolve_stac_epochs_raw(engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
-            let plan = raw.plan.ok_or_else(|| {
-                EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
-            })?;
-            let entry_opts = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
-            let assets = raw.resolved.as_polymorphic();
+            let multi = resolve_stac_multi_epoch_raw(engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
+            let entry_opts = multi.selection_opts();
+            let slot_epochs = multi.slot_epochs();
+            let assets = multi.resolved.as_polymorphic();
             let cogs_opt = cogs_if_all_cog(&assets);
             return Ok(PostStatsState {
-                pq: pq_stac, items: raw.items, names: raw.names, assets, cogs_opt,
-                post_slots: None, slot_epochs: raw.slot_epochs, referenced_epochs: raw.referenced_epochs,
-                footprint_mode: raw.footprint_mode, post_expr_progs: None, post_hist: None,
+                pq: pq_stac, items: multi.items, names: multi.plan.qualified_names, assets, cogs_opt,
+                post_slots: None, slot_epochs, referenced_epochs: multi.plan.referenced_epochs,
+                footprint_mode: multi.plan.footprint_mode, post_expr_progs: None, post_hist: None,
                 is_dem_alg: false, dem_slots: None, entry_opts,
             });
         }

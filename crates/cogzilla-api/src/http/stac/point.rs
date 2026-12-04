@@ -9,6 +9,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::stac_helpers::stac_entry_options;
 use crate::stac::StacSource;
 use std::sync::Arc;
+use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;
 use cogzilla_tiler::stac::server_helpers::{assemble_multi_epoch_stac_point, assemble_single_epoch_stac_point};
 use cogzilla_tiler::stac::server_ops::fanout_stac_point_queries;
 
@@ -21,51 +22,49 @@ pub(super) async fn handle_point(
         return Err(EngineError::BadRequest("expected /stac/point/{lon},{lat}".into()));
     };
     let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
-    let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
-
-    if raw.items.len() > 1 {
-        let plan = raw.plan.ok_or_else(|| {
-            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
-        })?;
-        let assets = raw.resolved.as_polymorphic();
-        let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
-        let ordered = fanout_stac_point_queries(
-            &engine.tiler, assets.clone(), (x, y), (lon, lat), pq.unscale, pq.nodata,
-            &cogzilla_tiler::ortho::OrthoOptions::default(), Some(plan.footprint_mode),
-        ).await?;
-        let (_, _, rewritten_expr, slot_descriptions) =
-            crate::stac::finalize_multi_epoch_expr(&raw.items, &plan, assets, pq.expr_raw.as_deref(), pq.asset_as_band)?;
-        let explicit_bidxs: Vec<_> = plan.selections.iter().map(|s| s.explicit_bidx.clone()).collect();
-        let point_bidx: &[u16] = if rewritten_expr.is_none() && pq.asset_entries.len() > 1 { &pq.bidx } else { &[] };
-        let pt_json = assemble_multi_epoch_stac_point(
-            &explicit_bidxs, &band_counts, ordered, &slot_descriptions,
-            rewritten_expr.as_deref(), pq.asset_as_band, point_bidx, (x, y),
-        )?;
-        return Ok((Bytes::from(pt_json.to_string()), "application/json"));
+    match resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, true).await? {
+        ResolvedStacRaw::Multi(multi) => {
+            let assets = multi.resolved.as_polymorphic();
+            let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
+            let ordered = fanout_stac_point_queries(
+                &engine.tiler, assets.clone(), (x, y), (lon, lat), pq.unscale, pq.nodata,
+                &cogzilla_tiler::ortho::OrthoOptions::default(), Some(multi.plan.footprint_mode),
+            ).await?;
+            let (_, _, rewritten_expr, slot_descriptions) =
+                crate::stac::finalize_multi_epoch_expr(&multi.items, &multi.plan, assets, pq.expr_raw.as_deref(), pq.asset_as_band)?;
+            let explicit_bidxs: Vec<_> = multi.plan.selections.iter().map(|s| s.explicit_bidx.clone()).collect();
+            let point_bidx: &[u16] = if rewritten_expr.is_none() && pq.asset_entries.len() > 1 { &pq.bidx } else { &[] };
+            let pt_json = assemble_multi_epoch_stac_point(
+                &explicit_bidxs, &band_counts, ordered, &slot_descriptions,
+                rewritten_expr.as_deref(), pq.asset_as_band, point_bidx, (x, y),
+            )?;
+            Ok((Bytes::from(pt_json.to_string()), "application/json"))
+        }
+        ResolvedStacRaw::Single { item, names, resolved, rewritten_expr } => {
+            let reader = stac_reader_from_assets(
+                engine, &item, names.clone(), &resolved.as_polymorphic(),
+                None, rewritten_expr.clone(),
+            );
+            let opts = cogzilla_tiler::PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho };
+            let ordered: Vec<Option<serde_json::Value>> = reader
+                .point_per_asset(lon, lat, &opts)
+                .await?
+                .into_iter()
+                .map(|pt| {
+                    Some(serde_json::json!({
+                        "coordinates": [x, y],
+                        "values": pt.values,
+                        "band_names": pt.band_names,
+                        "band_descriptions": pt.band_names,
+                    }))
+                })
+                .collect();
+            let entry_opts = stac_entry_options(pq, &names);
+            let pt_json = assemble_single_epoch_stac_point(
+                names, ordered, entry_opts, stac_prefix,
+                pq.expr_raw.as_deref(), rewritten_expr, pq.asset_as_band, &pq.bidx, (x, y),
+            )?;
+            Ok((Bytes::from(pt_json.to_string()), "application/json"))
+        }
     }
-
-    let reader = stac_reader_from_assets(
-        engine, &raw.items[0], raw.names.clone(), &raw.resolved.as_polymorphic(),
-        None, raw.rewritten_expr.clone(),
-    );
-    let opts = cogzilla_tiler::PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho };
-    let ordered: Vec<Option<serde_json::Value>> = reader
-        .point_per_asset(lon, lat, &opts)
-        .await?
-        .into_iter()
-        .map(|pt| {
-            Some(serde_json::json!({
-                "coordinates": [x, y],
-                "values": pt.values,
-                "band_names": pt.band_names,
-                "band_descriptions": pt.band_names,
-            }))
-        })
-        .collect();
-    let entry_opts = stac_entry_options(pq, &raw.names);
-    let pt_json = assemble_single_epoch_stac_point(
-        raw.names, ordered, entry_opts, stac_prefix,
-        pq.expr_raw.as_deref(), raw.rewritten_expr, pq.asset_as_band, &pq.bidx, (x, y),
-    )?;
-    Ok((Bytes::from(pt_json.to_string()), "application/json"))
 }
