@@ -323,6 +323,13 @@ impl CatalogScene {
 #[derive(Debug, Clone, Default)]
 pub struct CatalogQuery {
     pub bbox_3857: [f64; 4],
+    /// Optional exact WGS84 `[west, south, east, north]` (degrees) query bounds.
+    ///
+    /// When `Some`, catalogs whose native spatial index is in WGS84 (such as
+    /// [`crate::geoparquet::GeoparquetCatalog`]) query these bounds directly instead of
+    /// reverse-projecting `bbox_3857`, avoiding Web Mercator's `±85.051129°` latitude clamp
+    /// on polar requests. Catalogs indexed in EPSG:3857 continue to use `bbox_3857`.
+    pub wgs84_bbox: Option<[f64; 4]>,
     pub grid: Option<crate::coverage::SampleGrid>,
     pub assets: Vec<String>,
     pub datetime: Option<String>,

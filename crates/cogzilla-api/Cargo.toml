@@ -37,6 +37,7 @@ tracing.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+cogzilla-catalog = { workspace = true, features = ["test-fixtures"] }
 cogzilla-parquet = { workspace = true, default-features = true }
 libdeflater.workspace = true
 

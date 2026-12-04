@@ -1065,6 +1065,7 @@ impl PyCatalog {
         let bbox_3857 = wgs84_bbox_to_3857(bbox_wgs84);
         let q = CatalogQuery {
             bbox_3857,
+            wgs84_bbox: Some(bbox_wgs84),
             grid: None,
             assets: assets.unwrap_or_default(),
             datetime,
