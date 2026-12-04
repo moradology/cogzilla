@@ -1205,6 +1205,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         opts,
         first_has_colormap,
         first_on_one_grid,
+        false,
         failed_out,
         apply_unscale,
         resolve_lut,
@@ -1223,6 +1224,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
     opts: &MosaicTileRenderOpts<'_>,
     first_has_colormap: bool,
     first_on_one_grid: bool,
+    probe_unfilled: bool,
     failed_out: &mut Vec<String>,
     apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
     resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
@@ -1282,6 +1284,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // Only force per-scene masking when multiple scenes are being composited or when
+        // probing a coverage-pruned front scene for unfilled holes. For a single scene with
+        // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
+        // behind `alpha == 0` / nodata to match `/cog/tiles`.
+        let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let mut acc_f64: Option<(usize, Vec<f64>)> = None;
             let mut out_kind: Option<SampleType> = None;
@@ -1331,7 +1338,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: true,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1451,7 +1458,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: true,
+                            return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
                     )
@@ -1567,7 +1574,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: true,
+                        return_mask: per_scene_mask,
                         unscale: opts.unscale,
                     },
                 )

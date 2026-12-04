@@ -269,9 +269,14 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
                 let mut cur_scenes = scenes;
                 let mut flat_used = flat_used;
-                let mut tried_unpruned = false;
+                let mut tried_unpruned = matches!(
+                    mosaic,
+                    cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic::MosaicJson(_)
+                );
                 let (b, failed) = loop {
                     let mut failed = Vec::new();
+                    let probe_unfilled = !tried_unpruned
+                        && pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First;
                     let (b, has_unfilled_pixels) = if first_on_one_grid
                         && (!first_has_colormap || pq.colormap_explicit)
                         && pq.custom_colormap_json.is_none()
@@ -307,29 +312,32 @@ pub(super) async fn render_mosaic_endpoint_tile(
                                 );
                             (report.output.bytes, unfilled)
                         } else {
-                            let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?;
+                            let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed)).await?;
                             (rendered.bytes, rendered.has_unfilled_pixels)
                         }
                     } else {
-                        let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?;
+                        let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed)).await?;
                         (rendered.bytes, rendered.has_unfilled_pixels)
                     };
                     // Two-phase coverage-pruning fallback for `Selection::First`:
                     // Catalog footprint pruning avoids reading rear Parquet row groups when front
                     // scenes fill 100% of pixels, but front scenes may contain nodata/cloud holes.
                     // If any pixel remains unfilled (tracked before `return_mask=false` strips
-                    // alpha/mask), re-query without coverage pruning and re-render only when
+                    // alpha/mask), re-query without coverage pruning and re-render when
                     // additional rear scenes exist.
-                    if !tried_unpruned
-                        && pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
-                        && has_unfilled_pixels
-                    {
+                    if probe_unfilled && has_unfilled_pixels {
                         tried_unpruned = true;
                         let (_, unpruned_scenes) = Box::pin(query_scenes_3857(&mosaic, buf_bbox, pq, None)).await?;
                         if unpruned_scenes.len() > cur_scenes.len() {
                             flat_used = flatten_grouped_hrefs(&unpruned_scenes);
                             let _ = Box::pin(ensure_sources_fresh_for_cache(engine, &flat_used, pq.dem_url.as_deref())).await;
                             cur_scenes = unpruned_scenes;
+                            continue;
+                        }
+                        // No rear scenes exist. If the single-scene probe forced `return_mask=true`
+                        // on a `return_mask=false` request, re-render once unmasked so raw RGB/band
+                        // values behind `alpha == 0` / nodata are preserved (parity with `/cog/tiles`).
+                        if cur_scenes.len() == 1 && !pq.return_mask {
                             continue;
                         }
                     }
