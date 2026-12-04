@@ -5919,6 +5919,14 @@ impl CogStore {
 
         if is_cloud_scheme(uri) {
             let source = self.open_source_unchecked(uri)?;
+            let fetch_empty_fallback = || async {
+                let resp = source.fetch_object_capped_with_meta(max_bytes).await?;
+                let next_validator = crate::backend::RemoteValidator::from_response(&resp);
+                Ok(ConditionalBytes::Modified {
+                    bytes: resp.bytes,
+                    validator: next_validator,
+                })
+            };
             if let Some(v) = validator
                 && v.is_present()
             {
@@ -5928,11 +5936,7 @@ impl CogStore {
                     Err(IoError::HttpStatus { status: 416, .. }) => {
                         // Object may have been overwritten with an empty 0-byte object
                         // (S3/GCS/Azure returns 416 for `Range: bytes=0-0` on 0-byte objects).
-                        let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
-                        return Ok(ConditionalBytes::Modified {
-                            bytes,
-                            validator: None,
-                        });
+                        return fetch_empty_fallback().await;
                     }
                     Err(e) => return Err(e),
                 }
@@ -5956,15 +5960,7 @@ impl CogStore {
                             resp.total_size.unwrap_or(0)
                         )));
                     }
-                    let next_validator =
-                        if resp.etag.is_some() || resp.last_modified.is_some() {
-                            Some(crate::backend::RemoteValidator {
-                                etag: resp.etag,
-                                last_modified: resp.last_modified,
-                            })
-                        } else {
-                            None
-                        };
+                    let next_validator = crate::backend::RemoteValidator::from_response(&resp);
                     return Ok(ConditionalBytes::Modified {
                         bytes: resp.bytes,
                         validator: next_validator,
@@ -5972,11 +5968,7 @@ impl CogStore {
                 }
                 Err(IoError::HttpStatus { status: 416, .. }) => {
                     // Empty 0-byte object on S3/GCS/Azure returns 416 for `bytes=0-N`.
-                    let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
-                    return Ok(ConditionalBytes::Modified {
-                        bytes,
-                        validator: None,
-                    });
+                    return fetch_empty_fallback().await;
                 }
                 Err(e) => return Err(e),
             }

@@ -131,16 +131,35 @@ mod tests {
         assert!(!id.is_empty());
 
         let etag = id.to_etag();
-        assert!(etag.starts_with("\"local:"));
-        assert!(etag.ends_with('"'));
-
-        let zarr_val = id.to_zarr_validator();
         let expected_ns = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                etag,
+                format!(
+                    "\"local:{}:{}:{}:{}:{}:{}:{}\"",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(etag, format!("\"local:11:{expected_ns}\""));
+        }
+
+        let zarr_val = id.to_zarr_validator();
         #[cfg(unix)]
         let expected_ino = std::os::unix::fs::MetadataExt::ino(&meta);
         #[cfg(not(unix))]

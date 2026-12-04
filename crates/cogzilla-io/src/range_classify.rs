@@ -18,6 +18,45 @@ pub enum ReadShape {
     From(u64),
     /// Suffix `GET` from the end of the object (`Range: bytes=-<N>`).
     Suffix,
+    /// A `Range` header was present on the request but could not be parsed as a single
+    /// byte range or suffix; fails closed on `200`/`206` with [`IoError::RangeNotSupported`].
+    UnsupportedRange,
+}
+
+/// Parse an optional HTTP `Range` header into a [`ReadShape`] (case-insensitive `bytes=` unit
+/// per RFC 9110 §14.1). A present but unparseable `Range` header maps to
+/// [`ReadShape::UnsupportedRange`] rather than [`ReadShape::Whole`].
+pub fn parse_range_header_shape(range_header: Option<&str>) -> ReadShape {
+    let Some(raw) = range_header else {
+        return ReadShape::Whole;
+    };
+    let trimmed = raw.trim();
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
+        return ReadShape::UnsupportedRange;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return ReadShape::UnsupportedRange;
+    }
+    if let Some(suffix_str) = spec.strip_prefix('-') {
+        let suffix_str = suffix_str.trim();
+        if !suffix_str.is_empty() && suffix_str.parse::<u64>().is_ok() {
+            return ReadShape::Suffix;
+        }
+        return ReadShape::UnsupportedRange;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ReadShape::UnsupportedRange;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ReadShape::UnsupportedRange;
+    };
+    if !end_str.is_empty() && end_str.parse::<u64>().is_err() {
+        return ReadShape::UnsupportedRange;
+    }
+    ReadShape::From(start)
 }
 
 /// How a pinned [`RemoteValidator`] was (or was not) sent on the wire.
@@ -93,6 +132,40 @@ fn is_multipart_byteranges(content_type: Option<&str>) -> bool {
         .is_some_and(|s| s.trim_start().to_ascii_lowercase().starts_with("multipart/byteranges"))
 }
 
+/// Validate that a `206` suffix response's `Content-Range` (when present) uses `bytes` units
+/// and reaches EOF (`end + 1 == total`) whenever `total` is known.
+fn validate_suffix_content_range(content_range: Option<&str>) -> bool {
+    let Some(cr) = content_range else {
+        return true;
+    };
+    let s = cr.trim();
+    if !s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+        return false;
+    }
+    let rest = s[6..].trim_start();
+    let Some((range_part, total_part)) = rest.rsplit_once('/') else {
+        return false;
+    };
+    let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (start_str.trim().parse::<u64>(), end_str.trim().parse::<u64>())
+    else {
+        return false;
+    };
+    if start > end {
+        return false;
+    }
+    let total_part = total_part.trim();
+    if total_part == "*" {
+        return true;
+    }
+    let Ok(total) = total_part.parse::<u64>() else {
+        return false;
+    };
+    end.checked_add(1) == Some(total)
+}
+
 /// Classify an HTTP GET response head against `spec`.
 ///
 /// Key invariants enforced uniformly across all transports:
@@ -144,13 +217,13 @@ pub fn classify_read(
         }
         200 => {
             if let Some(v) = pinned {
-                let empty_body = head.content_length == Some(0);
-                if !(empty_body && etag.is_none() && last_modified.is_none()) {
-                    v.check_headers(spec.url_redacted, etag, last_modified, if_match_sent)?;
-                }
+                v.check_headers(spec.url_redacted, etag, last_modified, if_match_sent)?;
             }
             match spec.shape {
                 ReadShape::Whole => Ok(ReadDecision::Full),
+                ReadShape::UnsupportedRange => Err(IoError::RangeNotSupported {
+                    url: spec.url_redacted.to_string(),
+                }),
                 ReadShape::From(start) => {
                     if start > 0 {
                         return Err(IoError::RangeNotSupported {
@@ -182,10 +255,7 @@ pub fn classify_read(
         }
         206 => {
             if let Some(v) = pinned {
-                let empty_body = head.content_length == Some(0);
-                if !(empty_body && etag.is_none() && last_modified.is_none()) {
-                    v.check_headers(spec.url_redacted, etag, last_modified, if_match_sent)?;
-                }
+                v.check_headers(spec.url_redacted, etag, last_modified, if_match_sent)?;
             }
             match spec.shape {
                 ReadShape::From(start) => {
@@ -196,12 +266,26 @@ pub fn classify_read(
                         });
                     }
                 }
-                ReadShape::Suffix | ReadShape::Whole => {
+                ReadShape::Suffix => {
+                    if is_multipart_byteranges(head.content_type)
+                        || !validate_suffix_content_range(head.content_range)
+                    {
+                        return Err(IoError::RangeNotSupported {
+                            url: spec.url_redacted.to_string(),
+                        });
+                    }
+                }
+                ReadShape::Whole => {
                     if is_multipart_byteranges(head.content_type) {
                         return Err(IoError::RangeNotSupported {
                             url: spec.url_redacted.to_string(),
                         });
                     }
+                }
+                ReadShape::UnsupportedRange => {
+                    return Err(IoError::RangeNotSupported {
+                        url: spec.url_redacted.to_string(),
+                    });
                 }
             }
             let total = head.content_range.and_then(parse_content_range_total_str);
@@ -217,20 +301,21 @@ pub fn classify_read(
 /// Compare echoed `ETag` / `Last-Modified` headers from a `200`/`206` revalidation probe
 /// against a pinned [`RemoteValidator`].
 ///
-/// - When both `pin.etag` and `echoes.etag` are present, `ETag` is authoritative (exact match
-///   required; a disagreeing `ETag` returns `false` even if `Last-Modified` is unchanged).
-/// - Otherwise falls back to an exact `Last-Modified` comparison when both are present.
-/// - Returns `false` when the pin is empty or neither token confirms equality.
+/// - When `pin.etag` is present, an exact echoed `ETag` match is required (never falls back to
+///   second-resolution `Last-Modified` if `ETag` is omitted).
+/// - When `pin.etag` is absent and `pin.last_modified` is present, requires an exact echoed
+///   `Last-Modified` match.
+/// - Returns `false` when the pin is empty or the required validator cannot be confirmed equal.
 pub fn matches_revalidation(pin: &RemoteValidator, echoes: ValidatorHeaders<'_>) -> bool {
     let etag = non_empty_trimmed(echoes.etag);
     let last_modified = non_empty_trimmed(echoes.last_modified);
-    match (pin.etag.as_deref(), etag) {
-        (Some(exp), Some(got)) => exp == got,
-        _ => match (pin.last_modified.as_deref(), last_modified) {
-            (Some(exp), Some(got)) => exp == got,
-            _ => false,
-        },
+    if let Some(exp) = pin.etag.as_deref() {
+        return etag == Some(exp);
     }
+    if let Some(exp) = pin.last_modified.as_deref() {
+        return last_modified == Some(exp);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -599,14 +684,98 @@ mod tests {
             shape: ReadShape::Suffix,
             ..from_spec
         };
+        let eof_206 = ResponseHead {
+            content_range: Some("bytes 7680-8191/8192"),
+            ..ok_206
+        };
         assert_eq!(
-            classify_read(&suffix_spec, &ok_206).unwrap(),
+            classify_read(&suffix_spec, &eof_206).unwrap(),
             ReadDecision::Partial { total: Some(8192) }
         );
+        // Interior interval (end + 1 != total) must be rejected for suffix reads.
+        assert!(matches!(
+            classify_read(&suffix_spec, &ok_206),
+            Err(IoError::RangeNotSupported { .. })
+        ));
         assert!(matches!(
             classify_read(&suffix_spec, &multipart_206),
             Err(IoError::RangeNotSupported { .. })
         ));
+    }
+
+    #[test]
+    fn parse_range_header_shape_handles_mixed_case_and_unparseable_ranges() {
+        assert_eq!(parse_range_header_shape(None), ReadShape::Whole);
+        assert_eq!(
+            parse_range_header_shape(Some("Bytes=5-9")),
+            ReadShape::From(5)
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("  BYTES=-64  ")),
+            ReadShape::Suffix
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("items=0-9")),
+            ReadShape::UnsupportedRange
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("bytes=0-1, 2-3")),
+            ReadShape::UnsupportedRange
+        );
+        assert_eq!(
+            parse_range_header_shape(Some("bytes=abc-9")),
+            ReadShape::UnsupportedRange
+        );
+
+        let unsup_spec = ReadSpec {
+            url_redacted: URL,
+            shape: ReadShape::UnsupportedRange,
+            pin: PinPolicy::IfMatchWhenStrong(None),
+            max_full_response_len: Some(1024),
+        };
+        let head_200 = ResponseHead {
+            status: 200,
+            content_length: Some(16),
+            content_type: None,
+            content_range: None,
+            validators: ValidatorHeaders::default(),
+        };
+        assert!(matches!(
+            classify_read(&unsup_spec, &head_200),
+            Err(IoError::RangeNotSupported { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_length_response_never_bypasses_verify_echo() {
+        let pin = strong_pin();
+        let zero_200 = ResponseHead {
+            status: 200,
+            content_length: Some(0),
+            content_type: None,
+            content_range: None,
+            validators: ValidatorHeaders::default(),
+        };
+        let verify_spec = ReadSpec {
+            url_redacted: URL,
+            shape: ReadShape::From(0),
+            pin: PinPolicy::VerifyEcho(Some(&pin)),
+            max_full_response_len: Some(1024),
+        };
+        assert!(matches!(
+            classify_read(&verify_spec, &zero_200),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Under IfMatchWhenStrong with a strong ETag, If-Match was enforced by the server.
+        let if_match_spec = ReadSpec {
+            pin: PinPolicy::IfMatchWhenStrong(Some(&pin)),
+            ..verify_spec
+        };
+        assert_eq!(
+            classify_read(&if_match_spec, &zero_200).unwrap(),
+            ReadDecision::Full
+        );
     }
 
     #[test]
@@ -654,11 +823,18 @@ mod tests {
                 last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
             }
         ));
-        // Missing echoed ETag falls back to matching LM.
-        assert!(matches_revalidation(
+        // Missing echoed ETag when pin has ETag must NOT fall back to 1-second Last-Modified.
+        assert!(!matches_revalidation(
             &both,
             ValidatorHeaders {
                 etag: Some("   "),
+                last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
+            }
+        ));
+        assert!(!matches_revalidation(
+            &both,
+            ValidatorHeaders {
+                etag: None,
                 last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
             }
         ));

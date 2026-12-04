@@ -363,6 +363,7 @@ pub(crate) mod wasm_impl {
     /// `Ok(false)` if the caller should fall back to `FetchByteStore::get_range_validated`.
     #[allow(clippy::too_many_arguments)]
     async fn try_stream_merged_span<F>(
+        inner: &FetchByteStore,
         uri: &str,
         span_start: u64,
         span_len: u64,
@@ -443,7 +444,7 @@ pub(crate) mod wasm_impl {
 
         let resp_headers = js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers"))
             .unwrap_or(JsValue::NULL);
-        let get_hdr = |name: &str| -> Option<String> {
+        let hdrs = cogzilla_io::byte_store::BrowserResponseHeaders::from_lookup(status, |name| {
             let f = js_sys::Reflect::get(&resp_headers, &JsValue::from_str("get"))
                 .ok()?
                 .dyn_into::<js_sys::Function>()
@@ -451,12 +452,7 @@ pub(crate) mod wasm_impl {
             f.call1(&resp_headers, &JsValue::from_str(name))
                 .ok()?
                 .as_string()
-        };
-        let ct = get_hdr("content-type");
-        let cr = get_hdr("content-range");
-        let cl = get_hdr("content-length").and_then(|s| s.trim().parse::<u64>().ok());
-        let etag = get_hdr("etag");
-        let last_modified = get_hdr("last-modified");
+        });
 
         let redacted_url = cogzilla_io::redact_http_url(uri);
         let cap = cogzilla_io::byte_store::ignored_range_200_cap(span_len);
@@ -466,24 +462,16 @@ pub(crate) mod wasm_impl {
             pin: cogzilla_io::range_classify::PinPolicy::VerifyEcho(validator),
             max_full_response_len: Some(cap as u64),
         };
-        let head = cogzilla_io::range_classify::ResponseHead {
-            status,
-            content_length: cl,
-            content_type: ct.as_deref(),
-            content_range: cr.as_deref(),
-            validators: cogzilla_io::range_classify::ValidatorHeaders {
-                etag: etag.as_deref(),
-                last_modified: last_modified.as_deref(),
-            },
-        };
-        let total_size = match cogzilla_io::range_classify::classify_read(&spec, &head) {
+        let total_size = match cogzilla_io::range_classify::classify_read(&spec, &hdrs.as_head()) {
             Ok(cogzilla_io::range_classify::ReadDecision::Partial { total }) => total,
-            Ok(
-                cogzilla_io::range_classify::ReadDecision::Full
-                | cogzilla_io::range_classify::ReadDecision::Unsatisfiable,
-            ) => {
-                // Valid 200 OK (offset 0, bounded) or unpinned/matching 416: fall back to
-                // FetchByteStore for bounded 200 buffering / known_size invalidation.
+            Ok(cogzilla_io::range_classify::ReadDecision::Full) => {
+                // Valid 200 OK (offset 0, bounded): fall back to FetchByteStore for bounded 200 buffering.
+                cancel_resp_body();
+                return Ok(false);
+            }
+            Ok(cogzilla_io::range_classify::ReadDecision::Unsatisfiable) => {
+                // Invalidate known size immediately on first 416 response before fallback.
+                inner.invalidate_known_size(uri);
                 cancel_resp_body();
                 return Ok(false);
             }
@@ -495,10 +483,15 @@ pub(crate) mod wasm_impl {
                 });
             }
             Err(err) => {
+                if status == 412 || status == 416 || matches!(err, IoError::SourceChanged { .. }) {
+                    inner.invalidate_known_size(uri);
+                }
                 cancel_resp_body();
                 return Err(err);
             }
         };
+        let etag = hdrs.etag;
+        let last_modified = hdrs.last_modified;
 
         let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
             .unwrap_or(JsValue::NULL);
@@ -981,6 +974,7 @@ pub(crate) mod wasm_impl {
                 spawn_local(async move {
                     if use_streaming {
                         match try_stream_merged_span(
+                            &inner_c,
                             &uri_c,
                             span_start,
                             span_len,

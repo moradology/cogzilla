@@ -623,7 +623,7 @@ impl CogSource {
             } => {
                 let range_hdr = format!("bytes=-{suffix_bytes}");
                 let redacted = redact_http_url(url);
-                let res = crate::retry::execute_get_with_retry(
+                let res = crate::retry::execute_get_with_shape_and_retry(
                     || Ok((client.get(url).header("Range", &range_hdr), redacted.clone())),
                     crate::retry::FetchSpec {
                         range: None,
@@ -631,6 +631,7 @@ impl CogSource {
                         validator: None,
                         max_retries: *max_retries,
                     },
+                    Some(crate::range_classify::ReadShape::Suffix),
                     limiter,
                     metrics,
                 )
@@ -957,6 +958,88 @@ impl CogSource {
                 )
                 .await
             }
+        }
+    }
+
+    /// Fetch a whole cloud object up to `max_bytes` while preserving response `ETag` /
+    /// `Last-Modified` validators (used as the empty-object `416` fallback in
+    /// `CogStore::fetch_uri_bytes_conditional`).
+    pub(crate) async fn fetch_object_capped_with_meta(
+        &self,
+        max_bytes: usize,
+    ) -> Result<RangeResponse, IoError> {
+        match self {
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => {
+                crate::s3::fetch_s3_object_capped_with_meta(
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
+                    bucket,
+                    key,
+                    None,
+                    max_bytes,
+                )
+                .await
+            }
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::fetch_gcs_object_capped_with_meta(
+                    &crate::cloud::GcsRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
+                    bucket,
+                    key,
+                    max_bytes,
+                )
+                .await
+            }
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::fetch_azure_object_capped_with_meta(
+                    &crate::cloud::AzureRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
+                    target,
+                    max_bytes,
+                )
+                .await
+            }
+            _ => Err(IoError::Unsupported(
+                "fetch_object_capped_with_meta is only supported for cloud sources".into(),
+            )),
         }
     }
 

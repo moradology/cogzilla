@@ -249,8 +249,23 @@ pub(crate) struct FetchSpec<'a> {
 /// Execute an HTTP GET (ranged or whole-object) through the single shared retry, AIMD concurrency
 /// limiter, `IoMetrics`, range-validation, and byte-cap pipeline.
 pub(crate) async fn execute_get_with_retry<F>(
+    build_req: F,
+    spec: FetchSpec<'_>,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+) -> Result<RangeResponse, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    execute_get_with_shape_and_retry(build_req, spec, None, limiter, metrics).await
+}
+
+/// Like [`execute_get_with_retry`], allowing callers such as suffix reads (`Range: bytes=-N`)
+/// to supply an explicit [`ReadShape`] when `spec.range` is `None`.
+pub(crate) async fn execute_get_with_shape_and_retry<F>(
     mut build_req: F,
     spec: FetchSpec<'_>,
+    shape_override: Option<ReadShape>,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
 ) -> Result<RangeResponse, IoError>
@@ -262,6 +277,18 @@ where
         spec.range
             .map(|(s, e)| e.saturating_sub(s).min(64 * 1024 * 1024) as usize)
     });
+    let eff_shape = shape_override.unwrap_or(match spec.range {
+        Some((start, _)) => ReadShape::From(start),
+        None => ReadShape::Whole,
+    });
+    let max_full_response_len = match eff_shape {
+        ReadShape::Whole => None,
+        ReadShape::From(start) => spec
+            .range
+            .map(|(_, end)| end.saturating_sub(start).min(64 * 1024 * 1024))
+            .or_else(|| spec.max_bytes.map(|m| m as u64)),
+        ReadShape::Suffix | ReadShape::UnsupportedRange => spec.max_bytes.map(|m| m as u64),
+    };
 
     let fetch_deadline = limiter.fetch_deadline();
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
@@ -300,14 +327,9 @@ where
         let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
         let read_spec = ReadSpec {
             url_redacted: &redacted_url,
-            shape: match spec.range {
-                Some((start, _)) => ReadShape::From(start),
-                None => ReadShape::Whole,
-            },
+            shape: eff_shape,
             pin: PinPolicy::IfMatchWhenStrong(spec.validator),
-            max_full_response_len: spec
-                .range
-                .map(|(start, end)| end.saturating_sub(start).min(64 * 1024 * 1024)),
+            max_full_response_len,
         };
         let head = reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
         let decision = classify_read(&read_spec, &head)?;
@@ -378,7 +400,8 @@ where
                 });
             }
             Ok(Err(IoError::ResponseTooLarge { .. }))
-                if matches!(decision, ReadDecision::Full) && spec.range.is_some() =>
+                if matches!(decision, ReadDecision::Full)
+                    && !matches!(eff_shape, ReadShape::Whole) =>
             {
                 return Err(IoError::RangeNotSupported { url: redacted_url });
             }

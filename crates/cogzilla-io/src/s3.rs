@@ -1216,10 +1216,20 @@ pub async fn fetch_s3_object_capped(
     max_bytes: usize,
 ) -> Result<bytes::Bytes, IoError> {
     Ok(
-        fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None)
+        fetch_s3_object_capped_with_meta(ctx, bucket, key, range_header, max_bytes)
             .await?
             .bytes,
     )
+}
+
+pub(crate) async fn fetch_s3_object_capped_with_meta(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    range_header: Option<&str>,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None).await
 }
 
 /// Execute a ranged S3 `GET` returning full [`crate::error::RangeResponse`] metadata (`ETag`,
@@ -1863,14 +1873,7 @@ async fn fetch_s3_inner(
 
         let redacted_url = crate::error::redact_http_url(&url);
         let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
-        let shape = match range_header {
-            None => crate::range_classify::ReadShape::Whole,
-            Some(rng) if rng.starts_with("bytes=-") => crate::range_classify::ReadShape::Suffix,
-            Some(rng) => match crate::error::parse_range_header_start(rng) {
-                Some(start) => crate::range_classify::ReadShape::From(start),
-                None => crate::range_classify::ReadShape::Whole,
-            },
-        };
+        let shape = crate::range_classify::parse_range_header_shape(range_header);
         let read_spec = crate::range_classify::ReadSpec {
             url_redacted: &redacted_url,
             shape,
@@ -1884,86 +1887,9 @@ async fn fetch_s3_inner(
             Err(err) => return Err(attach_credential_diagnostic(err, fallback_error)),
         };
 
-        match decision {
-            crate::range_classify::ReadDecision::Partial { .. }
-            | crate::range_classify::ReadDecision::Full => {
-                let content_range_total = match decision {
-                    crate::range_classify::ReadDecision::Partial { total } => total,
-                    _ => None,
-                };
-                // The body can still fail after a good status line (connection reset mid-transfer)
-                // or trickle past the total fetch deadline.
-                let body_future = async {
-                    if let Some(cap) = max_bytes {
-                        crate::retry::read_response_capped(resp, cap).await
-                    } else {
-                        resp.bytes().await.map_err(IoError::Http)
-                    }
-                };
-                match tokio::time::timeout_at(overall_deadline, body_future).await {
-                    Ok(Ok(body)) => {
-                        if let Some(p) = permit {
-                            p.on_success();
-                        }
-                        if region_redirected {
-                            bucket_region_cache().insert(region_key.clone(), region.clone());
-                        }
-                        if let Some(m) = metrics {
-                            m.remote_bytes_fetched
-                                .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let total_size = match decision {
-                            crate::range_classify::ReadDecision::Partial { .. } => {
-                                content_range_total
-                            }
-                            _ => Some(body.len() as u64),
-                        };
-                        return Ok(crate::error::RangeResponse {
-                            bytes: body,
-                            etag: resp_etag,
-                            last_modified: resp_lm,
-                            total_size,
-                        });
-                    }
-                    Ok(Err(IoError::ResponseTooLarge { .. }))
-                        if matches!(decision, crate::range_classify::ReadDecision::Full)
-                            && range_header.is_some() =>
-                    {
-                        return Err(IoError::RangeNotSupported { url: redacted_url });
-                    }
-                    Ok(Err(IoError::Http(e))) => {
-                        if let Some(p) = permit {
-                            if e.is_timeout() {
-                                p.on_throttle();
-                            } else {
-                                drop(p);
-                            }
-                        }
-                        if attempt < cfg.max_retries
-                            && is_retryable_transport_error(&e)
-                            && crate::retry::sleep_before_retry(
-                                retry_backoff_duration(attempt, None),
-                                overall_deadline,
-                            )
-                            .await
-                        {
-                            attempt += 1;
-                            continue;
-                        }
-                        return Err(IoError::Http(e.without_url()));
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        if let Some(p) = permit {
-                            p.on_throttle();
-                        }
-                        return Err(crate::retry::deadline_exceeded_error(
-                            fetch_deadline,
-                            &redacted_url,
-                        ));
-                    }
-                }
-            }
+        let (is_partial, content_range_total) = match decision {
+            crate::range_classify::ReadDecision::Partial { total } => (true, total),
+            crate::range_classify::ReadDecision::Full => (false, None),
             crate::range_classify::ReadDecision::Retryable => {
                 // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
                 // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.
@@ -2008,6 +1934,77 @@ async fn fetch_s3_inner(
                         url: redacted_url,
                     },
                     fallback_error,
+                ));
+            }
+        };
+
+        // The body can still fail after a good status line (connection reset mid-transfer)
+        // or trickle past the total fetch deadline.
+        let body_future = async {
+            if let Some(cap) = max_bytes {
+                crate::retry::read_response_capped(resp, cap).await
+            } else {
+                resp.bytes().await.map_err(IoError::Http)
+            }
+        };
+        match tokio::time::timeout_at(overall_deadline, body_future).await {
+            Ok(Ok(body)) => {
+                if let Some(p) = permit {
+                    p.on_success();
+                }
+                if region_redirected {
+                    bucket_region_cache().insert(region_key.clone(), region.clone());
+                }
+                if let Some(m) = metrics {
+                    m.remote_bytes_fetched
+                        .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                let total_size = if is_partial {
+                    content_range_total
+                } else {
+                    Some(body.len() as u64)
+                };
+                return Ok(crate::error::RangeResponse {
+                    bytes: body,
+                    etag: resp_etag,
+                    last_modified: resp_lm,
+                    total_size,
+                });
+            }
+            Ok(Err(IoError::ResponseTooLarge { .. }))
+                if !is_partial && range_header.is_some() =>
+            {
+                return Err(IoError::RangeNotSupported { url: redacted_url });
+            }
+            Ok(Err(IoError::Http(e))) => {
+                if let Some(p) = permit {
+                    if e.is_timeout() {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
+                }
+                if attempt < cfg.max_retries
+                    && is_retryable_transport_error(&e)
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, None),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(IoError::Http(e.without_url()));
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if let Some(p) = permit {
+                    p.on_throttle();
+                }
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &redacted_url,
                 ));
             }
         }
@@ -2861,5 +2858,56 @@ mod uri_tests {
             matches!(err, IoError::SourceChanged { .. }),
             "expected SourceChanged on S3 416 with changed ETag, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\n\
+                    Content-Length: 10\r\n\
+                    Connection: close\r\n\r\n\
+                    0123456789";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{addr}")),
+            region: "us-east-1".into(),
+            force_path_style: true,
+            no_sign_request: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let ctx = S3RequestContext {
+            client: &client,
+            cfg: &cfg,
+            dynamic_creds: None,
+            limiter: None,
+            metrics: None,
+        };
+
+        for rng in ["Bytes=5-9", "items=0-9"] {
+            let err = fetch_s3_object_capped(&ctx, "test-bucket", "obj.bin", Some(rng), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, IoError::RangeNotSupported { .. }),
+                "expected RangeNotSupported for Range: {rng:?} on 200 OK, got {err:?}"
+            );
+        }
+
+        srv.await.unwrap();
     }
 }

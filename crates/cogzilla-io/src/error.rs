@@ -404,11 +404,20 @@ pub fn validate_content_range_headers(
     start_str.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
-/// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+/// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value
+/// (case-insensitive `bytes=` unit per RFC 9110 §14.1).
+#[cfg(test)]
 pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
-    let rest = range_header.strip_prefix("bytes=")?;
+    let trimmed = range_header.trim();
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
+        return None;
+    }
+    let rest = &trimmed[6..];
     let (start_str, _) = rest.split_once('-')?;
+    let start_str = start_str.trim();
+    if start_str.is_empty() {
+        return None;
+    }
     start_str.parse::<u64>().ok()
 }
 
