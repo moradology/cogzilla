@@ -805,7 +805,12 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     };
     let dem_halo = match bands {
         RenderStyle::Dem { algorithm, .. } => {
-            let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
+            let mut step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
+            if eff_crs.is_geographic() {
+                let (mx, _) = cogzilla_proj::Ellipsoid::WGS84
+                    .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
+                step_x = (step_x * mx).max(1e-6);
+            }
             let resolved = algorithm.resolve_for_pixel_size(step_x);
             Some((resolved, resolved.halo_pixels().max(1) as usize))
         }
