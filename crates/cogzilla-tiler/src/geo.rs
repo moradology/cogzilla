@@ -220,6 +220,11 @@ pub fn bbox_to_wgs84(
     if crs.is_wgs84_degrees() {
         return Ok(bbox);
     }
+    if matches!(crs.unshifted(), CrsModel::Mollweide(_)) {
+        return crs.wgs84_bounds_of_bbox(bbox).ok_or_else(|| {
+            TilerError::NotFound(format!("bbox {bbox:?} is outside Mollweide projection domain"))
+        });
+    }
     let [x0, y0, x1, y1] = bbox;
     let mx = 0.5 * (x0 + x1);
     let my = 0.5 * (y0 + y1);

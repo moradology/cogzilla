@@ -1157,48 +1157,71 @@ impl Mollweide {
     /// Forward Mollweide projection: geodetic `(lon, lat)` in **radians** ->
     /// `(easting, northing)` in CRS linear units.
     ///
-    /// Non-finite inputs produce non-finite outputs. At the poles (`|lat| == π/2`),
-    /// `θ = ±π/2`, yielding `x = 0` and `y = ±√2 R`.
+    /// Non-finite inputs or latitudes outside `[-π/2, π/2]` produce `(f64::NAN, f64::NAN)`.
+    /// At the exact poles (`|lat| == π/2`), `θ = ±π/2`, yielding `x = 0` and `y = ±√2 R`.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
-        if !lon.is_finite() || !lat.is_finite() {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-12 {
             return (f64::NAN, f64::NAN);
         }
         let dlon = wrap_dlon(lon - self.lon0);
         let lat_abs = lat.abs();
-        if lat_abs >= std::f64::consts::FRAC_PI_2 - 1e-12 {
+        let delta = (std::f64::consts::FRAC_PI_2 - lat_abs).max(0.0);
+        if delta == 0.0 {
             let y = self.a * Self::C_Y * lat.signum();
-            return (
-                self.false_easting,
-                self.false_northing + y / self.unit,
-            );
+            return (self.false_easting, self.false_northing + y / self.unit);
         }
 
-        // Solve 2*theta + sin(2*theta) = pi * sin(lat) via Newton-Raphson.
-        let sin_lat = lat.sin();
-        let k = std::f64::consts::PI * sin_lat;
-        let mut theta = if lat_abs > 1.4 {
-            // Asymptotic expansion near ±pi/2: 2*theta + sin(2*theta) ≈ pi - 4*eps^3 / 3
-            let eps = (0.75 * std::f64::consts::PI * (1.0 - sin_lat.abs()).max(0.0)).cbrt();
-            lat.signum() * (std::f64::consts::FRAC_PI_2 - eps)
+        let (sin_t, cos_t) = if lat_abs > 1.4 {
+            // Near ±π/2, solve the cancellation-free complementary equation:
+            //   2*eps - sin(2*eps) = 2*pi*sin^2(delta/2),  where theta = sign*(pi/2 - eps).
+            let half_delta_sin = (0.5 * delta).sin();
+            let rhs = 2.0 * std::f64::consts::PI * half_delta_sin * half_delta_sin;
+            let mut eps = (0.75 * rhs).cbrt();
+            for _ in 0..20 {
+                let u = 2.0 * eps;
+                let f = if u < 1e-2 {
+                    let u2 = u * u;
+                    u * u2
+                        * (1.0 / 6.0 - u2 * (1.0 / 120.0 - u2 * (1.0 / 5040.0 - u2 / 362_880.0)))
+                } else {
+                    u - u.sin()
+                };
+                let s_eps = eps.sin();
+                let df = 4.0 * s_eps * s_eps;
+                if df == 0.0 {
+                    break;
+                }
+                let deps = (f - rhs) / df;
+                eps -= deps;
+                if deps.abs() <= 1e-15 * eps.max(1e-15) {
+                    break;
+                }
+            }
+            eps = eps.clamp(0.0, std::f64::consts::FRAC_PI_2);
+            let (sin_e, cos_e) = eps.sin_cos();
+            (lat.signum() * cos_e, sin_e)
         } else {
-            lat
+            // Solve 2*theta + sin(2*theta) = pi * sin(lat) via Newton-Raphson.
+            let k = std::f64::consts::PI * lat.sin();
+            let mut theta = lat;
+            for _ in 0..20 {
+                let two_theta = 2.0 * theta;
+                let (s2, c2) = two_theta.sin_cos();
+                let denom = 1.0 + c2;
+                if denom.abs() < 1e-15 {
+                    break;
+                }
+                let dtheta = (two_theta + s2 - k) / (2.0 * denom);
+                theta -= dtheta;
+                if dtheta.abs() < 1e-14 {
+                    break;
+                }
+            }
+            theta = theta.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+            theta.sin_cos()
         };
-        for _ in 0..20 {
-            let two_theta = 2.0 * theta;
-            let (s2, c2) = two_theta.sin_cos();
-            let denom = 1.0 + c2;
-            if denom.abs() < 1e-15 {
-                break;
-            }
-            let dtheta = (two_theta + s2 - k) / (2.0 * denom);
-            theta -= dtheta;
-            if dtheta.abs() < 1e-14 {
-                break;
-            }
-        }
-        theta = theta.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-        let (sin_t, cos_t) = theta.sin_cos();
+
         let x = self.a * Self::C_X * dlon * cos_t;
         let y = self.a * Self::C_Y * sin_t;
         (
@@ -3096,5 +3119,21 @@ mod tests {
         }
         let (nx, ny) = moll.forward(f64::NAN, 0.0);
         assert!(nx.is_nan() && ny.is_nan());
+
+        // |lat| > 90° must be rejected as (NaN, NaN) rather than clamped to a pole.
+        for &bad_lat in &[91.0_f64, -90.5_f64] {
+            let (bx, by) = moll.forward(0.0, bad_lat.to_radians());
+            assert!(
+                bx.is_nan() && by.is_nan(),
+                "expected NaN for lat={bad_lat}°, got ({bx}, {by})"
+            );
+        }
+
+        // Near-pole precision: (180°, 89.9999999°) must preserve ~27.62 m easting.
+        let (px, py) = moll.forward(180.0_f64.to_radians(), 89.999_999_9_f64.to_radians());
+        assert!(
+            (px - 27.6199).abs() < 0.05 && py.is_finite() && py < y_pole,
+            "near-pole (180°, 89.9999999°) lost precision: ({px}, {py})"
+        );
     }
 }

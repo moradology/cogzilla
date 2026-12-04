@@ -83,16 +83,6 @@ impl CrsModel {
             reason: format!("invalid WKT syntax: {detail}"),
         })?;
         if let Some(code) = root.top_level_epsg_code() {
-            if code == 54009 {
-                let model = Self::world_mollweide();
-                crate::wkt::validate_wkt_against_model(wkt, "ESRI:54009", &model).map_err(
-                    |detail| ProjError::InvalidCrsString {
-                        input: "ESRI:54009".into(),
-                        reason: format!("WKT parameters contradict ESRI:54009: {detail}"),
-                    },
-                )?;
-                return Ok((model, 54009));
-            }
             let model = Self::from_epsg(code)?;
             crate::wkt::validate_wkt_node_against_epsg(&root, code, &model).map_err(|detail| {
                 ProjError::InvalidCrsString {
@@ -1479,5 +1469,17 @@ mod tests {
         // Contradicting WKT for ESRI:54009 (wrong central meridian) must be rejected
         let wkt_bad = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["central_meridian",30],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["ESRI","54009"]]"#;
         assert!(CrsModel::from_wkt(wkt_bad).is_err());
+
+        // AUTHORITY["EPSG","54009"] must NOT be accepted (54009 is an ESRI code, not EPSG)
+        let wkt_epsg_54009 = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["central_meridian",0],UNIT["metre",1],AUTHORITY["EPSG","54009"]]"#;
+        assert!(CrsModel::from_wkt(wkt_epsg_54009).is_err());
+
+        // Unrecognized datum (e.g. D_GGRS_1987 even on GRS80) must be rejected
+        let wkt_ggrs87 = r#"PROJCS["GGRS87_Mollweide",GEOGCS["GCS_GGRS_1987",DATUM["D_GGRS_1987",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",0.0],UNIT["Meter",1.0]]"#;
+        assert!(CrsModel::from_wkt(wkt_ggrs87).is_err());
+
+        // 7-parameter TOWGS84 with rotation/scale-only non-zero shift must be rejected
+        let wkt_rot_towgs84 = r#"PROJCS["World_Mollweide",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,1.5,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mollweide"],PARAMETER["Central_Meridian",0],UNIT["metre",1]]"#;
+        assert!(CrsModel::from_wkt(wkt_rot_towgs84).is_err());
     }
 }

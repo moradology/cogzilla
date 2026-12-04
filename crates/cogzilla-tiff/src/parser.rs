@@ -421,8 +421,9 @@ fn parse_geo_keys(
                 let start = val_or_offset as usize;
                 let end = start.checked_add(count as usize)?;
                 let slice = bytes.get(start..end)?;
-                let text = String::from_utf8_lossy(slice);
-                let trimmed = text.trim_end_matches(['|', '\0']).trim();
+                let up_to_nul = slice.split(|&b| b == 0).next().unwrap_or(slice);
+                let text = String::from_utf8_lossy(up_to_nul);
+                let trimmed = text.trim_end_matches('|').trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             } else {
                 None
@@ -444,6 +445,7 @@ fn parse_geo_keys(
             2061 => gk.prime_meridian_long = get_double(),
             3072 if tiff_tag_loc == 0 => gk.projected_cs_type = Some(val_or_offset),
             3073 => gk.pcs_citation = get_ascii(),
+            3074 if tiff_tag_loc == 0 => gk.projection_code = Some(val_or_offset),
             3075 if tiff_tag_loc == 0 => gk.proj_coord_trans = Some(val_or_offset),
             3076 if tiff_tag_loc == 0 => gk.proj_linear_units = Some(val_or_offset),
             3078 => gk.std_parallel_1 = get_double(),
@@ -814,6 +816,22 @@ fn collect_missing_ifd_tag_ranges(
             TAG_GEO_KEY_DIRECTORY if is_first_image_ifd => {
                 let wire_sz = u16::wire_size(entry.ty)?;
                 probe_typed_array(entry, wire_sz, 2, missing)?;
+            }
+            TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
+                if entry.ty != TYPE_ASCII {
+                    return Err(TiffError::Corrupt(
+                        "unexpected TIFF field type for GeoAsciiParamsTag",
+                    ));
+                }
+                if entry.count > MAX_TAG_ARRAY_BYTES {
+                    return Err(TiffError::Corrupt("GeoAsciiParamsTag exceeds max size"));
+                }
+                if entry.count > 0
+                    && let Err(TiffError::NeedRange { offset, end }) =
+                        r.need(entry.value_offset, entry.count)
+                {
+                    missing.push((offset, end));
+                }
             }
             TAG_GDAL_METADATA | TAG_GDAL_NODATA if is_first_image_ifd => {
                 if !matches!(entry.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
@@ -1326,6 +1344,11 @@ fn decode_ifd_tags(
                 raw.georef.double_params = entry.read_typed_vec::<f64>(r)?;
             }
             TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
+                if entry.ty != TYPE_ASCII {
+                    return Err(TiffError::Corrupt(
+                        "unexpected TIFF field type for GeoAsciiParamsTag",
+                    ));
+                }
                 state.charge_tag(entry.count, 1)?;
                 raw.georef.ascii_params = Some(entry.read_bytes(r)?);
             }
@@ -2562,6 +2585,25 @@ mod tests {
             .as_deref()
             .expect("PCSCitationGeoKey should be extracted from GeoAsciiParamsTag");
         assert!(pcs.contains(r#"PROJECTION["Mollweide"]"#));
+
+        // Interior NUL must truncate the GeoKey slice before any trailing payload.
+        let nul_ascii = b"World\0|ESRI PE String = PROJCS[...]|";
+        let nul_keys: [u16; 4 + 4] = [
+            1, 1, 0, 1,
+            3073, TAG_GEO_ASCII_PARAMS, nul_ascii.len() as u16, 0,
+        ];
+        let gk_nul = parse_geo_keys(&nul_keys, &[], Some(nul_ascii));
+        assert_eq!(gk_nul.pcs_citation.as_deref(), Some("World"));
+
+        // Non-ASCII field type (TYPE_BYTE) on GeoAsciiParamsTag (34737) must be rejected.
+        let mut bad_buf = buf.clone();
+        // Locate TAG_GEO_ASCII_PARAMS (34737 = 0x87B1) in the IFD and mutate its type to TYPE_BYTE (1).
+        for chunk in bad_buf[10..10 + (n_entries as usize) * 12].chunks_exact_mut(12) {
+            if u16::from_le_bytes([chunk[0], chunk[1]]) == TAG_GEO_ASCII_PARAMS {
+                chunk[2..4].copy_from_slice(&TYPE_BYTE.to_le_bytes());
+            }
+        }
+        assert!(parse_cog(&bad_buf).is_err());
     }
 
     #[test]

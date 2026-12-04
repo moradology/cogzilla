@@ -28,6 +28,8 @@ pub struct DeclaredCrsParams {
     pub ellipsoid_name: Option<String>,
     /// WKT1 `TOWGS84` translation components `(dx, dy, dz)` in metres.
     pub towgs84_xyz: Option<(f64, f64, f64)>,
+    /// WKT1 `TOWGS84` rotation and scale components `(rx, ry, rz, ds)` (arc-seconds & ppm) when non-zero.
+    pub towgs84_rot_scale: Option<(f64, f64, f64, f64)>,
     /// Prime meridian longitude in degrees (e.g. `0.0` for Greenwich).
     pub prime_meridian_deg: Option<f64>,
     /// Projection method name (WKT1 `PROJECTION[...]` or WKT2 `CONVERSION[..., METHOD[...]]`).
@@ -242,6 +244,14 @@ fn validate_crs_params_against_expected(
     {
         return Err(format!(
             "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift contradicts WGS84-like {target}"
+        ));
+    }
+    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
+        && expected.datum == ExpectedDatum::Wgs84Like
+        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
+    {
+        return Err(format!(
+            "non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] contradicts WGS84-like {target}"
         ));
     }
 
@@ -796,6 +806,11 @@ impl ExpectedEpsgParams {
             CrsModel::Geographic | CrsModel::WorldMercator | CrsModel::Epsg3857 => {
                 Some(ellipsoid_to_a_rf(Ellipsoid::WGS84))
             }
+            CrsModel::Mollweide(m) => Some(if (m.a - Ellipsoid::WGS84.a).abs() <= 1.0 {
+                ellipsoid_to_a_rf(Ellipsoid::WGS84)
+            } else {
+                (m.a, 0.0)
+            }),
             _ if code != 0 => Some(ellipsoid_to_a_rf(Ellipsoid::WGS84)),
             _ => None,
         };
@@ -1280,60 +1295,8 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
         return Ok(None);
     }
 
-    // Validate datum compatibility with WGS84.
-    if let Some(ref datum_name) = params.datum_name
-        && let Some(declared_datum) = classify_datum_name(datum_name)
-        && !declared_datum.matches(ExpectedDatum::Wgs84Like)
-    {
-        return Err(format!(
-            "unsupported non-WGS84 datum '{}' ({}) for Mollweide projection",
-            datum_name,
-            declared_datum.label()
-        ));
-    }
-    if let Some(datum_epsg) = params.datum_epsg
-        && let Some(declared_datum) = classify_datum_epsg(datum_epsg)
-        && !declared_datum.matches(ExpectedDatum::Wgs84Like)
-    {
-        return Err(format!(
-            "unsupported non-WGS84 datum EPSG:{datum_epsg} ({}) for Mollweide projection",
-            declared_datum.label()
-        ));
-    }
-    if let Some(base_geog) = params.base_geog_epsg {
-        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(
-                base_geog,
-                &geog_model,
-            )))
-        } else {
-            classify_geog_epsg(base_geog)
-        };
-        if let Some(d) = declared_datum
-            && !d.matches(ExpectedDatum::Wgs84Like)
-        {
-            return Err(format!(
-                "unsupported base geographic CRS EPSG:{base_geog} ({}) for Mollweide projection",
-                d.label()
-            ));
-        }
-    }
-    if let Some((dx, dy, dz)) = params.towgs84_xyz
-        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
-    {
-        return Err(format!(
-            "unsupported non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift for Mollweide projection"
-        ));
-    }
-    if let Some(pm_deg) = params.prime_meridian_deg
-        && pm_deg.abs() > 1e-4
-    {
-        return Err(format!(
-            "unsupported non-Greenwich prime meridian ({pm_deg}°) for Mollweide projection"
-        ));
-    }
-
     // Resolve ellipsoid (WGS84/GRS80 or Earth-radius sphere).
+    let is_sphere = matches!(params.ellipsoid, Some((_, rf)) if rf == 0.0);
     let ellip = if let Some((a, rf)) = params.ellipsoid {
         if !a.is_finite() || a <= 0.0 || !rf.is_finite() || rf < 0.0 {
             return Err(format!("invalid ellipsoid (a={a}, 1/f={rf})"));
@@ -1353,6 +1316,79 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
     } else {
         Ellipsoid::WGS84
     };
+
+    // Validate positive datum compatibility with WGS84: any named datum must be recognized as
+    // WGS84-compatible (except an explicit `"unknown"`/`"unnamed"` datum on a spherical Earth).
+    if let Some(ref datum_name) = params.datum_name {
+        let norm = normalize_label(datum_name);
+        let allow_unknown_sphere = is_sphere && matches!(norm.as_str(), "unknown" | "unnamed" | "");
+        if !allow_unknown_sphere {
+            match classify_datum_name(datum_name) {
+                Some(declared_datum) if declared_datum.matches(ExpectedDatum::Wgs84Like) => {}
+                Some(declared_datum) => {
+                    return Err(format!(
+                        "unsupported non-WGS84 datum '{}' ({}) for Mollweide projection",
+                        datum_name,
+                        declared_datum.label()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unrecognized datum '{}' cannot be treated as WGS84 for Mollweide projection",
+                        datum_name
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(datum_epsg) = params.datum_epsg {
+        let wgs84_like = classify_datum_epsg(datum_epsg)
+            .is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like))
+            || crate::epsg_table::WGS84_LIKE_DATUM
+                .binary_search(&datum_epsg)
+                .is_ok();
+        if !wgs84_like {
+            return Err(format!(
+                "unsupported non-WGS84 datum EPSG:{datum_epsg} for Mollweide projection"
+            ));
+        }
+    }
+    if let Some(base_geog) = params.base_geog_epsg {
+        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
+            Some(DeclaredDatum::from_expected(datum_from_model(
+                base_geog,
+                &geog_model,
+            )))
+        } else {
+            classify_geog_epsg(base_geog)
+        };
+        if !declared_datum.is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like)) {
+            return Err(format!(
+                "unsupported base geographic CRS EPSG:{base_geog} for Mollweide projection"
+            ));
+        }
+    }
+    if let Some((dx, dy, dz)) = params.towgs84_xyz
+        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
+    {
+        return Err(format!(
+            "unsupported non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift for Mollweide projection"
+        ));
+    }
+    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
+        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
+    {
+        return Err(format!(
+            "unsupported non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] for Mollweide projection"
+        ));
+    }
+    if let Some(pm_deg) = params.prime_meridian_deg
+        && pm_deg.abs() > 1e-4
+    {
+        return Err(format!(
+            "unsupported non-Greenwich prime meridian ({pm_deg}°) for Mollweide projection"
+        ));
+    }
 
     let unit = params.linear_unit_m.unwrap_or(1.0);
     if !unit.is_finite() || unit <= 0.0 {
@@ -1637,6 +1673,13 @@ fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
                 && let (Some(dx), Some(dy), Some(dz)) = (tw.arg_f64(0), tw.arg_f64(1), tw.arg_f64(2))
             {
                 out.towgs84_xyz = Some((dx, dy, dz));
+                let rx = tw.arg_f64(3).unwrap_or(0.0);
+                let ry = tw.arg_f64(4).unwrap_or(0.0);
+                let rz = tw.arg_f64(5).unwrap_or(0.0);
+                let ds = tw.arg_f64(6).unwrap_or(0.0);
+                if rx != 0.0 || ry != 0.0 || rz != 0.0 || ds != 0.0 {
+                    out.towgs84_rot_scale = Some((rx, ry, rz, ds));
+                }
             }
         }
         if let Some(pm) = geog.find_child(&["PRIMEM"])

@@ -600,7 +600,17 @@ impl CrsModel {
             }
         }
 
-        let esri_pe_wkt = if gk.proj_coord_trans.is_none() && gk.model_type != Some(2) {
+        let has_real_projection_code = matches!(gk.projection_code, Some(c) if c != 32767);
+        if has_real_projection_code && gk.proj_coord_trans.is_none() {
+            return Err(unsupported(
+                "ProjectionGeoKey (3074) code is not directly supported without ProjCoordTransGeoKey",
+            ));
+        }
+
+        let esri_pe_wkt = if gk.proj_coord_trans.is_none()
+            && !has_real_projection_code
+            && gk.model_type != Some(2)
+        {
             gk.pcs_citation
                 .as_deref()
                 .and_then(extract_esri_pe_wkt)
@@ -938,31 +948,33 @@ impl CrsModel {
         // World Mollweide) with GTModelTypeGeoKey=32767, no ProjectedCSTypeGeoKey /
         // ProjCoordTransGeoKey, and `ESRI PE String = PROJCS[...]` in GeoAsciiParamsTag (34737).
         if let Some(pe_wkt) = esri_pe_wkt {
-            let root = crate::wkt::parse_wkt(pe_wkt)
-                .map_err(|detail| unsupported(&format!("invalid ESRI PE String WKT: {detail}")))?;
-            if let Some((model, _code)) = crate::wkt::model_from_wkt_node(&root)
-                .map_err(|detail| unsupported(&detail))?
+            let (model, _code) =
+                Self::from_wkt(pe_wkt).map_err(|e| unsupported(&e.to_string()))?;
+            if let Some(u_code) = gk.proj_linear_units
+                && u_code != 32767
             {
-                if let Some(u_code) = gk.proj_linear_units
-                    && u_code != 32767
-                {
-                    let gk_unit = match u_code {
-                        9001 => Some(1.0),
-                        9002 => Some(0.3048),
-                        9003 => Some(1200.0 / 3937.0),
-                        _ => None,
-                    };
-                    let model_unit = model.linear_unit_metres();
-                    if let Some(u) = gk_unit
-                        && (u - model_unit).abs() / u.max(model_unit) > 1e-6
-                    {
-                        return Err(unsupported(
-                            "projected CRS linear units override conflicts with ESRI PE String",
-                        ));
-                    }
+                let gk_unit = match u_code {
+                    9001 => 1.0,
+                    9002 => 0.3048,
+                    9003 => 1200.0 / 3937.0,
+                    _ => return Err(unsupported("linear units other than metres or feet")),
+                };
+                let model_unit = model.linear_unit_metres();
+                if (gk_unit - model_unit).abs() / gk_unit.max(model_unit) > 1e-6 {
+                    return Err(unsupported(
+                        "projected CRS linear units override conflicts with ESRI PE String",
+                    ));
                 }
-                return Ok(model);
             }
+            if (gk.semi_major_axis.is_some() || gk.ellipsoid.is_some())
+                && let Self::Mollweide(ref m) = model
+                && (m.a - ellip.a).abs() > 1.0
+            {
+                return Err(unsupported(
+                    "GeoKeys ellipsoid conflicts with ESRI PE String ellipsoid",
+                ));
+            }
+            return Ok(model);
         }
 
         // 3. Geographic CRS in degrees.
@@ -1389,6 +1401,78 @@ impl CrsModel {
             self.transform_point(dst, x0 + dx, y0 + dy)
         });
 
+        // For Mollweide source bboxes, sample exact intersections of the bbox with the
+        // Mollweide ellipse boundary and equator (y = false_northing) so bboxes wider than
+        // the ellipse at a given latitude still resolve the full [-180°, +180°] extent.
+        if let Self::Mollweide(m) = self.unshifted() {
+            let x_c = m.false_easting;
+            let y_c = m.false_northing;
+            let y_half = m.a * std::f64::consts::SQRT_2 / m.unit;
+            let x_eq_max = 2.0 * y_half;
+            let cy0 = y0.max(y_c - y_half);
+            let cy1 = y1.min(y_c + y_half);
+            if cy0 <= cy1 {
+                let mut sample_y = |y: f64| {
+                    let sin_t = ((y - y_c) / y_half).clamp(-1.0, 1.0);
+                    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+                    let x_half = x_eq_max * cos_t;
+                    let lx = x0.max(x_c - x_half);
+                    let rx = x1.min(x_c + x_half);
+                    if lx <= rx {
+                        acc.push_point(self.transform_point(dst, lx, y));
+                        acc.push_point(self.transform_point(dst, rx, y));
+                        if lx <= x_c && x_c <= rx {
+                            acc.push_point(self.transform_point(dst, x_c, y));
+                        }
+                    }
+                };
+                sample_y(cy0);
+                sample_y(cy1);
+                if cy0 <= y_c && y_c <= cy1 {
+                    sample_y(y_c);
+                }
+                for x_edge in [x0, x1] {
+                    let dx = (x_edge - x_c).abs();
+                    if dx <= x_eq_max {
+                        let cos_t = (dx / x_eq_max).clamp(0.0, 1.0);
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        for y_int in [y_c - y_half * sin_t, y_c + y_half * sin_t] {
+                            if y_int >= y0 && y_int <= y1 {
+                                acc.push_point(self.transform_point(dst, x_edge, y_int));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // For geographic bboxes targeting Mollweide, sample the equator (widest parallel) and
+        // both sides of the antimeridian cut (lon0 ± 180° ∓ ε) when the box crosses it.
+        if self.is_geographic()
+            && let Self::Mollweide(m) = dst.unshifted()
+        {
+            if y0 <= 0.0 && y1 >= 0.0 {
+                acc.push_point(self.transform_point(dst, x0, 0.0));
+                acc.push_point(self.transform_point(dst, x1, 0.0));
+            }
+            let cut_deg = (m.lon0.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+            for k in -1..=1 {
+                let cut = cut_deg + 360.0 * (k as f64);
+                if cut > x0 && cut < x1 {
+                    let eps = 1e-6_f64.min(0.25 * (cut - x0)).min(0.25 * (x1 - cut));
+                    let mut sample_cut = |lat: f64| {
+                        acc.push_point(self.transform_point(dst, cut - eps, lat));
+                        acc.push_point(self.transform_point(dst, cut + eps, lat));
+                    };
+                    sample_cut(y0);
+                    sample_cut(y1);
+                    if y0 <= 0.0 && y1 >= 0.0 {
+                        sample_cut(0.0);
+                    }
+                }
+            }
+        }
+
         if acc.crosses_seam {
             if dst.is_geographic() {
                 acc.min_x = -180.0;
@@ -1666,6 +1750,67 @@ impl CrsModel {
                 }),
                 sample_pt,
             );
+        }
+
+        if let Self::Mollweide(m) = self.unshifted()
+            && let Some(crs_to_pixel) = pixel_to_crs.invert()
+        {
+            let corners = [
+                pixel_to_crs.forward(0.0, 0.0),
+                pixel_to_crs.forward(w, 0.0),
+                pixel_to_crs.forward(0.0, h),
+                pixel_to_crs.forward(w, h),
+            ];
+            let bx0 = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            let bx1 = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+            let by0 = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+            let by1 = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+            let x_c = m.false_easting;
+            let y_c = m.false_northing;
+            let y_half = m.a * std::f64::consts::SQRT_2 / m.unit;
+            let x_eq_max = 2.0 * y_half;
+            let cy0 = by0.max(y_c - y_half);
+            let cy1 = by1.min(y_c + y_half);
+            let mut push_crs_if_in_raster = |sx: f64, sy: f64| {
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                if col >= -1e-6 && col <= w + 1e-6 && row >= -1e-6 && row <= h + 1e-6 {
+                    let (lon, lat) = self.to_lonlat_deg(sx, sy);
+                    if lon.is_finite() && lat.is_finite() {
+                        acc.push_point(Some((lon, lat)));
+                    }
+                }
+            };
+            if cy0 <= cy1 {
+                for y in [cy0, cy1, y_c] {
+                    if y < cy0 || y > cy1 {
+                        continue;
+                    }
+                    let sin_t = ((y - y_c) / y_half).clamp(-1.0, 1.0);
+                    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+                    let x_half = x_eq_max * cos_t;
+                    let lx = bx0.max(x_c - x_half);
+                    let rx = bx1.min(x_c + x_half);
+                    if lx <= rx {
+                        push_crs_if_in_raster(lx, y);
+                        push_crs_if_in_raster(rx, y);
+                        if lx <= x_c && x_c <= rx {
+                            push_crs_if_in_raster(x_c, y);
+                        }
+                    }
+                }
+                for x_edge in [bx0, bx1] {
+                    let dx = (x_edge - x_c).abs();
+                    if dx <= x_eq_max {
+                        let cos_t = (dx / x_eq_max).clamp(0.0, 1.0);
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        for y_int in [y_c - y_half * sin_t, y_c + y_half * sin_t] {
+                            if y_int >= by0 && y_int <= by1 {
+                                push_crs_if_in_raster(x_edge, y_int);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if acc.crosses_seam {

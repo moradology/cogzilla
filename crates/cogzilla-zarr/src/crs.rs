@@ -1301,7 +1301,12 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
             }
             if !trimmed.is_empty() {
                 match CrsModel::from_wkt(trimmed) {
-                    Ok((_, code)) => return Ok(code),
+                    Ok((model, code))
+                        if code != 0 && !matches!(model, CrsModel::Mollweide(_)) =>
+                    {
+                        return Ok(code);
+                    }
+                    Ok(_) => {}
                     Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
                         if reason.contains("contradict")
                             || reason.contains("invalid WKT syntax") =>
@@ -1357,11 +1362,26 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
                 });
             }
             match CrsModel::from_wkt(trimmed) {
-                Ok((model, code)) => WktOrProjJsonOutcome::Found(ZarrCrs {
-                    model,
-                    epsg: Some(code),
-                    description: format!("EPSG:{code}"),
-                }),
+                Ok((model, code)) => {
+                    if code != 0 && !matches!(model, CrsModel::Mollweide(_)) {
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: Some(code),
+                            description: format!("EPSG:{code}"),
+                        })
+                    } else {
+                        let description = if code == 54009 {
+                            "ESRI:54009".to_string()
+                        } else {
+                            crs_snippet(trimmed)
+                        };
+                        WktOrProjJsonOutcome::Found(ZarrCrs {
+                            model,
+                            epsg: None,
+                            description,
+                        })
+                    }
+                }
                 Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
                     if reason.contains("contradict") || reason.contains("invalid WKT syntax") =>
                 {

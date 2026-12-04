@@ -60,6 +60,8 @@ pub struct GeoKeys {
     pub raster_type: Option<u16>,
     pub geographic_type: Option<u16>,
     pub projected_cs_type: Option<u16>,
+    /// ProjectionGeoKey (3074); `32767` is user-defined.
+    pub projection_code: Option<u16>,
     pub proj_coord_trans: Option<u16>,
     pub proj_linear_units: Option<u16>,
     pub semi_major_axis: Option<f64>,
