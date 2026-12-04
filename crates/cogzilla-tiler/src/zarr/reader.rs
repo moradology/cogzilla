@@ -577,11 +577,107 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn render_vector_impl(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+        geojson_crs: Option<&CrsModel>,
+    ) -> Result<EncodedOutput, TilerError> {
+        let target_geobox = if plan.buffer_px > 0 {
+            geobox
+                .pad_pixels(plan.buffer_px)
+                .unwrap_or_else(|_| geobox.clone())
+        } else {
+            geobox.clone()
+        };
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let _ = grid.require_north_up("ZarrReader::render")?;
+        let RenderStyle::Vector {
+            math,
+            mode,
+            spec,
+            mvt_buffer,
+            corner_lattice,
+            ..
+        } = &plan.style
+        else {
+            return Err(TilerError::BadRequest(
+                "render_vector_in_crs requires RenderStyle::Vector".into(),
+            ));
+        };
+        let sample_geobox =
+            crate::cog_reader::vector_sample_geobox(&target_geobox, *mode, *corner_lattice)?;
+        let render_opts = ZarrRenderOpts {
+            unscale: plan.unscale,
+            nodata: plan.nodata_override,
+            resample: plan.resample,
+            return_mask: plan.return_mask,
+            ..ZarrRenderOpts::default()
+        };
+        let render_spec = ZarrRenderSpec {
+            expr: math.clone(),
+            ..ZarrRenderSpec::default()
+        };
+        let (plane, render_spec, _) = self
+            .render_scalar_plane(
+                &sample_geobox.crs,
+                sample_geobox.bounds(),
+                sample_geobox.width,
+                sample_geobox.height,
+                &render_opts,
+                render_spec,
+                None,
+            )
+            .await
+            .map_err(TilerError::Zarr)?;
+        let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+        crate::cog_reader::encode_vector_grid(
+            vals,
+            &crate::cog_reader::EncodeVectorGridParams {
+                target_geobox: &target_geobox,
+                clip_bbox: geobox.bounds(),
+                grid_w: sample_geobox.width,
+                grid_h: sample_geobox.height,
+                mode: *mode,
+                spec,
+                mvt_buffer: *mvt_buffer,
+                corner_lattice: *corner_lattice,
+                format: &plan.format,
+                geojson_crs,
+            },
+        )
+    }
+
+    /// Render a [`RenderStyle::Vector`] plan, encoding GeoJSON coordinates in `geojson_crs`
+    /// instead of the default RFC 7946 WGS84 (`EPSG:4326`) used by [`DatasetReader::render`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn render_vector_in_crs(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+        geojson_crs: &CrsModel,
+    ) -> Result<EncodedOutput, TilerError> {
+        self.render_vector_impl(geobox, plan, Some(geojson_crs)).await
+    }
+
     async fn render_impl(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
+        // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
+        #[cfg(target_arch = "wasm32")]
+        if matches!(plan.style, RenderStyle::Vector { .. }) {
+            return Err(TilerError::NotImplemented(
+                "vector tile extraction is not enabled on wasm32".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(plan.style, RenderStyle::Vector { .. }) {
+            return self.render_vector_impl(geobox, plan, None).await;
+        }
+
         let target_geobox = if plan.buffer_px > 0 {
             geobox
                 .pad_pixels(plan.buffer_px)
@@ -594,65 +690,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let dst_bounds = north_up.bbox();
         let out_w = grid.width();
         let out_h = grid.height();
-
-        // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
-        #[cfg(target_arch = "wasm32")]
-        if matches!(plan.style, RenderStyle::Vector { .. }) {
-            return Err(TilerError::NotImplemented(
-                "vector tile extraction is not enabled on wasm32".into(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let RenderStyle::Vector {
-            math,
-            mode,
-            spec,
-            mvt_buffer,
-            corner_lattice,
-            ..
-        } = &plan.style
-        {
-            let sample_geobox =
-                crate::cog_reader::vector_sample_geobox(&target_geobox, *corner_lattice)?;
-            let render_opts = ZarrRenderOpts {
-                unscale: plan.unscale,
-                nodata: plan.nodata_override,
-                resample: plan.resample,
-                return_mask: plan.return_mask,
-                ..ZarrRenderOpts::default()
-            };
-            let render_spec = ZarrRenderSpec {
-                expr: math.clone(),
-                ..ZarrRenderSpec::default()
-            };
-            let (plane, render_spec, _) = self
-                .render_scalar_plane(
-                    &sample_geobox.crs,
-                    sample_geobox.bounds(),
-                    sample_geobox.width,
-                    sample_geobox.height,
-                    &render_opts,
-                    render_spec,
-                    None,
-                )
-                .await
-                .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-            return crate::cog_reader::encode_vector_grid(
-                vals,
-                &crate::cog_reader::EncodeVectorGridParams {
-                    target_geobox: &target_geobox,
-                    clip_bbox: dst_bounds,
-                    grid_w: sample_geobox.width,
-                    grid_h: sample_geobox.height,
-                    mode: *mode,
-                    spec,
-                    mvt_buffer: *mvt_buffer,
-                    corner_lattice: *corner_lattice,
-                    format: &plan.format,
-                },
-            );
-        }
 
         let mut opts = ZarrRenderOpts {
             unscale: plan.unscale,

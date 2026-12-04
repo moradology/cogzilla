@@ -1514,7 +1514,12 @@ mod tests {
         // and rejects rotated/sheared grids.
         for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
             for corner_lattice in [false, true] {
-                let sampled = crate::cog_reader::vector_sample_geobox(gb, corner_lattice).unwrap();
+                let sampled = crate::cog_reader::vector_sample_geobox(
+                    gb,
+                    crate::plan::VectorExtractMode::Contours,
+                    corner_lattice,
+                )
+                .unwrap();
                 assert!(
                     crate::plan::grid::ValidatedGrid::try_new(&sampled)
                         .unwrap()
@@ -1524,7 +1529,12 @@ mod tests {
             }
         }
         for corner_lattice in [false, true] {
-            let verr = crate::cog_reader::vector_sample_geobox(&rotated, corner_lattice).unwrap_err();
+            let verr = crate::cog_reader::vector_sample_geobox(
+                &rotated,
+                crate::plan::VectorExtractMode::Contours,
+                corner_lattice,
+            )
+            .unwrap_err();
             assert!(
                 matches!(verr, TilerError::NotImplemented(_)),
                 "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"

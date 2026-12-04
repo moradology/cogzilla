@@ -37,7 +37,7 @@ use crate::statistics::compute_statistics_with_options_and_ortho;
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use crate::vector::{
-    ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode, expanded_corner_bbox,
+    ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode,
     extract_vector_geojson, extract_vector_mvt,
 };
 
@@ -846,19 +846,35 @@ pub(crate) fn raster_buffer_to_statistics(
     stats
 }
 
-/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(N + 1) x (N + 1)`
-/// exact tile-corner vertices when `corner_lattice` is enabled.
+/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(W + 1) x (H + 1)`
+/// exact tile-corner vertices when `corner_lattice` is enabled for contours/isobands.
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
+    mode: VectorExtractMode,
     corner_lattice: bool,
 ) -> Result<GeoBox, TilerError> {
     let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
         .require_axis_aligned("vector extraction")?;
-    if corner_lattice {
-        let n = target_geobox.width.max(target_geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(bbox, n);
-        GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), n_verts, n_verts)
+    let use_corner_lattice = corner_lattice && mode != VectorExtractMode::Polygonize;
+    if use_corner_lattice {
+        let w = target_geobox.width;
+        let h = target_geobox.height;
+        let w_verts = w
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice width overflow".into()))?;
+        let h_verts = h
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice height overflow".into()))?;
+        let dx = (bbox[2] - bbox[0]) / f64::from(w);
+        let dy = (bbox[3] - bbox[1]) / f64::from(h);
+        let exp_bbox = [
+            bbox[0] - 0.5 * dx,
+            bbox[1] - 0.5 * dy,
+            bbox[2] + 0.5 * dx,
+            bbox[3] + 0.5 * dy,
+        ];
+        GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), w_verts, h_verts)
             .map_err(TilerError::from)
     } else {
         GeoBox::from_bbox(
@@ -884,6 +900,7 @@ pub(crate) struct EncodeVectorGridParams<'a> {
     pub(crate) mvt_buffer: i32,
     pub(crate) corner_lattice: bool,
     pub(crate) format: &'a TilerOutputFormat,
+    pub(crate) geojson_crs: Option<&'a CrsModel>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -919,7 +936,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
-    let sample_geobox = vector_sample_geobox(geobox, *corner_lattice)?;
+    let sample_geobox = vector_sample_geobox(geobox, *mode, *corner_lattice)?;
     let grid_vals = sample_cog_scalar_grid_with_ortho(
         ctx,
         cogs,
@@ -948,6 +965,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
             mvt_buffer: *mvt_buffer,
             corner_lattice: *corner_lattice,
             format: &plan.format,
+            geojson_crs: None,
         },
     )
 }
@@ -968,9 +986,11 @@ pub(crate) fn encode_vector_grid(
         mvt_buffer,
         corner_lattice,
         format,
+        geojson_crs,
     } = *params;
     let grid_bbox = target_geobox.bounds();
-    let grid = if corner_lattice {
+    let use_corner_lattice = corner_lattice && mode != VectorExtractMode::Polygonize;
+    let grid = if use_corner_lattice {
         ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
     } else {
         ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
@@ -989,7 +1009,7 @@ pub(crate) fn encode_vector_grid(
         TilerOutputFormat::GeoJson => extract_vector_geojson(
             &grid,
             &target_geobox.crs,
-            &CrsModel::Geographic,
+            geojson_crs.unwrap_or(&CrsModel::Geographic),
             vec_mode,
             &vec_spec,
         )?,
