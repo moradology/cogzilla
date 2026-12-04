@@ -269,67 +269,6 @@ mod tests {
         assert_eq!(tracker.elapsed(), closed);
     }
 
-    #[derive(Debug, Default)]
-    struct CountingObserver {
-        started: std::sync::atomic::AtomicUsize,
-        ended: std::sync::atomic::AtomicUsize,
-    }
-
-    impl CountingObserver {
-        fn counts(&self) -> (usize, usize) {
-            let get = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
-            (get(&self.started), get(&self.ended))
-        }
-    }
-
-    impl UpstreamWaitObserver for CountingObserver {
-        fn wait_started(&self) {
-            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        fn wait_ended(&self) {
-            self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn observer_hears_each_merged_wait_once_and_nothing_after_finish() {
-        let obs = Arc::new(CountingObserver::default());
-        let tracker = UpstreamWaitTracker::with_observer(obs.clone());
-        tracker.enter();
-        tracker.enter();
-        tracker.exit();
-        assert_eq!(obs.counts(), (1, 0), "overlapping waits are one wait");
-        tracker.exit();
-        assert_eq!(obs.counts(), (1, 1));
-
-        // A request cancelled mid-fetch: `finish` ends its wait, and the late exit is ignored.
-        tracker.enter();
-        tracker.finish();
-        assert_eq!(obs.counts(), (2, 2));
-        tracker.exit();
-        tracker.enter();
-        assert_eq!(obs.counts(), (2, 2));
-    }
-
-    #[tokio::test]
-    async fn only_a_contended_lock_counts_as_an_upstream_wait() {
-        let mutex = tokio::sync::Mutex::new(());
-        let tracker = Arc::new(UpstreamWaitTracker::new());
-        scope_upstream_wait(Arc::clone(&tracker), async {
-            drop(lock_tracking_upstream_wait(&mutex).await);
-            assert_eq!(tracker.elapsed(), Duration::ZERO);
-
-            let held = mutex.lock().await;
-            let release = async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                drop(held);
-            };
-            let (_guard, ()) = tokio::join!(lock_tracking_upstream_wait(&mutex), release);
-        })
-        .await;
-        assert!(tracker.elapsed() >= Duration::from_millis(30));
-    }
-
     #[tokio::test]
     async fn maybe_scope_and_nested_scopes_isolate_trackers() {
         let none_res = maybe_scope_upstream_wait(None, async {

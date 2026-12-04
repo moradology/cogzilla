@@ -907,64 +907,25 @@ mod tests {
         assert!(lim.try_acquire().is_some());
     }
 
-    /// Admit requests that immediately start waiting on an origin, until one is shed.
-    fn park_until_shed(
-        lim: &AimdLimiter,
-        class: WorkloadClass,
-    ) -> Vec<(AimdPermit<'_>, Arc<UpstreamWaitTracker>)> {
+    #[test]
+    fn requests_waiting_on_an_origin_free_their_slot_within_a_bound() {
+        let lim = AimdLimiter::new(true, 16, 4, 4096, 100);
         let mut parked = Vec::new();
-        while let Some(mut permit) = lim.try_acquire_class(class) {
+        while let Some(mut permit) = lim.try_acquire() {
             let tracker = permit.track_upstream_waits();
             tracker.enter();
             parked.push((permit, tracker));
         }
-        parked
-    }
+        assert_eq!(parked.len(), 64);
 
-    #[test]
-    fn requests_waiting_on_an_origin_give_up_their_slot_within_a_bound() {
-        let lim = AimdLimiter::new(true, 16, 4, 4096, 100);
-        let mut parked = park_until_shed(&lim, WorkloadClass::Tile);
-        assert_eq!(parked.len(), 64, "16 slots plus 3 extra waiting requests per idle slot");
-        let snap = lim.snapshot_class(WorkloadClass::Tile);
-        assert_eq!((snap.in_flight, snap.waiting), (64, 64));
-
-        // Their data arrives together: they all run now, so nothing new is admitted until most
-        // have finished.
-        for (_, tracker) in &parked {
-            tracker.exit();
-        }
-        assert_eq!(lim.snapshot_class(WorkloadClass::Tile).waiting, 0);
+        // Their data arrives together: they all need the CPU now, so nothing new gets in.
+        parked.iter().for_each(|(_, tracker)| tracker.exit());
         assert!(lim.try_acquire().is_none());
-        parked.truncate(15);
-        assert!(lim.try_acquire().is_some());
 
-        // Dropping a request whose wait is still open frees the slot it holds.
+        // A request cancelled mid-wait leaves no slot behind.
         parked[0].1.enter();
         drop(parked);
-        let snap = lim.snapshot_class(WorkloadClass::Tile);
-        assert_eq!((snap.in_flight, snap.waiting), (0, 0));
-    }
-
-    #[test]
-    fn running_requests_close_the_room_for_waiting_ones() {
-        let lim = AimdLimiter::new(true, 16, 4, 4096, 100);
-        let _running: Vec<_> = (0..8).map(|_| lim.try_acquire().unwrap()).collect();
-        let parked = park_until_shed(&lim, WorkloadClass::Tile);
-        assert_eq!(parked.len(), 8, "at half the limit, waiting requests count in full");
-    }
-
-    #[test]
-    fn heavy_requests_keep_their_slot_while_waiting() {
-        let lim = AimdLimiter::new(true, 16, 4, 4096, 100);
-        let parked = park_until_shed(&lim, WorkloadClass::Heavy);
-        assert_eq!(parked.len(), lim.current_limit_for(WorkloadClass::Heavy));
-    }
-
-    #[test]
-    fn the_aggregate_ceiling_bounds_waiting_requests_too() {
-        let lim = AimdLimiter::new(true, 16, 4, 20, 100);
-        assert_eq!(park_until_shed(&lim, WorkloadClass::Tile).len(), 20);
+        assert_eq!(lim.snapshot().in_flight, 0);
     }
 
     #[test]

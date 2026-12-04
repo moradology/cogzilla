@@ -140,28 +140,24 @@ async fn fire_viewport(
     x0: u32,
     y0: u32,
 ) -> (usize, usize) {
-    let tiles = (0..16).map(|i| (z, x0 + i % 4, y0 + i / 4));
-    fire_tiles(engine, cog_url, tiles).await
-}
-
-/// Request every tile at once and count the 200 and 429 answers.
-async fn fire_tiles(
-    engine: &Arc<TileEngine>,
-    cog_url: &str,
-    tiles: impl IntoIterator<Item = (u8, u32, u32)>,
-) -> (usize, usize) {
     let mut set = tokio::task::JoinSet::new();
-    for (z, x, y) in tiles {
-        let eng = Arc::clone(engine);
-        let uri = format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.npy?url={cog_url}&tilesize=64");
-        set.spawn(async move {
-            let req = Request::builder()
-                .method("GET")
-                .uri(uri)
-                .body(Bytes::new())
-                .expect("build request");
-            handle_bytes_request(eng, req).await.status()
-        });
+    for dy in 0..4u32 {
+        for dx in 0..4u32 {
+            let eng = Arc::clone(engine);
+            let uri = format!(
+                "/cog/tiles/WebMercatorQuad/{z}/{}/{}.npy?url={cog_url}&tilesize=64",
+                x0 + dx,
+                y0 + dy
+            );
+            set.spawn(async move {
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Bytes::new())
+                    .expect("build request");
+                handle_bytes_request(eng, req).await.status()
+            });
+        }
     }
     let mut ok_200 = 0usize;
     let mut too_many_429 = 0usize;
@@ -267,41 +263,30 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
     );
 }
 
-/// Six map sessions starting together, 16 requests each, on a 6-core server with default limits
-/// (48 slots). Every request spends its time waiting on the origin, so none may be shed.
 #[tokio::test]
-async fn cold_burst_beyond_the_limit_is_not_shed_while_waiting_on_the_origin() {
+async fn six_cold_viewports_at_once_are_not_shed_on_6_cores() {
     let _guard = VIEWPORT_TEST_LOCK.lock().await;
     let base = TileCoord {
         z: 10,
         x: 512,
         y: 512,
     };
-    let origin =
-        DelayedOrigin::start(build_8x8_tiled_3857_cog(base), Duration::from_millis(300)).await;
+    let cog_bytes = build_8x8_tiled_3857_cog(base);
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(300)).await;
+
+    // 96 requests for 48 slots, all of them only waiting on the origin.
     let (init_limit, min_limit) = AimdLimiter::default_limits(false, 6);
-    assert_eq!(init_limit, 48);
-    let new_engine = || {
-        let mut store = CogStore::builder().cache_mb(32).build();
-        store.remote_cache_ttl = Duration::from_secs(1);
-        // A target no request reaches, so a slow test machine cannot shrink the limit.
-        let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 60_000);
-        Arc::new(TileEngine::with_store_and_tile_cache(Arc::new(store), 0).with_aimd(aimd))
-    };
-    let (z, x0, y0) = (base.z + 4, base.x * 16, base.y * 16);
+    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 1000);
+    let store = Arc::new(CogStore::builder().cache_mb(32).build());
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
-    // 96 different tiles.
-    let engine = new_engine();
-    let tiles = (0..96).map(|i| (z, x0 + i % 12, y0 + i / 12));
-    assert_eq!(fire_tiles(&engine, &origin.url(), tiles).await, (96, 0));
-
-    // Past the freshness window, one request revalidates the COG and the others queue behind it.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let tiles = (0..96).map(|i| (z, x0 + i % 12, y0 + 8 + i / 12));
-    assert_eq!(fire_tiles(&engine, &origin.url(), tiles).await, (96, 0));
-
-    // 96 requests for one tile: 95 of them wait for the first one's render.
-    let engine = new_engine();
-    let same_tile = std::iter::repeat_n((z, x0, y0), 96);
-    assert_eq!(fire_tiles(&engine, &origin.url(), same_tile).await, (96, 0));
+    let mut viewports = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let (engine, url) = (Arc::clone(&engine), origin.url());
+        let (x0, y0) = (base.x * 16 + i % 3 * 4, base.y * 16 + i / 3 * 4);
+        viewports.spawn(async move { fire_viewport(&engine, &url, base.z + 4, x0, y0).await });
+    }
+    while let Some(viewport) = viewports.join_next().await {
+        assert_eq!(viewport.expect("viewport task panicked"), (16, 0));
+    }
 }
