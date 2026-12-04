@@ -624,6 +624,7 @@ impl PlanesTile {
         Ok((planes, sample_type, spec.expression.is_none()))
     }
 
+    #[allow(clippy::type_complexity)]
     fn assemble_item<T>(
         &self,
         parts: Vec<AssetRead<T>>,
@@ -772,7 +773,7 @@ impl PlanesTile {
                     break;
                 }
                 FoldStep::Continue(next_open) => {
-                    if left > 3 && !self.array {
+                    if left > 4 && !self.array {
                         closed_fold = Some(next_open.close());
                         break;
                     }
@@ -1941,5 +1942,36 @@ mod tests {
                 &out.values[..4]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn four_band_u16_png_folds_all_scenes_when_highest() {
+        let store = MemoryByteStore::new();
+        let bbox = [-10.0, 40.0, -9.0, 41.0];
+        store.insert(
+            "mem://u16_4b_s1.tif",
+            make_typed_cog(4, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 10.0),
+        );
+        store.insert(
+            "mem://u16_4b_s2.tif",
+            make_typed_cog(4, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 20.0),
+        );
+        let tiler = TilerContext::new(store, 16 * 1024 * 1024);
+        let mut pt = make_planes_tile(
+            vec![AssetSpec { name: "data".into(), indexes: Some(vec![1, 2, 3, 4]), expression: None }],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        pt.selection = Selection::Highest;
+        let scenes = vec![
+            vec!["mem://u16_4b_s1.tif".to_string()],
+            vec!["mem://u16_4b_s2.tif".to_string()],
+        ];
+        let (out, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+        assert_eq!(out.bands, 4);
+        assert!(
+            out.values.iter().all(|&v| (v - 20.0).abs() < 1e-4),
+            "4-band non-array Highest mosaic must fold scene 2 (20), got {:?}",
+            &out.values[..4]
+        );
     }
 }
