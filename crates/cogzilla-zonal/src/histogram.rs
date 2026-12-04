@@ -279,21 +279,22 @@ pub fn unsorted_counts(values: &[f32], edges: &[f64]) -> Vec<u64> {
         }
         counts
     };
-    if values.len() < 1 << 18 {
-        return count(values);
-    }
-    let threads = std::thread::available_parallelism().map_or(4, |p| p.get().clamp(2, 8));
-    let chunk = values.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        let parts: Vec<_> = values.chunks(chunk).map(|c| s.spawn(move || count(c))).collect();
-        let mut total = vec![0u64; n];
-        for p in parts {
-            for (t, c) in total.iter_mut().zip(p.join().unwrap_or_default()) {
-                *t += c;
+    #[cfg(not(target_arch = "wasm32"))]
+    if values.len() >= 1 << 18 {
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get().clamp(2, 8));
+        let chunk = values.len().div_ceil(threads);
+        return std::thread::scope(|s| {
+            let parts: Vec<_> = values.chunks(chunk).map(|c| s.spawn(move || count(c))).collect();
+            let mut total = vec![0u64; n];
+            for p in parts {
+                for (t, c) in total.iter_mut().zip(p.join().unwrap_or_default()) {
+                    *t += c;
+                }
             }
-        }
-        total
-    })
+            total
+        });
+    }
+    count(values)
 }
 
 /// [`unsorted_counts`] with each value counted by its weight, values whose weight is not above

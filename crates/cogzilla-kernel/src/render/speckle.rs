@@ -854,28 +854,24 @@ pub fn apply_speckle_post_planes(
             }
             vec![r, g, b]
         }
-        (expr, 1) => vec![planes[0].iter().map(|&v| expr.eval1(v)).collect()],
-        (expr, 2) => vec![
-            planes[0]
-                .iter()
-                .zip(&planes[1])
-                .map(|(&a, &b)| if a.is_nan() || b.is_nan() { f32::NAN } else { expr.eval2(a, b) })
-                .collect(),
-        ],
-        (expr, n) if n >= 3 => vec![
-            planes[0]
-                .iter()
-                .zip(&planes[1])
-                .zip(&planes[2])
-                .map(|((&a, &b), &c)| {
-                    if a.is_nan() || b.is_nan() || c.is_nan() {
-                        f32::NAN
-                    } else {
-                        expr.eval3(a, b, c)
-                    }
-                })
-                .collect(),
-        ],
+        (expr, n) if n >= 1 && expr != SpectralExpr::SarRgb => {
+            let mut sample = [0.0f32; 4];
+            let k = expr.required_bands().min(n).min(sample.len());
+            let len = planes[..k].iter().map(Vec::len).min().unwrap_or(0);
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                for (slot, plane) in sample.iter_mut().zip(&planes[..k]) {
+                    *slot = plane[i];
+                }
+                let s = &sample[..k];
+                out.push(if s.iter().any(|v| v.is_nan()) {
+                    f32::NAN
+                } else {
+                    expr.eval_slice(s)
+                });
+            }
+            vec![out]
+        }
         _ => planes.to_vec(),
     }
 }
@@ -1429,5 +1425,17 @@ mod tests {
         );
         let center_out = pt_out[(cy - pad_h) * w + (cx - pad_h)];
         assert!(center_out > 4.5, "1-px bright scatterer eroded to {center_out}");
+    }
+
+    #[test]
+    fn apply_speckle_post_planes_evaluates_4band_bsi() {
+        let out = apply_speckle_post_planes(
+            &[vec![0.4, f32::NAN], vec![0.3, 0.3], vec![0.2, 0.2], vec![0.1, 0.1]],
+            SpectralExpr::Bsi,
+            false,
+        );
+        assert_eq!(out.len(), 1);
+        assert!((out[0][0] - SpectralExpr::Bsi.eval4(0.4, 0.3, 0.2, 0.1)).abs() < 1e-6);
+        assert!(out[0][1].is_nan());
     }
 }
