@@ -559,6 +559,23 @@ enum GeoTiffPlacement {
     Affine([f64; 6]),
 }
 
+impl GeoTiffPlacement {
+    /// Convert a 6-parameter affine `[a, b, c, d, e, f]` into `ScaleTiepoint` when strictly
+    /// north-up axis-aligned (`b == 0 && d == 0 && a > 0 && e < 0`), or `Affine` otherwise.
+    #[inline]
+    fn from_affine(affine: [f64; 6]) -> Self {
+        let [a, b, c, d, e, f] = affine;
+        if b == 0.0 && d == 0.0 && a > 0.0 && e < 0.0 {
+            Self::ScaleTiepoint {
+                pixel_size: [a, -e],
+                corner: [c, f],
+            }
+        } else {
+            Self::Affine(affine)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RasterIfdParams<'a> {
     is_bigtiff: bool,
@@ -1036,16 +1053,12 @@ pub fn try_write_geotiff_affine_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    let [a, b, c, d, e, f] = affine;
-    let placement = if b == 0.0 && d == 0.0 && a > 0.0 && e < 0.0 {
-        GeoTiffPlacement::ScaleTiepoint {
-            pixel_size: [a, -e],
-            corner: [c, f],
-        }
-    } else {
-        GeoTiffPlacement::Affine(affine)
-    };
-    try_write_geotiff_placed_with_options(spec, placement, options, write_pixels)
+    try_write_geotiff_placed_with_options(
+        spec,
+        GeoTiffPlacement::from_affine(affine),
+        options,
+        write_pixels,
+    )
 }
 
 /// Write a GeoTIFF described by `spec` and `options`, taking pixel bytes from `write_pixels`
@@ -3060,6 +3073,50 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     prepare: impl Fn(f64) -> f64,
     grid: GeoTiffGridSpec,
 ) -> Bytes {
+    write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        None,
+    )
+}
+
+/// Like [`write_geotiff_typed_f32_chw_with_options`], but georeferences the output with an
+/// explicit 6-parameter affine `[a, b, c, d, e, f]` (`ModelPixelScaleTag` + `ModelTiepointTag`
+/// when strictly north-up, `ModelTransformationTag` for rotated, sheared, or south-up grids),
+/// preserving internal 1-bit transparency mask IFDs and overview downsampling.
+pub fn write_geotiff_typed_f32_chw_affine_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    affine: [f64; 6],
+) -> Bytes {
+    write_geotiff_typed_f32_chw_placed_with_options(
+        raw_f32_chw,
+        kind,
+        alpha_mask,
+        nodata_fill,
+        prepare,
+        grid,
+        Some(GeoTiffPlacement::from_affine(affine)),
+    )
+}
+
+fn write_geotiff_typed_f32_chw_placed_with_options(
+    raw_f32_chw: &[u8],
+    kind: cogzilla_raster::SampleType,
+    alpha_mask: Option<&[f32]>,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(f64) -> f64,
+    grid: GeoTiffGridSpec,
+    placement_override: Option<GeoTiffPlacement>,
+) -> Bytes {
     let GeoTiffGridSpec {
         width,
         height,
@@ -3155,10 +3212,13 @@ pub fn write_geotiff_typed_f32_chw_with_options(
                 })
                 .collect::<Vec<u8>>()
         });
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
+    let placement = placement_override.unwrap_or_else(|| {
+        let (pixel_size, corner) = spec.pixel_size_and_corner();
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
+    });
     write_geotiff_placed_with_options_and_mask(
         &spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        placement,
         options,
         overview_validity,
         internal_mask,

@@ -1152,6 +1152,9 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .iter()
                 .map(|c| ctx.store.with_nodata(c, plan.nodata_override))
                 .collect();
+            let nu_bbox = crate::plan::grid::ValidatedGrid::try_new(&geobox)?
+                .require_north_up("MultiCogReader::render")?
+                .bbox();
             #[cfg(target_arch = "wasm32")]
             if matches!(plan.style, crate::plan::RenderStyle::Vector { .. }) {
                 return Err(TilerError::NotImplemented(
@@ -1192,7 +1195,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                         colormap: cogzilla_kernel::ColormapName::Grayscale,
                     },
                 };
-                let tile_bbox = geobox.bounds();
+                let tile_bbox = nu_bbox;
                 let (render_bbox, grid_w, grid_h) = if *corner_lattice {
                     let n = geobox.width.max(geobox.height);
                     let (exp_bbox, n_verts) = crate::vector::expanded_corner_bbox(tile_bbox, n);
@@ -1267,9 +1270,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 });
             }
 
-            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
-                .require_north_up("MultiCogReader::render")?;
-
+            #[cfg(target_arch = "wasm32")]
+            let _ = nu_bbox;
             #[cfg(target_arch = "wasm32")]
             if matches!(plan.format, crate::plan::TilerOutputFormat::GeoTiff(_)) {
                 return Err(TilerError::NotImplemented(
@@ -3429,5 +3431,61 @@ mod tests {
         assert!(matches!(stats.bands["b1"].valid_pixels, cogzilla_zonal::StatCount::Int(0)));
         assert!(stats.bands["b1"].mean.is_none());
         assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn multi_cog_render_vector_rejects_non_north_up_geobox() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://v1.tif", make_single_band_cog(10.0));
+        store.insert("mem://v2.tif", make_single_band_cog(20.0));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://v1.tif").await.unwrap(),
+            ctx.open_cog("mem://v2.tif").await.unwrap(),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            cogzilla_raster::Affine2D { a: 0.25, b: 0.0, c: -10.0, d: 0.0, e: 0.25, f: 40.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let rotated = GeoBox::new(
+            CrsModel::Geographic,
+            cogzilla_raster::Affine2D { a: 0.0, b: 0.25, c: -10.0, d: -0.25, e: 0.0, f: 41.0 },
+            4,
+            4,
+        )
+        .unwrap();
+
+        for (label, gb) in [("south_up", &south_up), ("rotated", &rotated)] {
+            for corner_lattice in [false, true] {
+                let plan = RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 1,
+                        math: None,
+                        mode: crate::plan::VectorExtractMode::Contours,
+                        spec: crate::plan::ContourExtractSpec {
+                            increment: 5.0,
+                            minz: None,
+                            maxz: None,
+                            max_levels: 100,
+                        },
+                        mvt_extent: 4096,
+                        mvt_buffer: 0,
+                        corner_lattice,
+                    },
+                    TilerOutputFormat::GeoJson,
+                );
+                let err = reader.render(gb, &plan).await.unwrap_err();
+                assert!(
+                    matches!(err, TilerError::NotImplemented(_)),
+                    "{label} (corner_lattice={corner_lattice}): expected NotImplemented, got {err:?}"
+                );
+            }
+        }
     }
 }
