@@ -2765,6 +2765,7 @@ impl<'a> TemporalWindowRequest<'a> {
             .filter(|_| {
                 op.supports_gpu()
                     && !meta.dtype.needs_f64()
+                    && !(unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some())
                     && !matches!(
                         meta.dtype,
                         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
