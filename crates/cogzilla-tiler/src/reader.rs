@@ -160,6 +160,26 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     encode_raster_buffer(&buf, plan)
 }
 
+/// Maximum single-axis dimension supported by the bbox GeoTIFF renderers.
+///
+/// The underlying bbox renderer clamps output dimensions to `4096`; rejecting larger
+/// GeoTIFF requests upfront prevents writing a header with the requested dimensions
+/// over a clamped pixel buffer.
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) const MAX_GEOTIFF_RENDER_DIM: u32 = 4096;
+
+/// Reject GeoTIFF render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) fn check_geotiff_render_dims(geobox: &GeoBox) -> Result<(), TilerError> {
+    if geobox.width > MAX_GEOTIFF_RENDER_DIM || geobox.height > MAX_GEOTIFF_RENDER_DIM {
+        return Err(TilerError::BadRequest(format!(
+            "GeoTIFF output dimensions {}x{} exceed maximum {}x{}",
+            geobox.width, geobox.height, MAX_GEOTIFF_RENDER_DIM, MAX_GEOTIFF_RENDER_DIM
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the EPSG code to write into GeoTIFF GeoKeys for `geobox`.
 ///
 /// Validates that any explicit [`GeoBox::epsg`] tag is consistent with [`GeoBox::crs`],

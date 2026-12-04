@@ -61,19 +61,9 @@ pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
         ),
         Some(prog) => {
             if wanted.is_empty() {
-                let first = cogs.first().ok_or_else(|| {
-                    TilerError::BadRequest("DEM expression requires at least one asset".into())
-                })?;
-                (
-                    vec![first.clone()],
-                    RenderStyle::Dem {
-                        band_1based: 1,
-                        algorithm: *algorithm,
-                        rescale: *rescale,
-                        colormap: *colormap,
-                        math: Some(prog.clone()),
-                    },
-                )
+                return Err(TilerError::BadRequest(
+                    "a terrain algorithm's expression must read a band".into(),
+                ));
             } else {
                 let first = &cogs[(wanted[0] - 1) as usize];
                 let mut remapped = prog.clone();

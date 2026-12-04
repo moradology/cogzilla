@@ -1463,7 +1463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_mixed_raster_geobox_and_vector_sample_geobox_reject_non_north_up() {
+    async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_axis_aligned() {
         use cogzilla_raster::Affine2D;
 
         let bounds = [0.0, 0.0, 4.0, 4.0];
@@ -1483,6 +1483,13 @@ mod tests {
             4,
         )
         .unwrap();
+        let x_flipped = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: -1.0, b: 0.0, c: 4.0, d: 0.0, e: -1.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
         let rotated = GeoBox::new(
             CrsModel::Geographic,
             Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
@@ -1493,7 +1500,7 @@ mod tests {
 
         let opts = ReadOpts::default();
         let names = vec!["b1".to_string(), "b2".to_string()];
-        for (label, gb) in [("south_up", &south_up), ("rotated", &rotated)] {
+        for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped), ("rotated", &rotated)] {
             let err = read_mixed_raster_geobox(&ctx, &assets, None, &names, gb, &opts)
                 .await
                 .unwrap_err();
@@ -1501,13 +1508,27 @@ mod tests {
                 matches!(err, TilerError::NotImplemented(_)),
                 "{label}: expected NotImplemented from read_mixed_raster_geobox, got {err:?}"
             );
+        }
+
+        // Vector sampling allows axis-aligned grids (producing canonical north-up sample GeoBoxes)
+        // and rejects rotated/sheared grids.
+        for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
             for corner_lattice in [false, true] {
-                let verr = crate::cog_reader::vector_sample_geobox(gb, corner_lattice).unwrap_err();
+                let sampled = crate::cog_reader::vector_sample_geobox(gb, corner_lattice).unwrap();
                 assert!(
-                    matches!(verr, TilerError::NotImplemented(_)),
-                    "{label} (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
+                    crate::plan::grid::ValidatedGrid::try_new(&sampled)
+                        .unwrap()
+                        .is_north_up(),
+                    "{label} (corner_lattice={corner_lattice}): expected north-up sample GeoBox"
                 );
             }
+        }
+        for corner_lattice in [false, true] {
+            let verr = crate::cog_reader::vector_sample_geobox(&rotated, corner_lattice).unwrap_err();
+            assert!(
+                matches!(verr, TilerError::NotImplemented(_)),
+                "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
+            );
         }
     }
 }

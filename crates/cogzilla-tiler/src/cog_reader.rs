@@ -113,7 +113,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     else {
                         unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
                     };
-                    let tile_bbox = grid.require_north_up("CogReader::render(Vector)")?.bbox();
+                    let tile_bbox = grid.require_axis_aligned("CogReader::render(Vector)")?;
                     let band_req = match math {
                         Some(prog) => BandRequest::CustomExpr {
                             prog: prog.clone(),
@@ -178,12 +178,7 @@ impl<S: CogBlockStore> CogReader<S> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    if geobox.width > 4096 || geobox.height > 4096 {
-                        return Err(TilerError::BadRequest(format!(
-                            "GeoTIFF output dimensions {}x{} exceed maximum 4096x4096",
-                            geobox.width, geobox.height
-                        )));
-                    }
+                    crate::reader::check_geotiff_render_dims(&geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                     let envelope = grid.envelope();
                     let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
@@ -920,15 +915,21 @@ pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
     corner_lattice: bool,
 ) -> Result<GeoBox, TilerError> {
-    let nu = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
-        .require_north_up("vector extraction")?;
+    let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
+        .require_axis_aligned("vector extraction")?;
     if corner_lattice {
         let n = target_geobox.width.max(target_geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(nu.bbox(), n);
+        let (exp_bbox, n_verts) = expanded_corner_bbox(bbox, n);
         GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), n_verts, n_verts)
             .map_err(TilerError::from)
     } else {
-        Ok(target_geobox.clone())
+        GeoBox::from_bbox(
+            bbox,
+            target_geobox.crs.clone(),
+            target_geobox.width,
+            target_geobox.height,
+        )
+        .map_err(TilerError::from)
     }
 }
 
