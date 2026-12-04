@@ -101,68 +101,16 @@ impl<S: CogBlockStore> CogReader<S> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let RenderStyle::Vector {
-                        band_1based,
-                        math,
-                        mode,
-                        spec,
-                        mvt_buffer,
-                        corner_lattice,
-                        ..
-                    } = &plan.style
-                    else {
-                        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
-                    };
                     let tile_bbox = grid.require_axis_aligned("CogReader::render(Vector)")?;
-                    let band_req = match math {
-                        Some(prog) => BandRequest::CustomExpr {
-                            prog: prog.clone(),
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        },
-                        None => BandRequest::Single {
-                            band_1based: *band_1based,
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        },
-                    };
-                    let (render_bbox, grid_w, grid_h) = if *corner_lattice {
-                        let n = geobox.width.max(geobox.height);
-                        let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
-                        (exp_bbox, n_verts, n_verts)
-                    } else {
-                        (tile_bbox, geobox.width, geobox.height)
-                    };
-                    let grid_vals = sample_cog_scalar_grid_with_ortho(
+                    let out = render_cog_vector(
                         &self.ctx,
                         std::slice::from_ref(&cog),
-                        &crate::vector::CogScalarGridRequest {
-                            render_bbox,
-                            grid_crs: &geobox.crs,
-                            width: grid_w,
-                            height: grid_h,
-                            bands: &band_req,
-                            resample: plan.resample,
-                            nodata_override: effective_nodata,
-                            unscale: plan.unscale,
-                            ortho: &plan.ortho,
-                        },
+                        &geobox,
+                        tile_bbox,
+                        plan,
+                        effective_nodata,
                     )
                     .await?;
-                    let out = encode_vector_grid(
-                        grid_vals,
-                        &EncodeVectorGridParams {
-                            target_geobox: &geobox,
-                            clip_bbox: tile_bbox,
-                            grid_w,
-                            grid_h,
-                            mode: *mode,
-                            spec,
-                            mvt_buffer: *mvt_buffer,
-                            corner_lattice: *corner_lattice,
-                            format: &plan.format,
-                        },
-                    )?;
                     let receipt = crate::dispatch::ExecutionReceipt::from_render_path(out.path);
                     return Ok((out, receipt));
                 }
@@ -947,6 +895,78 @@ pub(crate) struct EncodeVectorGridParams<'a> {
     pub(crate) mvt_buffer: i32,
     pub(crate) corner_lattice: bool,
     pub(crate) format: &'a TilerOutputFormat,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn render_cog_vector<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    geobox: &GeoBox,
+    tile_bbox: [f64; 4],
+    plan: &RenderPlan,
+    nodata_override: Option<f64>,
+) -> Result<EncodedOutput, TilerError> {
+    let RenderStyle::Vector {
+        band_1based,
+        math,
+        mode,
+        spec,
+        mvt_buffer,
+        corner_lattice,
+        ..
+    } = &plan.style
+    else {
+        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+    };
+    let band_req = match math {
+        Some(prog) => BandRequest::CustomExpr {
+            prog: prog.clone(),
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        },
+        None => BandRequest::Single {
+            band_1based: *band_1based,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        },
+    };
+    let (render_bbox, grid_w, grid_h) = if *corner_lattice {
+        let n = geobox.width.max(geobox.height);
+        let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
+        (exp_bbox, n_verts, n_verts)
+    } else {
+        (tile_bbox, geobox.width, geobox.height)
+    };
+    let grid_vals = sample_cog_scalar_grid_with_ortho(
+        ctx,
+        cogs,
+        &crate::vector::CogScalarGridRequest {
+            render_bbox,
+            grid_crs: &geobox.crs,
+            width: grid_w,
+            height: grid_h,
+            bands: &band_req,
+            resample: plan.resample,
+            nodata_override,
+            unscale: plan.unscale,
+            ortho: &plan.ortho,
+        },
+    )
+    .await?;
+    encode_vector_grid(
+        grid_vals,
+        &EncodeVectorGridParams {
+            target_geobox: geobox,
+            clip_bbox: tile_bbox,
+            grid_w,
+            grid_h,
+            mode: *mode,
+            spec,
+            mvt_buffer: *mvt_buffer,
+            corner_lattice: *corner_lattice,
+            format: &plan.format,
+        },
+    )
 }
 
 /// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.

@@ -13,8 +13,6 @@ use cogzilla_kernel::{
 use cogzilla_proj::tile_bounds_3857;
 
 use crate::block_store::CogBlockStore;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::cog::BandRequest;
 use crate::cog::{TileDispatch, TileRequest, format_float_tile, tile_fetch_range_for_plan};
 use crate::context::TilerContext;
 use crate::error::TilerError;
@@ -1165,112 +1163,17 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 ));
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if let crate::plan::RenderStyle::Vector {
-                band_1based,
-                math,
-                mode,
-                spec,
-                mvt_buffer,
-                corner_lattice,
-                ..
-            } = &plan.style
-            {
+            if matches!(plan.style, crate::plan::RenderStyle::Vector { .. }) {
                 let tile_bbox = grid.require_axis_aligned("MultiCogReader::render(Vector)")?;
-                let vec_mode = match mode {
-                    crate::plan::VectorExtractMode::Contours => {
-                        crate::vector::VectorExtractMode::Contours
-                    }
-                    crate::plan::VectorExtractMode::Isobands => {
-                        crate::vector::VectorExtractMode::Isobands
-                    }
-                    crate::plan::VectorExtractMode::Polygonize => {
-                        crate::vector::VectorExtractMode::Polygonize
-                    }
-                };
-                let band_req = match math {
-                    Some(prog) => BandRequest::CustomExpr {
-                        prog: prog.clone(),
-                        rescale: (0.0, 1.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
-                    None => BandRequest::Single {
-                        band_1based: *band_1based,
-                        rescale: (0.0, 1.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
-                };
-                let (render_bbox, grid_w, grid_h) = if *corner_lattice {
-                    let n = geobox.width.max(geobox.height);
-                    let (exp_bbox, n_verts) = crate::vector::expanded_corner_bbox(tile_bbox, n);
-                    (exp_bbox, n_verts, n_verts)
-                } else {
-                    (tile_bbox, geobox.width, geobox.height)
-                };
-                let grid_vals = crate::vector::sample_cog_scalar_grid_with_ortho(
+                return crate::cog_reader::render_cog_vector(
                     &ctx,
                     &cogs,
-                    &crate::vector::CogScalarGridRequest {
-                        render_bbox,
-                        grid_crs: &geobox.crs,
-                        width: grid_w,
-                        height: grid_h,
-                        bands: &band_req,
-                        resample: plan.resample,
-                        nodata_override: plan.nodata_override,
-                        unscale: plan.unscale,
-                        ortho: &plan.ortho,
-                    },
+                    &geobox,
+                    tile_bbox,
+                    &plan,
+                    plan.nodata_override,
                 )
-                .await?;
-                let grid = if *corner_lattice {
-                    cogzilla_kernel::vector::ContourGrid::from_vertex_corners(
-                        tile_bbox,
-                        grid_w as usize,
-                        grid_h as usize,
-                        grid_vals,
-                    )
-                } else {
-                    cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
-                        tile_bbox,
-                        grid_w as usize,
-                        grid_h as usize,
-                        grid_vals,
-                    )
-                }
-                .map_err(TilerError::BadRequest)?;
-                let vec_spec = crate::vector::ContourExtractSpec::from_opts(
-                    Some(f64::from(spec.increment)),
-                    spec.minz.map(f64::from),
-                    spec.maxz.map(f64::from),
-                )?;
-                let bytes = match plan.format {
-                    crate::plan::TilerOutputFormat::Mvt => crate::vector::extract_vector_mvt(
-                        &grid,
-                        tile_bbox,
-                        vec_mode,
-                        &vec_spec,
-                        *mvt_buffer,
-                    )?,
-                    crate::plan::TilerOutputFormat::GeoJson => {
-                        crate::vector::extract_vector_geojson(
-                            &grid,
-                            &geobox.crs,
-                            &cogzilla_proj::CrsModel::Geographic,
-                            vec_mode,
-                            &vec_spec,
-                        )?
-                    }
-                    _ => {
-                        return Err(TilerError::BadRequest(
-                            "vector style requires MVT or GeoJSON output format".into(),
-                        ));
-                    }
-                };
-                return Ok(crate::plan::EncodedOutput {
-                    bytes: Bytes::from(bytes),
-                    content_type: plan.format.content_type(),
-                    path: crate::plan::RenderPath::FusedCpu,
-                });
+                .await;
             }
 
             let nu_bbox = grid.require_north_up("MultiCogReader::render")?.bbox();
@@ -1541,6 +1444,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::cog::BandRequest;
     use crate::plan::{
         BandSelection, DatasetStatsOpts, PointOpts, ReadOpts, RenderPlan, RenderStyle,
         TilerOutputFormat,
