@@ -4,7 +4,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::colormap::GpuPixelOutput;
 use crate::context::{GpuContext, GpuError, GpuHealth};
-use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_buffer_checked, create_compute_pipeline, create_output_pair_checked,
+    output_pair_descriptors, with_error_scopes,
+};
 
 const MAX_RETAINED_SCENE_BYTES: usize = 512 * 512 * 4 * 4;
 const MAX_RETAINED_OUT_WORDS: usize = 512 * 512;
@@ -277,47 +280,15 @@ impl GpuMosaicCompositor {
             push_constant_ranges: &[],
         });
 
-        let f32_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-mosaic-f32"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("mosaic_select_f32"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let rgba8_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-mosaic-rgba8"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("mosaic_select_rgba8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let indexed_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-mosaic-indexed"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("mosaic_select_indexed_u8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let rgb_rgba8_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-mosaic-rgb-rgba8"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("mosaic_select_rgb_rgba8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let mk_pipe = |label, entry| {
+            create_compute_pipeline(&device, label, &pipeline_layout, &shader, entry)
+        };
+        let f32_pipeline = mk_pipe("cogzilla-mosaic-f32", "mosaic_select_f32");
+        let rgba8_pipeline = mk_pipe("cogzilla-mosaic-rgba8", "mosaic_select_rgba8");
+        let indexed_pipeline = mk_pipe("cogzilla-mosaic-indexed", "mosaic_select_indexed_u8");
+        let rgb_rgba8_pipeline = mk_pipe("cogzilla-mosaic-rgb-rgba8", "mosaic_select_rgb_rgba8");
         let medoid_bands_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("cogzilla-mosaic-medoid-bands"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("mosaic_select_medoid_bands"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            mk_pipe("cogzilla-mosaic-medoid-bands", "mosaic_select_medoid_bands");
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-mosaic-params"),
@@ -375,40 +346,27 @@ impl GpuMosaicCompositor {
         })
     }
 
+    const OUT_LABELS: (&'static str, &'static str) =
+        ("cogzilla-mosaic-out", "cogzilla-mosaic-staging");
+
     fn ensure_scene_cap(&mut self, bytes: usize) -> Result<(), GpuError> {
         if bytes > MAX_RETAINED_SCENE_BYTES {
             self.used_oversized_this_job = true;
         }
         if bytes > self.scene_bytes_cap {
-            self.scene_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-scenes"),
-                    size: bytes.max(256) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            self.scene_buf =
+                with_error_scopes(&self.device, || Self::alloc_scene_buf(&self.device, bytes))?;
             self.scene_bytes_cap = bytes;
         }
         Ok(())
     }
 
     fn alloc_out_pair(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let byte_size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-mosaic-out"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-mosaic-staging"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        (out_buf, staging_buf)
+        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
+        (
+            device.create_buffer(&out_desc),
+            device.create_buffer(&staging_desc),
+        )
     }
 
     fn ensure_out_cap(&mut self, words: usize) -> Result<(), GpuError> {
@@ -416,25 +374,8 @@ impl GpuMosaicCompositor {
             self.used_oversized_this_job = true;
         }
         if words > self.out_words_cap {
-            let byte_size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
-            let out_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-out"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )?;
-            let staging_buf = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-staging"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
+            let (out_buf, staging_buf) =
+                create_output_pair_checked(&self.device, words, Self::OUT_LABELS)?;
             self.out_buf = out_buf;
             *self.staging_buf.get_mut().unwrap_or_else(|e| e.into_inner()) = staging_buf;
             self.out_words_cap = words;
@@ -610,44 +551,25 @@ impl GpuMosaicCompositor {
             return;
         }
         if self.scene_bytes_cap > MAX_RETAINED_SCENE_BYTES
-            && let Ok(buf) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-scenes"),
-                    size: MAX_RETAINED_SCENE_BYTES as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
+            && let Ok(buf) = with_error_scopes(&self.device, || {
+                Self::alloc_scene_buf(&self.device, MAX_RETAINED_SCENE_BYTES)
+            })
         {
             self.scene_buf = buf;
             self.scene_bytes_cap = MAX_RETAINED_SCENE_BYTES;
         }
-        if self.out_words_cap > MAX_RETAINED_OUT_WORDS {
-            let bytes = (MAX_RETAINED_OUT_WORDS * std::mem::size_of::<u32>()) as u64;
-            if let Ok(o) = create_buffer_checked(
+        if self.out_words_cap > MAX_RETAINED_OUT_WORDS
+            && let Ok((o, s)) = create_output_pair_checked(
                 &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-out"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            ) && let Ok(s) = create_buffer_checked(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-mosaic-staging"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ) {
-                self.out_buf = o;
-                if let Ok(mut guard) = self.staging_buf.lock() {
-                    *guard = s;
-                }
-                self.out_words_cap = MAX_RETAINED_OUT_WORDS;
+                MAX_RETAINED_OUT_WORDS,
+                Self::OUT_LABELS,
+            )
+        {
+            self.out_buf = o;
+            if let Ok(mut guard) = self.staging_buf.lock() {
+                *guard = s;
             }
+            self.out_words_cap = MAX_RETAINED_OUT_WORDS;
         }
     }
 
@@ -1342,15 +1264,10 @@ impl GpuMosaicCompositor {
         }
         self.queue.submit(Some(encoder.finish()));
 
-        crate::wgpu_util::readback_staging_sync(
-            &self.poller,
-            &mut staging,
-            total_bytes,
-            |mapped| {
-                let all_f32: &[f32] = bytemuck::cast_slice(mapped);
-                all_f32.chunks_exact(pixels).map(|c| c.to_vec()).collect()
-            },
-        )
+        self.poller.readback_staging(&mut staging, total_bytes, |mapped| {
+            let all_f32: &[f32] = bytemuck::cast_slice(mapped);
+            all_f32.chunks_exact(pixels).map(|c| c.to_vec()).collect()
+        })
     }
 
     fn run_jpeg_binding(
@@ -1416,12 +1333,8 @@ impl GpuMosaicCompositor {
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &staging, 0, out_bytes as u64);
         self.queue.submit(Some(encoder.finish()));
 
-        crate::wgpu_util::readback_staging_sync(
-            &self.poller,
-            &mut staging,
-            out_bytes as u64,
-            |mapped| mapped.to_vec(),
-        )
+        self.poller
+            .readback_staging(&mut staging, out_bytes as u64, |mapped| mapped.to_vec())
     }
 }
 

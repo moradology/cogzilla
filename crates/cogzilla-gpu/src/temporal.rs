@@ -13,8 +13,8 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    IdleShrinkTracker, bgl_storage_ro, bgl_storage_rw, bgl_uniform, create_buffer_checked,
-    readback_staging_sync,
+    IdleShrinkTracker, bgl_storage_ro, bgl_storage_rw, bgl_uniform, create_bind_group_buffers,
+    create_buffer_checked, create_compute_pipeline,
 };
 use cogzilla_raster::TemporalOp;
 
@@ -151,14 +151,7 @@ impl GpuTemporalReducer {
             push_constant_ranges: &[],
         });
         let mk_pipe = |label: &str, entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            create_compute_pipeline(&device, label, &pl, &shader, entry)
         };
         let pipe_shift = mk_pipe("cogzilla-temporal-shift", "temporal_welford_shift");
         let pipe_accum = mk_pipe("cogzilla-temporal-accum", "temporal_welford_accumulate");
@@ -398,36 +391,19 @@ impl GpuTemporalReducer {
         state_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cogzilla-temporal-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.cube_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: state_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.partials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out_buf.as_entire_binding(),
-                },
+        create_bind_group_buffers(
+            &self.device,
+            "cogzilla-temporal-bg",
+            &self.bgl,
+            [
+                &self.params_buf,
+                &self.cube_buf,
+                &self.meta_buf,
+                state_buf,
+                &self.partials_buf,
+                out_buf,
             ],
-        })
+        )
     }
 
     fn create_bg(&self) -> wgpu::BindGroup {
@@ -703,7 +679,7 @@ impl GpuTemporalReducer {
         encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, copy_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        readback_staging_sync(&self.poller, staging_buf, copy_bytes, |raw| {
+        self.poller.readback_staging(staging_buf, copy_bytes, |raw| {
             raw.chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                 .collect::<Vec<f32>>()
@@ -1008,7 +984,7 @@ impl GpuTemporalReducer {
             encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, copy_bytes);
             self.queue.submit(Some(encoder.finish()));
 
-            let out = readback_staging_sync(&self.poller, &mut self.staging_buf, copy_bytes, |raw| {
+            let out = self.poller.readback_staging(&mut self.staging_buf, copy_bytes, |raw| {
                 raw.chunks_exact(4)
                     .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect::<Vec<f32>>()

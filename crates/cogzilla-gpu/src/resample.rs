@@ -98,8 +98,8 @@ mod tests {
     }
 
     #[test]
-    fn resample_sample_mode_1band_dispatches_explicit_wire_modes() {
-        // `sample_mode_1band` explicitly branches on Bilinear (0), Cubic (1), Nearest (3),
+    fn resample_sample_fixed_band_dispatches_explicit_wire_modes() {
+        // `sample_fixed_band` explicitly branches on Bilinear (0), Cubic (1), Nearest (3),
         // with Lanczos3 (2) as the else-branch fallback.
         let explicit_modes = BTreeSet::from([
             GpuColormapMode::Bilinear.as_u32(),
@@ -107,28 +107,36 @@ mod tests {
             GpuColormapMode::Nearest.as_u32(),
         ]);
         crate::wire_modes::assert_wire_modes(
-            include_str!("shaders/common_sample_1band.wgsl"),
+            include_str!("shaders/common_sample.wgsl"),
             "mode == ",
             &explicit_modes,
-            "common_sample_1band.wgsl vs GpuColormapMode",
+            "common_sample.wgsl vs GpuColormapMode",
         );
     }
 
     #[test]
-    fn resample_batch_tile_wgsl_validates_with_naga() {
-        let module = wgpu::naga::front::wgsl::parse_str(crate::shaders::BATCH_TILE_WGSL)
-            .expect("BATCH_TILE_WGSL must parse");
+    fn sampling_wgsl_validates_with_naga() {
         let mut validator = wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
         );
-        validator
-            .validate(&module)
-            .expect("BATCH_TILE_WGSL must pass naga validation");
-        assert!(
-            !module.entry_points.is_empty(),
-            "BATCH_TILE_WGSL must define at least one compute entry point"
-        );
+        for (name, src) in [
+            ("COLORMAP_WGSL", crate::shaders::COLORMAP_WGSL),
+            ("BATCH_TILE_WGSL", crate::shaders::BATCH_TILE_WGSL),
+            ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
+            ("EXPR_WGSL", crate::shaders::EXPR_WGSL),
+            ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} must parse: {e}"));
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} must pass naga validation: {e}"));
+            assert!(
+                !module.entry_points.is_empty(),
+                "{name} must define at least one compute entry point"
+            );
+        }
     }
 
     #[test]

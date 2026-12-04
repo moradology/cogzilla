@@ -147,6 +147,41 @@ pub(crate) fn create_buffer_checked(
     with_error_scopes(device, || device.create_buffer(desc))
 }
 
+/// Build `(output, staging)` buffer descriptors for `words` 32-bit words.
+pub(crate) fn output_pair_descriptors<'a>(
+    words: usize,
+    labels: (&'a str, &'a str),
+) -> (wgpu::BufferDescriptor<'a>, wgpu::BufferDescriptor<'a>) {
+    let size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
+    (
+        wgpu::BufferDescriptor {
+            label: Some(labels.0),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        },
+        wgpu::BufferDescriptor {
+            label: Some(labels.1),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    )
+}
+
+/// Create a matched `(output, staging)` buffer pair with separate checked allocations,
+/// returning both handles only after both allocations succeed.
+pub(crate) fn create_output_pair_checked(
+    device: &wgpu::Device,
+    words: usize,
+    labels: (&str, &str),
+) -> Result<(wgpu::Buffer, wgpu::Buffer), GpuError> {
+    let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
+    let out_buf = create_buffer_checked(device, &out_desc)?;
+    let staging_buf = create_buffer_checked(device, &staging_desc)?;
+    Ok((out_buf, staging_buf))
+}
+
 /// Number of consecutive completions without oversized demand before reclaiming oversized
 /// transient GPU buffers (avoids `vkAllocateMemory`/`vkFreeMemory` thrashing during active bursts).
 pub(crate) const IDLE_SHRINK_COMPLETIONS: u32 = 64;
@@ -642,18 +677,6 @@ impl Drop for GpuCompletionPoller {
             let _ = handle.join();
         }
     }
-}
-
-/// Synchronously map `staging_buf[..byte_len]` for reading via `poller`, invoke `f` on the
-/// mapped bytes, and unmap the buffer before returning (retiring and replacing `staging_buf`
-/// on timeout or map failure).
-pub(crate) fn readback_staging_sync<R>(
-    poller: &GpuCompletionPoller,
-    staging_buf: &mut wgpu::Buffer,
-    byte_len: u64,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Result<R, GpuError> {
-    poller.readback_staging(staging_buf, byte_len, f)
 }
 
 /// Unpack 4-byte-padded `IndexedU8` GPU output rows into tightly packed `dst_w * dst_h` bytes

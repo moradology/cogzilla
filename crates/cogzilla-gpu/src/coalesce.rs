@@ -382,7 +382,7 @@ type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 
 /// Maximum post-overview GDAL widened convolution scale supported by the GPU shaders.
 ///
-/// `common_sample_1band.wgsl` and `common_sample_multiband.wgsl` precompute horizontal weights into
+/// `common_sample.wgsl` (shared by 1-band and multiband samplers) precomputes horizontal weights into
 /// `wx_buf: array<f32, 32>`, which accommodates up to 24 taps for Lanczos3 at `scale = 4.0`.
 /// Requests with a snapped downsampling scale above this limit must decline GPU dispatch and fall
 /// back to the CPU widened sampler instead of silently clamping on the GPU.
@@ -1440,15 +1440,7 @@ impl JobSlot {
     }
 
     fn alloc_coord(device: &wgpu::Device, elems: usize) -> Result<wgpu::Buffer, GpuError> {
-        create_buffer_checked(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-coord"),
-                size: (elems.max(1) * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
+        crate::wgpu_util::with_error_scopes(device, || Self::alloc_coord_raw(device, elems))
     }
 
     fn alloc_out_raw(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
@@ -1461,15 +1453,7 @@ impl JobSlot {
     }
 
     fn alloc_out(device: &wgpu::Device, words: usize) -> Result<wgpu::Buffer, GpuError> {
-        create_buffer_checked(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-out"),
-                size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
+        crate::wgpu_util::with_error_scopes(device, || Self::alloc_out_raw(device, words))
     }
 
     fn ensure_caps(

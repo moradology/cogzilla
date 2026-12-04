@@ -10,7 +10,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
-use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+use crate::wgpu_util::{
+    IdleShrinkTracker, create_bind_group_buffers, create_buffer_checked, create_compute_pipeline,
+};
 use crate::stats::{CDF_BINS, MAX_WG};
 
 const MAX_RETAINED_ELEMS: usize = 512 * 512;
@@ -245,16 +247,7 @@ impl GpuWeightedStatsReducer {
             push_constant_ranges: &[],
         });
 
-        let mk = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let mk = |entry: &str| create_compute_pipeline(&device, entry, &layout, &shader, entry);
 
         let pipe_pass1 = mk("wstats_reduce_pass1");
         let pipe_finalize1 = mk("wstats_finalize_pass1");
@@ -560,44 +553,21 @@ impl GpuWeightedStatsReducer {
             .iter()
             .take(n_slots)
             .map(|slot| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("wstats-bg"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: slot.src_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.cov_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.row_area_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: slot.partials_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: slot.resolved_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: slot.hist_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: slot.var_buf.as_entire_binding(),
-                        },
+                create_bind_group_buffers(
+                    &self.device,
+                    "wstats-bg",
+                    &self.bgl,
+                    [
+                        &self.params_buf,
+                        &slot.src_buf,
+                        &self.cov_buf,
+                        &self.row_area_buf,
+                        &slot.partials_buf,
+                        &slot.resolved_buf,
+                        &slot.hist_buf,
+                        &slot.var_buf,
                     ],
-                })
+                )
             })
             .collect();
         Ok((num_wg, stats_bgs))
@@ -933,32 +903,18 @@ impl GpuWeightedStatsReducer {
             };
             self.queue
                 .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
-            expr_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("wstats-expr-bg"),
-                layout: &self.expr_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: slot.expr_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.raw_bands_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.cov_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.instrs_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: slot.src_buf.as_entire_binding(),
-                    },
+            expr_bgs.push(create_bind_group_buffers(
+                &self.device,
+                "wstats-expr-bg",
+                &self.expr_bgl,
+                [
+                    &slot.expr_params_buf,
+                    &self.raw_bands_buf,
+                    &self.cov_buf,
+                    &self.instrs_buf,
+                    &slot.src_buf,
                 ],
-            }));
+            ));
         }
 
         self.execute_weighted_slots(ExecuteWeightedSlotsParams {

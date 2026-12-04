@@ -5,9 +5,13 @@ pub(crate) const COLORMAP_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/colormap.wgsl"),
     "\n",
+    include_str!("shaders/common_colormap.wgsl"),
+    "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -17,9 +21,13 @@ pub(crate) const BATCH_TILE_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/batch_tile.wgsl"),
     "\n",
+    include_str!("shaders/common_colormap.wgsl"),
+    "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
 );
 
 pub(crate) const TERRAIN_WGSL: &str = concat!(
@@ -32,6 +40,8 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_1band.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -49,6 +59,8 @@ pub(crate) const EXPR_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/common_sample_multiband.wgsl"),
     "\n",
+    include_str!("shaders/common_sample.wgsl"),
+    "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
 
@@ -60,6 +72,8 @@ pub(crate) const SPECKLE_WGSL: &str = concat!(
     include_str!("shaders/common_extent.wgsl"),
     "\n",
     include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
