@@ -1402,3 +1402,38 @@ test('#1889: aborted preflight leader immediately unblocks replacement before ol
   releaseOldAbort();
   await assert.rejects(p1, { name: 'AbortError' });
 });
+
+test('cache: reload evicts stale validatorless cached spans for the URL (#1888)', async () => {
+  const url = 'https://cdn.example/rolling.zarr/shard/0';
+  let body = new Uint8Array([1, 1, 1, 1, 1, 1, 1, 1]);
+  let originCalls = 0;
+
+  const pool = new SharedFetchPool({
+    baseFetch: async (_url, init) => {
+      originCalls += 1;
+      const r = parseExplicitRange(init.headers.get('range'));
+      const slice = body.subarray(r.start, r.end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${r.start}-${r.end}/${body.byteLength}` },
+      });
+    },
+  });
+
+  // 1. Populate validatorless cached span 0-7 with v1 bytes.
+  const r1 = await pool.fetch(url, { headers: { Range: 'bytes=0-7' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r1.arrayBuffer())), [1, 1, 1, 1, 1, 1, 1, 1]);
+  assert.equal(originCalls, 1);
+
+  // 2. Rotate origin to v2 (still without ETag/Last-Modified) and reload sub-ranges 0-3 and 4-7.
+  body = new Uint8Array([2, 2, 2, 2, 3, 3, 3, 3]);
+  const r2a = await pool.fetch(url, { headers: { Range: 'bytes=0-3' }, cache: 'reload' });
+  assert.deepEqual(Array.from(new Uint8Array(await r2a.arrayBuffer())), [2, 2, 2, 2]);
+  const r2b = await pool.fetch(url, { headers: { Range: 'bytes=4-7' }, cache: 'reload' });
+  assert.deepEqual(Array.from(new Uint8Array(await r2b.arrayBuffer())), [3, 3, 3, 3]);
+
+  // 3. Subsequent normal GET for 0-7 must NOT hit the stale v1 0-7 span; it must return v2.
+  const r3 = await pool.fetch(url, { headers: { Range: 'bytes=0-7' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [2, 2, 2, 2, 3, 3, 3, 3]);
+  assert.equal(originCalls, 4);
+});

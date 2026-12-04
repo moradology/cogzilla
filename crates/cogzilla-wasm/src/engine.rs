@@ -1430,9 +1430,13 @@ impl WasmEngine {
             }
             if existing.is_some() || self.ctx.zarr_caches.hierarchies.contains(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
-                // store: clear Zarr caches so stale chunks/coords/geo are never served (#1686).
+                // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
                 self.ctx.zarr_caches.clear();
             }
+            // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
+            // store whose prior revision may still be cached in `SharedFetchPool`, mark the store
+            // prefix for reload-once so reused chunk URLs bypass stale shared/HTTP caches (#1888).
+            self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
         let open_opts = ZarrOpenOpts {
@@ -1804,6 +1808,7 @@ impl WasmEngine {
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
+        self.ctx.store.clear_reload_prefixes();
         self.ctx.clear_cog_cache();
         self.ctx.zarr_caches.clear();
         self.with_tables_mut(|t| {
