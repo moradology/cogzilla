@@ -227,6 +227,9 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   bodyStallMs: 1200,
   bodyMinBytesPerSec: 150 * 1024,
   bodyRelativeRatio: 0.35,
+  motionInitialMs: 80,
+  motionExtendMs: 40,
+  motionMaxDeadlineMs: 160,
 });
 
 export class CogzillaWorkerPool {
@@ -867,6 +870,13 @@ export class CogzillaWorkerPool {
           maxSpanBytes: 2 * 1024 * 1024,
         }).catch(() => {});
       }
+    }
+  }
+
+  /** Notify SharedFetchPool whether the map camera is actively panning or zooming. */
+  setMotionActive(active) {
+    if (this._fetchPool && typeof this._fetchPool.setMotionActive === 'function') {
+      this._fetchPool.setMotionActive(active);
     }
   }
 

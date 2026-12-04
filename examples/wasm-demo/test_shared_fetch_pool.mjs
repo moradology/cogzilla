@@ -1189,3 +1189,56 @@ test('Stage 9 mid-body resume-hedging requests only remaining suffix on stall an
   assert.equal(pool.stats().hedgesFired, 1);
   assert.equal(pool.stats().hedgeWins, 1);
 });
+
+test('Stage 10 motion-aware coalescing window prunes aborted intermediate pan tiles and flushes immediately on moveend', async () => {
+  let originCalls = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      originCalls += 1;
+      const r = init.headers.get('range');
+      const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(r);
+      const len = Number(e) - Number(s) + 1;
+      return new Response(new Uint8Array(len), {
+        status: 206,
+        headers: { 'content-range': `bytes ${s}-${e}/4096`, 'content-length': String(len) },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 3,
+    extendMs: 2,
+    maxDeadlineMs: 12,
+    motionInitialMs: 60,
+    motionExtendMs: 30,
+    motionMaxDeadlineMs: 120,
+    streaming: true,
+  });
+
+  // Camera starts moving -> widened 60ms window
+  pool.setMotionActive(true);
+  const acOld = new AbortController();
+  const pOld = pool.fetch('https://cdn.example/pan.tif', {
+    headers: { Range: 'bytes=0-1023' },
+    signal: acOld.signal,
+  });
+
+  // Intermediate tile is aborted 10ms later -> pruned BEFORE ever touching origin!
+  await new Promise((r) => setTimeout(r, 10));
+  acOld.abort();
+  await assert.rejects(pOld, { name: 'AbortError' });
+  assert.equal(originCalls, 0, 'aborted intermediate pan tile must never hit origin');
+  assert.equal(pool.stats().prunedBeforeDispatch, 1);
+
+  // Target viewport tile arrives, then camera stops (moveend) -> flushes IMMEDIATELY (<15ms, not 60ms!)
+  const t0 = performance.now();
+  const pTarget = pool.fetch('https://cdn.example/pan.tif', {
+    headers: { Range: 'bytes=1024-2047' },
+  });
+  pool.setMotionActive(false);
+  const resp = await pTarget;
+  const dt = performance.now() - t0;
+  assert.equal((await resp.arrayBuffer()).byteLength, 1024);
+  assert.equal(originCalls, 1);
+  assert.ok(dt < 30, `moveend must flush immediately without waiting 60ms, got ${dt}ms`);
+});

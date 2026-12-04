@@ -277,6 +277,7 @@ export class SharedFetchPool {
     this.bodyMinBytesPerSec = bodyMinBytesPerSec;
     this.bodyRelativeRatio = bodyRelativeRatio;
     this._peerFastBps = 0;
+    this._motionActive = false;
     this._now = now;
 
     // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
@@ -318,6 +319,7 @@ export class SharedFetchPool {
       hedgesFired: 0,
       hedgeWins: 0,
       streamedEarlyWakeups: 0,
+      abortedPrefixesSalvaged: 0,
       bytesSavedByDedup: 0,
     };
   }
@@ -1475,7 +1477,34 @@ export class SharedFetchPool {
       bodyStallMs: cfg.bodyStallMs ?? 0,
       bodyMinBytesPerSec: cfg.bodyMinBytesPerSec ?? 150 * 1024,
       bodyRelativeRatio: cfg.bodyRelativeRatio ?? 0.35,
+      motionInitialMs: cfg.motionInitialMs ?? 0,
+      motionExtendMs: cfg.motionExtendMs ?? 15,
+      motionMaxDeadlineMs: cfg.motionMaxDeadlineMs ?? 0,
     } : null;
+  }
+
+  /**
+   * Notify the pool whether the map camera is actively panning or zooming.
+   * While active (and `motionMaxDeadlineMs > 0`), the adaptive coalescer widens its
+   * batching window so intermediate tiles aborted mid-gesture are pruned before hitting
+   * the network. When motion ends (`false`), any pending groups flush immediately.
+   */
+  setMotionActive(active) {
+    const next = Boolean(active);
+    const wasActive = this._motionActive;
+    this._motionActive = next;
+    if (wasActive && !next && this._adaptiveGroups && this._adaptiveGroups.size > 0 && this._adaptiveCoalesce) {
+      const cfg = this._adaptiveCoalesce;
+      const pending = Array.from(this._adaptiveGroups.values());
+      this._adaptiveGroups.clear();
+      for (const group of pending) {
+        if (group.timer != null) {
+          clearTimeout(group.timer);
+          group.timer = null;
+        }
+        this._flushAdaptiveGroup(group, cfg);
+      }
+    }
   }
 
   _fetchViaAdaptiveCoalescer(url, range, reqHeaders, ifMatch, ifUnmodifiedSince, cacheMode, signal) {
@@ -1497,6 +1526,11 @@ export class SharedFetchPool {
         item._cleanup = () => signal.removeEventListener('abort', onAbort);
       }
 
+      const inMotion = this._motionActive && cfg.motionMaxDeadlineMs > 0;
+      const effInitialMs = inMotion && cfg.motionInitialMs > 0 ? cfg.motionInitialMs : cfg.initialMs;
+      const effExtendMs = inMotion && cfg.motionExtendMs > 0 ? cfg.motionExtendMs : cfg.extendMs;
+      const effMaxDeadlineMs = inMotion ? cfg.motionMaxDeadlineMs : cfg.maxDeadlineMs;
+
       const now = performance.now();
       let group = this._adaptiveGroups.get(gkey);
       let compatible = false;
@@ -1510,7 +1544,7 @@ export class SharedFetchPool {
           cacheMode,
           items: [],
           totalBytes: 0,
-          hardDeadline: now + cfg.maxDeadlineMs,
+          hardDeadline: now + effMaxDeadlineMs,
           timer: null,
         };
         this._adaptiveGroups.set(gkey, group);
@@ -1550,15 +1584,15 @@ export class SharedFetchPool {
 
       const remaining = Math.max(0, group.hardDeadline - now);
       if (group.items.length === 1) {
-        const delay = Math.min(cfg.initialMs, remaining);
+        const delay = Math.min(effInitialMs, remaining);
         if (delay <= 0) flush();
         else group.timer = setTimeout(flush, delay);
-      } else if (cfg.extendMs > 0 && (compatible || cfg.extendOnSameUrl !== false)) {
+      } else if (effExtendMs > 0 && (compatible || cfg.extendOnSameUrl !== false)) {
         // Under center-out spiral tile order (MapLibre), consecutive arrivals alternate rows
         // (y, y+1, y-1, y...) before circling back to adjacent columns on row y. Extending on
         // same-URL arrivals (bounded by hardDeadline) prevents premature flush before row
         // neighbors arrive from the other workers.
-        const delay = Math.min(cfg.extendMs, remaining);
+        const delay = Math.min(effExtendMs, remaining);
         if (group.timer != null) clearTimeout(group.timer);
         if (delay <= 0) flush();
         else group.timer = setTimeout(flush, delay);

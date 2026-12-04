@@ -159,8 +159,28 @@ export async function registerCogzillaProtocol(
   const layerConfigs = new Map();
   // Bounded LRU cache for stateless style-JSON option handles: optsJson -> Promise<handle>
   const statelessHandles = new Map();
+  // Maps that already have movestart/moveend motion-window listeners bound
+  const boundMaps = new WeakSet();
+  const mapCleanupFns = [];
   let cfgSeq = 1;
   let disposed = false;
+
+  function bindMapMotion(map) {
+    if (!map || typeof map.on !== 'function' || boundMaps.has(map)) return;
+    boundMaps.add(map);
+    const onStart = () => activeEngine.setMotionActive?.(true);
+    const onEnd = () => activeEngine.setMotionActive?.(false);
+    map.on('movestart', onStart);
+    map.on('moveend', onEnd);
+    mapCleanupFns.push(() => {
+      try {
+        map.off?.('movestart', onStart);
+        map.off?.('moveend', onEnd);
+      } catch {
+        // ignore
+      }
+    });
+  }
 
   async function getStatelessHandle(opts) {
     const key = JSON.stringify(opts || {});
@@ -231,6 +251,7 @@ export async function registerCogzillaProtocol(
     if (!map || !id || !config?.url) {
       throw new Error('addCogLayer(map, id, { url, ...options }) requires map, id, and config.url');
     }
+    bindMapMotion(map);
     const {
       url,
       beforeId,
@@ -386,6 +407,8 @@ export async function registerCogzillaProtocol(
     async dispose() {
       if (disposed) return;
       disposed = true;
+      for (const fn of mapCleanupFns) fn();
+      mapCleanupFns.length = 0;
       if (typeof maplibregl.removeProtocol === 'function') {
         maplibregl.removeProtocol(protocol);
       }

@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cogzilla WASM — Real MapLibre Pan &amp; Zoom Motion-Window Benchmark (#1961)</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root { --bg: #0b0f17; --panel: #121926; --border: #243047; --text: #e6edf7; --muted: #8b9bb4; --accent: #38bdf8; --green: #34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px 20px 28px; }
+    h1 { margin: 0 0 4px; font-size: 19px; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
+    .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-size: 12.5px; }
+    select, button { background: #0d131f; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12.5px; }
+    button.primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); border: none; color: #fff; font-weight: 600; cursor: pointer; padding: 7px 16px; }
+    button.primary:disabled { opacity: 0.5; cursor: wait; }
+    #status { margin-left: auto; color: var(--accent); font-family: ui-monospace, monospace; font-size: 12px; }
+    #map { width: 960px; height: 540px; background: #070a10; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; }
+    .table-wrap { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    th, td { padding: 6px 8px; border-bottom: 1px solid #1d283b; text-align: right; white-space: nowrap; }
+    th:nth-child(1), td:nth-child(1), th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    tr.best td { color: var(--green); font-weight: 600; }
+    .log-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Cogzilla WASM · Real MapLibre Pan &amp; Zoom Motion-Window Benchmark (#1961 Stage 10)</h1>
+  <div class="sub">Tests rapid 4-step pan drag &amp; rapid 3-level scroll-wheel zoom on live USGS Mt. Rainier DEM (`960×540` MapLibre viewport, interleaved rounds).</div>
+
+  <div class="bar">
+    <label>Rounds:
+      <select id="sel-rounds">
+        <option value="2">2 rounds</option>
+        <option value="3" selected>3 interleaved rounds</option>
+        <option value="5">5 interleaved rounds</option>
+      </select>
+    </label>
+    <button id="btn-run" class="primary">▶ Run Pan &amp; Zoom Benchmark</button>
+    <span id="status">idle</span>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Gesture</th>
+          <th>Strategy</th>
+          <th>N</th>
+          <th>GETs Med</th>
+          <th>MiB Med</th>
+          <th>Pruned</th>
+          <th>Aborted</th>
+          <th>Settle Mean/Med</th>
+          <th>Total Mean/Med</th>
+          <th>vs M0</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <div class="log-box" id="log">Ready.</div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('rounds')) $('sel-rounds').value = qs.get('rounds');
+
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const netStats = { gets: 0, bytes: 0, aborts: 0 };
+    const resetNetStats = () => { netStats.gets = 0; netStats.bytes = 0; netStats.aborts = 0; };
+    const isS3Url = (u) => u.includes('s3.amazonaws.com') || u.includes('s3.us-west-2.amazonaws.com');
+
+    globalThis.fetch = async (input, init = {}) => {
+      const urlStr = typeof input === 'string' ? input : input.url;
+      if (!isS3Url(urlStr)) return realFetch(input, init);
+      netStats.gets += 1;
+      try {
+        const resp = await realFetch(input, { ...init, cache: 'no-store' });
+        if (!resp.body || typeof resp.body.getReader !== 'function') {
+          const cl = Number(resp.headers.get('content-length') || 0);
+          if (Number.isFinite(cl)) netStats.bytes += cl;
+          return resp;
+        }
+        const reader = resp.body.getReader();
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) { controller.close(); return; }
+              if (value && value.byteLength > 0) {
+                netStats.bytes += value.byteLength;
+                controller.enqueue(value);
+              }
+            } catch (err) {
+              if (err?.name === 'AbortError') netStats.aborts += 1;
+              controller.error(err);
+            }
+          },
+          cancel(reason) {
+            return reader.cancel(reason).catch(() => {});
+          },
+        });
+        return new Response(stream, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
+      } catch (err) {
+        if (err?.name === 'AbortError') netStats.aborts += 1;
+        throw err;
+      }
+    };
+
+    const { createCogzillaEngine, DEFAULT_ADAPTIVE_IO } = await import('./worker-pool.js');
+    const engine = await createCogzillaEngine({ size: 4, sharedFetch: true });
+
+    const DEM_URL = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
+    const DEM_OPTS = { algorithm: 'hillshade', reproject: 'cubic' };
+
+    const STRATEGIES = [
+      {
+        name: 'M0_base_off',
+        apply: () => {
+          engine.setAdaptiveCoalesce(null);
+          engine.setRowAffinity(false);
+          for (const c of engine.clients) {
+            if (c.ready && !c._terminated) {
+              c.worker.postMessage({ type: 'set_range_coalescer', enabled: false, windowMs: 0, maxGapBytes: 32768, maxSpanBytes: 2 * 1024 * 1024 });
+            }
+          }
+        },
+      },
+      {
+        name: 'M1_s9_static',
+        apply: () => {
+          engine.setRowAffinity(true);
+          engine.setAdaptiveCoalesce({ ...DEFAULT_ADAPTIVE_IO, motionInitialMs: 0, motionMaxDeadlineMs: 0 });
+        },
+      },
+      {
+        name: 'M2_motion_40_80',
+        apply: () => {
+          engine.setRowAffinity(true);
+          engine.setAdaptiveCoalesce({ ...DEFAULT_ADAPTIVE_IO, motionInitialMs: 40, motionExtendMs: 25, motionMaxDeadlineMs: 80 });
+        },
+      },
+      {
+        name: 'M3_motion_80_160',
+        apply: () => {
+          engine.setRowAffinity(true);
+          engine.setAdaptiveCoalesce({ ...DEFAULT_ADAPTIVE_IO, motionInitialMs: 80, motionExtendMs: 40, motionMaxDeadlineMs: 160 });
+        },
+      },
+    ];
+
+    const activeConfigs = new Map();
+    maplibregl.addProtocol('cogzilla', async (params, abortController) => {
+      const parts = params.url.replace('cogzilla://', '').split('/');
+      const cfg = activeConfigs.get(parts[0]);
+      if (!cfg) throw new Error('unknown config');
+      const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
+      const data = await engine.renderTileBitmap(cfg.url, z, x, y, cfg.handle, abortController?.signal);
+      return { data };
+    });
+
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: { version: 8, sources: {}, layers: [] },
+      center: [-121.62, 46.55],
+      zoom: 11.2,
+      fadeDuration: 0,
+    });
+    await new Promise((r) => map.once('load', r));
+
+    // Wire real MapLibre camera motion events directly to SharedFetchPool!
+    map.on('movestart', () => engine.setMotionActive(true));
+    map.on('moveend', () => engine.setMotionActive(false));
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const mean = (a) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+    const median = (a) => {
+      const s = a.slice().sort((x, y) => x - y);
+      const m = Math.floor(s.length / 2);
+      return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+    const logLine = (s) => { const el = $('log'); el.textContent += `\n${s}`; el.scrollTop = el.scrollHeight; };
+
+    function waitIdle(timeoutMs = 25000) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => { if (done) return; done = true; clearTimeout(timer); map.off('idle', finish); resolve(); };
+        const timer = setTimeout(finish, timeoutMs);
+        map.once('idle', finish);
+      });
+    }
+
+    function renderSummary(trials) {
+      const tbody = $('tbody');
+      tbody.innerHTML = '';
+      for (const gesture of ['pan_drag_4step', 'zoom_in_3lvl']) {
+        const m0 = trials.filter((t) => t.gesture === gesture && t.strategy === 'M0_base_off');
+        const m0Med = m0.length ? median(m0.map((x) => x.totalMs)) : 0;
+        for (const st of STRATEGIES) {
+          const rows = trials.filter((t) => t.gesture === gesture && t.strategy === st.name);
+          if (!rows.length) continue;
+          const medTot = median(rows.map((x) => x.totalMs));
+          const meanTot = mean(rows.map((x) => x.totalMs));
+          const medSettle = median(rows.map((x) => x.settleMs));
+          const meanSettle = mean(rows.map((x) => x.settleMs));
+          const medGets = median(rows.map((x) => x.gets));
+          const medMib = median(rows.map((x) => x.egressMib));
+          const medPruned = median(rows.map((x) => x.pruned));
+          const medAborts = median(rows.map((x) => x.aborts));
+          const speedup = m0Med > 0 ? m0Med / Math.max(1, medTot) : 1;
+          const tr = document.createElement('tr');
+          if (st.name === 'M2_motion_40_80' || st.name === 'M3_motion_80_160') tr.className = 'best';
+          tr.innerHTML = `
+            <td>${gesture}</td>
+            <td>${st.name}</td>
+            <td>${rows.length}</td>
+            <td>${medGets.toFixed(0)}</td>
+            <td>${medMib.toFixed(1)}</td>
+            <td>${medPruned.toFixed(0)}</td>
+            <td>${medAborts.toFixed(0)}</td>
+            <td>${Math.round(meanSettle)} / ${Math.round(medSettle)} ms</td>
+            <td>${Math.round(meanTot)} / ${Math.round(medTot)} ms</td>
+            <td>${speedup.toFixed(2)}×</td>
+          `;
+          tbody.appendChild(tr);
+        }
+      }
+    }
+
+    async function runBenchmark() {
+      const rounds = Number($('sel-rounds').value);
+      const trials = [];
+      let cfgSeq = 1;
+      $('btn-run').disabled = true;
+      $('log').textContent = `Starting ${rounds} interleaved pan/zoom rounds × 2 gestures × ${STRATEGIES.length} strategies...`;
+
+      for (let r = 1; r <= rounds; r++) {
+        const rot = STRATEGIES.slice((r - 1) % STRATEGIES.length).concat(STRATEGIES.slice(0, (r - 1) % STRATEGIES.length));
+        for (const gesture of ['pan_drag_4step', 'zoom_in_3lvl']) {
+          for (const st of rot) {
+            $('status').textContent = `round ${r}/${rounds} · ${gesture} · ${st.name}`;
+            if (map.getLayer('cog-layer')) map.removeLayer('cog-layer');
+            if (map.getSource('cog-src')) map.removeSource('cog-src');
+            await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+
+            await engine.clearCaches();
+            st.apply();
+            const handle = await engine.compileOptions('cog', JSON.stringify(DEM_OPTS));
+            const cbUrl = `${DEM_URL}?_cb=${Date.now()}-r${r}-${gesture}-${st.name}`;
+            const cfgId = `pz${cfgSeq++}`;
+            activeConfigs.clear();
+            activeConfigs.set(cfgId, { url: cbUrl, handle });
+
+            // Position & settle initial view BEFORE starting the gesture
+            if (gesture === 'pan_drag_4step') {
+              map.jumpTo({ center: [-121.62, 46.55], zoom: 11.2 });
+            } else {
+              map.jumpTo({ center: [-121.50, 46.55], zoom: 9.5 });
+            }
+            map.addSource('cog-src', { type: 'raster', tiles: [`cogzilla://${cfgId}/{z}/{x}/{y}`], tileSize: 256 });
+            map.addLayer({ id: 'cog-layer', type: 'raster', source: 'cog-src' });
+            await waitIdle();
+
+            // Reset counters right before the interactive gesture!
+            resetNetStats();
+            const fsBefore = engine.fetchStats();
+            const t0 = performance.now();
+
+            if (gesture === 'pan_drag_4step') {
+              // 4 rapid pan drag steps 110ms apart
+              const stops = [[-121.56, 46.55], [-121.50, 46.55], [-121.44, 46.55], [-121.38, 46.55]];
+              for (let i = 0; i < stops.length; i++) {
+                map.easeTo({ center: stops[i], duration: 150 });
+                if (i < stops.length - 1) await sleep(110);
+              }
+            } else {
+              // 3 rapid scroll-wheel zoom-in steps 140ms apart (z=9.5 -> 10.6 -> 11.7 -> 12.8)
+              const zooms = [10.6, 11.7, 12.8];
+              for (let i = 0; i < zooms.length; i++) {
+                map.easeTo({ zoom: zooms[i], duration: 160 });
+                if (i < zooms.length - 1) await sleep(140);
+              }
+            }
+
+            // Wait for final moveend, then measure post-moveend settle time to idle!
+            await new Promise((res) => map.once('moveend', res));
+            const tMoveEnd = performance.now();
+            await waitIdle();
+            const tIdle = performance.now();
+
+            const fsAfter = engine.fetchStats();
+            const rec = {
+              round: r,
+              gesture,
+              strategy: st.name,
+              gets: netStats.gets,
+              egressMib: netStats.bytes / (1024 * 1024),
+              pruned: (fsAfter.prunedBeforeDispatch || 0) - (fsBefore.prunedBeforeDispatch || 0),
+              aborts: netStats.aborts + ((fsAfter.abortedOriginFetches || 0) - (fsBefore.abortedOriginFetches || 0)),
+              settleMs: tIdle - tMoveEnd,
+              totalMs: tIdle - t0,
+            };
+            trials.push(rec);
+            logLine(`[r${r}/${rounds}] ${gesture} | ${st.name} | gets=${rec.gets} ${rec.egressMib.toFixed(1)}MiB pruned=${rec.pruned} aborts=${rec.aborts} settle=${Math.round(rec.settleMs)}ms total=${Math.round(rec.totalMs)}ms`);
+            renderSummary(trials);
+            await engine.dropOptions(handle);
+            await sleep(200);
+          }
+        }
+      }
+
+      $('status').textContent = `done (${trials.length} trials)`;
+      $('btn-run').disabled = false;
+    }
+
+    $('btn-run').addEventListener('click', runBenchmark);
+    if (qs.get('autorun') === '1') runBenchmark();
+  </script>
+</body>
+</html>
