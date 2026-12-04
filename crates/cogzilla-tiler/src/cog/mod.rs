@@ -303,7 +303,13 @@ pub(crate) async fn run_heavy_cpu_render_with_semaphore<R>(
     sem: &tokio::sync::Semaphore,
     f: impl FnOnce() -> R,
 ) -> R {
-    let _permit = sem.acquire().await.ok();
+    // Invariant: `cpu_render_sem` is never closed; fail loudly rather than silently running
+    // heavy synchronous renders ungated if that invariant is ever broken.
+    #[allow(clippy::expect_used)]
+    let _permit = sem
+        .acquire()
+        .await
+        .expect("heavy CPU render semaphore is never closed");
     block_in_place_if_multithread(true, f)
 }
 
