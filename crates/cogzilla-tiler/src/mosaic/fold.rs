@@ -141,7 +141,7 @@ impl<T: Sample> OpenFold<T> {
 
     /// Push one scene's post-expression samples together with separate per-band pre-expression
     /// `score_planes` slices (avoiding flattening) and uncollapsed [`DtypeRule`] bitset.
-    #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn push_scene_with_score_slices<P: AsRef<[T]>>(
         mut self,
         samples: impl Iterator<Item = T>,

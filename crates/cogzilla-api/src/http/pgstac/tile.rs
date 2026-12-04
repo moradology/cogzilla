@@ -84,6 +84,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             .map(|j| cogzilla_tiler::deps::kernel::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?
             .flatten();
+        let has_expr = pq.expr_raw.is_some();
         let names = renderer_assets(&mut pq, &query)?;
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
@@ -102,7 +103,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata, unscale: pq.unscale,
             colormap_explicit: pq.colormap_explicit, custom_lut: custom_lut.as_ref(),
             color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
-            want_array: matches!(format, Some((OutputFormat::Npy, _))), tiff, has_expr: pq.expr_raw.is_some(),
+            want_array: matches!(format, Some((OutputFormat::Npy, _))), tiff, has_expr,
             has_algorithm: pq.algorithm.is_some(),
             format, explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
             return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: true,
