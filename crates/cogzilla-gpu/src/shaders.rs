@@ -123,4 +123,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn srgb_transfer_is_shared_and_dead_inv_range_254_removed() {
+        assert!(
+            TERRAIN_WGSL.contains("fn lin_to_srgb(")
+                && TERRAIN_WGSL.contains("fn lin_to_srgb_u32_rounded("),
+            "TERRAIN_WGSL must share common_color.wgsl sRGB transfer"
+        );
+        assert!(
+            !TERRAIN_WGSL.contains("fn srgb_to_linear_ch(")
+                && !TERRAIN_WGSL.contains("fn linear_to_srgb_ch("),
+            "TERRAIN_WGSL must not duplicate sRGB transfer helpers"
+        );
+        assert!(
+            !COLORMAP_WGSL.contains("inv_range_254"),
+            "colormap.wgsl must not retain dead inv_range_254 uniform"
+        );
+        assert!(
+            !BATCH_TILE_WGSL.contains("inv_range_254"),
+            "batch_tile.wgsl must not retain dead inv_range_254 uniform"
+        );
+    }
 }

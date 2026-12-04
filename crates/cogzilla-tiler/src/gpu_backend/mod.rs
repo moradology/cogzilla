@@ -31,7 +31,8 @@ use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
-    GpuTileBatcher, GpuWeightedStatsReducer, OwnedCoordPlan, PolicyOverride,
+    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, OwnedCoordPlan, PolicyOverride,
+    StatsPipeline,
 };
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
@@ -311,6 +312,32 @@ impl GpuBackend {
             self.policy_declines[reason.index()].fetch_add(1, Ordering::Relaxed);
         }
         decision.use_gpu
+    }
+
+    /// Deterministic policy gate for operations whose GPU vs CPU outputs differ in
+    /// representation (1024-bin GPU statistics approximation, GPU vs CPU JPEG bytes/ETags):
+    /// - `PolicyOverride::Never` -> record `PolicyForcedCpu` decline and return `false`.
+    /// - `PolicyOverride::Always` -> return `true` (hard shader caps must already be checked).
+    /// - `PolicyOverride::Auto` -> deterministic `pixels >= min_pixels` cutoff alone, so
+    ///   dynamic `DispatchPolicy` calibration, cache state, and concurrent load cannot flip results.
+    #[inline]
+    pub(super) fn allow_deterministic_gpu(&self, pixels: usize, min_pixels: usize) -> bool {
+        match self.policy.override_mode {
+            PolicyOverride::Never => {
+                self.policy_declines[GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => {
+                if pixels < min_pixels {
+                    self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+                    false
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1186,11 +1213,19 @@ impl GpuBackend {
             "cogzilla GPU backend initialized"
         );
         let coalesce_us = if ctx.info.unified_memory { 400 } else { 250 };
-        let coalescer = GpuCoalescer::new(&ctx, 32, coalesce_us);
+        let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
+        let stats_pipeline = Arc::new(StatsPipeline::new(&ctx.device));
+        let coalescer = GpuCoalescer::with_shared_pipelines(
+            &ctx,
+            32,
+            coalesce_us,
+            Arc::clone(&jpeg_pipeline),
+            Arc::clone(&stats_pipeline),
+        );
         let mosaic = Mutex::new(GpuMosaicCompositor::new(&ctx));
         let batcher = Mutex::new(GpuTileBatcher::new(&ctx));
-        let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
-        let stats = Mutex::new(GpuStatsReducer::new(&ctx));
+        let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
+        let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
         Some(Arc::new(Self {
@@ -1385,6 +1420,12 @@ impl GpuBackend {
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
+        // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
+        // `PolicyOverride::Always` cannot dispatch unsupported band counts.
+        if srcs.is_empty() || srcs.len() > 8 {
+            self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
@@ -1819,11 +1860,21 @@ impl GpuBackend {
         }
     }
 
-    /// Encode an RGBA8 image buffer, automatically routing large `.jpg` outputs through
-    /// `GpuJpegEncoder` (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) above the
-    /// adapter-calibrated pixel crossover:
-    /// - Discrete / Vulkan (`!unified_memory`): `>= 512×512` (`262_144` px, 2.12×–3.23× faster)
-    /// - Unified / Metal (`unified_memory`): `>= 1024×1024` (`1_048_576` px, 1.01×–2.48× faster)
+    /// Deterministic `Auto` minimum pixel cutoff for GPU JPEG encoding (`1024×1024` on unified
+    /// memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always produce
+    /// identical JPEG bytes/ETags across both fused and standalone paths.
+    #[inline]
+    fn jpeg_auto_min_pixels(&self) -> usize {
+        if self.ctx.info.unified_memory {
+            1024 * 1024
+        } else {
+            512 * 512
+        }
+    }
+
+    /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`
+    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) via deterministic size cutoffs under
+    /// `Auto` (or `Always`/`Never` overrides).
     pub fn encode_rgba_output(
         &self,
         dst_w: usize,
@@ -1832,31 +1883,53 @@ impl GpuBackend {
         format: OutputFormat,
         return_mask: bool,
     ) -> Bytes {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px
-                && let Ok(mut enc) = self.jpeg.lock()
-                    && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality) {
-                        return Bytes::from(jpg);
-                    }
+        if let OutputFormat::Jpeg { quality } = format
+            && self.ctx.is_healthy()
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.jpeg_auto_min_pixels(),
+            )
+            && let Ok(mut enc) = self.jpeg.lock()
+            && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
+        {
+            return Bytes::from(jpg);
         }
         crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }
 
+    /// Non-recording query used when estimating readback bytes before the primary dispatch gate.
+    fn would_use_fused_jpeg(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> bool {
+        if !matches!(format, OutputFormat::Jpeg { .. })
+            || dst_w == 0
+            || dst_h == 0
+            || dst_w > 65535
+            || dst_h > 65535
+        {
+            return false;
+        }
+        match self.policy.override_mode {
+            PolicyOverride::Never => false,
+            PolicyOverride::Always => true,
+            PolicyOverride::Auto => dst_w.saturating_mul(dst_h) >= self.jpeg_auto_min_pixels(),
+        }
+    }
+
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
-        if let OutputFormat::Jpeg { quality } = format {
-            let min_px = if self.ctx.info.unified_memory {
-                1024 * 1024
-            } else {
-                512 * 512
-            };
-            if dst_w.saturating_mul(dst_h) >= min_px {
-                return Some(quality);
-            }
+        if let OutputFormat::Jpeg { quality } = format
+            && dst_w > 0
+            && dst_h > 0
+            && dst_w <= 65535
+            && dst_h <= 65535
+            && self.allow_deterministic_gpu(
+                dst_w.saturating_mul(dst_h),
+                self.jpeg_auto_min_pixels(),
+            )
+        {
+            return Some(quality);
         }
         None
     }

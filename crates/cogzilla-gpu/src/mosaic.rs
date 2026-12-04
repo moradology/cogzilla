@@ -4,7 +4,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::colormap::GpuPixelOutput;
 use crate::context::{GpuContext, GpuError, GpuHealth};
-use crate::wgpu_util::create_buffer_checked;
+use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+
+const MAX_RETAINED_SCENE_BYTES: usize = 512 * 512 * 4 * 4;
+const MAX_RETAINED_OUT_WORDS: usize = 512 * 512;
 
 pub use cogzilla_raster::GpuPixelSelection;
 
@@ -232,6 +235,8 @@ pub struct GpuMosaicCompositor {
     out_buf: wgpu::Buffer,
     staging_buf: std::sync::Mutex<wgpu::Buffer>,
     out_words_cap: usize,
+    shrink_tracker: IdleShrinkTracker,
+    used_oversized_this_job: bool,
 }
 
 impl std::fmt::Debug for GpuMosaicCompositor {
@@ -327,9 +332,9 @@ impl GpuMosaicCompositor {
             mapped_at_creation: false,
         });
 
-        let init_words = 512 * 512;
+        let init_words = MAX_RETAINED_OUT_WORDS;
         let (out_buf, staging_buf) = Self::alloc_out_pair(&device, init_words);
-        let init_scene_bytes = 512 * 512 * 4 * 4;
+        let init_scene_bytes = MAX_RETAINED_SCENE_BYTES;
         let scene_buf = Self::alloc_scene_buf(&device, init_scene_bytes);
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
@@ -356,6 +361,8 @@ impl GpuMosaicCompositor {
             out_buf,
             staging_buf: std::sync::Mutex::new(staging_buf),
             out_words_cap: init_words,
+            shrink_tracker: IdleShrinkTracker::new(),
+            used_oversized_this_job: false,
         }
     }
 
@@ -369,6 +376,9 @@ impl GpuMosaicCompositor {
     }
 
     fn ensure_scene_cap(&mut self, bytes: usize) -> Result<(), GpuError> {
+        if bytes > MAX_RETAINED_SCENE_BYTES {
+            self.used_oversized_this_job = true;
+        }
         if bytes > self.scene_bytes_cap {
             self.scene_buf = create_buffer_checked(
                 &self.device,
@@ -402,6 +412,9 @@ impl GpuMosaicCompositor {
     }
 
     fn ensure_out_cap(&mut self, words: usize) -> Result<(), GpuError> {
+        if words > MAX_RETAINED_OUT_WORDS {
+            self.used_oversized_this_job = true;
+        }
         if words > self.out_words_cap {
             let byte_size = (words.max(1) * std::mem::size_of::<u32>()) as u64;
             let out_buf = create_buffer_checked(
@@ -579,6 +592,71 @@ impl GpuMosaicCompositor {
         output: MosaicOutput<'_>,
     ) -> Result<MosaicCompositeResult, GpuError> {
         self.health.check()?;
+        let res = self.composite_inner(upload, selection, output);
+        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
+        if res.is_ok() {
+            self.maybe_shrink_oversized(used_oversized);
+        }
+        res
+    }
+
+    fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        let is_oversized = self.scene_bytes_cap > MAX_RETAINED_SCENE_BYTES
+            || self.out_words_cap > MAX_RETAINED_OUT_WORDS;
+        if !self
+            .shrink_tracker
+            .record_completion(is_oversized, used_oversized)
+        {
+            return;
+        }
+        if self.scene_bytes_cap > MAX_RETAINED_SCENE_BYTES
+            && let Ok(buf) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-mosaic-scenes"),
+                    size: MAX_RETAINED_SCENE_BYTES as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.scene_buf = buf;
+            self.scene_bytes_cap = MAX_RETAINED_SCENE_BYTES;
+        }
+        if self.out_words_cap > MAX_RETAINED_OUT_WORDS {
+            let bytes = (MAX_RETAINED_OUT_WORDS * std::mem::size_of::<u32>()) as u64;
+            if let Ok(o) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-mosaic-out"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            ) && let Ok(s) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-mosaic-staging"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ) {
+                self.out_buf = o;
+                if let Ok(mut guard) = self.staging_buf.lock() {
+                    *guard = s;
+                }
+                self.out_words_cap = MAX_RETAINED_OUT_WORDS;
+            }
+        }
+    }
+
+    fn composite_inner(
+        &mut self,
+        upload: MosaicUpload<'_>,
+        selection: GpuPixelSelection,
+        output: MosaicOutput<'_>,
+    ) -> Result<MosaicCompositeResult, GpuError> {
         match output {
             MosaicOutput::F32 => {
                 let (width, height, plane_stride, num_scenes, direct_bytes) =
@@ -831,7 +909,7 @@ impl GpuMosaicCompositor {
                     return Ok(MosaicCompositeResult::F32Bands(Vec::new()));
                 }
                 if stacks.len() == 1 {
-                    let MosaicCompositeResult::F32(single) = self.composite(
+                    let MosaicCompositeResult::F32(single) = self.composite_inner(
                         MosaicUpload::Staged(stacks[0]),
                         selection,
                         MosaicOutput::F32,
@@ -895,7 +973,7 @@ impl GpuMosaicCompositor {
                     return Ok(MosaicCompositeResult::F32Bands(Vec::new()));
                 }
                 if band_planes.len() == 1 {
-                    let MosaicCompositeResult::F32(single) = self.composite(
+                    let MosaicCompositeResult::F32(single) = self.composite_inner(
                         MosaicUpload::Direct {
                             planes: &band_planes[0],
                             width,

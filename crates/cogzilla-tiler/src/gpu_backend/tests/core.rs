@@ -1750,3 +1750,267 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
     }
 }
 
+#[test]
+fn gpu_backend_shares_jpeg_and_stats_pipelines_with_coalescer() {
+    let Some(gpu) = GpuBackend::try_init_test(16 * 1024 * 1024) else {
+        eprintln!("skipping GPU pipeline sharing test (no adapter)");
+        return;
+    };
+    let jpeg_guard = gpu.jpeg.lock().expect("jpeg mutex");
+    let stats_guard = gpu.stats.lock().expect("stats mutex");
+    assert!(
+        Arc::ptr_eq(gpu.coalescer.jpeg_pipeline(), jpeg_guard.pipeline()),
+        "GpuBackend must share a single compiled Arc<JpegDctPipeline> between GpuCoalescer and GpuJpegEncoder"
+    );
+    assert!(
+        Arc::ptr_eq(gpu.coalescer.stats_pipeline(), stats_guard.pipeline()),
+        "GpuBackend must share a single compiled Arc<StatsPipeline> between GpuCoalescer and GpuStatsReducer"
+    );
+}
+
+#[test]
+fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
+    let Some(gpu) = GpuBackend::try_init_always_fresh(16 * 1024 * 1024) else {
+        eprintln!("skipping GPU hard-cap test (no adapter)");
+        return;
+    };
+    assert_eq!(gpu.policy.override_mode, PolicyOverride::Always);
+
+    // 1. 9 raw bands into weighted zonal expr stats -> hard cap (1..=8) rejects BEFORE PolicyOverride::Always.
+    let plane = vec![1.0f32; 64];
+    let nine_bands: Vec<&[f32]> = vec![plane.as_slice(); 9];
+    let covs = vec![1.0f32; 64];
+    let row_areas = vec![1.0f32; 8];
+    let instrs = vec![GpuInstr::load_band(0)];
+    let exprs: Vec<(&[GpuInstr], u32)> = vec![(instrs.as_slice(), 1u32)];
+    let cfg = WeightedZonalConfig {
+        covs: &covs,
+        win_w: 8,
+        row_areas: &row_areas,
+        area_weighted: false,
+        cov_eps: 0.0,
+        pixel_set_eps: 0.0,
+        num_bins: 10,
+        hist_range: None,
+        percentiles: &[50.0],
+    };
+    let before = gpu.fallback_snapshot();
+    assert!(
+        gpu.try_reduce_weighted_zonal_expr_stats(&nine_bands, &exprs, &cfg)
+            .is_none(),
+        "9 bands must be declined even under PolicyOverride::Always"
+    );
+    let after_9_bands = gpu.fallback_snapshot();
+    assert_eq!(
+        after_9_bands.fallbacks[GpuFallbackReason::Unsupported.index()],
+        before.fallbacks[GpuFallbackReason::Unsupported.index()] + 1
+    );
+    assert_eq!(after_9_bands.policy_declines, before.policy_declines);
+
+    // 2. 33 scenes into mosaic composite -> hard cap (2..=32) rejects BEFORE PolicyOverride::Always.
+    let scene = vec![10.0f32; 16 * 16];
+    let thirty_three_scenes: Vec<&[f32]> = vec![scene.as_slice(); 33];
+    assert!(
+        gpu.try_composite_mosaic(&MosaicCompositeRequest {
+            width: 16,
+            height: 16,
+            input: MosaicCompositeInput::Single(&thirty_three_scenes),
+            method: GpuPixelSelection::Mean,
+            output: MosaicCompositeOutput::F32,
+        })
+        .is_none(),
+        "33 scenes must be declined even under PolicyOverride::Always"
+    );
+    let after_33_scenes = gpu.fallback_snapshot();
+    assert_eq!(
+        after_33_scenes.fallbacks[GpuFallbackReason::Unsupported.index()],
+        after_9_bands.fallbacks[GpuFallbackReason::Unsupported.index()] + 1
+    );
+    assert_eq!(after_33_scenes.policy_declines, before.policy_declines);
+
+    // 3. > 4.0x snapped widened scale -> hard cap rejects BEFORE PolicyOverride::Always.
+    let u_wide: Vec<f32> = (0..16).map(|i| i as f32 * 5.0).collect();
+    let v_wide: Vec<f32> = (0..16).map(|i| i as f32 * 5.0).collect();
+    let coords = BboxCoordSource::Separable {
+        u: &u_wide,
+        v: &v_wide,
+    };
+    assert!(
+        map_resample_on_widened(ResampleMode::Cubic, &coords).is_none(),
+        "5.0x widened scale must be rejected by MAX_GPU_WIDEN_SCALE"
+    );
+}
+
+#[test]
+fn production_gpu_op_routing_records_observable_policy_declines() {
+    let Some(raw) = GpuBackend::try_init_test_fresh(16 * 1024 * 1024) else {
+        eprintln!("skipping GPU policy decline test (no adapter)");
+        return;
+    };
+    let mut backend = Arc::try_unwrap(raw).expect("unique fresh backend");
+    backend.policy.override_mode = PolicyOverride::Auto;
+    let gpu = Arc::new(backend);
+
+    let decline_idx = GpuPolicyDeclineReason::CpuFasterOrBelowMargin.index();
+    let below_idx = GpuFallbackReason::BelowSizeThreshold.index();
+    let before = gpu.fallback_snapshot().policy_declines[decline_idx];
+    let before_below = gpu.fallback_snapshot().fallbacks[below_idx];
+
+    // 1. 256×256 f32 ramp stays on CPU under Auto (preserving exact `unique` count > 1024 CDF bins).
+    let ramp_256: Vec<f32> = (0..(256 * 256)).map(|i| i as f32).collect();
+    assert!(
+        gpu.try_reduce_f32_stats(&ramp_256, None, 10, None, &[50.0])
+            .is_none()
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 1,
+        "256x256 stats under Auto must stay on CPU via BelowSizeThreshold"
+    );
+
+    // 2. Small 100×100 weighted zonal stats stays on CPU under Auto via deterministic cutoff
+    // (never routed through dynamic DispatchPolicy).
+    let poly_px = vec![1.0f32; 100 * 100];
+    let covs = vec![1.0f32; 100 * 100];
+    let row_areas = vec![1.0f32; 100];
+    let cfg = WeightedZonalConfig {
+        covs: &covs,
+        win_w: 100,
+        row_areas: &row_areas,
+        area_weighted: false,
+        cov_eps: 0.0,
+        pixel_set_eps: 0.0,
+        num_bins: 10,
+        hist_range: None,
+        percentiles: &[50.0],
+    };
+    assert!(
+        gpu.try_reduce_weighted_zonal_stats(&[poly_px.as_slice()], &cfg)
+            .is_none()
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 2,
+        "100x100 weighted zonal stats under Auto must stay on CPU via BelowSizeThreshold"
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().policy_declines[decline_idx],
+        before,
+        "weighted zonal stats must not use dynamic DispatchPolicy cost routing"
+    );
+
+    // 3. Tiny 2-scene simple mosaic -> declined by DispatchPolicy(GpuOp::MosaicSimple).
+    let s0 = vec![1.0f32; 64];
+    let s1 = vec![2.0f32; 64];
+    assert!(
+        gpu.try_composite_mosaic(&MosaicCompositeRequest {
+            width: 8,
+            height: 8,
+            input: MosaicCompositeInput::Single(&[s0.as_slice(), s1.as_slice()]),
+            method: GpuPixelSelection::First,
+            output: MosaicCompositeOutput::F32,
+        })
+        .is_none()
+    );
+    let after_mosaic = gpu.fallback_snapshot().policy_declines[decline_idx];
+    assert_eq!(
+        after_mosaic,
+        before + 1,
+        "GpuOp::MosaicSimple decline must be recorded"
+    );
+
+    // 4. Fused JPEG under Auto uses a deterministic fixed pixel cutoff (1024×1024 unified /
+    // 512×512 discrete) so identical tiles always produce identical JPEG bytes/ETags.
+    assert!(gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }).is_none());
+    assert_eq!(
+        gpu.fallback_snapshot().fallbacks[below_idx],
+        before_below + 3,
+        "tiny fused JPEG under Auto must stay on CPU via BelowSizeThreshold"
+    );
+    assert_eq!(
+        gpu.fallback_snapshot().policy_declines[decline_idx],
+        after_mosaic,
+        "fused JPEG must not flip on dynamic DispatchPolicy load estimates"
+    );
+    let (fused_w, fused_h) = if gpu.ctx.info.unified_memory {
+        (1024, 1024)
+    } else {
+        (512, 512)
+    };
+    assert_eq!(
+        gpu.fused_jpeg_quality(fused_w, fused_h, OutputFormat::Jpeg { quality: 85 }),
+        Some(85),
+        "fused JPEG at deterministic Auto cutoff must select GPU"
+    );
+
+    // 5. PolicyOverride::Never observes PolicyForcedCpu on Stats, weighted stats, and JPEG,
+    // while PolicyOverride::Always overrides the deterministic cutoff.
+    let tiny_px = vec![1.0f32; 64];
+    let mut override_backend = Arc::try_unwrap(gpu).expect("unique backend");
+    override_backend.policy.override_mode = PolicyOverride::Always;
+    assert_eq!(
+        override_backend.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }),
+        Some(85),
+        "PolicyOverride::Always must force fused GPU JPEG even below Auto cutoff"
+    );
+
+    override_backend.policy.override_mode = PolicyOverride::Never;
+    let forced_cpu_idx = GpuPolicyDeclineReason::PolicyForcedCpu.index();
+    let before_never = override_backend.fallback_snapshot().policy_declines[forced_cpu_idx];
+    assert!(
+        override_backend
+            .try_reduce_f32_stats(&tiny_px, None, 10, None, &[50.0])
+            .is_none()
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 1,
+        "PolicyOverride::Never must decline f32 stats"
+    );
+    assert!(
+        override_backend
+            .try_reduce_weighted_zonal_stats(&[poly_px.as_slice()], &cfg)
+            .is_none()
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 2,
+        "PolicyOverride::Never must decline weighted zonal stats"
+    );
+    assert!(
+        override_backend
+            .fused_jpeg_quality(fused_w, fused_h, OutputFormat::Jpeg { quality: 85 })
+            .is_none()
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 3,
+        "PolicyOverride::Never must decline fused GPU JPEG"
+    );
+    let tiny_rgba = vec![128u8; 8 * 8 * 4];
+    let jpg = override_backend.encode_rgba_output(
+        8,
+        8,
+        &tiny_rgba,
+        OutputFormat::Jpeg { quality: 85 },
+        false,
+    );
+    let expected_cpu_jpg = crate::encode::encode_rgba_output(
+        8,
+        8,
+        &tiny_rgba,
+        OutputFormat::Jpeg { quality: 85 },
+        false,
+    );
+    assert_eq!(
+        jpg, expected_cpu_jpg,
+        "CPU JPEG fallback must match active build's CPU encoder output"
+    );
+    assert_eq!(
+        override_backend.fallback_snapshot().policy_declines[forced_cpu_idx],
+        before_never + 4,
+        "PolicyOverride::Never must decline standalone GPU JPEG"
+    );
+}
+
+

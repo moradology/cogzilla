@@ -5,7 +5,10 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
-use crate::wgpu_util::create_buffer_checked;
+use crate::wgpu_util::{IdleShrinkTracker, create_buffer_checked};
+
+const MAX_RETAINED_COORD_CAP: usize = 256 * 64;
+const MAX_RETAINED_OUT_WORDS: usize = 64 * 256 * 64;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -20,7 +23,7 @@ struct BatchParams {
     scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     scale_y: f32,
 }
 
@@ -67,6 +70,7 @@ pub struct GpuTileBatcher {
     out_words_cap: usize,
     u_scratch: Vec<f32>,
     v_scratch: Vec<f32>,
+    shrink_tracker: IdleShrinkTracker,
 }
 
 impl std::fmt::Debug for GpuTileBatcher {
@@ -139,11 +143,11 @@ impl GpuTileBatcher {
             mapped_at_creation: false,
         });
 
-        let init_coord_cap = 256 * 64;
+        let init_coord_cap = MAX_RETAINED_COORD_CAP;
         let u_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-u", init_coord_cap);
         let v_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-v", init_coord_cap);
 
-        let init_words = 64 * 256 * 64; // 64 tiles of 256x256 IndexedU8 = 4 MiB
+        let init_words = MAX_RETAINED_OUT_WORDS; // 64 tiles of 256x256 IndexedU8 = 4 MiB
         let (out_buf, staging_buf) = Self::alloc_out_pair(&device, init_words);
 
         Self {
@@ -165,6 +169,7 @@ impl GpuTileBatcher {
             out_words_cap: init_words,
             u_scratch: Vec::with_capacity(init_coord_cap),
             v_scratch: Vec::with_capacity(init_coord_cap),
+            shrink_tracker: IdleShrinkTracker::new(),
         }
     }
 
@@ -334,8 +339,7 @@ impl GpuTileBatcher {
             self.v_scratch.extend_from_slice(t.v_coords);
         }
 
-        let (inv_range_255, inv_range_254) =
-            crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         let params = BatchParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -347,7 +351,7 @@ impl GpuTileBatcher {
             scale_x,
             rescale_min,
             inv_range_255,
-            inv_range_254,
+            _pad0: 0,
             scale_y,
         };
 
@@ -407,7 +411,7 @@ impl GpuTileBatcher {
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        crate::wgpu_util::readback_staging_sync(
+        let res = crate::wgpu_util::readback_staging_sync(
             &self.poller,
             &mut self.staging_buf,
             out_bytes,
@@ -430,7 +434,78 @@ impl GpuTileBatcher {
                     }
                 }
             },
-        )
+        );
+        if res.is_ok() {
+            let used_oversized = u_total > MAX_RETAINED_COORD_CAP
+                || v_total > MAX_RETAINED_COORD_CAP
+                || total_words > MAX_RETAINED_OUT_WORDS;
+            self.maybe_shrink_oversized(used_oversized);
+        }
+        res
+    }
+
+    fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
+        let is_oversized = self.u_cap > MAX_RETAINED_COORD_CAP
+            || self.v_cap > MAX_RETAINED_COORD_CAP
+            || self.out_words_cap > MAX_RETAINED_OUT_WORDS;
+        if !self
+            .shrink_tracker
+            .record_completion(is_oversized, used_oversized)
+        {
+            return;
+        }
+        if self.u_cap > MAX_RETAINED_COORD_CAP
+            && let Ok(buf) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-u"),
+                    size: (MAX_RETAINED_COORD_CAP * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.u_buf = buf;
+            self.u_cap = MAX_RETAINED_COORD_CAP;
+        }
+        if self.v_cap > MAX_RETAINED_COORD_CAP
+            && let Ok(buf) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-v"),
+                    size: (MAX_RETAINED_COORD_CAP * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        {
+            self.v_buf = buf;
+            self.v_cap = MAX_RETAINED_COORD_CAP;
+        }
+        if self.out_words_cap > MAX_RETAINED_OUT_WORDS {
+            let bytes = (MAX_RETAINED_OUT_WORDS * std::mem::size_of::<u32>()) as u64;
+            if let Ok(o) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-out"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            ) && let Ok(s) = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-staging"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ) {
+                self.out_buf = o;
+                self.staging_buf = s;
+                self.out_words_cap = MAX_RETAINED_OUT_WORDS;
+            }
+        }
     }
 }
 
@@ -574,7 +649,7 @@ mod tests {
             scale_x: 2.5,
             rescale_min: -40.25,
             inv_range_255: 255.0 / 100.0,
-            inv_range_254: 254.0 / 100.0,
+            _pad0: 0,
             scale_y: 1.75,
         };
         let bytes = bytemuck::bytes_of(&params);
@@ -588,7 +663,7 @@ mod tests {
         assert_eq!(&bytes[28..32], &2.5f32.to_bits().to_le_bytes());
         assert_eq!(&bytes[32..36], &(-40.25f32).to_bits().to_le_bytes());
         assert_eq!(&bytes[36..40], &(255.0f32 / 100.0).to_bits().to_le_bytes());
-        assert_eq!(&bytes[40..44], &(254.0f32 / 100.0).to_bits().to_le_bytes());
+        assert_eq!(&bytes[40..44], &0u32.to_le_bytes());
         assert_eq!(&bytes[44..48], &1.75f32.to_bits().to_le_bytes());
     }
 

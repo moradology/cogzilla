@@ -276,7 +276,7 @@ macro_rules! private_layout_tests {
         $crate::layout_reflection_tests::layout_tests! {
             layout_colormap_params: ColormapParams {
                 src_w, src_h, src_stride, dst_w, dst_h, mode, rescale_min, inv_range_255,
-                inv_range_254, coord_mode, scale_x, scale_y,
+                _pad0, coord_mode, scale_x, scale_y,
             } => COLORMAP_WGSL(0, 0);
             layout_terrain_params: TerrainParams {
                 src_w, src_h, src_stride, dst_w, dst_h, resample_mode, alg_mode, coord_mode,
@@ -304,7 +304,7 @@ macro_rules! private_layout_tests {
         $crate::layout_reflection_tests::layout_tests! {
             layout_batch_params: BatchParams {
                 src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, scale_x, rescale_min,
-                inv_range_255, inv_range_254, scale_y,
+                inv_range_255, _pad0, scale_y,
             } => BATCH_TILE_WGSL(0, 0);
         }
     };

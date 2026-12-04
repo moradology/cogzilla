@@ -147,6 +147,59 @@ pub(crate) fn create_buffer_checked(
     with_error_scopes(device, || device.create_buffer(desc))
 }
 
+/// Number of consecutive completions without oversized demand before reclaiming oversized
+/// transient GPU buffers (avoids `vkAllocateMemory`/`vkFreeMemory` thrashing during active bursts).
+pub(crate) const IDLE_SHRINK_COMPLETIONS: u32 = 64;
+
+/// 64-completion hysteresis tracker for oversized transient GPU buffers.
+///
+/// Counts consecutive completions where buffers remain above their steady-state retention cap
+/// without oversized demand; resets immediately on any oversized use or once buffers are back
+/// within cap. Returns `true` on the `IDLE_SHRINK_COMPLETIONS`-th consecutive idle completion
+/// (and resets its counter) so the caller can reallocate down to steady-state caps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleShrinkTracker {
+    idle_completions: u32,
+}
+
+impl IdleShrinkTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            idle_completions: 0,
+        }
+    }
+
+    /// Record one completion. Returns `true` iff oversized buffers should be reclaimed now.
+    pub(crate) fn record_completion(&mut self, is_oversized: bool, used_oversized: bool) -> bool {
+        if !is_oversized || used_oversized {
+            self.idle_completions = 0;
+            return false;
+        }
+        self.idle_completions = self.idle_completions.saturating_add(1);
+        if self.idle_completions >= IDLE_SHRINK_COMPLETIONS {
+            self.idle_completions = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn idle_completions(&self) -> u32 {
+        self.idle_completions
+    }
+}
+
+/// RAII unmap guard declared BEFORE `get_mapped_range()` so Rust drops `BufferView` first and
+/// unconditionally unmaps the staging buffer even if a readback callback panics/unwinds (#1666).
+pub(crate) struct UnmapGuard<'a>(pub(crate) &'a wgpu::Buffer);
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
 /// Best-effort unmap of a staging buffer on error/timeout recovery paths without triggering
 /// uncaptured `wgpu` validation errors if the buffer was already unmapped or destroyed.
 pub(crate) fn safe_unmap(device: &wgpu::Device, buf: &wgpu::Buffer) {
@@ -531,12 +584,6 @@ impl GpuCompletionPoller {
         }
         // RAII unmap guard declared BEFORE `mapped` so Rust drops `BufferView` first and then
         // unconditionally unmaps `staging_buf` even if `f(&mapped)` panics/unwinds (#1666).
-        struct UnmapGuard<'a>(&'a wgpu::Buffer);
-        impl Drop for UnmapGuard<'_> {
-            fn drop(&mut self) {
-                self.0.unmap();
-            }
-        }
         let _unmap = UnmapGuard(staging_buf);
         let out = {
             let slice = staging_buf.slice(..byte_len);
