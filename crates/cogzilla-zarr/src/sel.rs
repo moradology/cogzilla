@@ -652,87 +652,85 @@ pub fn resolve_sel_indices(
             });
         }
 
-        let idx = match spec.method {
-            SelMethod::Exact => coords
+        let out_of_range = || ZarrError::SelOutOfRange {
+            dim: spec.dim.clone(),
+            requested: raw_val.clone(),
+            min: fmt_bound(c_min),
+            max: fmt_bound(c_max),
+        };
+        let exact_match = || {
+            coords
                 .iter()
                 .enumerate()
-                .filter(|&(_, &v)| (v - target).abs() <= coord_tol(v, target))
+                .filter(|&(_, &v)| v.is_finite() && (v - target).abs() <= coord_tol(v, target))
                 .min_by(|(_, a), (_, b)| {
                     (*a - target)
                         .abs()
                         .total_cmp(&(*b - target).abs())
                 })
                 .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
+        };
+
+        let idx = match spec.method {
+            SelMethod::Exact => exact_match().ok_or_else(out_of_range)?,
             SelMethod::Nearest => coords
                 .iter()
                 .enumerate()
+                .filter(|&(_, &v)| v.is_finite())
                 .min_by(|(_, a), (_, b)| {
                     (*a - target)
                         .abs()
                         .total_cmp(&(*b - target).abs())
-                        .then_with(|| b.total_cmp(a))
+                        .then_with(|| {
+                            if **a >= target && **b >= target {
+                                a.total_cmp(b)
+                            } else {
+                                b.total_cmp(a)
+                            }
+                        })
                 })
                 .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
-            SelMethod::Pad if descending => coords
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| **v >= target - coord_tol(**v, target))
-                .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
-                .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
-            SelMethod::Pad => coords
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| **v <= target + coord_tol(**v, target))
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
-            SelMethod::Backfill if descending => coords
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| **v <= target + coord_tol(**v, target))
-                .min_by(|(ia, a), (ib, b)| b.total_cmp(a).then_with(|| ia.cmp(ib)))
-                .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
-            SelMethod::Backfill => coords
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| **v >= target - coord_tol(**v, target))
-                .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(i, _)| i)
-                .ok_or_else(|| ZarrError::SelOutOfRange {
-                    dim: spec.dim.clone(),
-                    requested: raw_val.clone(),
-                    min: fmt_bound(c_min),
-                    max: fmt_bound(c_max),
-                })?,
+                .ok_or_else(out_of_range)?,
+            SelMethod::Pad if descending => exact_match()
+                .or_else(|| {
+                    coords
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &v)| v.is_finite() && v >= target)
+                        .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+                        .map(|(i, _)| i)
+                })
+                .ok_or_else(out_of_range)?,
+            SelMethod::Pad => exact_match()
+                .or_else(|| {
+                    coords
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &v)| v.is_finite() && v <= target)
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(i, _)| i)
+                })
+                .ok_or_else(out_of_range)?,
+            SelMethod::Backfill if descending => exact_match()
+                .or_else(|| {
+                    coords
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &v)| v.is_finite() && v <= target)
+                        .min_by(|(ia, a), (ib, b)| b.total_cmp(a).then_with(|| ia.cmp(ib)))
+                        .map(|(i, _)| i)
+                })
+                .ok_or_else(out_of_range)?,
+            SelMethod::Backfill => exact_match()
+                .or_else(|| {
+                    coords
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &v)| v.is_finite() && v >= target)
+                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(i, _)| i)
+                })
+                .ok_or_else(out_of_range)?,
         };
         indices.push(idx);
     }
@@ -1776,6 +1774,32 @@ mod tests {
         assert_eq!(
             resolve_sel_indices(&sel("x=nearest::25"), &f64_desc, None).unwrap(),
             vec![0],
+        );
+
+        // P1 regression: f64 Pad/Backfill must not skip an exact hit when coord_tol spans a grid step
+        let large_desc = [1e12 + 1.0, 1e12, 1e12 - 1.0];
+        let large_asc = [1e12 - 1.0, 1e12, 1e12 + 1.0];
+        for coords in [&large_desc, &large_asc] {
+            for m in ["pad", "ffill", "backfill", "bfill"] {
+                assert_eq!(
+                    resolve_sel_indices(&sel(&format!("x={m}::1e12")), coords, None).unwrap(),
+                    vec![1],
+                    "expected exact hit index 1 for {m} on {coords:?}"
+                );
+            }
+        }
+
+        // P2 regression: f64 Nearest tie-break must pick the strictly closer same-side label when
+        // (v - target).abs() rounds equally in IEEE-754 f64
+        let wide_same_side_asc = [-1e20, 0.0, 1.0];
+        let wide_same_side_desc = [1.0, 0.0, -1e20];
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::-1e19"), &wide_same_side_asc, None).unwrap(),
+            vec![1], // 0.0 is strictly closer to -1e19 than 1.0
+        );
+        assert_eq!(
+            resolve_sel_indices(&sel("x=nearest::-1e19"), &wide_same_side_desc, None).unwrap(),
+            vec![1], // 0.0 is strictly closer to -1e19 than 1.0
         );
 
         // 4. Decoded CF time: ascending [2000-01-01, 2000-01-11, 2000-01-21] and descending
