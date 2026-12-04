@@ -226,7 +226,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
                 .unwrap_or(u64::MAX);
             let _poly_lease = if poly_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire(poly_est)?
+                engine.working_mem.try_acquire_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
+                    poly_est,
+                )?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
             };
@@ -369,7 +372,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         // Reserve coverage bitset before rasterizing polygon on explicit_dims path (#1755).
         let cov_bits_bytes = ((out_w as u64).saturating_mul(out_h as u64)).div_ceil(8);
         let _explicit_cov_lease = if cov_bits_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-            engine.working_mem.try_acquire(cov_bits_bytes)?
+            engine.working_mem.try_acquire_at(
+                cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
+                cov_bits_bytes,
+            )?
         } else {
             cogzilla_raster::WorkingMemoryLease::inert()
         };
@@ -806,9 +812,17 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 count.max(1),
                 elem_b,
             ])
-            .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
+            .ok_or_else(|| {
+                TilerError::Work(engine.working_mem.reject_too_large_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
+                    u64::MAX,
+                ))
+            })?;
             let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire(stats_est)?
+                engine.working_mem.try_acquire_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
+                    stats_est,
+                )?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
             };
@@ -890,10 +904,16 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let stats_est =
                 cogzilla_raster::checked_working_bytes(&[active_blocks, block_px, elem_b])
                     .ok_or_else(|| {
-                        TilerError::Work(engine.working_mem.reject_too_large(u64::MAX))
+                        TilerError::Work(engine.working_mem.reject_too_large_at(
+                            cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
+                            u64::MAX,
+                        ))
                     })?;
             let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire(stats_est)?
+                engine.working_mem.try_acquire_at(
+                    cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
+                    stats_est,
+                )?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
             };

@@ -13,7 +13,7 @@ mod tests;
 pub use crate::gpu_types::*;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 
@@ -28,9 +28,9 @@ const _: () = {
     let _ = _check_fields;
 };
 use cogzilla_gpu::{
-    CoalescedJob, DispatchPolicy, DispatchRequest, GpuCoalescer, GpuColormapMode, GpuContext, GpuJpegEncoder,
-    GpuMosaicCompositor, GpuMultiBandCache, GpuOp, GpuPixelOutput, GpuSlab,
-    GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
+    CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
+    GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
+    GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
     GpuTileBatcher, GpuWeightedStatsReducer, OwnedCoordPlan, PolicyOverride,
 };
 use cogzilla_kernel::png_fast::{
@@ -119,6 +119,134 @@ pub(super) struct LuptonRenderOpts<'a> {
 }
 
 
+/// Reason [`DispatchPolicy::decide`] declined GPU offload in favor of CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GpuPolicyDeclineReason {
+    PolicyForcedCpu = 0,
+    QueueBackpressure = 1,
+    CpuFasterOrBelowMargin = 2,
+}
+
+impl GpuPolicyDeclineReason {
+    pub const ALL: [Self; 3] = [
+        Self::PolicyForcedCpu,
+        Self::QueueBackpressure,
+        Self::CpuFasterOrBelowMargin,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PolicyForcedCpu => "policy_forced_cpu",
+            Self::QueueBackpressure => "queue_backpressure",
+            Self::CpuFasterOrBelowMargin => "cpu_faster_or_below_margin",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_dispatch_reason(reason: DispatchReason) -> Option<Self> {
+        match reason {
+            DispatchReason::PolicyForcedCpu => Some(Self::PolicyForcedCpu),
+            DispatchReason::QueueBackpressure => Some(Self::QueueBackpressure),
+            DispatchReason::CpuFasterOrBelowMargin => Some(Self::CpuFasterOrBelowMargin),
+            DispatchReason::PolicyForcedGpu | DispatchReason::GpuFasterByMargin => None,
+        }
+    }
+}
+
+/// Classified reason a [`GpuBackend`] path fell back to CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GpuFallbackReason {
+    Unhealthy = 0,
+    BelowSizeThreshold = 1,
+    Unsupported = 2,
+    InvalidDimensions = 3,
+    BufferMap = 4,
+    DeviceLost = 5,
+    DeviceError = 6,
+    WorkerReplyClosed = 7,
+    LockPoisoned = 8,
+    QueueFull = 9,
+    WorkerUnavailable = 10,
+    Other = 11,
+}
+
+impl GpuFallbackReason {
+    pub const ALL: [Self; 12] = [
+        Self::Unhealthy,
+        Self::BelowSizeThreshold,
+        Self::Unsupported,
+        Self::InvalidDimensions,
+        Self::BufferMap,
+        Self::DeviceLost,
+        Self::DeviceError,
+        Self::WorkerReplyClosed,
+        Self::LockPoisoned,
+        Self::QueueFull,
+        Self::WorkerUnavailable,
+        Self::Other,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unhealthy => "unhealthy",
+            Self::BelowSizeThreshold => "below_size_threshold",
+            Self::Unsupported => "unsupported",
+            Self::InvalidDimensions => "invalid_dimensions",
+            Self::BufferMap => "buffer_map",
+            Self::DeviceLost => "device_lost",
+            Self::DeviceError => "device_error",
+            Self::WorkerReplyClosed => "worker_reply_closed",
+            Self::LockPoisoned => "lock_poisoned",
+            Self::QueueFull => "queue_full",
+            Self::WorkerUnavailable => "worker_unavailable",
+            Self::Other => "other",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_gpu_error(err: &GpuError) -> Self {
+        match err {
+            GpuError::InvalidDimensions(_) => Self::InvalidDimensions,
+            GpuError::Unsupported(_) => Self::Unsupported,
+            GpuError::BufferMap(msg) => {
+                if msg == "coalescer queue full" {
+                    Self::QueueFull
+                } else if msg == "coalescer shut down" || msg == "coalescer worker exited" {
+                    Self::WorkerUnavailable
+                } else if msg.starts_with("coalescer reply dropped") {
+                    Self::WorkerReplyClosed
+                } else {
+                    Self::BufferMap
+                }
+            }
+            GpuError::DeviceLost(_) => Self::DeviceLost,
+            GpuError::DeviceError(_) => Self::DeviceError,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Lock-free snapshot of [`GpuBackend`] policy declines and classified fallback counts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuFallbackSnapshot {
+    pub policy_declines: [u64; 3],
+    pub fallbacks: [u64; 12],
+}
+
 /// Optional GPU acceleration backend owned by `TileEngine` when built with `--features gpu`.
 pub struct GpuBackend {
     pub ctx: GpuContext,
@@ -133,6 +261,8 @@ pub struct GpuBackend {
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
     temporal: Arc<Mutex<GpuTemporalReducer>>,
     in_flight: AtomicUsize,
+    policy_declines: [AtomicU64; 3],
+    fallbacks: [AtomicU64; 12],
 }
 
 impl std::fmt::Debug for GpuBackend {
@@ -157,6 +287,55 @@ impl GpuBackend {
     #[inline]
     pub fn is_healthy(&self) -> bool {
         self.ctx.is_healthy()
+    }
+
+    /// Lock-free snapshot of GPU policy decline and fallback counters for `/metrics`.
+    pub fn fallback_snapshot(&self) -> GpuFallbackSnapshot {
+        GpuFallbackSnapshot {
+            policy_declines: std::array::from_fn(|i| self.policy_declines[i].load(Ordering::Relaxed)),
+            fallbacks: std::array::from_fn(|i| self.fallbacks[i].load(Ordering::Relaxed)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_fallback(&self, reason: GpuFallbackReason) {
+        self.fallbacks[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn decide_gpu(&self, req: &DispatchRequest) -> bool {
+        let decision = self.policy.decide(req);
+        if !decision.use_gpu
+            && let Some(reason) = GpuPolicyDeclineReason::from_dispatch_reason(decision.reason)
+        {
+            self.policy_declines[reason.index()].fetch_add(1, Ordering::Relaxed);
+        }
+        decision.use_gpu
+    }
+
+    #[inline]
+    pub(super) fn map_gpu_result<T>(&self, res: Result<T, GpuError>) -> Option<T> {
+        match res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.record_fallback(GpuFallbackReason::from_gpu_error(&e));
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock_or_fallback<'a, T>(
+        &self,
+        mutex: &'a Mutex<T>,
+    ) -> Option<std::sync::MutexGuard<'a, T>> {
+        match mutex.lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.record_fallback(GpuFallbackReason::LockPoisoned);
+                None
+            }
+        }
     }
 }
 
@@ -757,6 +936,8 @@ impl GpuBackend {
             weighted_stats,
             temporal,
             in_flight: AtomicUsize::new(0),
+            policy_declines: std::array::from_fn(|_| AtomicU64::new(0)),
+            fallbacks: std::array::from_fn(|_| AtomicU64::new(0)),
         }))
     }
 
@@ -825,6 +1006,7 @@ impl GpuBackend {
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
         if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
         if let Some((slice, base_col, base_row, stride)) = src.single_block_flat() {
@@ -840,14 +1022,22 @@ impl GpuBackend {
                 Some(s) => s,
                 None => {
                     if let Some(k) = key {
-                        self.slab_cache
-                            .get_or_upload(k, slice, width, height, stride as u32, &self.ctx.device)
-                            .ok()?
+                        self.map_gpu_result(self.slab_cache.get_or_upload(
+                            k,
+                            slice,
+                            width,
+                            height,
+                            stride as u32,
+                            &self.ctx.device,
+                        ))?
                     } else {
-                        Arc::new(
-                            GpuSlab::upload(&self.ctx.device, slice, width, height, stride as u32)
-                                .ok()?,
-                        )
+                        Arc::new(self.map_gpu_result(GpuSlab::upload(
+                            &self.ctx.device,
+                            slice,
+                            width,
+                            height,
+                            stride as u32,
+                        ))?)
                     }
                 }
             };
@@ -858,13 +1048,16 @@ impl GpuBackend {
         if let Some(s) = warm {
             return Some((s, bc, br));
         }
-        let slab = Arc::new(
-            GpuSlab::from_mapped_fill(&self.ctx.device, w, h, w, |dst| {
+        let slab = Arc::new(self.map_gpu_result(GpuSlab::from_mapped_fill(
+            &self.ctx.device,
+            w,
+            h,
+            w,
+            |dst| {
                 stitch_band_source_into_parallel(src, w, h, dst);
                 Ok(())
-            })
-            .ok()?,
-        );
+            },
+        ))?);
         if let Some(k) = key {
             self.slab_cache.insert(k, Arc::clone(&slab));
         }
@@ -896,19 +1089,19 @@ impl GpuBackend {
         gate: PolicyGate,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
         if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: gate.op,
             dst_pixels: gate.dst_pixels,
             upload_bytes,
             readback_bytes: gate.readback_bytes,
             batch_size: gate.active.min(32),
             in_flight: (gate.active - 1) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
         self.resolve_source_slab(cache_key, warm_slab, src)
@@ -921,6 +1114,7 @@ impl GpuBackend {
         gate: PolicyGate,
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
         if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
@@ -931,22 +1125,30 @@ impl GpuBackend {
                 .map(|s| Self::estimate_upload_bytes(&None, s))
                 .sum()
         };
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: gate.op,
             dst_pixels: gate.dst_pixels,
             upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
             readback_bytes: gate.readback_bytes,
             batch_size: gate.active.min(32),
             in_flight: (gate.active - 1) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
     }
 
+    pub(super) fn submit_coalesced_sync(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
+        self.map_gpu_result(self.coalescer.submit(job))
+    }
+
     async fn submit_coalesced_async(&self, job: CoalescedJob) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
         struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
@@ -958,12 +1160,20 @@ impl GpuBackend {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.coalescer
-            .submit_cancellable(job, cancelled, move |res| {
+        self.map_gpu_result(self.coalescer.submit_cancellable(
+            job,
+            cancelled,
+            move |res| {
                 let _ = tx.send(res);
-            })
-            .ok()?;
-        rx.await.ok()?.ok()
+            },
+        ))?;
+        match rx.await {
+            Ok(res) => self.map_gpu_result(res),
+            Err(_) => {
+                self.record_fallback(GpuFallbackReason::WorkerReplyClosed);
+                None
+            }
+        }
     }
 
     /// Resolve the effective 256-entry RGB LUT for any single-band, DEM, CustomExpr, or Spectral
@@ -1060,13 +1270,10 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self
-                .coalescer
-                .submit(CoalescedJob::WithJpeg {
-                    inner: Box::new(job),
-                    quality,
-                })
-                .ok()?;
+            let coeffs = self.submit_coalesced_sync(CoalescedJob::WithJpeg {
+                inner: Box::new(job),
+                quality,
+            })?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,
@@ -1074,7 +1281,7 @@ impl GpuBackend {
                 quality,
             )));
         }
-        let raw = self.coalescer.submit(job).ok()?;
+        let raw = self.submit_coalesced_sync(job)?;
         Some(if format == OutputFormat::RawRgba {
             Bytes::from(raw)
         } else {
@@ -1122,7 +1329,7 @@ impl GpuBackend {
         if out_kind == GpuPixelOutput::Rgba8 {
             return self.submit_rgba(job, dst_dims.0, dst_dims.1, out.style.format, out.return_mask);
         }
-        let raw = self.coalescer.submit(job).ok()?;
+        let raw = self.submit_coalesced_sync(job)?;
         Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
     }
 
@@ -1269,6 +1476,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
         if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
         if let Some(slab) = warm_slab {
@@ -1282,7 +1490,7 @@ impl GpuBackend {
             }
         }
         let plane = (w as usize) * (h as usize);
-        let slab = Arc::new(
+        let slab = Arc::new(self.map_gpu_result(
             cogzilla_gpu::GpuMultiBandSlab::from_mapped_fill(
                 &self.ctx.device,
                 srcs.len(),
@@ -1305,9 +1513,8 @@ impl GpuBackend {
                     }
                     Ok(())
                 },
-            )
-            .ok()?,
-        );
+            ),
+        )?);
         if let Some(k) = cache_key {
             self.multi_slab_cache.insert(k, Arc::clone(&slab));
         }

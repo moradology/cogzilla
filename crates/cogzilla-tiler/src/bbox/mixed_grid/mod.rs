@@ -609,9 +609,15 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     // Reserve peak working memory (stacked f64 bands + exact coordinate maps) before allocating (#1755).
     let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, 8])
         .and_then(|b| b.checked_add((n_px as u64).saturating_mul(16)))
-        .ok_or_else(|| TilerError::Work(ctx.working_mem.reject_too_large(u64::MAX)))?;
+        .ok_or_else(|| {
+            TilerError::Work(ctx.working_mem.reject_too_large_at(
+                cogzilla_raster::WorkingMemorySite::MixedGridBbox,
+                u64::MAX,
+            ))
+        })?;
     let _mixed_lease = if mixed_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        ctx.working_mem.try_acquire(mixed_est_bytes)?
+        ctx.working_mem
+            .try_acquire_at(cogzilla_raster::WorkingMemorySite::MixedGridBbox, mixed_est_bytes)?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
     };

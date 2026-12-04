@@ -1073,6 +1073,11 @@ impl ZarrShardIndexCache {
         }
     }
 
+    /// Effective byte budget of the shard-index cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
+    }
+
     /// Canonical singleflight claim per shard URI (independent of speculative probe width), so
     /// concurrent tiles requesting the same cold shard share one suffix GET and its transient
     /// tail buffer before waking.
@@ -1284,6 +1289,11 @@ impl ZarrDecodedChunkCache {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.max_bytes() > 0
+    }
+
+    /// Effective byte budget of the decoded-chunk cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
     }
 
     /// Resize the decoded-chunk cache budget in place, evicting excess `Ready` entries while

@@ -57,11 +57,19 @@ impl GpuBackend {
         &self,
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
-        let (width, height, method) = (req.width, req.height, req.method);
-        if width == 0 || height == 0 {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        let pixels = (width as usize).checked_mul(height as usize)?;
+        let (width, height, method) = (req.width, req.height, req.method);
+        if width == 0 || height == 0 {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        }
+        let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return None;
+        };
         let jpeg_readback = || {
             let mcu_w = (width as usize).div_ceil(16);
             let mcu_h = (height as usize).div_ceil(16);
@@ -174,18 +182,20 @@ impl GpuBackend {
                     )
                 }
                 // Unfilled combinations fall back to CPU cleanly.
-                _ => return None,
+                _ => {
+                    self.record_fallback(GpuFallbackReason::Unsupported);
+                    return None;
+                }
             };
 
-        let decision = self.policy.decide(&DispatchRequest {
+        if !self.decide_gpu(&DispatchRequest {
             op: Self::mosaic_policy_op(method, num_scenes),
             dst_pixels,
             upload_bytes,
             readback_bytes,
             batch_size,
             in_flight: self.in_flight.load(Ordering::Relaxed) / 32,
-        });
-        if !decision.use_gpu {
+        }) {
             return None;
         }
 
@@ -195,37 +205,31 @@ impl GpuBackend {
         // 2. Dispatch through the single `GpuMosaicCompositor::composite` entry point.
         match (&req.input, &req.output) {
             (MosaicCompositeInput::Single(planes), MosaicCompositeOutput::F32) => {
-                let mut mosaic_guard = self.mosaic.lock().ok()?;
-                match mosaic_guard
-                    .composite(
-                        MosaicUpload::Direct {
-                            planes,
-                            width,
-                            height,
-                        },
-                        method,
-                        MosaicOutput::F32,
-                    )
-                    .ok()?
-                {
+                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
+                match self.map_gpu_result(mosaic_guard.composite(
+                    MosaicUpload::Direct {
+                        planes,
+                        width,
+                        height,
+                    },
+                    method,
+                    MosaicOutput::F32,
+                ))? {
                     GpuMosaicResult::F32(v) => Some(MosaicCompositeResult::F32(v)),
                     _ => None,
                 }
             }
             (MosaicCompositeInput::Bands(band_planes), MosaicCompositeOutput::F32) => {
-                let mut mosaic_guard = self.mosaic.lock().ok()?;
-                match mosaic_guard
-                    .composite(
-                        MosaicUpload::DirectBands {
-                            bands: band_planes,
-                            width,
-                            height,
-                        },
-                        method,
-                        MosaicOutput::F32Bands,
-                    )
-                    .ok()?
-                {
+                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
+                match self.map_gpu_result(mosaic_guard.composite(
+                    MosaicUpload::DirectBands {
+                        bands: band_planes,
+                        width,
+                        height,
+                    },
+                    method,
+                    MosaicOutput::F32Bands,
+                ))? {
                     GpuMosaicResult::F32Bands(v) => Some(MosaicCompositeResult::F32Bands(v)),
                     _ => None,
                 }
@@ -242,7 +246,7 @@ impl GpuBackend {
                 let out_kind = styled_out_kind?;
                 let lut = colormap.lut();
                 let lut_u32 = pack_rgb_lut(&lut.rgb);
-                let mut mosaic_guard = self.mosaic.lock().ok()?;
+                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
 
                 if let OutputFormat::Jpeg { quality } = *format
                     && let Ok(mut jpeg_guard) = self.jpeg.lock()
@@ -264,21 +268,19 @@ impl GpuBackend {
                     return Some(MosaicCompositeResult::Bytes(Bytes::from(jpg)));
                 }
 
-                let GpuMosaicResult::Bytes(raw) = mosaic_guard
-                    .composite(
-                        MosaicUpload::Direct {
-                            planes,
-                            width,
-                            height,
-                        },
-                        method,
-                        MosaicOutput::Styled {
-                            lut: &lut_u32,
-                            out: out_kind,
-                            rescale: *rescale,
-                        },
-                    )
-                    .ok()?
+                let GpuMosaicResult::Bytes(raw) = self.map_gpu_result(mosaic_guard.composite(
+                    MosaicUpload::Direct {
+                        planes,
+                        width,
+                        height,
+                    },
+                    method,
+                    MosaicOutput::Styled {
+                        lut: &lut_u32,
+                        out: out_kind,
+                        rescale: *rescale,
+                    },
+                ))?
                 else {
                     return None;
                 };
@@ -313,7 +315,7 @@ impl GpuBackend {
                     return_mask,
                 },
             ) => {
-                let mut mosaic_guard = self.mosaic.lock().ok()?;
+                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
                 if let OutputFormat::Jpeg { quality } = *format
                     && let Ok(mut jpeg_guard) = self.jpeg.lock()
                     && let Ok(GpuMosaicResult::Bytes(jpg)) = mosaic_guard.composite(
@@ -333,20 +335,18 @@ impl GpuBackend {
                 {
                     return Some(MosaicCompositeResult::Bytes(Bytes::from(jpg)));
                 }
-                let GpuMosaicResult::Bytes(rgba) = mosaic_guard
-                    .composite(
-                        MosaicUpload::DirectRgb {
-                            planes: rgb_planes,
-                            width,
-                            height,
-                        },
-                        method,
-                        MosaicOutput::RgbStyled {
-                            rescale_min: *rescale_min,
-                            rescale_max: *rescale_max,
-                        },
-                    )
-                    .ok()?
+                let GpuMosaicResult::Bytes(rgba) = self.map_gpu_result(mosaic_guard.composite(
+                    MosaicUpload::DirectRgb {
+                        planes: rgb_planes,
+                        width,
+                        height,
+                    },
+                    method,
+                    MosaicOutput::RgbStyled {
+                        rescale_min: *rescale_min,
+                        rescale_max: *rescale_max,
+                    },
+                ))?
                 else {
                     return None;
                 };
@@ -436,6 +436,10 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         tw: usize,
         th: usize,
     ) -> bool {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return false;
+        }
         let Some(slot_plane) = tw.checked_mul(th) else {
             return false;
         };
@@ -448,10 +452,11 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         if total_samples == 0 {
             return false;
         }
-        let Ok(guard) = self.temporal.lock() else {
+        let Some(guard) = self.lock_or_fallback(&self.temporal) else {
             return false;
         };
         if total_pixels > guard.max_grid_state_elems() {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return false;
         }
         drop(guard);
@@ -463,7 +468,7 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
             batch_size: 1,
             in_flight: self.in_flight(),
         };
-        self.policy.decide(&req).use_gpu
+        self.decide_gpu(&req)
     }
 
     fn start_session(

@@ -248,6 +248,11 @@ where
                     hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
                     HeaderValue::from_static("X-Request-Id, X-Cogzilla-Aimd-Limit, X-Cogzilla-Aimd-Class, Retry-After"),
                 );
+                engine.http_telemetry.observe_handler(
+                    workload_class,
+                    crate::engine::HttpOutcome::AimdRejected,
+                    t0.elapsed(),
+                );
                 return Ok(resp);
             }
         }
@@ -410,7 +415,16 @@ where
                 // Best-effort transient working-memory reservation for large compression buffers;
                 // skips compression gracefully on pressure without inflating 503/413 counters (#1755).
                 let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-                    engine.tiler.working_mem.try_acquire_optional(raw.len() as u64)
+                    let lease = engine.tiler.working_mem.try_acquire_optional(raw.len() as u64);
+                    if lease.is_none() {
+                        let reason = if (raw.len() as u64) > engine.tiler.working_mem.limit_bytes() {
+                            crate::engine::OptionalDenialReason::TooLarge
+                        } else {
+                            crate::engine::OptionalDenialReason::Busy
+                        };
+                        engine.http_telemetry.record_compression_denial(reason);
+                    }
+                    lease
                 } else {
                     Some(cogzilla_tiler::deps::raster::WorkingMemoryLease::inert())
                 };
@@ -455,7 +469,16 @@ where
         {
             parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
         }
-        return Ok(Response::from_parts(parts, RespBody::empty()));
+        resp = Response::from_parts(parts, RespBody::empty());
+    }
+    if matches!(req_uri.path(), "/healthz" | "/readyz") {
+        engine.http_telemetry.observe_probe(t0.elapsed());
+    } else if !is_control_plane && req_method != Method::OPTIONS {
+        engine.http_telemetry.observe_handler(
+            workload_class,
+            crate::engine::HttpOutcome::from_status(resp.status()),
+            t0.elapsed(),
+        );
     }
     Ok(resp)
 }
