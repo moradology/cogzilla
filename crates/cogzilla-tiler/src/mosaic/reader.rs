@@ -262,11 +262,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 let info = reader.info();
                 let st = info.sample_type;
                 let source_nodata = info.nodata;
-                let buf = reader.read(geobox, &opts).await?;
-                Ok::<_, TilerError>((buf, st, source_nodata))
+                // Out of bounds is held back, so a sibling's failed open (an error) wins over it.
+                match reader.read(geobox, &opts).await {
+                    Ok(buf) => Ok::<_, TilerError>(Ok((buf, st, source_nodata))),
+                    Err(e @ TilerError::NotFound(_)) => Ok(Err(e)),
+                    Err(e) => Err(e),
+                }
             }
         });
-        let bufs = try_join_all(futs).await?;
+        let bufs = try_join_all(futs).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         let nb = bufs.len();
         let st = bufs
             .first()
@@ -2952,7 +2956,13 @@ mod tests {
                     let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry { uri: uri.into(), bbox_3857: wide, priority: 1 }]));
                     let query = MosaicQuery { pixel_selection: method, tolerate_asset_failure: tolerate, ..Default::default() };
                     let res = MosaicReader::new(Arc::clone(&ctx), cat, query).render(&outside, &plan).await;
-                    assert_eq!(res.is_ok(), uri.ends_with("good.tif"), "{uri} {method:?} tolerate={tolerate}: {:?}", res.err());
+                    match res {
+                        Ok(_) => assert!(uri.ends_with("good.tif"), "{uri} {method:?} tolerate={tolerate}"),
+                        Err(e) => assert!(
+                            uri.ends_with("missing.tif") && matches!(e, TilerError::BadGateway(_)),
+                            "{uri} {method:?} tolerate={tolerate}: {e:?}"
+                        ),
+                    }
                 }
             }
         }
