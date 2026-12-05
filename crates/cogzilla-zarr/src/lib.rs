@@ -1013,29 +1013,6 @@ impl ArrayMeta {
         };
 
         let attributes = zattrs.map(object_map).unwrap_or_default();
-        let (dtype, cf_unsigned) = if has_unsupported_dtype {
-            (dtype, false)
-        } else {
-            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?
-        };
-        if !has_unsupported_dtype && string_dtype.is_none()
-            && let Err(why) = validate_cf_fill_attrs(&attributes, dtype, endianness)
-        {
-            unreadable.get_or_insert(why);
-        }
-        let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
-            None
-        } else if let Some(fv) = v.get("fill_value") {
-            decode_storage_fill_value(fv, dtype, endianness, cf_unsigned).map_err(|detail| {
-                ZarrError::BadField {
-                    field: "fill_value",
-                    detail,
-                }
-            })?
-        } else {
-            None
-        };
-        let fill_value = fill_value_typed.and_then(StorageFillValue::as_scalar_f64);
         // xarray records dimension names in v2 stores under this attribute.
         let dimension_names = match attributes.get("_ARRAY_DIMENSIONS") {
             Some(Value::Array(a)) => {
@@ -1054,22 +1031,23 @@ impl ArrayMeta {
             _ => None,
         };
 
-        Ok(ArrayMeta {
+        ArrayMeta {
             version: ZarrVersion::V2,
             shape,
             chunk_shape,
             dtype,
             string_dtype,
             endianness,
-            fill_value,
-            fill_value_typed,
+            fill_value: None,
+            fill_value_typed: None,
             codecs,
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
             unreadable: unreadable.map(Box::new),
-            cf_unsigned,
-        })
+            cf_unsigned: false,
+        }
+        .finalize_cf(has_unsupported_dtype, v.get("fill_value"))
     }
 
     /// Parse a v3 array from its `zarr.json`.
@@ -1282,50 +1260,61 @@ impl ArrayMeta {
         };
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
-        let dimension_names = match dimension_names {
-            Some(names) => Some(names),
-            None => parse_v3_legacy_array_dimensions(&attributes, shape.len()),
-        };
-        let (dtype, cf_unsigned) = if has_unsupported_dtype {
-            (dtype, false)
-        } else {
-            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?
-        };
-        if !has_unsupported_dtype && string_dtype.is_none()
-            && let Err(why) = validate_cf_fill_attrs(&attributes, dtype, endianness)
-        {
-            unreadable.get_or_insert(why);
-        }
-        let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
-            None
-        } else if let Some(fv) = v.get("fill_value") {
-            decode_storage_fill_value(fv, dtype, endianness, cf_unsigned).map_err(|detail| {
-                ZarrError::BadField {
-                    field: "fill_value",
-                    detail,
-                }
-            })?
-        } else {
-            None
-        };
-        let fill_value = fill_value_typed.and_then(StorageFillValue::as_scalar_f64);
-
-        Ok(ArrayMeta {
+        let dimension_names = dimension_names
+            .or_else(|| parse_v3_legacy_array_dimensions(&attributes, shape.len()));
+        ArrayMeta {
             version: ZarrVersion::V3,
             shape,
             chunk_shape,
             dtype,
             string_dtype,
             endianness,
-            fill_value,
-            fill_value_typed,
+            fill_value: None,
+            fill_value_typed: None,
             codecs,
             chunk_key,
             dimension_names,
             attributes,
             unreadable: unreadable.map(Box::new),
-            cf_unsigned,
-        })
+            cf_unsigned: false,
+        }
+        .finalize_cf(has_unsupported_dtype, v.get("fill_value"))
+    }
+
+    fn finalize_cf(
+        mut self,
+        has_unsupported_dtype: bool,
+        raw_fill_value: Option<&Value>,
+    ) -> Result<Self, ZarrError> {
+        if !has_unsupported_dtype {
+            let cf_u = parse_cf_unsigned(&self.attributes)?;
+            let (dt, unsigned) = apply_cf_unsigned(self.dtype, self.string_dtype.as_ref(), cf_u)?;
+            self.dtype = dt;
+            self.cf_unsigned = unsigned;
+            if self.string_dtype.is_none() {
+                if let Err(why) =
+                    validate_cf_fill_attrs(&self.attributes, self.dtype, self.endianness)
+                {
+                    self.unreadable.get_or_insert_with(|| Box::new(why));
+                }
+                if let Some(fv) = raw_fill_value {
+                    self.fill_value_typed = decode_storage_fill_value(
+                        fv,
+                        self.dtype,
+                        self.endianness,
+                        self.cf_unsigned,
+                    )
+                    .map_err(|detail| ZarrError::BadField {
+                        field: "fill_value",
+                        detail,
+                    })?;
+                    self.fill_value = self
+                        .fill_value_typed
+                        .and_then(StorageFillValue::as_scalar_f64);
+                }
+            }
+        }
+        Ok(self)
     }
 
     /// True when the array declares a storage `fill_value` (scalar or complex).
@@ -1457,30 +1446,55 @@ impl ArrayMeta {
     ///   override, or `NaN`. Non-finite float samples (`NaN`) are still naturally masked as
     ///   invalid during rendering, statistics, and point sampling regardless of this return value.
     ///
+    #[inline]
+    fn reinterpret_cf_f64(&self, v: f64) -> f64 {
+        if self.cf_unsigned {
+            reinterpret_unsigned_f64(v, self.dtype)
+        } else {
+            v
+        }
+    }
+
+    fn collect_nodata<T>(
+        &self,
+        storage_fallback: Option<T>,
+        decode_one: impl Fn(&Value) -> Option<T>,
+        decode_list: impl Fn(&Value) -> Vec<T>,
+        push_unique: impl Fn(&mut Vec<T>, T),
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        if let Some(v) = self
+            .attributes
+            .get("_FillValue")
+            .and_then(&decode_one)
+            .or(storage_fallback)
+        {
+            push_unique(&mut out, v);
+        }
+        if let Some(mv) = self.attributes.get("missing_value") {
+            for v in decode_list(mv) {
+                push_unique(&mut out, v);
+            }
+        }
+        out
+    }
+
     /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
     /// sentinel values are bit-reinterpreted to the unsigned type of the same width.
     pub fn effective_nodata(&self) -> Option<f64> {
-        let reinterpret = |v: f64| {
-            if self.cf_unsigned {
-                reinterpret_unsigned_f64(v, self.dtype)
-            } else {
-                v
-            }
-        };
-        let storage_fallback = match self.version {
-            ZarrVersion::V2 => self.fill_value,
-            ZarrVersion::V3 => None,
-        };
+        let storage_fallback = matches!(self.version, ZarrVersion::V2)
+            .then_some(self.fill_value)
+            .flatten();
         self.attributes
             .get("_FillValue")
             .and_then(|v| decode_fill_value(v, self.dtype, self.endianness).ok().flatten())
-            .map(reinterpret)
+            .map(|v| self.reinterpret_cf_f64(v))
             .or_else(|| {
                 self.attributes
                     .get("missing_value")
                     .and_then(|v| decode_fill_values_list(v, self.dtype, self.endianness).ok())
                     .and_then(|list| list.into_iter().next())
-                    .map(reinterpret)
+                    .map(|v| self.reinterpret_cf_f64(v))
             })
             .or(storage_fallback)
     }
@@ -1496,35 +1510,26 @@ impl ArrayMeta {
     ///
     /// Values are deduplicated and bit-reinterpreted under `_Unsigned = "true"` when applicable.
     pub fn nodata_values(&self) -> Vec<f64> {
-        let reinterpret = |v: f64| {
-            if self.cf_unsigned {
-                reinterpret_unsigned_f64(v, self.dtype)
-            } else {
-                v
-            }
-        };
-        let storage_fallback = match self.version {
-            ZarrVersion::V2 => self.fill_value,
-            ZarrVersion::V3 => None,
-        };
-        let mut out = Vec::new();
-        let primary = self
-            .attributes
-            .get("_FillValue")
-            .and_then(|v| decode_fill_value(v, self.dtype, self.endianness).ok().flatten())
-            .map(reinterpret)
-            .or(storage_fallback);
-        if let Some(v) = primary {
-            push_unique_f64(&mut out, v);
-        }
-        if let Some(mv) = self.attributes.get("missing_value")
-            && let Ok(vals) = decode_fill_values_list(mv, self.dtype, self.endianness)
-        {
-            for v in vals {
-                push_unique_f64(&mut out, reinterpret(v));
-            }
-        }
-        out
+        let storage_fallback = matches!(self.version, ZarrVersion::V2)
+            .then_some(self.fill_value)
+            .flatten();
+        self.collect_nodata(
+            storage_fallback,
+            |v| {
+                decode_fill_value(v, self.dtype, self.endianness)
+                    .ok()
+                    .flatten()
+                    .map(|x| self.reinterpret_cf_f64(x))
+            },
+            |v| {
+                decode_fill_values_list(v, self.dtype, self.endianness)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|x| self.reinterpret_cf_f64(x))
+                    .collect()
+            },
+            push_unique_f64,
+        )
     }
 
     /// All complex `(re, im)` nodata sentinel values that mask written pixels in a complex array.
@@ -1540,31 +1545,15 @@ impl ArrayMeta {
         if !is_complex_dtype(self.dtype) {
             return Vec::new();
         }
-        let storage_fallback = match self.version {
-            ZarrVersion::V2 => self.storage_fill_complex(),
-            ZarrVersion::V3 => None,
-        };
-        let mut out = Vec::new();
-        let primary = self
-            .attributes
-            .get("_FillValue")
-            .and_then(|v| {
-                decode_complex_fill_value(v, self.dtype, self.endianness)
-                    .ok()
-                    .flatten()
-            })
-            .or(storage_fallback);
-        if let Some(pair) = primary {
-            push_unique_complex(&mut out, pair);
-        }
-        if let Some(mv) = self.attributes.get("missing_value")
-            && let Ok(vals) = decode_complex_fill_values_list(mv, self.dtype, self.endianness)
-        {
-            for pair in vals {
-                push_unique_complex(&mut out, pair);
-            }
-        }
-        out
+        let storage_fallback = matches!(self.version, ZarrVersion::V2)
+            .then(|| self.storage_fill_complex())
+            .flatten();
+        self.collect_nodata(
+            storage_fallback,
+            |v| decode_complex_fill_value(v, self.dtype, self.endianness).ok().flatten(),
+            |v| decode_complex_fill_values_list(v, self.dtype, self.endianness).unwrap_or_default(),
+            push_unique_complex,
+        )
     }
 
     /// CF `scale_factor` and `add_offset` in `f64` precision if either is non-identity.
@@ -2142,35 +2131,23 @@ fn decode_hex_float(hex: &str, raw: &str) -> Result<f64, String> {
 }
 
 fn decode_float_bytes(bytes: &[u8], endianness: Endianness, raw: &str) -> Result<f64, String> {
-    match bytes.len() {
-        2 => {
-            let arr = [bytes[0], bytes[1]];
-            let f = match endianness {
-                Endianness::Little => half::f16::from_le_bytes(arr),
-                Endianness::Big => half::f16::from_be_bytes(arr),
-            };
+    let le = endianness == Endianness::Little;
+    match bytes {
+        &[b0, b1] => {
+            let f = if le { half::f16::from_le_bytes([b0, b1]) } else { half::f16::from_be_bytes([b0, b1]) };
             Ok(f64::from(f.to_f32()))
         }
-        4 => {
-            let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
-            let f = match endianness {
-                Endianness::Little => f32::from_le_bytes(arr),
-                Endianness::Big => f32::from_be_bytes(arr),
-            };
-            Ok(f64::from(f))
+        &[b0, b1, b2, b3] => {
+            let arr = [b0, b1, b2, b3];
+            Ok(f64::from(if le { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) }))
         }
-        8 => {
-            let arr = [
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ];
-            let f = match endianness {
-                Endianness::Little => f64::from_le_bytes(arr),
-                Endianness::Big => f64::from_be_bytes(arr),
-            };
-            Ok(f)
+        &[b0, b1, b2, b3, b4, b5, b6, b7] => {
+            let arr = [b0, b1, b2, b3, b4, b5, b6, b7];
+            Ok(if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) })
         }
-        n => Err(format!(
-            "cannot decode base64 fill value {raw:?}: decoded {n} bytes, expected 2, 4, or 8 bytes for IEEE 754 float"
+        other => Err(format!(
+            "cannot decode base64 fill value {raw:?}: decoded {} bytes, expected 2, 4, or 8 bytes for IEEE 754 float",
+            other.len()
         )),
     }
 }
