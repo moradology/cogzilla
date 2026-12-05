@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use cogzilla_io::{IoError, OpenedCog};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::{Affine2D, SampleType};
-use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
+use cogzilla_tiff::{Compression, IfdMeta};
 
 use crate::error::TilerError;
 
@@ -32,46 +32,13 @@ fn make_aligned_ifd(
         e: -res_y,
         f: origin_y,
     };
-    let crs_to_pixel = pixel_to_crs.invert().unwrap();
-    let n_tiles = (tiles_across * tiles_down) as usize;
-    IfdMeta {
-        width: tile_size * tiles_across,
-        height: tile_size * tiles_down,
-        tile_width: tile_size,
-        tile_height: tile_size,
-        tiles_across,
-        tiles_down,
-        sample_type: SampleType::Uint8,
-        samples_per_pixel: 3,
-        planar_config: PlanarConfig::Chunky,
-        compression,
-        predictor: cogzilla_tiff::Predictor::None,
-        photometric: 6,
-        extra_samples: Vec::new(),
-        jpeg_tables: None,
-        mask_ifd: None,
-        is_stripped: false,
-        layout: cogzilla_tiff::BlockLayout {
-            tile_width: tile_size,
-            tile_height: tile_size,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression,
-            predictor: cogzilla_tiff::Predictor::None,
-            byte_order: cogzilla_tiff::ByteOrder::Little,
-            photometric: 6,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: None,
-        },
-        pixel_to_crs,
-        crs_to_pixel,
-        gcp_poly: None,
-        tile_offsets: vec![0u64; n_tiles].into_boxed_slice(),
-        tile_byte_counts: vec![128u32; n_tiles].into_boxed_slice(),
-    }
+    cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * tiles_across, tile_size * tiles_down)
+        .tile_size(tile_size, tile_size)
+        .bands(3)
+        .compression(compression)
+        .photometric(6)
+        .pixel_to_crs(pixel_to_crs)
+        .build()
 }
 
 #[test]
@@ -186,36 +153,7 @@ async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
     ifd.tile_offsets = vec![0, 0, 0, 0].into_boxed_slice();
     ifd.tile_byte_counts = vec![0, 0, 0, payload.len() as u32].into_boxed_slice();
 
-    let geo_keys = cogzilla_tiff::GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(3857),
-        ..cogzilla_tiff::GeoKeys::default()
-    };
-    let index = cogzilla_tiff::CogIndex {
-        byte_order: cogzilla_tiff::ByteOrder::Little,
-        is_bigtiff: false,
-        is_georeferenced: true,
-        has_geo_transform: true,
-        has_rpc: false,
-        rpc: None,
-        main_ifd_offset: 8,
-        ifd_offsets: vec![8],
-        gcp_residual_px: None,
-        geo_keys,
-        nodata: None,
-        nodata_f64: None,
-        nodata_i64: None,
-        nodata_u64: None,
-        nodata_raw: None,
-        scales: vec![1.0; 3],
-        offsets: vec![0.0; 3],
-        scales_f64: vec![1.0; 3],
-        offsets_f64: vec![0.0; 3],
-        band_metadata: vec![Vec::new(); 3],
-        band_descriptions: vec![String::new(); 3],
-        color_map: None,
-        ifds: vec![ifd].into(),
-    };
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://passthrough.tif", payload.to_vec());
     let cog = OpenedCog::from_index(999_999, "mem://passthrough.tif", index);
@@ -478,36 +416,7 @@ fn make_synthetic_dem_cog(
     ifd.tile_offsets = offsets.into_boxed_slice();
     ifd.tile_byte_counts = byte_counts.into_boxed_slice();
 
-    let geo_keys = cogzilla_tiff::GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(3857),
-        ..cogzilla_tiff::GeoKeys::default()
-    };
-    let index = cogzilla_tiff::CogIndex {
-        byte_order: cogzilla_tiff::ByteOrder::Little,
-        is_bigtiff: false,
-        is_georeferenced: true,
-        has_geo_transform: true,
-        has_rpc: false,
-        rpc: None,
-        main_ifd_offset: 8,
-        ifd_offsets: vec![8],
-        gcp_residual_px: None,
-        geo_keys,
-        nodata: None,
-        nodata_f64: None,
-        nodata_i64: None,
-        nodata_u64: None,
-        nodata_raw: None,
-        scales: vec![1.0],
-        offsets: vec![0.0],
-        scales_f64: vec![1.0],
-        offsets_f64: vec![0.0],
-        band_metadata: vec![Vec::new()],
-        band_descriptions: vec![String::new()],
-        color_map: None,
-        ifds: vec![ifd].into(),
-    };
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://high_lat_dem.tif", raw);
     let cog = OpenedCog::from_index(917_001, "mem://high_lat_dem.tif", index);
@@ -1415,36 +1324,7 @@ async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
 
     let tile = TileCoord { z: 12, x: 655, y: 1583 };
     let ifd = make_aligned_ifd(tile, Compression::None, 256, 2, 2);
-    let geo_keys = cogzilla_tiff::GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(3857),
-        ..cogzilla_tiff::GeoKeys::default()
-    };
-    let index = cogzilla_tiff::CogIndex {
-        byte_order: cogzilla_tiff::ByteOrder::Little,
-        is_bigtiff: false,
-        is_georeferenced: true,
-        has_geo_transform: true,
-        has_rpc: false,
-        rpc: None,
-        main_ifd_offset: 8,
-        ifd_offsets: vec![8],
-        gcp_residual_px: None,
-        geo_keys,
-        nodata: None,
-        nodata_f64: None,
-        nodata_i64: None,
-        nodata_u64: None,
-        nodata_raw: None,
-        scales: vec![1.0; 3],
-        offsets: vec![0.0; 3],
-        scales_f64: vec![1.0; 3],
-        offsets_f64: vec![0.0; 3],
-        band_metadata: vec![Vec::new(); 3],
-        band_descriptions: vec![String::new(); 3],
-        color_map: None,
-        ifds: vec![ifd].into(),
-    };
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = cogzilla_io::MemoryByteStore::new();
     let cog = Arc::new(OpenedCog::from_index(1546, "mem://expr_vm_gate.tif", index));
 
