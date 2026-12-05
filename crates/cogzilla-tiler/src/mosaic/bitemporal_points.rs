@@ -27,7 +27,6 @@ use crate::profile::{
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
-use crate::stac::server_helpers::expression_parts;
 use crate::stac::server_ops::query_cog_point_json;
 
 /// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`, returning

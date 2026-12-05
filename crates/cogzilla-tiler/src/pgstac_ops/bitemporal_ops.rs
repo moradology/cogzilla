@@ -53,11 +53,6 @@ pub struct TemporalRasterParams<'a> {
     pub max_scenes_per_tile: usize,
 }
 
-/// Split semicolon-separated expression parts, ignoring empty trailing parts.
-fn split_expr_parts(expr: &str) -> impl Iterator<Item = &str> {
-    expr.split(';').map(str::trim).filter(|s| !s.is_empty())
-}
-
 /// Composite each temporal window over `bbox` in `dst_crs` and evaluate `expr_raw` across epochs.
 pub async fn composite_windows_raster<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -488,13 +483,6 @@ mod tests {
 
     fn whole_integer(_req: &BandRequest, st: SampleType) -> bool {
         !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
-    }
-
-    #[test]
-    fn split_expr_parts_trims_and_skips_empty() {
-        let parts: Vec<&str> = split_expr_parts(" t2_b1 - t1_b1 ; ; t1_b1 + t2_b1 ; ").collect();
-        assert_eq!(parts, vec!["t2_b1 - t1_b1", "t1_b1 + t2_b1"]);
-        assert_eq!(split_expr_parts(" ; ; ").count(), 0);
     }
 
     #[test]
