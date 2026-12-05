@@ -25,6 +25,175 @@ pub(super) struct CpuStatsParams<'a> {
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
 }
 
+pub(super) fn build_full_ifd_band_source<'a>(
+    ifd: &cogzilla_tiff::IfdMeta,
+    blocks: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+    nodata_override: Option<f64>,
+    scale: f64,
+    offset: f64,
+) -> BandSource<'a> {
+    BandSource::new(
+        ifd.width,
+        ifd.height,
+        ifd.tile_width,
+        ifd.tile_height,
+        0,
+        0,
+        ifd.tiles_across,
+        ifd.tiles_down,
+        blocks,
+    )
+    .with_nodata_override(nodata_override)
+    .with_scale_offset_f64(scale, offset)
+}
+
+pub(super) fn run_parallel_gpu_stats<T: Sync>(
+    items: &[T],
+    eval: impl Fn(usize, &T) -> Option<(String, serde_json::Value)> + Sync,
+) -> Option<serde_json::Value> {
+    let results: Vec<Option<(String, serde_json::Value)>> = if items.len() <= 1 {
+        items.iter().enumerate().map(|(i, item)| eval(i, item)).collect()
+    } else {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(items.len());
+        let chunk_size = items.len().div_ceil(max_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = items
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(ci, chunk)| {
+                    let base = ci * chunk_size;
+                    let len = chunk.len();
+                    let eval_ref = &eval;
+                    (
+                        len,
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(j, item)| eval_ref(base + j, item))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
+                .collect()
+        })
+    };
+    if results.iter().all(Option::is_some) {
+        let mut gpu_out = serde_json::Map::new();
+        for item in results.into_iter().flatten() {
+            gpu_out.insert(item.0, item.1);
+        }
+        Some(serde_json::Value::Object(gpu_out))
+    } else {
+        None
+    }
+}
+
+pub(super) fn finalize_acc_with_optional_gpu(
+    acc: BandStatsAcc,
+    gpu: Option<&crate::gpu::GpuBackend>,
+    gpu_dtype: HistDtype,
+    finalize: &BandStatsFinalize<'_>,
+) -> serde_json::Value {
+    if let BandStatsAcc::Floats(ref vals) = acc
+        && !finalize.opts.categorical
+        && finalize.opts.histogram_edges.is_none()
+        && let Some(gpu_ref) = gpu
+        && let Some(gs) = gpu_ref.try_reduce_f32_stats(
+            vals,
+            None,
+            finalize.opts.histogram_bins.clamp(1, 1000),
+            finalize.opts.histogram_range,
+            &finalize.opts.percentiles,
+        )
+    {
+        return gpu_band_stats_to_json(
+            &gs,
+            finalize.denom_pixels,
+            finalize.description,
+            finalize.opts,
+            gpu_dtype,
+            Some(vals),
+        );
+    }
+    acc.finalize(finalize)
+}
+
+struct StatsTileSampler<'a> {
+    ifd: &'a cogzilla_tiff::IfdMeta,
+    tile_xs: Option<&'a [Vec<usize>]>,
+    tile_ys: Option<&'a [Vec<usize>]>,
+    step: usize,
+    tile_masks: Option<&'a [Option<Vec<u8>>]>,
+}
+
+impl StatsTileSampler<'_> {
+    fn push_band_tile(
+        &self,
+        acc: &mut BandStatsAcc,
+        band: &cogzilla_codec::DecodedBand,
+        ti: usize,
+        transform: TileTransformParams,
+    ) {
+        if band.stats.all_nodata {
+            return;
+        }
+        let tx = (ti as u32) % self.ifd.tiles_across;
+        let ty = (ti as u32) / self.ifd.tiles_across;
+        let x_max = (self.ifd.width - tx * self.ifd.tile_width).min(self.ifd.tile_width) as usize;
+        let y_max = (self.ifd.height - ty * self.ifd.tile_height).min(self.ifd.tile_height) as usize;
+        let tw = self.ifd.tile_width as usize;
+        if let (Some(xs_all), Some(ys_all)) = (self.tile_xs, self.tile_ys) {
+            let xs = &xs_all[tx as usize];
+            let ys = &ys_all[ty as usize];
+            if !xs.is_empty() && !ys.is_empty() {
+                let _ = acc.push_tile_coords(&band.data, tw, xs, ys, transform);
+            }
+        } else if self.step > 1 {
+            let x0_tile = (tx * self.ifd.tile_width) as usize;
+            let y0_tile = (ty * self.ifd.tile_height) as usize;
+            let lx0 = (self.step - (x0_tile % self.step)) % self.step;
+            let ly0 = (self.step - (y0_tile % self.step)) % self.step;
+            if lx0 >= x_max || ly0 >= y_max {
+                return;
+            }
+            let mask_bits = match self.tile_masks {
+                Some(masks) => match masks[ti] {
+                    Some(ref bits) => Some(bits.as_slice()),
+                    None => return,
+                },
+                None => None,
+            };
+            let _ = acc.push_tile_strided_with(
+                &band.data,
+                TileStrideWindow {
+                    tile_width: tw,
+                    x_max,
+                    y_max,
+                    lx0,
+                    ly0,
+                    step: self.step,
+                },
+                mask_bits,
+                transform,
+            );
+        } else if let Some(masks) = self.tile_masks {
+            if let Some(ref mask_bits) = masks[ti] {
+                let _ = acc.push_tile_masked(&band.data, tw, x_max, y_max, mask_bits, transform);
+            }
+        } else {
+            let _ = acc.push_tile_unmasked(&band.data, tw, x_max, y_max, transform);
+        }
+    }
+}
+
 pub(super) fn compute_statistics_cpu(
     p: &CpuStatsParams<'_>,
     fetched: StatsTiles,
@@ -113,6 +282,13 @@ pub(super) fn compute_statistics_cpu(
         );
     }
 
+    let alpha_idx = cogzilla_codec::alpha_channel_index(count, &ifd.extra_samples);
+    let selected_bands: Option<&[u16]> = opts.bidx.as_deref().filter(|b| !b.is_empty());
+    let is_selected_band = |b: usize| -> bool {
+        let b1 = (b + 1) as u16;
+        selected_bands.map_or(Some(b) != alpha_idx, |sel| sel.contains(&b1))
+    };
+
     // 1-pass fused GPU fast path for unmasked float/int `/cog/statistics`:
     // skips CPU pixel extraction and per-band Vec<f32> allocations completely, and
     // submits multi-band requests concurrently so GpuCoalescer packs all bands into 1 submit.
@@ -135,18 +311,7 @@ pub(super) fn compute_statistics_cpu(
             && !ifd.sample_type.needs_f64()
             && let Some(gpu_ref) = gpu
         {
-            let alpha_idx = cogzilla_codec::alpha_channel_index(count, &ifd.extra_samples);
-            let selected_bands: Option<&[u16]> = opts.bidx.as_deref().filter(|b| !b.is_empty());
-            let sel_bands: Vec<usize> = (0..count)
-                .filter(|&b| {
-                    let b1 = (b + 1) as u16;
-                    if let Some(sel) = selected_bands {
-                        sel.contains(&b1)
-                    } else {
-                        Some(b) != alpha_idx
-                    }
-                })
-                .collect();
+            let sel_bands: Vec<usize> = (0..count).filter(|&b| is_selected_band(b)).collect();
             let (u_cols, v_rows) = build_stats_separable_coords(ifd, step, &tile_xs, &tile_ys);
             if !sel_bands.is_empty()
                 && u_cols.len().saturating_mul(v_rows.len()) == total_pixels
@@ -159,7 +324,7 @@ pub(super) fn compute_statistics_cpu(
                 };
                 let hist_bins = opts.histogram_bins.clamp(1, 1000);
                 let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
-                let eval_band = |b: usize| -> Option<(String, serde_json::Value)> {
+                if let Some(gpu_val) = run_parallel_gpu_stats(&sel_bands, |_, &b| {
                     let blocks = stats_band_blocks(&fetched, n_tiles, b);
                     let (sc, off) = if unscale {
                         let sc_f64 = cog.index.band_scale_f64(b);
@@ -171,19 +336,7 @@ pub(super) fn compute_statistics_cpu(
                     } else {
                         (1.0, 0.0)
                     };
-                    let src = BandSource::new(
-                        ifd.width,
-                        ifd.height,
-                        ifd.tile_width,
-                        ifd.tile_height,
-                        0,
-                        0,
-                        ifd.tiles_across,
-                        ifd.tiles_down,
-                        &blocks,
-                    )
-                    .with_nodata_override(nodata_override)
-                    .with_scale_offset_f64(sc, off);
+                    let src = build_full_ifd_band_source(ifd, &blocks, nodata_override, sc, off);
                     let gs = gpu_ref
                         .try_render_bbox(
                             coords,
@@ -207,42 +360,9 @@ pub(super) fn compute_statistics_cpu(
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
                     let dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
-                    let json = gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None);
-                    Some((bname, json))
-                };
-                let results: Vec<Option<(String, serde_json::Value)>> = if sel_bands.len() <= 1 {
-                    sel_bands.iter().map(|&b| eval_band(b)).collect()
-                } else {
-                    let max_threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(sel_bands.len());
-                    let chunk_size = sel_bands.len().div_ceil(max_threads);
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = sel_bands
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                let len = chunk.len();
-                                (
-                                    len,
-                                    s.spawn(move || {
-                                        chunk.iter().map(|&b| eval_band(b)).collect::<Vec<_>>()
-                                    }),
-                                )
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
-                            .collect()
-                    })
-                };
-                if results.iter().all(Option::is_some) {
-                    let mut gpu_out = serde_json::Map::new();
-                    for item in results.into_iter().flatten() {
-                        gpu_out.insert(item.0, item.1);
-                    }
-                    return serde_json::Value::Object(gpu_out);
+                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)))
+                }) {
+                    return gpu_val;
                 }
             }
         }
@@ -257,125 +377,28 @@ pub(super) fn compute_statistics_cpu(
             }
         })
         .collect();
+    let band_transform = |b: usize| TileTransformParams {
+        unscale,
+        scale: cog.index.band_scale_f64(b),
+        offset: cog.index.band_offset_f64(b),
+        nodata_override,
+    };
 
     match fetched {
         StatsTiles::Chunky {
             tiles, tile_masks, ..
         } => {
+            let sampler = StatsTileSampler {
+                ifd,
+                tile_xs: tile_xs.as_deref(),
+                tile_ys: tile_ys.as_deref(),
+                step,
+                tile_masks: tile_masks.as_deref(),
+            };
             for (ti, tile_opt) in tiles.iter().enumerate() {
                 let Some(tile) = tile_opt else { continue };
-                let tx = (ti as u32) % ifd.tiles_across;
-                let ty = (ti as u32) / ifd.tiles_across;
-                let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
-                let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
-                let tw = ifd.tile_width as usize;
-
-                if let (Some(xs_all), Some(ys_all)) = (&tile_xs, &tile_ys) {
-                    let xs = &xs_all[tx as usize];
-                    let ys = &ys_all[ty as usize];
-                    if xs.is_empty() || ys.is_empty() {
-                        continue;
-                    }
-                    for b in 0..count.min(tile.bands.len()) {
-                        if tile.bands[b].stats.all_nodata {
-                            continue;
-                        }
-                        let transform = TileTransformParams {
-                            unscale,
-                            scale: cog.index.band_scale_f64(b),
-                            offset: cog.index.band_offset_f64(b),
-                            nodata_override,
-                        };
-                        let _ = per_band[b].push_tile_coords(
-                            &tile.bands[b].data,
-                            tw,
-                            xs,
-                            ys,
-                            transform,
-                        );
-                    }
-                } else if step > 1 {
-                    let x0_tile = (tx * ifd.tile_width) as usize;
-                    let y0_tile = (ty * ifd.tile_height) as usize;
-                    let lx0 = (step - (x0_tile % step)) % step;
-                    let ly0 = (step - (y0_tile % step)) % step;
-                    if lx0 >= x_max || ly0 >= y_max {
-                        continue;
-                    }
-                    let mask_bits = match tile_masks {
-                        Some(ref masks) => match masks[ti] {
-                            Some(ref bits) => Some(bits.as_slice()),
-                            None => continue,
-                        },
-                        None => None,
-                    };
-                    let window = TileStrideWindow {
-                        tile_width: tw,
-                        x_max,
-                        y_max,
-                        lx0,
-                        ly0,
-                        step,
-                    };
-                    for b in 0..count.min(tile.bands.len()) {
-                        if tile.bands[b].stats.all_nodata {
-                            continue;
-                        }
-                        let transform = TileTransformParams {
-                            unscale,
-                            scale: cog.index.band_scale_f64(b),
-                            offset: cog.index.band_offset_f64(b),
-                            nodata_override,
-                        };
-                        let _ = per_band[b].push_tile_strided_with(
-                            &tile.bands[b].data,
-                            window,
-                            mask_bits,
-                            transform,
-                        );
-                    }
-                } else if let Some(ref masks) = tile_masks {
-                    let Some(ref mask_bits) = masks[ti] else {
-                        continue;
-                    };
-                    for b in 0..count.min(tile.bands.len()) {
-                        if tile.bands[b].stats.all_nodata {
-                            continue;
-                        }
-                        let transform = TileTransformParams {
-                            unscale,
-                            scale: cog.index.band_scale_f64(b),
-                            offset: cog.index.band_offset_f64(b),
-                            nodata_override,
-                        };
-                        let _ = per_band[b].push_tile_masked(
-                            &tile.bands[b].data,
-                            tw,
-                            x_max,
-                            y_max,
-                            mask_bits,
-                            transform,
-                        );
-                    }
-                } else {
-                    for b in 0..count.min(tile.bands.len()) {
-                        if tile.bands[b].stats.all_nodata {
-                            continue;
-                        }
-                        let transform = TileTransformParams {
-                            unscale,
-                            scale: cog.index.band_scale_f64(b),
-                            offset: cog.index.band_offset_f64(b),
-                            nodata_override,
-                        };
-                        let _ = per_band[b].push_tile_unmasked(
-                            &tile.bands[b].data,
-                            tw,
-                            x_max,
-                            y_max,
-                            transform,
-                        );
-                    }
+                for b in 0..count.min(tile.bands.len()) {
+                    sampler.push_band_tile(&mut per_band[b], &tile.bands[b], ti, band_transform(b));
                 }
             }
         }
@@ -384,78 +407,18 @@ pub(super) fn compute_statistics_cpu(
             tile_masks,
             ..
         } => {
+            let sampler = StatsTileSampler {
+                ifd,
+                tile_xs: tile_xs.as_deref(),
+                tile_ys: tile_ys.as_deref(),
+                step,
+                tile_masks: tile_masks.as_deref(),
+            };
             for (b, tiles) in band_tiles.iter().enumerate() {
-                let transform = TileTransformParams {
-                    unscale,
-                    scale: cog.index.band_scale_f64(b),
-                    offset: cog.index.band_offset_f64(b),
-                    nodata_override,
-                };
+                let transform = band_transform(b);
                 for (ti, tile_opt) in tiles.iter().enumerate() {
-                    let Some(tile) = tile_opt else { continue };
-                    let band = &tile.bands[0];
-                    if band.stats.all_nodata {
-                        continue;
-                    }
-                    let tx = (ti as u32) % ifd.tiles_across;
-                    let ty = (ti as u32) / ifd.tiles_across;
-                    let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
-                    let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
-                    let tw = ifd.tile_width as usize;
-                    if let (Some(xs_all), Some(ys_all)) = (&tile_xs, &tile_ys) {
-                        let xs = &xs_all[tx as usize];
-                        let ys = &ys_all[ty as usize];
-                        if xs.is_empty() || ys.is_empty() {
-                            continue;
-                        }
-                        let _ = per_band[b].push_tile_coords(&band.data, tw, xs, ys, transform);
-                    } else if step > 1 {
-                        let x0_tile = (tx * ifd.tile_width) as usize;
-                        let y0_tile = (ty * ifd.tile_height) as usize;
-                        let lx0 = (step - (x0_tile % step)) % step;
-                        let ly0 = (step - (y0_tile % step)) % step;
-                        if lx0 >= x_max || ly0 >= y_max {
-                            continue;
-                        }
-                        let mask_bits = match tile_masks {
-                            Some(ref masks) => match masks[ti] {
-                                Some(ref bits) => Some(bits.as_slice()),
-                                None => continue,
-                            },
-                            None => None,
-                        };
-                        let _ = per_band[b].push_tile_strided_with(
-                            &band.data,
-                            TileStrideWindow {
-                                tile_width: tw,
-                                x_max,
-                                y_max,
-                                lx0,
-                                ly0,
-                                step,
-                            },
-                            mask_bits,
-                            transform,
-                        );
-                    } else if let Some(ref masks) = tile_masks {
-                        if let Some(ref mask_bits) = masks[ti] {
-                            let _ = per_band[b].push_tile_masked(
-                                &band.data,
-                                tw,
-                                x_max,
-                                y_max,
-                                mask_bits,
-                                transform,
-                            );
-                        }
-                    } else {
-                        let _ = per_band[b].push_tile_unmasked(
-                            &band.data,
-                            tw,
-                            x_max,
-                            y_max,
-                            transform,
-                        );
+                    if let Some(tile) = tile_opt {
+                        sampler.push_band_tile(&mut per_band[b], &tile.bands[0], ti, transform);
                     }
                 }
             }
@@ -468,60 +431,31 @@ pub(super) fn compute_statistics_cpu(
         total_pixels
     };
 
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count, &ifd.extra_samples);
     let mut out = serde_json::Map::new();
-    let selected_bands: Option<&[u16]> = opts.bidx.as_deref().filter(|b| !b.is_empty());
     for (b, acc) in per_band.into_iter().enumerate() {
-        let band_1based = (b + 1) as u16;
-        if let Some(sel) = selected_bands {
-            if !sel.contains(&band_1based) {
-                continue;
-            }
-        } else if Some(b) == alpha_idx {
+        if !is_selected_band(b) {
             continue;
         }
-        let scale = cog.index.band_scale_f64(b) as f32;
-        let offset = cog.index.band_offset_f64(b) as f32;
-        let bname = format!("b{band_1based}");
-        if let BandStatsAcc::Floats(ref vals) = acc
-            && !opts.categorical
-            && opts.histogram_edges.is_none()
-            && let Some(gpu_ref) = gpu
-            && let Some(gs) = gpu_ref.try_reduce_f32_stats(
-                vals,
-                None,
-                opts.histogram_bins.clamp(1, 1000),
-                opts.histogram_range,
-                &opts.percentiles,
-            )
-        {
-            out.insert(
-                bname.clone(),
-                gpu_band_stats_to_json(
-                    &gs,
-                    denom_pixels,
-                    &bname,
-                    opts,
-                    HistDtype::for_sample_type(ifd.sample_type, unscale),
-                    Some(vals),
-                ),
-            );
-            continue;
-        }
-        let val = acc.finalize(&BandStatsFinalize {
-            denom_pixels,
-            unscale,
-            scale,
-            offset,
-            nodata_override,
-            description: &bname,
-            opts,
-            dtype: Some(band_hist_dtype(
-                ifd.sample_type,
+        let bname = format!("b{}", b + 1);
+        let val = finalize_acc_with_optional_gpu(
+            acc,
+            gpu,
+            HistDtype::for_sample_type(ifd.sample_type, unscale),
+            &BandStatsFinalize {
+                denom_pixels,
                 unscale,
-                unscale && band_unscale_needs_f64(cog, b),
-            )),
-        });
+                scale: cog.index.band_scale_f64(b) as f32,
+                offset: cog.index.band_offset_f64(b) as f32,
+                nodata_override,
+                description: &bname,
+                opts,
+                dtype: Some(band_hist_dtype(
+                    ifd.sample_type,
+                    unscale,
+                    unscale && band_unscale_needs_f64(cog, b),
+                )),
+            },
+        );
         out.insert(bname, val);
     }
 
