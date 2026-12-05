@@ -1111,6 +1111,43 @@ pub async fn list_gcs_prefix(
     .await
 }
 
+fn apply_gcs_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &GcsConfig,
+    canonical_uri: &str,
+    canonical_query: &str,
+    range_header: Option<&str>,
+    bearer: Option<&str>,
+    hmac_pair: Option<(&str, &str)>,
+) -> reqwest::RequestBuilder {
+    if let Some(tok) = bearer {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    } else if let Some((ak, sk)) = hmac_pair {
+        let (norm_host, full_canonical) =
+            normalize_gcs_hmac_endpoint(&cfg.endpoint, canonical_uri);
+        for (k, v) in crate::s3::sign_s3_get_with_query(&crate::s3::S3SignRequest {
+            access_key: ak,
+            secret_key: sk,
+            session_token: None,
+            region: "auto",
+            host: &norm_host,
+            canonical_uri: &full_canonical,
+            canonical_query,
+            range_header,
+            requester_pays: false,
+        }) {
+            req = req.header(k, v);
+        }
+    }
+    // GCS XML API forbids mixing `x-amz-*` (HMAC SigV4) with `x-goog-*` headers.
+    if hmac_pair.is_none()
+        && let Some(proj) = &cfg.user_project
+    {
+        req = req.header("x-goog-user-project", proj);
+    }
+    req
+}
+
 async fn list_gcs_page(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
@@ -1143,31 +1180,15 @@ async fn list_gcs_page(
     let redacted = crate::error::redact_http_url(&url);
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
-            let mut req = client.get(&url);
-            if let Some(tok) = &bearer {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            } else if let Some((ak, sk)) = hmac_pair {
-                let (norm_host, full_canonical) =
-                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                for (k, v) in crate::s3::sign_s3_get_with_query(&crate::s3::S3SignRequest {
-                    access_key: ak,
-                    secret_key: sk,
-                    session_token: None,
-                    region: "auto",
-                    host: &norm_host,
-                    canonical_uri: &full_canonical,
-                    canonical_query: &query,
-                    range_header: None,
-                    requester_pays: false,
-                }) {
-                    req = req.header(k, v);
-                }
-            }
-            if hmac_pair.is_none()
-                && let Some(proj) = &cfg.user_project
-            {
-                req = req.header("x-goog-user-project", proj);
-            }
+            let req = apply_gcs_auth_headers(
+                client.get(&url),
+                cfg,
+                &canonical_uri,
+                &query,
+                None,
+                bearer.as_deref(),
+                hmac_pair,
+            );
             Ok((req, redacted.clone()))
         },
         crate::retry::FetchSpec {
@@ -1357,31 +1378,15 @@ pub(crate) async fn revalidate_gcs_object(
             } else if let Some(ref lm) = validator.last_modified {
                 req = req.header("If-Modified-Since", lm);
             }
-            if let Some(tok) = &bearer {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            } else if let Some((ak, sk)) = hmac_pair {
-                let (norm_host, full_canonical) =
-                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                let sig_headers = crate::s3::sign_s3_get(&crate::s3::S3SignRequest {
-                    access_key: ak,
-                    secret_key: sk,
-                    session_token: None,
-                    region: "auto",
-                    host: &norm_host,
-                    canonical_uri: &full_canonical,
-                    canonical_query: "",
-                    range_header: Some("bytes=0-0"),
-                    requester_pays: false,
-                });
-                for (k, v) in sig_headers {
-                    req = req.header(k, v);
-                }
-            }
-            if hmac_pair.is_none()
-                && let Some(proj) = &cfg.user_project
-            {
-                req = req.header("x-goog-user-project", proj);
-            }
+            let req = apply_gcs_auth_headers(
+                req,
+                cfg,
+                &canonical_uri,
+                "",
+                Some("bytes=0-0"),
+                bearer.as_deref(),
+                hmac_pair,
+            );
             Ok((req, redacted_url.clone()))
         },
         validator,
@@ -1484,32 +1489,15 @@ async fn fetch_gcs_inner_with_header(
             if let Some(etag) = strong_etag {
                 req = req.header("If-Match", etag);
             }
-            if let Some(tok) = &bearer {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            } else if let Some((ak, sk)) = hmac_pair {
-                let (norm_host, full_canonical) =
-                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                let sig_headers = crate::s3::sign_s3_get(&crate::s3::S3SignRequest {
-                    access_key: ak,
-                    secret_key: sk,
-                    session_token: None,
-                    region: "auto",
-                    host: &norm_host,
-                    canonical_uri: &full_canonical,
-                    canonical_query: "",
-                    range_header: range_hdr.as_deref(),
-                    requester_pays: false,
-                });
-                for (k, v) in sig_headers {
-                    req = req.header(k, v);
-                }
-            }
-            // GCS XML API forbids mixing `x-amz-*` (HMAC SigV4) with `x-goog-*` headers.
-            if hmac_pair.is_none()
-                && let Some(proj) = &cfg.user_project
-            {
-                req = req.header("x-goog-user-project", proj);
-            }
+            let req = apply_gcs_auth_headers(
+                req,
+                cfg,
+                &canonical_uri,
+                "",
+                range_hdr.as_deref(),
+                bearer.as_deref(),
+                hmac_pair,
+            );
             Ok((req, redacted_url.clone()))
         },
         crate::retry::FetchSpec {
@@ -1639,6 +1627,59 @@ pub(crate) async fn fetch_azure_range_with_meta(
     fetch_azure_inner_with_header(ctx, target, Some((start, end)), None, None, validator).await
 }
 
+fn build_azure_blob_urls(cfg: &AzureConfig, target: &AzureTarget) -> (String, String) {
+    let base = cfg
+        .endpoint_override
+        .clone()
+        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
+    let clean_url = format!("{}/{}/{}", base, target.container, encode_path(&target.blob));
+    let mut url = clean_url.clone();
+    if !cfg.no_sign
+        && let Some(sas) = &cfg.sas_token
+    {
+        url.push('?');
+        url.push_str(sas);
+    }
+    (clean_url, url)
+}
+
+fn apply_azure_blob_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &AzureConfig,
+    target: &AzureTarget,
+    managed_bearer: Option<&str>,
+    range_hdr: &str,
+    (if_modified_since, if_match, if_none_match): (&str, &str, &str),
+) -> Result<reqwest::RequestBuilder, IoError> {
+    if !cfg.no_sign && cfg.sas_token.is_none() {
+        if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer) {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        } else if let Some(key) = &cfg.access_key {
+            let date_hdr = format_rfc1123_now();
+            req = req.header("x-ms-date", &date_hdr);
+            let Some(auth) =
+                sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+                    account: &target.account,
+                    container: &target.container,
+                    blob: &target.blob,
+                    range_hdr,
+                    if_modified_since,
+                    if_match,
+                    if_none_match,
+                    x_ms_date: &date_hdr,
+                    access_key_b64: key,
+                })
+            else {
+                return Err(IoError::InvalidUri(
+                    "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
+                ));
+            };
+            req = req.header("Authorization", auth);
+        }
+    }
+    Ok(req)
+}
+
 /// Revalidate a cached Azure Blob Storage object via a 1-byte `Range: bytes=0-0` conditional
 /// GET (`If-None-Match` or `If-Modified-Since`).
 pub(crate) async fn revalidate_azure_object(
@@ -1656,18 +1697,7 @@ pub(crate) async fn revalidate_azure_object(
         metrics,
         limiter,
     } = *ctx;
-    let base = cfg
-        .endpoint_override
-        .clone()
-        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
-    let clean_url = format!("{}/{}/{}", base, target.container, encode_path(&target.blob));
-    let mut url = clean_url.clone();
-    if !cfg.no_sign
-        && let Some(sas) = &cfg.sas_token
-    {
-        url.push('?');
-        url.push_str(sas);
-    }
+    let (clean_url, url) = build_azure_blob_urls(cfg, target);
     let (managed_bearer, fallback_error) =
         resolve_azure_managed_bearer(client, cfg, token_cache).await;
     let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
@@ -1689,33 +1719,14 @@ pub(crate) async fn revalidate_azure_object(
             } else if !if_modified_since.is_empty() {
                 req = req.header("If-Modified-Since", if_modified_since);
             }
-
-            if !cfg.no_sign && cfg.sas_token.is_none() {
-                if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
-                    req = req.header("Authorization", format!("Bearer {tok}"));
-                } else if let Some(key) = &cfg.access_key {
-                    let date_hdr = format_rfc1123_now();
-                    req = req.header("x-ms-date", &date_hdr);
-                    let Some(auth) =
-                        sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
-                            account: &target.account,
-                            container: &target.container,
-                            blob: &target.blob,
-                            range_hdr: "bytes=0-0",
-                            if_modified_since,
-                            if_match: "",
-                            if_none_match,
-                            x_ms_date: &date_hdr,
-                            access_key_b64: key,
-                        })
-                    else {
-                        return Err(IoError::InvalidUri(
-                            "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
-                        ));
-                    };
-                    req = req.header("Authorization", auth);
-                }
-            }
+            let req = apply_azure_blob_auth_headers(
+                req,
+                cfg,
+                target,
+                managed_bearer.as_deref(),
+                "bytes=0-0",
+                (if_modified_since, "", if_none_match),
+            )?;
             Ok((req, clean_url.clone()))
         },
         validator,
@@ -1750,6 +1761,17 @@ pub async fn fetch_azure_suffix_with_size(
     .await
 }
 
+pub(crate) async fn fetch_azure_suffix_with_meta(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+    suffix_bytes: u64,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_azure_inner_with_header(ctx, target, None, Some(&range_hdr), max_bytes, None).await
+    })
+    .await
+}
+
 pub async fn fetch_azure_suffix_with_meta_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1766,10 +1788,7 @@ pub async fn fetch_azure_suffix_with_meta_with_cache(
         metrics,
         limiter,
     };
-    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes, None).await
-    })
-    .await
+    fetch_azure_suffix_with_meta(&ctx, target, suffix_bytes).await
 }
 
 pub async fn fetch_azure_suffix_with_size_with_cache(
@@ -1806,6 +1825,15 @@ pub async fn fetch_azure_size(
     fetch_azure_size_with_cache(client, target, cfg, &token_cache, metrics, limiter).await
 }
 
+pub(crate) async fn fetch_azure_size_ctx(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+) -> Result<Option<u64>, IoError> {
+    map_size_probe(
+        fetch_azure_inner_with_header(ctx, target, Some((0, 1)), None, Some(1), None).await,
+    )
+}
+
 pub async fn fetch_azure_size_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1821,9 +1849,7 @@ pub async fn fetch_azure_size_with_cache(
         metrics,
         limiter,
     };
-    map_size_probe(
-        fetch_azure_inner_with_header(&ctx, target, Some((0, 1)), None, Some(1), None).await,
-    )
+    fetch_azure_size_ctx(&ctx, target).await
 }
 
 /// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.
@@ -1903,17 +1929,7 @@ async fn fetch_azure_inner_with_header(
         metrics,
         limiter,
     } = *ctx;
-    let base = cfg
-        .endpoint_override
-        .clone()
-        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
-    let clean_url = format!("{}/{}/{}", base, target.container, encode_path(&target.blob));
-    let mut url = clean_url.clone();
-    if !cfg.no_sign
-        && let Some(sas) = &cfg.sas_token {
-            url.push('?');
-            url.push_str(sas);
-        }
+    let (clean_url, url) = build_azure_blob_urls(cfg, target);
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
@@ -1934,33 +1950,14 @@ async fn fetch_azure_inner_with_header(
             if let Some(etag) = strong_etag {
                 req = req.header("If-Match", etag);
             }
-
-            if !cfg.no_sign && cfg.sas_token.is_none() {
-                if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
-                    req = req.header("Authorization", format!("Bearer {tok}"));
-                } else if let Some(key) = &cfg.access_key {
-                    let date_hdr = format_rfc1123_now();
-                    req = req.header("x-ms-date", &date_hdr);
-                    let Some(auth) =
-                        sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
-                            account: &target.account,
-                            container: &target.container,
-                            blob: &target.blob,
-                            range_hdr: range_hdr.as_deref().unwrap_or(""),
-                            if_modified_since: "",
-                            if_match: strong_etag.unwrap_or(""),
-                            if_none_match: "",
-                            x_ms_date: &date_hdr,
-                            access_key_b64: key,
-                        })
-                    else {
-                        return Err(IoError::InvalidUri(
-                            "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
-                        ));
-                    };
-                    req = req.header("Authorization", auth);
-                }
-            }
+            let req = apply_azure_blob_auth_headers(
+                req,
+                cfg,
+                target,
+                managed_bearer.as_deref(),
+                range_hdr.as_deref().unwrap_or(""),
+                ("", strong_etag.unwrap_or(""), ""),
+            )?;
             Ok((req, clean_url.clone()))
         },
         crate::retry::FetchSpec {
