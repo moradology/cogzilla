@@ -1111,8 +1111,6 @@ mod tests {
 
     #[tokio::test]
     async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_1698() {
-        use cogzilla_tiff::tags::*;
-
         // >24 bits of mantissa precision so f32 rounding diverges from f64.
         let scale_f64 = 1.000_000_123_456_789_f64;
         let offset_f64 = 0.000_000_012_345_678_9_f64;
@@ -1126,65 +1124,15 @@ mod tests {
             "<GDALMetadata>\
              <Item name=\"SCALE\" sample=\"0\">{scale_f64:.17}</Item>\
              <Item name=\"OFFSET\" sample=\"0\">{offset_f64:.17}</Item>\
-             </GDALMetadata>\0"
+             </GDALMetadata>"
         );
         let raw_bytes: Vec<u8> = vec![raw_val; 4 * 4]
             .into_iter()
             .flat_map(f64::to_le_bytes)
             .collect();
-
-        // Build a minimal georeferenced 4x4 Float64 TIFF (EPSG:4326, [0,0,4,4]) with GDAL_METADATA.
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        let n_entries: u16 = 15;
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-        let data_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(&raw_bytes);
-        let scale_off = (ifd_end + extra.len()) as u32;
-        for v in [1.0f64, 1.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let tie_off = (ifd_end + extra.len()) as u32;
-        for v in [0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let gkd_off = (ifd_end + extra.len()) as u32;
-        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let xml_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(xml.as_bytes());
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 64),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, raw_bytes.len() as u32),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3), // IEEE float
-            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
-            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
-            (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, 12, gkd_off),
-            (TAG_GDAL_METADATA, TYPE_ASCII, xml.len() as u32, xml_off),
-        ];
-        entries.sort_by_key(|e| e.0);
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&typ.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&extra);
+        let tiff = GeoTiffBuilder::new(4, 4)
+            .gdal_metadata(xml)
+            .build_raw_ifd(1, 64, 3, &raw_bytes);
 
         let store = MemoryByteStore::new();
         store.insert("mem://f64_scale_1698.tif", tiff);

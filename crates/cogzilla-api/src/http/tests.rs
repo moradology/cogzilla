@@ -1820,61 +1820,8 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
 #[tokio::test]
 async fn cog_native_profile_dedupes_collinear_vertex_inside_cell_1242() {
     // 4 x 1 EPSG:4326 raster covering [0, 0, 4, 1] with pixel values [10, 20, 30, 40].
-    let pixels: [u8; 4] = [10, 20, 30, 40];
-    let w = 4u32;
-    let h = 1u32;
-    let num_entries: u16 = 15;
-    let ifd_end: usize = 8 + 2 + (num_entries as usize) * 12 + 4;
-
-    let mut tiff = Vec::new();
-    tiff.extend_from_slice(b"II");
-    tiff.extend_from_slice(&42u16.to_le_bytes());
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-
-    let mut extra = Vec::new();
-    let scale_off = (ifd_end + extra.len()) as u32;
-    for v in [1.0f64, 1.0, 0.0] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let tie_off = (ifd_end + extra.len()) as u32;
-    for v in [0.0f64, 0.0, 0.0, 0.0, 1.0, 0.0] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let gkd_off = (ifd_end + extra.len()) as u32;
-    for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let tile_off = (ifd_end + extra.len()) as u32;
-    extra.extend_from_slice(&pixels);
-
-    let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-        (256, 4, 1, w),
-        (257, 4, 1, h),
-        (258, 3, 1, 8),
-        (259, 3, 1, 1),
-        (262, 3, 1, 1),
-        (277, 3, 1, 1),
-        (284, 3, 1, 1),
-        (322, 4, 1, w),
-        (323, 4, 1, h),
-        (324, 4, 1, tile_off),
-        (325, 4, 1, pixels.len() as u32),
-        (339, 3, 1, 1),
-        (33550, 12, 3, scale_off),
-        (33922, 12, 6, tie_off),
-        (34735, 3, 16, gkd_off),
-    ];
-    entries.sort_by_key(|e| e.0);
-
-    tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, cnt, val) in entries {
-        tiff.extend_from_slice(&tag.to_le_bytes());
-        tiff.extend_from_slice(&ty.to_le_bytes());
-        tiff.extend_from_slice(&cnt.to_le_bytes());
-        tiff.extend_from_slice(&val.to_le_bytes());
-    }
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(&extra);
+    let tiff = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(4, 1)
+        .build_raw_ifd(1, 8, 1, &[10, 20, 30, 40]);
 
     let pid = std::process::id();
     let p = std::env::temp_dir().join(format!("cogzilla_1242_native_profile_{pid}.tif"));
@@ -1972,61 +1919,8 @@ fn wms_layers_validation_and_service_exception() {
 #[tokio::test]
 async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
     // 4 x 1 EPSG:4326 raster covering [0, 0, 4, 1] with pixel values [10, 20, 30, 40].
-    let pixels: [u8; 4] = [10, 20, 30, 40];
-    let w = 4u32;
-    let h = 1u32;
-    let num_entries: u16 = 15;
-    let ifd_end: usize = 8 + 2 + (num_entries as usize) * 12 + 4;
-
-    let mut tiff = Vec::new();
-    tiff.extend_from_slice(b"II");
-    tiff.extend_from_slice(&42u16.to_le_bytes());
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-
-    let mut extra = Vec::new();
-    let scale_off = (ifd_end + extra.len()) as u32;
-    for v in [1.0f64, 1.0, 0.0] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let tie_off = (ifd_end + extra.len()) as u32;
-    for v in [0.0f64, 0.0, 0.0, 0.0, 1.0, 0.0] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let gkd_off = (ifd_end + extra.len()) as u32;
-    for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
-        extra.extend_from_slice(&v.to_le_bytes());
-    }
-    let tile_off = (ifd_end + extra.len()) as u32;
-    extra.extend_from_slice(&pixels);
-
-    let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-        (256, 4, 1, w),
-        (257, 4, 1, h),
-        (258, 3, 1, 8),
-        (259, 3, 1, 1),
-        (262, 3, 1, 1),
-        (277, 3, 1, 1),
-        (284, 3, 1, 1),
-        (322, 4, 1, w),
-        (323, 4, 1, h),
-        (324, 4, 1, tile_off),
-        (325, 4, 1, pixels.len() as u32),
-        (339, 3, 1, 1),
-        (33550, 12, 3, scale_off),
-        (33922, 12, 6, tie_off),
-        (34735, 3, 16, gkd_off),
-    ];
-    entries.sort_by_key(|e| e.0);
-
-    tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, cnt, val) in entries {
-        tiff.extend_from_slice(&tag.to_le_bytes());
-        tiff.extend_from_slice(&ty.to_le_bytes());
-        tiff.extend_from_slice(&cnt.to_le_bytes());
-        tiff.extend_from_slice(&val.to_le_bytes());
-    }
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(&extra);
+    let tiff = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(4, 1)
+        .build_raw_ifd(1, 8, 1, &[10, 20, 30, 40]);
 
     let pid = std::process::id();
     let p = std::env::temp_dir().join(format!("cogzilla_1243_wms_layers_{pid}.tif"));
