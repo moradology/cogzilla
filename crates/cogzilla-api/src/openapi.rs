@@ -272,7 +272,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let url_p = P::ReqStr("url", url_desc).to_json();
     let name_p = P::Path("name", "string", "Registered mosaic catalog name").to_json();
     let supports_ortho = matches!(prefix, "/cog" | "/stac");
-    let render = common_band_render_params();
+    let render = declared(common_band_render_params(), if caps.mosaic { ParamSurface::NumericRaster } else { ParamSurface::Raster });
 
     let mut extra = Vec::new();
     if has_name { extra.push(name_p.clone()); }
@@ -478,7 +478,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         }
 
         get(paths, format!("{prefix}/contours"), tag, format!("Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"),
-            concat(&[&extra_render, &ps(&[
+            declared(concat(&[&extra_render, &ps(&[
                 P::Str("bbox", "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"),
                 P::Str("coord_crs", "CRS of `bbox` coordinates (default WGS84)"),
                 P::Str("dst_crs", "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"),
@@ -489,7 +489,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
                 P::Str("increment", "Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)"),
                 P::Str("minz", "Minimum contour/isoband elevation (clamped to dataset range)"),
                 P::Str("maxz", "Maximum contour/isoband elevation (clamped to dataset range)"),
-            ])]), "application/geo+json");
+            ])]), ParamSurface::Vector), "application/geo+json");
     }
 }
 
@@ -515,7 +515,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     get(paths, "/pmtiles/info.geojson", tag, "PMTiles GeoJSON metadata", concat(&[&base, &crs_p]), "application/geo+json");
     get(paths, "/pmtiles/bounds", tag, "PMTiles bounds", concat(&[&base[..1], &crs_p]), "application/json");
 
-    let base_render = concat(&[&base, &common_band_render_params()]);
+    let base_render = concat(&[&base, &declared(common_band_render_params(), ParamSurface::NumericRaster)]);
     let tile_q = concat(&[&base_render, &[P::Int("tilesize", "Output tile pixel dimension").to_json()]]);
     for (tms_desc, tms_prefix) in [(None, ""), (Some(PMTILES_TMS_DESC), "/{tileMatrixSetId}")] {
         add_tile_variants(
@@ -718,10 +718,13 @@ pub(crate) fn pgstac_paths() -> Value {
             Some(false) => params.extend(pick(&["assets"])),
             None => {}
         }
-        // Item routes parse like `/stac` except the point, which checks like titiler-pgstac;
-        // mosaic TileJSON, map, and WMTS documents check render parameters strictly up front.
-        let surface = if item && !tail.starts_with("point/") {
-            ParamSurface::Raster
+        // The item point and `POST /statistics` check like titiler-pgstac, other item routes
+        // depend on the output format (#2300); mosaic TileJSON, map, and WMTS documents check
+        // render parameters strictly up front.
+        let surface = if item && (tail.starts_with("point/") || (tail == "statistics" && method == "post")) {
+            ParamSurface::PgStac
+        } else if item {
+            ParamSurface::PgItem
         } else if matches!(tail, "WMTSCapabilities.xml" | "{tileMatrixSetId}/tilejson.json" | "{tileMatrixSetId}/map.html") {
             ParamSurface::PgRenderCheck
         } else {

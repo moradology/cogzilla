@@ -1081,10 +1081,18 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
                 (code, if code >= 400 { String::from_utf8_lossy(&resp.bytes().await.unwrap()).chars().take(200).collect() } else { String::new() })
             }
         };
-        let baseline = status(String::new()).await.0;
+        let (baseline, detail) = status(String::new()).await;
+        if !(200..300).contains(&baseline) {
+            mismatches.push(format!("GET {path} fails without these parameters: {baseline} {detail}"));
+            continue;
+        }
+        // Item routes are strict only for some output formats (#2300): what the schema lists
+        // must work, and what no route accepts must fail.
+        let format_dependent = |p: &Value| p["description"].as_str().unwrap().contains("PNG, JPEG, and WebP renders");
         for p in params {
             let name = p["name"].as_str().unwrap();
             let schema = &p["schema"];
+            let lenient = format_dependent(p);
             let mut cases: Vec<(String, bool)> = match name {
                 "resampling" => {
                     let folds = p["description"].as_str().unwrap().contains("case-insensitive");
@@ -1115,6 +1123,10 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
                 cases.push(("0,".to_string(), false));
             }
             for (value, accepted) in cases {
+                let anywhere = !matches!(value.as_str(), "bogus" | "0,");
+                if lenient && !accepted && anywhere {
+                    continue;
+                }
                 let (got, detail) = status(format!("&{name}={value}")).await;
                 if (got == baseline) != accepted {
                     mismatches.push(format!("GET {path} {name}={value}: {got} {detail} (without it {baseline}), advertised {}", if accepted { "accepted" } else { "rejected" }));

@@ -62,8 +62,12 @@ pub(in crate::http) fn parse_strict(parameter: &str, name: &str) -> Option<Resam
 /// The routes that advertise these parameters, by what their handlers accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParamSurface {
-    /// `/cog`, `/stac`, `/mosaicjson`, `/mosaic`, `/zarr`, and pgSTAC item rendering.
+    /// `/cog`, `/stac`, and `/zarr` rendering.
     Raster,
+    /// `/mosaicjson`, `/mosaic`, and `/pmtiles`: the raster names, numeric `rescale` only.
+    NumericRaster,
+    /// `*/contours`, whose default depends on `algorithm`.
+    Vector,
     /// Batch points and Zarr timeseries.
     Point,
     /// `POST /*/profile`.
@@ -74,15 +78,19 @@ pub(crate) enum ParamSurface {
     /// pgSTAC TileJSON, map, and WMTS documents, which check render parameters before answering.
     #[cfg(feature = "pgstac")]
     PgRenderCheck,
+    /// pgSTAC item routes other than the point and `POST /statistics`: strict like titiler-pgstac
+    /// for `.npy`, `.tif`, and per-asset options, lenient for other renders (#2300).
+    #[cfg(feature = "pgstac")]
+    PgItem,
 }
 
 impl ParamSurface {
     fn accepts(self, r: &ResampleName) -> bool {
         match self {
-            Self::Raster => true,
+            Self::Raster | Self::NumericRaster | Self::Vector => true,
             Self::Point | Self::Profile => PointResample::from_mode(r.mode).is_ok(),
             #[cfg(feature = "pgstac")]
-            Self::PgStac | Self::PgRenderCheck => r.strict_read,
+            Self::PgStac | Self::PgRenderCheck | Self::PgItem => r.strict_read,
         }
     }
 
@@ -93,22 +101,30 @@ impl ParamSurface {
         }
         .as_str();
         let description = match self {
-            Self::Raster => format!("Resampling method (case-insensitive; alias 'resample' also accepted; default '{default}')"),
+            Self::Raster | Self::NumericRaster => format!("Resampling method (case-insensitive; alias 'resample' also accepted; default '{default}')"),
+            Self::Vector => "Resampling method (case-insensitive; alias 'resample' also accepted; default 'bilinear', or 'nearest' with algorithm=polygonize)".to_string(),
             Self::Point | Self::Profile => format!("Point interpolation method (case-insensitive; default '{default}')"),
             #[cfg(feature = "pgstac")]
             Self::PgStac => format!("Resampling method (lowercase; alias 'resample' accepted on mosaic tiles when 'resampling' is omitted; default '{default}')"),
             #[cfg(feature = "pgstac")]
             Self::PgRenderCheck => format!("Resampling method (lowercase; default '{default}')"),
+            #[cfg(feature = "pgstac")]
+            Self::PgItem => format!("Resampling method (lowercase; default '{default}'). PNG, JPEG, and WebP renders without per-asset options also accept cubicspline, min, max, med, q1, q3, sum, and any case"),
         };
         let names: Vec<&str> = RESAMPLE_NAMES.iter().filter(|r| self.accepts(r)).map(|r| r.name).collect();
-        let mut p = query_param("resampling", &description, json!({ "type": "string", "default": default, "enum": names }));
+        let schema = if self == Self::Vector {
+            json!({ "type": "string", "enum": names })
+        } else {
+            json!({ "type": "string", "default": default, "enum": names })
+        };
+        let mut p = query_param("resampling", &description, schema);
         p["example"] = json!("bilinear");
         p
     }
 
     pub(crate) fn rescale_param(self) -> Value {
         let (description, examples) = match self {
-            Self::Raster | Self::Point | Self::Profile => (
+            Self::Raster | Self::Vector | Self::Point | Self::Profile => (
                 "Repeatable numeric min,max rescale range(s) (comma- or semicolon-separated, optional brackets), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr",
                 json!({
                     "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
@@ -116,6 +132,23 @@ impl ParamSurface {
                     "semicolon_groups": { "summary": "Semicolon-separated groups with optional brackets", "value": ["[0,10];20,30;40,50"] },
                     "auto_stretch": { "summary": "Automatic 2-98% overview percentile stretch (/cog, /stac, /zarr)", "value": ["auto"] },
                     "percentile_stretch": { "summary": "Explicit percentile stretch (/cog, /stac, /zarr)", "value": ["p2,p98"] },
+                }),
+            ),
+            Self::NumericRaster => (
+                "Repeatable numeric min,max rescale range(s) (comma- or semicolon-separated, optional brackets). Percentile stretches ('auto', p<lo>,p<hi>) are rejected.",
+                json!({
+                    "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
+                    "repeated_ranges": { "summary": "Repeated numeric ranges (one per RGB band)", "value": ["0,10", "20,30", "40,50"] },
+                    "semicolon_groups": { "summary": "Semicolon-separated groups with optional brackets", "value": ["[0,10];20,30;40,50"] },
+                }),
+            ),
+            #[cfg(feature = "pgstac")]
+            Self::PgItem => (
+                "Repeatable numeric min,max rescale range(s) (semicolon-separated groups also accepted). PNG, JPEG, and WebP renders without per-asset options also accept percentile stretches ('auto', p<lo>,p<hi>).",
+                json!({
+                    "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
+                    "repeated_ranges": { "summary": "Repeated numeric ranges (one per RGB band)", "value": ["0,10", "20,30", "40,50"] },
+                    "semicolon_groups": { "summary": "Semicolon-separated numeric ranges", "value": ["0,10;20,30;40,50"] },
                 }),
             ),
             #[cfg(feature = "pgstac")]

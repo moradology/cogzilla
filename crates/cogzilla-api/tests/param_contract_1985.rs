@@ -82,6 +82,7 @@ async fn raster_routes_accept_exactly_what_openapi_advertises() {
         ("/cog/point/{lon},{lat}", "get", "/cog/point/3,0?", Value::Null),
         ("/cog/points", "post", "/cog/points?", points),
         ("/cog/profile", "post", "/cog/profile?samples=8&", line),
+        ("/cog/contours", "get", "/cog/contours?increment=2&max_size=64&", Value::Null),
     ];
     for (path, method, uri, body) in &routes {
         let method = if *method == "get" { Method::GET } else { Method::POST };
@@ -93,14 +94,15 @@ async fn raster_routes_accept_exactly_what_openapi_advertises() {
             let listed = advertised.contains(&json!(name.to_ascii_lowercase()));
             assert_eq!(status.is_success(), listed, "{path} resampling={name}: {status} {}", String::from_utf8_lossy(&out));
         }
-        let default = resampling["schema"]["default"].as_str().unwrap();
+        // Contours describe their default instead: bilinear, or nearest with algorithm=polygonize.
+        let default = resampling["schema"]["default"].as_str().unwrap_or("bilinear");
         let other = if default == "nearest" { "bilinear" } else { "nearest" };
         let (omitted, as_default, as_other) =
             (send(String::new()).await.1, send(format!("&resampling={default}")).await.1, send(format!("&resampling={other}")).await.1);
         assert!(omitted == as_default, "{path}: omitted resampling must behave as the advertised default {default}");
         // Tiles resample on reads from overviews, which this fixture has none of, and a single
         // point returns its pixel as rio-tiler does: only batch points and profiles interpolate.
-        let interpolates = path.ends_with("/points") || path.ends_with("/profile");
+        let interpolates = path.ends_with("/points") || path.ends_with("/profile") || path.ends_with("/contours");
         assert!(!interpolates || omitted != as_other, "{path}: the fixture must tell {default} from {other}");
     }
 
