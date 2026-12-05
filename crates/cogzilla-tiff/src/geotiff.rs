@@ -1813,6 +1813,25 @@ fn mean_f64_4(vals: [f64; 4]) -> f64 {
     mean_f64_slice(&valid[..cnt])
 }
 
+#[inline(always)]
+fn collect_valid_4<T: Copy + Default>(
+    idxs: [usize; 4],
+    base_valid: [bool; 4],
+    mut read: impl FnMut(usize) -> T,
+    mut is_valid: impl FnMut(T) -> bool,
+) -> ([T; 4], usize) {
+    let mut valid = [T::default(); 4];
+    let mut cnt = 0usize;
+    for (k, i) in idxs.into_iter().enumerate() {
+        let v = read(i);
+        if base_valid[k] && is_valid(v) {
+            valid[cnt] = v;
+            cnt += 1;
+        }
+    }
+    (valid, cnt)
+}
+
 /// 2x box downsample of a raw pixel buffer (`src_w × src_h` -> `dst_w × dst_h`), honoring
 /// alpha/mask bands, declared nodata values, and an optional external per-sample validity mask.
 fn downsample_2x_raw(
@@ -1927,70 +1946,42 @@ fn downsample_2x_raw(
                     idx_of(b, sx1, sy1),
                 ];
 
+                let put8 = |dst: &mut [u8], idx: usize, bytes: [u8; 8]| {
+                    dst[idx * 8..idx * 8 + 8].copy_from_slice(&bytes);
+                };
+                let put4 = |dst: &mut [u8], idx: usize, bytes: [u8; 4]| {
+                    dst[idx * 4..idx * 4 + 4].copy_from_slice(&bytes);
+                };
+
                 if alpha_band == Some(b) {
                     // Reduce mask/alpha band as a validity mask: max valid value if any
                     // contributing sample is valid, else 0 (or invalid signed sentinel).
                     match sample {
                         GeoTiffSample::U64 => {
-                            let out_val = idxs
-                                .into_iter()
-                                .map(|i| u64::from_le_bytes(src_c8[i]))
-                                .filter(|&v| v > 0)
-                                .max()
-                                .unwrap_or(0);
-                            let off = dst_idx * 8;
-                            dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                            let out = idxs.into_iter().map(|i| u64::from_le_bytes(src_c8[i])).filter(|&v| v > 0).max().unwrap_or(0);
+                            put8(&mut dst, dst_idx, out.to_le_bytes());
                         }
                         GeoTiffSample::I64 => {
                             let vals = idxs.map(|i| i64::from_le_bytes(src_c8[i]));
-                            let out_val = vals
-                                .into_iter()
-                                .filter(|&v| v > 0)
-                                .max()
-                                .unwrap_or_else(|| vals.into_iter().min().unwrap_or(0));
-                            let off = dst_idx * 8;
-                            dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                            let out = vals.into_iter().filter(|&v| v > 0).max().unwrap_or_else(|| vals.into_iter().min().unwrap_or(0));
+                            put8(&mut dst, dst_idx, out.to_le_bytes());
                         }
                         GeoTiffSample::F64 => {
-                            let out_val = idxs
-                                .into_iter()
-                                .map(|i| f64::from_le_bytes(src_c8[i]))
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .fold(None, |acc: Option<f64>, v| {
-                                    Some(acc.map_or(v, |a| a.max(v)))
-                                })
-                                .unwrap_or(0.0);
-                            let off = dst_idx * 8;
-                            dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                            let out = idxs.into_iter().map(|i| f64::from_le_bytes(src_c8[i])).filter(|v| v.is_finite() && *v > 0.0).reduce(f64::max).unwrap_or(0.0);
+                            put8(&mut dst, dst_idx, out.to_le_bytes());
                         }
                         GeoTiffSample::F32 => {
-                            let out_val = idxs
-                                .into_iter()
-                                .map(|i| f32::from_le_bytes(src_c4[i]))
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .fold(None, |acc: Option<f32>, v| {
-                                    Some(acc.map_or(v, |a| a.max(v)))
-                                })
-                                .unwrap_or(0.0);
-                            let off = dst_idx * 4;
-                            dst[off..off + 4].copy_from_slice(&out_val.to_le_bytes());
+                            let out = idxs.into_iter().map(|i| f32::from_le_bytes(src_c4[i])).filter(|v| v.is_finite() && *v > 0.0).reduce(f32::max).unwrap_or(0.0);
+                            put4(&mut dst, dst_idx, out.to_le_bytes());
                         }
                         _ => {
                             let vals = idxs.map(read_f64);
-                            let out_val = vals
+                            let out = vals
                                 .into_iter()
                                 .filter(|&v| v.is_finite() && v > 0.0)
-                                .fold(None, |acc: Option<f64>, v| {
-                                    Some(acc.map_or(v, |a| a.max(v)))
-                                })
-                                .unwrap_or_else(|| {
-                                    if is_signed_int {
-                                        vals.into_iter().fold(f64::INFINITY, f64::min)
-                                    } else {
-                                        0.0
-                                    }
-                                });
-                            write_f64(&mut dst, dst_idx, out_val);
+                                .reduce(f64::max)
+                                .unwrap_or_else(|| if is_signed_int { vals.into_iter().fold(f64::INFINITY, f64::min) } else { 0.0 });
+                            write_f64(&mut dst, dst_idx, out);
                         }
                     }
                     if let Some(ref mut dv) = dst_valid {
@@ -2008,123 +1999,69 @@ fn downsample_2x_raw(
 
                 let had_valid = match sample {
                     GeoTiffSample::U64 => {
-                        let nd = match nodata {
-                            OverviewNodata::U64(v) => Some(v),
-                            _ => None,
-                        };
-                        let mut valid = [0u64; 4];
-                        let mut cnt = 0usize;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = u64::from_le_bytes(src_c8[i]);
-                            if base_valid[k] && nd.is_none_or(|n| v != n) {
-                                valid[cnt] = v;
-                                cnt += 1;
-                            }
-                        }
-                        let out_val = if cnt > 0 {
-                            mean_u64_slice(&valid[..cnt])
-                        } else {
-                            nd.unwrap_or(0)
-                        };
-                        let off = dst_idx * 8;
-                        dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                        let nd = match nodata { OverviewNodata::U64(v) => Some(v), _ => None };
+                        let (valid, cnt) = collect_valid_4(idxs, base_valid, |i| u64::from_le_bytes(src_c8[i]), |v| nd.is_none_or(|n| v != n));
+                        let out = if cnt > 0 { mean_u64_slice(&valid[..cnt]) } else { nd.unwrap_or(0) };
+                        put8(&mut dst, dst_idx, out.to_le_bytes());
                         cnt > 0
                     }
                     GeoTiffSample::I64 => {
-                        let nd = match nodata {
-                            OverviewNodata::I64(v) => Some(v),
-                            _ => None,
-                        };
-                        let mut valid = [0i64; 4];
-                        let mut cnt = 0usize;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = i64::from_le_bytes(src_c8[i]);
-                            if base_valid[k] && nd.is_none_or(|n| v != n) {
-                                valid[cnt] = v;
-                                cnt += 1;
-                            }
-                        }
-                        let out_val = if cnt > 0 {
-                            mean_i64_slice(&valid[..cnt])
-                        } else {
-                            nd.unwrap_or(0)
-                        };
-                        let off = dst_idx * 8;
-                        dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                        let nd = match nodata { OverviewNodata::I64(v) => Some(v), _ => None };
+                        let (valid, cnt) = collect_valid_4(idxs, base_valid, |i| i64::from_le_bytes(src_c8[i]), |v| nd.is_none_or(|n| v != n));
+                        let out = if cnt > 0 { mean_i64_slice(&valid[..cnt]) } else { nd.unwrap_or(0) };
+                        put8(&mut dst, dst_idx, out.to_le_bytes());
                         cnt > 0
                     }
                     GeoTiffSample::F64 => {
-                        let nd = match nodata {
-                            OverviewNodata::F64(v) => Some(v),
-                            _ => None,
-                        };
-                        let mut valid = [0.0f64; 4];
-                        let mut cnt = 0usize;
+                        let nd = match nodata { OverviewNodata::F64(v) => Some(v), _ => None };
                         let mut any_non_nan = false;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = f64::from_le_bytes(src_c8[i]);
-                            if !v.is_nan() {
-                                any_non_nan = true;
-                            }
-                            if base_valid[k] && !v.is_nan() && nd.is_none_or(|n| v != n) {
-                                valid[cnt] = v;
-                                cnt += 1;
-                            }
-                        }
-                        let out_val = if cnt > 0 {
+                        let (valid, cnt) = collect_valid_4(
+                            idxs,
+                            base_valid,
+                            |i| {
+                                let v = f64::from_le_bytes(src_c8[i]);
+                                any_non_nan |= !v.is_nan();
+                                v
+                            },
+                            |v| !v.is_nan() && nd.is_none_or(|n| v != n),
+                        );
+                        let out = if cnt > 0 {
                             mean_f64_slice(&valid[..cnt])
                         } else {
                             match nodata {
                                 OverviewNodata::F64(v) => v,
                                 OverviewNodata::Nan => f64::NAN,
-                                _ => {
-                                    if any_non_nan {
-                                        0.0
-                                    } else {
-                                        f64::NAN
-                                    }
-                                }
+                                _ if any_non_nan => 0.0,
+                                _ => f64::NAN,
                             }
                         };
-                        let off = dst_idx * 8;
-                        dst[off..off + 8].copy_from_slice(&out_val.to_le_bytes());
+                        put8(&mut dst, dst_idx, out.to_le_bytes());
                         cnt > 0
                     }
                     GeoTiffSample::F32 => {
-                        let nd = match nodata {
-                            OverviewNodata::F32(v) => Some(v),
-                            _ => None,
-                        };
-                        let mut sum = 0.0f64;
-                        let mut cnt = 0usize;
+                        let nd = match nodata { OverviewNodata::F32(v) => Some(v), _ => None };
                         let mut any_non_nan = false;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = f32::from_le_bytes(src_c4[i]);
-                            if !v.is_nan() {
-                                any_non_nan = true;
-                            }
-                            if base_valid[k] && !v.is_nan() && nd.is_none_or(|n| v != n) {
-                                sum += f64::from(v);
-                                cnt += 1;
-                            }
-                        }
-                        let out_val = if cnt > 0 {
-                            (sum / (cnt as f64)) as f32
+                        let (valid, cnt) = collect_valid_4(
+                            idxs,
+                            base_valid,
+                            |i| {
+                                let v = f32::from_le_bytes(src_c4[i]);
+                                any_non_nan |= !v.is_nan();
+                                v
+                            },
+                            |v| !v.is_nan() && nd.is_none_or(|n| v != n),
+                        );
+                        let out = if cnt > 0 {
+                            (valid[..cnt].iter().fold(0.0f64, |sum, &v| sum + f64::from(v)) / cnt as f64) as f32
                         } else {
                             match nodata {
                                 OverviewNodata::F32(v) => v,
                                 OverviewNodata::Nan => f32::NAN,
-                                _ => {
-                                    if any_non_nan {
-                                        0.0
-                                    } else {
-                                        f32::NAN
-                                    }
-                                }
+                                _ if any_non_nan => 0.0,
+                                _ => f32::NAN,
                             }
                         };
-                        let off = dst_idx * 4;
-                        dst[off..off + 4].copy_from_slice(&out_val.to_le_bytes());
+                        put4(&mut dst, dst_idx, out.to_le_bytes());
                         cnt > 0
                     }
                     _ => {
@@ -2133,21 +2070,13 @@ fn downsample_2x_raw(
                             OverviewNodata::I64(v) => Some(v as f64),
                             _ => None,
                         };
-                        let mut sum = 0.0f64;
-                        let mut cnt = 0usize;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = read_f64(i);
-                            if base_valid[k] && !v.is_nan() && nd_f64.is_none_or(|n| v != n) {
-                                sum += v;
-                                cnt += 1;
-                            }
-                        }
-                        let out_val = if cnt > 0 {
-                            sum / (cnt as f64)
+                        let (valid, cnt) = collect_valid_4(idxs, base_valid, read_f64, |v| !v.is_nan() && nd_f64.is_none_or(|n| v != n));
+                        let out = if cnt > 0 {
+                            valid[..cnt].iter().fold(0.0f64, |sum, &v| sum + v) / cnt as f64
                         } else {
                             nd_f64.unwrap_or(0.0)
                         };
-                        write_f64(&mut dst, dst_idx, out_val);
+                        write_f64(&mut dst, dst_idx, out);
                         cnt > 0
                     }
                 };
@@ -2360,8 +2289,8 @@ fn write_typed_sample_stream(
             | cogzilla_raster::SampleType::CFloat32
             | cogzilla_raster::SampleType::CFloat64
     );
-    macro_rules! put_binary_mask {
-        ($t:ty, $cast:expr) => {{
+    macro_rules! put_samples {
+        ($t:ty, $cast:expr $(, $mask_cast:expr)?) => {{
             let cast = $cast;
             for i in 0..total_samples {
                 let v = read_sample(i);
@@ -2372,46 +2301,21 @@ fn write_typed_sample_stream(
                         let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
                         cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
                     };
-                    let val = if nan_to_zero_for_int && !is_float && val.is_nan() {
-                        0.0
-                    } else {
-                        val
-                    };
+                    let val = if nan_to_zero_for_int && !is_float && val.is_nan() { 0.0 } else { val };
                     cast(prepare(val))
-                } else if cogzilla_raster::is_valid_mask_sample(v) {
-                    <$t>::MAX
                 } else {
-                    <$t>::MIN
-                };
-                buf.put_slice(&x.to_le_bytes());
-            }
-        }};
-    }
-    macro_rules! put_continuous_mask {
-        ($t:ty, $cast:expr, $mask_cast:expr) => {{
-            let cast = $cast;
-            let mask_cast = $mask_cast;
-            for i in 0..total_samples {
-                let v = read_sample(i);
-                let x: $t = if !is_mask(i) {
-                    let val = if !mask && v.is_nan() {
-                        nodata_fill.unwrap_or(v)
+                    #[allow(unused_mut)]
+                    let mut out = if cogzilla_raster::is_valid_mask_sample(v) {
+                        <$t>::MAX
                     } else {
-                        let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
-                        cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
+                        <$t>::MIN
                     };
-                    let val = if nan_to_zero_for_int && !is_float && val.is_nan() {
-                        0.0
-                    } else {
-                        val
-                    };
-                    cast(prepare(val))
-                } else if continuous_mask {
-                    mask_cast(v)
-                } else if cogzilla_raster::is_valid_mask_sample(v) {
-                    <$t>::MAX
-                } else {
-                    <$t>::MIN
+                    $(
+                        if continuous_mask {
+                            out = ($mask_cast)(v);
+                        }
+                    )?
+                    out
                 };
                 buf.put_slice(&x.to_le_bytes());
             }
@@ -2420,43 +2324,70 @@ fn write_typed_sample_stream(
 
     use cogzilla_raster::SampleType as T;
     match kind {
-        T::Bool | T::Uint1 | T::Uint4 => put_binary_mask!(u8, |v: f64| v as u8),
-        T::Uint8 => put_continuous_mask!(
-            u8,
-            |v: f64| v as u8,
-            |v: f64| {
-                if !v.is_finite() || v <= 0.0 {
-                    0u8
-                } else if v >= 255.0 {
-                    255u8
-                } else {
-                    v.round() as u8
-                }
+        T::Bool | T::Uint1 | T::Uint4 => put_samples!(u8, |v: f64| v as u8),
+        T::Uint8 => put_samples!(u8, |v: f64| v as u8, |v: f64| {
+            if !v.is_finite() || v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.round() as u8 }
+        }),
+        T::Int8 => put_samples!(i8, |v: f64| v as i8),
+        T::Uint12 => put_samples!(u16, |v: f64| v as u16),
+        T::Uint16 => put_samples!(u16, |v: f64| v as u16, |v: f64| {
+            if !v.is_finite() || v <= 0.0 {
+                0u16
+            } else if v >= 255.0 {
+                u16::MAX
+            } else {
+                (v * (f64::from(u16::MAX) / 255.0)).round() as u16
             }
-        ),
-        T::Int8 => put_binary_mask!(i8, |v: f64| v as i8),
-        T::Uint12 => put_binary_mask!(u16, |v: f64| v as u16),
-        T::Uint16 => put_continuous_mask!(
-            u16,
-            |v: f64| v as u16,
-            |v: f64| {
-                if !v.is_finite() || v <= 0.0 {
-                    0u16
-                } else if v >= 255.0 {
-                    u16::MAX
-                } else {
-                    (v * (f64::from(u16::MAX) / 255.0)).round() as u16
-                }
-            }
-        ),
-        T::Int16 => put_binary_mask!(i16, |v: f64| v as i16),
-        T::Uint32 => put_binary_mask!(u32, |v: f64| v as u32),
-        T::Int32 => put_binary_mask!(i32, |v: f64| v as i32),
-        T::Uint64 => put_binary_mask!(u64, |v: f64| v as u64),
-        T::Int64 => put_binary_mask!(i64, |v: f64| v as i64),
-        T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => put_binary_mask!(f32, |v: f64| v as f32),
-        T::Float64 | T::CInt32 | T::CFloat64 => put_binary_mask!(f64, |v: f64| v),
+        }),
+        T::Int16 => put_samples!(i16, |v: f64| v as i16),
+        T::Uint32 => put_samples!(u32, |v: f64| v as u32),
+        T::Int32 => put_samples!(i32, |v: f64| v as i32),
+        T::Uint64 => put_samples!(u64, |v: f64| v as u64),
+        T::Int64 => put_samples!(i64, |v: f64| v as i64),
+        T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => put_samples!(f32, |v: f64| v as f32),
+        T::Float64 | T::CInt32 | T::CFloat64 => put_samples!(f64, |v: f64| v),
     }
+}
+
+struct TypedGeoTiffSpecParts {
+    sample: GeoTiffSample,
+    use_internal_mask: bool,
+    extra_alpha_band: bool,
+    out_bands: u16,
+    photometric: GeoTiffPhotometric,
+    extra: Vec<u16>,
+}
+
+fn typed_geotiff_spec_parts(
+    data_bands: u16,
+    kind: cogzilla_raster::SampleType,
+    mask: bool,
+) -> TypedGeoTiffSpecParts {
+    let sample = geotiff_sample(kind);
+    let use_internal_mask = mask && uses_internal_mask_ifd(sample);
+    let extra_alpha_band = mask && !use_internal_mask;
+    let out_bands = (usize::from(data_bands) + usize::from(extra_alpha_band)) as u16;
+    let (photometric, extra) =
+        derive_photometric_and_extra(data_bands, out_bands, kind, extra_alpha_band);
+    TypedGeoTiffSpecParts {
+        sample,
+        use_internal_mask,
+        extra_alpha_band,
+        out_bands,
+        photometric,
+        extra,
+    }
+}
+
+fn filter_storable_nodata(kind: cogzilla_raster::SampleType, nodata: Option<f64>) -> Option<f64> {
+    nodata.filter(|&v| {
+        kind.storable_range()
+            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
+    })
+}
+
+fn format_nodata_tag(mask: bool, nodata: Option<f64>) -> Option<String> {
+    (!mask).then_some(nodata).flatten().map(|v| format!("{v}"))
 }
 
 /// A float32 GeoTIFF that [`write_geotiff`] made, rewritten in the sample type of `kind`, or
@@ -2555,18 +2486,20 @@ pub fn retype_f32_geotiff_with_options(
     if !matches!(ifd.photometric, 1 | 2) {
         return None;
     }
-    let sample = geotiff_sample(kind);
-    let use_internal_mask = mask && uses_internal_mask_ifd(sample);
-    let extra_alpha_band = mask && !use_internal_mask;
     let data_bands = if mask && !input_has_mask_ifd {
         bands - 1
     } else {
         bands
     };
-    let out_bands = data_bands + u16::from(extra_alpha_band);
+    let TypedGeoTiffSpecParts {
+        sample,
+        use_internal_mask,
+        extra_alpha_band,
+        out_bands,
+        photometric,
+        extra,
+    } = typed_geotiff_spec_parts(data_bands, kind, mask);
     let out_bands_us = usize::from(out_bands);
-    let (photometric, extra) =
-        derive_photometric_and_extra(data_bands, out_bands, kind, extra_alpha_band);
     let planar = matches!(ifd.planar_config, crate::PlanarConfig::Planar);
     let layout = if planar { GeoTiffLayout::Planar } else { GeoTiffLayout::Chunky };
     let epsg = index
@@ -2594,14 +2527,8 @@ pub fn retype_f32_geotiff_with_options(
         None => None,
     };
 
-    let nodata_fill = nodata_fill.filter(|&v| {
-        kind.storable_range()
-            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
-    });
-    let nodata_str = (!mask)
-        .then_some(nodata_fill)
-        .flatten()
-        .map(|v| format!("{v}"));
+    let nodata_fill = filter_storable_nodata(kind, nodata_fill);
+    let nodata_str = format_nodata_tag(mask, nodata_fill);
     let spec = GeoTiffSpec {
         width,
         height,
@@ -2619,46 +2546,10 @@ pub fn retype_f32_geotiff_with_options(
     let band_of_out = |i: usize| if planar { i / pixels } else { i % out_bands_us };
     let px_of_out = |i: usize| if planar { i % pixels } else { i / out_bands_us };
     let is_mask = |i: usize| extra_alpha_band && band_of_out(i) + 1 == out_bands_us;
-    let src_index_of_out_data = |i: usize| {
-        if out_bands_us == bands_us || planar {
-            i
-        } else {
-            let px = i / out_bands_us;
-            let b = i % out_bands_us;
-            px * bands_us + b
-        }
-    };
-    let src_mask_index_of_px = |px: usize| {
-        if planar {
-            (bands_us - 1) * pixels + px
-        } else {
-            px * bands_us + (bands_us - 1)
-        }
-    };
-
-    // Fast path for uncompressed single-strip Classic/BigTIFF source: zero intermediate decode.
-    if ifd.compression == Compression::None && ifd.is_stripped && ifd.tile_offsets.len() == 1 {
-        let src_bytes_per_sample = if is_f64 { 8usize } else { 4usize };
-        let in_bytes = bands_us.checked_mul(pixels)?.checked_mul(src_bytes_per_sample)?;
-        let start = *ifd.tile_offsets.first()? as usize;
-        let samples = tif.get(start..start.checked_add(in_bytes)?)?;
-        let (samples_f64, _) = samples.as_chunks::<8>();
-        let (samples_f32, _) = samples.as_chunks::<4>();
-        let read_src = |idx: usize| -> f64 {
-            if is_f64 {
-                f64::from_le_bytes(samples_f64[idx])
-            } else {
-                f64::from(f32::from_le_bytes(samples_f32[idx]))
-            }
-        };
-        let read_mask_px = |px: usize| -> f64 {
-            if let Some(ref m) = decoded_src_mask_ifd {
-                f64::from(m[px])
-            } else {
-                read_src(src_mask_index_of_px(px))
-            }
-        };
-        let total_out_samples = out_bands_us * pixels;
+    let total_out_samples = out_bands_us * pixels;
+    let emit_retype = |read_out_data: &dyn Fn(usize) -> f64,
+                       read_mask_px: &dyn Fn(usize) -> f64|
+     -> Option<Bytes> {
         let internal_mask = use_internal_mask.then(|| {
             if let Some(ref m) = decoded_src_mask_ifd {
                 m.clone()
@@ -2670,11 +2561,11 @@ pub fn retype_f32_geotiff_with_options(
         });
         let overview_validity = (options.overviews && options.tile_size.is_some() && !mask).then(|| {
             (0..total_out_samples)
-                .map(|i| u8::from(!read_src(i).is_nan()))
+                .map(|i| u8::from(!read_out_data(i).is_nan()))
                 .collect::<Vec<u8>>()
         });
         let effective = downgrade_unsupported_compression(options);
-        return try_write_geotiff_placed_with_options_and_mask(
+        try_write_geotiff_placed_with_options_and_mask(
             &spec,
             placement,
             effective,
@@ -2697,14 +2588,52 @@ pub fn retype_f32_geotiff_with_options(
                         if is_mask(i) && input_has_mask_ifd {
                             read_mask_px(px_of_out(i))
                         } else {
-                            read_src(src_index_of_out_data(i))
+                            read_out_data(i)
                         }
                     },
                     &prepare,
                 );
             },
         )
-        .ok();
+        .ok()
+    };
+
+    // Fast path for uncompressed single-strip Classic/BigTIFF source: zero intermediate decode.
+    if ifd.compression == Compression::None && ifd.is_stripped && ifd.tile_offsets.len() == 1 {
+        let src_bytes_per_sample = if is_f64 { 8usize } else { 4usize };
+        let in_bytes = bands_us.checked_mul(pixels)?.checked_mul(src_bytes_per_sample)?;
+        let start = *ifd.tile_offsets.first()? as usize;
+        let samples = tif.get(start..start.checked_add(in_bytes)?)?;
+        let (samples_f64, _) = samples.as_chunks::<8>();
+        let (samples_f32, _) = samples.as_chunks::<4>();
+        let read_src = |idx: usize| -> f64 {
+            if is_f64 {
+                f64::from_le_bytes(samples_f64[idx])
+            } else {
+                f64::from(f32::from_le_bytes(samples_f32[idx]))
+            }
+        };
+        let read_out_data = |i: usize| {
+            let src_idx = if out_bands_us == bands_us || planar {
+                i
+            } else {
+                (i / out_bands_us) * bands_us + (i % out_bands_us)
+            };
+            read_src(src_idx)
+        };
+        let read_mask_px = |px: usize| -> f64 {
+            if let Some(ref m) = decoded_src_mask_ifd {
+                f64::from(m[px])
+            } else {
+                let idx = if planar {
+                    (bands_us - 1) * pixels + px
+                } else {
+                    px * bands_us + (bands_us - 1)
+                };
+                read_src(idx)
+            }
+        };
+        return emit_retype(&read_out_data, &read_mask_px);
     }
 
     // General path: decode any compressed / tiled / Predictor source via `cogzilla-codec`.
@@ -2744,6 +2673,13 @@ pub fn retype_f32_geotiff_with_options(
         }
     }
 
+    let read_out_data = |i: usize| {
+        if planar {
+            decoded_planes[i / pixels][i % pixels]
+        } else {
+            decoded_planes[i % out_bands_us][i / out_bands_us]
+        }
+    };
     let read_mask_px = |px: usize| -> f64 {
         if let Some(ref m) = decoded_src_mask_ifd {
             f64::from(m[px])
@@ -2751,62 +2687,7 @@ pub fn retype_f32_geotiff_with_options(
             decoded_planes[bands_us - 1][px]
         }
     };
-    let total_out_samples = out_bands_us * pixels;
-    let internal_mask = use_internal_mask.then(|| {
-        if let Some(ref m) = decoded_src_mask_ifd {
-            m.clone()
-        } else {
-            (0..pixels)
-                .map(|px| u8::from(cogzilla_raster::is_valid_mask_sample(read_mask_px(px))))
-                .collect::<Vec<u8>>()
-        }
-    });
-    let overview_validity = (options.overviews && options.tile_size.is_some() && !mask).then(|| {
-        (0..total_out_samples)
-            .map(|i| {
-                let v = if planar {
-                    decoded_planes[i / pixels][i % pixels]
-                } else {
-                    decoded_planes[i % out_bands_us][i / out_bands_us]
-                };
-                u8::from(!v.is_nan())
-            })
-            .collect::<Vec<u8>>()
-    });
-    let effective = downgrade_unsupported_compression(options);
-    try_write_geotiff_placed_with_options_and_mask(
-        &spec,
-        placement,
-        effective,
-        overview_validity,
-        internal_mask,
-        |buf| {
-            write_typed_sample_stream(
-                buf,
-                TypedSampleStreamConfig {
-                    total_samples: total_out_samples,
-                    kind,
-                    mask,
-                    nodata_fill,
-                    nan_to_zero_for_int: false,
-                    continuous_mask: true,
-                },
-                is_mask,
-                |i| read_mask_px(px_of_out(i)),
-                |i| {
-                    if is_mask(i) && input_has_mask_ifd {
-                        read_mask_px(px_of_out(i))
-                    } else if planar {
-                        decoded_planes[i / pixels][i % pixels]
-                    } else {
-                        decoded_planes[i % out_bands_us][i / out_bands_us]
-                    }
-                },
-                &prepare,
-            );
-        },
-    )
-    .ok()
+    emit_retype(&read_out_data, &read_mask_px)
 }
 
 /// Grid dimensions, georeferencing, mask flag, and write options for typed GeoTIFF encoders.
@@ -2894,16 +2775,15 @@ pub fn write_geotiff_typed_f64_with_nodata_and_options(
         options,
     } = grid;
     let pixels = (width as usize) * (height as usize);
-    let sample = geotiff_sample(kind);
-    let use_internal_mask = return_mask && uses_internal_mask_ifd(sample);
-    let extra_alpha_band = return_mask && !use_internal_mask;
-    let total_bands = (bands + usize::from(extra_alpha_band)) as u16;
-    let (photometric, extra) =
-        derive_photometric_and_extra(bands as u16, total_bands, kind, extra_alpha_band);
-    let nodata_str = (!return_mask)
-        .then_some(nodata)
-        .flatten()
-        .map(|v| format!("{v}"));
+    let TypedGeoTiffSpecParts {
+        sample,
+        use_internal_mask,
+        extra_alpha_band,
+        out_bands: total_bands,
+        photometric,
+        extra,
+    } = typed_geotiff_spec_parts(bands as u16, kind, return_mask);
+    let nodata_str = format_nodata_tag(return_mask, nodata);
     let spec = GeoTiffSpec {
         width,
         height,
@@ -3063,22 +2943,18 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
     } else {
         1
     };
-    let sample = geotiff_sample(kind);
-    let use_internal_mask = return_mask && uses_internal_mask_ifd(sample);
-    let extra_alpha_band = return_mask && !use_internal_mask;
-    let spp: u16 = if extra_alpha_band { data_spp + 1 } else { data_spp };
+    let TypedGeoTiffSpecParts {
+        sample,
+        use_internal_mask,
+        extra_alpha_band,
+        out_bands: spp,
+        photometric,
+        extra,
+    } = typed_geotiff_spec_parts(data_spp, kind, return_mask);
     let data_spp_us = data_spp as usize;
     let spp_us = spp as usize;
-    let (photometric, extra) =
-        derive_photometric_and_extra(data_spp, spp, kind, extra_alpha_band);
-    let nodata_fill = nodata_fill.filter(|&v| {
-        kind.storable_range()
-            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
-    });
-    let nodata_str = (!return_mask)
-        .then_some(nodata_fill)
-        .flatten()
-        .map(|v| format!("{v}"));
+    let nodata_fill = filter_storable_nodata(kind, nodata_fill);
+    let nodata_str = format_nodata_tag(return_mask, nodata_fill);
     let spec = GeoTiffSpec {
         width,
         height,
