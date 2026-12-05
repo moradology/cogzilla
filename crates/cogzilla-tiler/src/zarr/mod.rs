@@ -245,8 +245,15 @@ mod tests {
     use cogzilla_proj::CrsModel;
     use cogzilla_tms::GeoBox;
     use cogzilla_zarr::ZarrGrid;
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
     use cogzilla_zonal::{PolygonMask, StatCount, StatsOptions};
     use serde_json::json;
+
+    fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder) {
+        for (k, v) in builder.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
+        }
+    }
 
     fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(vals.len() * 4);
@@ -266,132 +273,38 @@ mod tests {
 
     /// Build a 2D Zarr v2 consolidated store in `MemoryByteStore`.
     fn insert_v2_2d_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(
-            format!("{base}/x/0"),
-            f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]),
-        );
-        mem.insert(
-            format!("{base}/y/0"),
-            f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]),
-        );
         let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 10.0).collect();
-        mem.insert(format!("{base}/temp/0.0"), f32_le_bytes(&grid));
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}))
+            .chunk("temp", &[0, 0], f32_le_bytes(&grid));
+        insert_fixture(mem, base, b);
     }
 
     /// Build a 3D `(time=4, y=4, x=4)` Zarr v2 consolidated store in `MemoryByteStore`.
     fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["time"],
-                    "units": "days since 2024-01-01"
-                },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(
-            format!("{base}/time/0"),
-            f64_le_bytes(&[0.0, 1.0, 2.0, 3.0]),
-        );
-        mem.insert(
-            format!("{base}/x/0"),
-            f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]),
-        );
-        mem.insert(
-            format!("{base}/y/0"),
-            f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]),
-        );
-        // Chunk 0 (t=0,1): values 10 + 10*t
         let mut c0 = Vec::with_capacity(32);
         for t in 0..2 {
-            for _ in 0..16 {
-                c0.push(10.0 + 10.0 * (t as f32));
-            }
+            c0.extend(std::iter::repeat_n(10.0 + 10.0 * (t as f32), 16));
         }
-        mem.insert(format!("{base}/temp/0.0.0"), f32_le_bytes(&c0));
-        // Chunk 1 (t=2,3): values 10 + 10*t
         let mut c1 = Vec::with_capacity(32);
         for t in 2..4 {
-            for _ in 0..16 {
-                c1.push(10.0 + 10.0 * (t as f32));
-            }
+            c1.extend(std::iter::repeat_n(10.0 + 10.0 * (t as f32), 16));
         }
-        mem.insert(format!("{base}/temp/1.0.0"), f32_le_bytes(&c1));
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("temp", &[0, 0, 0], f32_le_bytes(&c0))
+            .chunk("temp", &[1, 0, 0], f32_le_bytes(&c1));
+        insert_fixture(mem, base, b);
     }
 
     /// Build a 2D curvilinear `(y=4, x=4)` Zarr v2 store with 2D `lon` & `lat` coordinate arrays.
     fn insert_v2_curvilinear_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "lon/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"], "standard_name": "longitude" },
-                "lat/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"], "standard_name": "latitude" },
-                "sst/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "sst/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"], "coordinates": "lat lon" }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        let mut lons = Vec::with_capacity(16);
-        let mut lats = Vec::with_capacity(16);
-        let mut vals = Vec::with_capacity(16);
+        let (mut lons, mut lats, mut vals) = (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
         for r in 0..4 {
             for c in 0..4 {
                 lons.push(10.0 + (c as f64) * 1.0 + (r as f64) * 0.1);
@@ -399,9 +312,15 @@ mod tests {
                 vals.push(20.0 + (r * 4 + c) as f32);
             }
         }
-        mem.insert(format!("{base}/lon/0.0"), f64_le_bytes(&lons));
-        mem.insert(format!("{base}/lat/0.0"), f64_le_bytes(&lats));
-        mem.insert(format!("{base}/sst/0.0"), f32_le_bytes(&vals));
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta("lon", &[4, 4], &[4, 4], "<f8", &["y", "x"], json!(null), json!({"standard_name": "longitude"}))
+            .chunk("lon", &[0, 0], f64_le_bytes(&lons))
+            .array_meta("lat", &[4, 4], &[4, 4], "<f8", &["y", "x"], json!(null), json!({"standard_name": "latitude"}))
+            .chunk("lat", &[0, 0], f64_le_bytes(&lats))
+            .array_meta("sst", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"coordinates": "lat lon"}))
+            .chunk("sst", &[0, 0], f32_le_bytes(&vals));
+        insert_fixture(mem, base, b);
     }
 
     #[tokio::test]
@@ -644,35 +563,13 @@ mod tests {
         let xs: Vec<f64> = (0..width).map(|c| bbox[0] + (c as f64 + 0.5) * dx).collect();
         let ys: Vec<f64> = (0..height).map(|r| bbox[3] - (r as f64 + 0.5) * dy).collect();
         let vals = vec![42.0_f32; width * height];
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [width], "chunks": [width],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "projection_x_coordinate" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [height], "chunks": [height],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "projection_y_coordinate" },
-                "band/.zarray": {
-                    "zarr_format": 2, "shape": [height, width], "chunks": [height, width],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "band/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["y", "x"],
-                    "proj:code": "EPSG:32610"
-                }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&xs));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&ys));
-        mem.insert(format!("{base}/band/0.0"), f32_le_bytes(&vals));
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("x", &xs, json!({"standard_name": "projection_x_coordinate"}))
+            .coord_f64("y", &ys, json!({"standard_name": "projection_y_coordinate"}))
+            .array_meta("band", &[height as u64, width as u64], &[height as u64, width as u64], "<f4", &["y", "x"], json!("NaN"), json!({"proj:code": "EPSG:32610"}))
+            .chunk("band", &[0, 0], f32_le_bytes(&vals));
+        insert_fixture(mem, base, b);
     }
 
     #[tokio::test]
@@ -816,47 +713,16 @@ mod tests {
     async fn zarr_single_slice_and_streaming_timeseries_share_polygon_denominator() {
         let mem = MemoryByteStore::new();
         let base = "mem://poly_denom.zarr";
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [1], "chunks": [1],
-                    "dtype": "<i8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["time"],
-                    "standard_name": "time",
-                    "units": "days since 2024-01-01"
-                },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [2], "chunks": [2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [2], "chunks": [2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "val/.zarray": {
-                    "zarr_format": 2, "shape": [1, 2, 2], "chunks": [1, 2, 2],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "val/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/time/0"), 0_i64.to_le_bytes().to_vec());
         // Pixel (col=0, row=0) covers x in [0, 1], y in [1, 2] -> valid (10.0)
         // Pixel (col=1, row=0) covers x in [1, 2], y in [1, 2] -> masked (NaN)
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5]));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[1.5, 0.5]));
-        mem.insert(
-            format!("{base}/val/0.0.0"),
-            f32_le_bytes(&[10.0, f32::NAN, 20.0, 30.0]),
-        );
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta("time", &[1], &[1], "<i8", &["time"], json!(null), json!({"standard_name": "time", "units": "days since 2024-01-01"}))
+            .chunk("time", &[0], 0_i64.to_le_bytes().to_vec())
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta("val", &[1, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("val", &[0, 0, 0], f32_le_bytes(&[10.0, f32::NAN, 20.0, 30.0]));
+        insert_fixture(&mem, base, b);
 
         let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
         let reader = ctx
@@ -1095,49 +961,16 @@ mod tests {
     async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
         let mem = MemoryByteStore::new();
         let base = "mem://line_ts.zarr";
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [2], "chunks": [2],
-                    "dtype": "<i8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["time"],
-                    "standard_name": "time",
-                    "units": "days since 2024-01-01"
-                },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [2], "chunks": [2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [2], "chunks": [2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "val/.zarray": {
-                    "zarr_format": 2, "shape": [2, 2, 2], "chunks": [2, 2, 2],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "val/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        let mut t_bytes = Vec::new();
-        t_bytes.extend_from_slice(&0_i64.to_le_bytes());
-        t_bytes.extend_from_slice(&1_i64.to_le_bytes());
-        mem.insert(format!("{base}/time/0"), t_bytes);
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5]));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[1.5, 0.5]));
+        let t_bytes: Vec<u8> = [0_i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
         // t=0: all valid (10, 20, 30, 40); t=1: all NaN (masked)
-        mem.insert(
-            format!("{base}/val/0.0.0"),
-            f32_le_bytes(&[10.0, 20.0, 30.0, 40.0, f32::NAN, f32::NAN, f32::NAN, f32::NAN]),
-        );
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta("time", &[2], &[2], "<i8", &["time"], json!(null), json!({"standard_name": "time", "units": "days since 2024-01-01"}))
+            .chunk("time", &[0], t_bytes)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta("val", &[2, 2, 2], &[2, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("val", &[0, 0, 0], f32_le_bytes(&[10.0, 20.0, 30.0, 40.0, f32::NAN, f32::NAN, f32::NAN, f32::NAN]));
+        insert_fixture(&mem, base, b);
 
         let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
         let reader = ctx
