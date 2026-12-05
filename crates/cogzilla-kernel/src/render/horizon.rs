@@ -287,22 +287,20 @@ fn flatten_ray(
 )]
 #[inline]
 fn plane_diffs_finite(elev: &[f32]) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     {
-        if elev.len() >= 8 {
-            return unsafe { plane_diffs_finite_neon(elev) };
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if elev.len() >= 16 && std::is_x86_feature_detected!("avx2") {
-            return unsafe { plane_diffs_finite_avx2(elev) };
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        if elev.len() >= 8 {
-            return unsafe { plane_diffs_finite_wasm(elev) };
+        let min_len = 2 * crate::simd_f32::ops::LANES;
+        #[cfg(target_arch = "x86_64")]
+        let use_simd = elev.len() >= min_len && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_simd = elev.len() >= min_len;
+        if use_simd {
+            // SAFETY: SIMD availability verified above and `elev.len() >= 2 * LANES`.
+            return unsafe { plane_diffs_finite_simd(elev) };
         }
     }
     let mut lo = f32::INFINITY;
@@ -321,132 +319,35 @@ fn plane_diffs_finite(elev: &[f32]) -> bool {
     (hi - lo).is_finite()
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn plane_diffs_finite_wasm(elev: &[f32]) -> bool {
-    use core::arch::wasm32::*;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn plane_diffs_finite_simd(elev: &[f32]) -> bool {
+    use crate::simd_f32::ops;
     unsafe {
-        let mut vmin = f32x4_splat(f32::INFINITY);
-        let mut vmax = f32x4_splat(f32::NEG_INFINITY);
-        let mut vfin = f32x4_splat(0.0);
+        let mut vmin = ops::splat(f32::INFINITY);
+        let mut vmax = ops::splat(f32::NEG_INFINITY);
+        let mut vfin = ops::splat(0.0);
         let ptr = elev.as_ptr();
         let n = elev.len();
+        let step = 2 * ops::LANES;
         let mut i = 0usize;
-        while i + 8 <= n {
-            let v0 = v128_load(ptr.add(i) as *const v128);
-            let v1 = v128_load(ptr.add(i + 4) as *const v128);
-            vfin = f32x4_add(vfin, f32x4_add(f32x4_sub(v0, v0), f32x4_sub(v1, v1)));
-            vmin = f32x4_pmin(vmin, f32x4_pmin(v0, v1));
-            vmax = f32x4_pmax(vmax, f32x4_pmax(v0, v1));
-            i += 8;
+        while i + step <= n {
+            let v0 = ops::load(ptr.add(i));
+            let v1 = ops::load(ptr.add(i + ops::LANES));
+            vfin = ops::add(vfin, ops::add(ops::sub(v0, v0), ops::sub(v1, v1)));
+            vmin = ops::min(vmin, ops::min(v0, v1));
+            vmax = ops::max(vmax, ops::max(v0, v1));
+            i += step;
         }
-        let mut fin_arr = [0.0f32; 4];
-        v128_store(fin_arr.as_mut_ptr() as *mut v128, vfin);
-        if !(fin_arr[0] + fin_arr[1] + fin_arr[2] + fin_arr[3]).is_finite() {
+        if !ops::hsum(vfin).is_finite() {
             return false;
         }
-        let mut lo_arr = [0.0f32; 4];
-        let mut hi_arr = [0.0f32; 4];
-        v128_store(lo_arr.as_mut_ptr() as *mut v128, vmin);
-        v128_store(hi_arr.as_mut_ptr() as *mut v128, vmax);
-        let mut lo = lo_arr[0].min(lo_arr[1]).min(lo_arr[2]).min(lo_arr[3]);
-        let mut hi = hi_arr[0].max(hi_arr[1]).max(hi_arr[2]).max(hi_arr[3]);
-        while i < n {
-            let v = *ptr.add(i);
-            if !v.is_finite() {
-                return false;
-            }
-            if v < lo {
-                lo = v;
-            }
-            if v > hi {
-                hi = v;
-            }
-            i += 1;
-        }
-        (hi - lo).is_finite()
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn plane_diffs_finite_neon(elev: &[f32]) -> bool {
-    use std::arch::aarch64::*;
-    unsafe {
-        let mut vmin = vdupq_n_f32(f32::INFINITY);
-        let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
-        let mut vfin = vdupq_n_f32(0.0);
-        let ptr = elev.as_ptr();
-        let n = elev.len();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            let v0 = vld1q_f32(ptr.add(i));
-            let v1 = vld1q_f32(ptr.add(i + 4));
-            vfin = vaddq_f32(vfin, vaddq_f32(vsubq_f32(v0, v0), vsubq_f32(v1, v1)));
-            vmin = vminq_f32(vmin, vminq_f32(v0, v1));
-            vmax = vmaxq_f32(vmax, vmaxq_f32(v0, v1));
-            i += 8;
-        }
-        if !vaddvq_f32(vfin).is_finite() {
-            return false;
-        }
-        let mut lo = vminvq_f32(vmin);
-        let mut hi = vmaxvq_f32(vmax);
-        while i < n {
-            let v = *ptr.add(i);
-            if !v.is_finite() {
-                return false;
-            }
-            if v < lo {
-                lo = v;
-            }
-            if v > hi {
-                hi = v;
-            }
-            i += 1;
-        }
-        (hi - lo).is_finite()
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn plane_diffs_finite_avx2(elev: &[f32]) -> bool {
-    use std::arch::x86_64::*;
-    unsafe {
-        let mut vmin = _mm256_set1_ps(f32::INFINITY);
-        let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-        let mut vfin = _mm256_setzero_ps();
-        let ptr = elev.as_ptr();
-        let n = elev.len();
-        let mut i = 0usize;
-        while i + 16 <= n {
-            let v0 = _mm256_loadu_ps(ptr.add(i));
-            let v1 = _mm256_loadu_ps(ptr.add(i + 8));
-            let d0 = _mm256_sub_ps(v0, v0);
-            let d1 = _mm256_sub_ps(v1, v1);
-            vfin = _mm256_add_ps(vfin, _mm256_add_ps(d0, d1));
-            vmin = _mm256_min_ps(vmin, _mm256_min_ps(v0, v1));
-            vmax = _mm256_max_ps(vmax, _mm256_max_ps(v0, v1));
-            i += 16;
-        }
-        let mut fin_arr = [0.0f32; 8];
-        _mm256_storeu_ps(fin_arr.as_mut_ptr(), vfin);
-        if !fin_arr.iter().copied().sum::<f32>().is_finite() {
-            return false;
-        }
-        let mut lo_arr = [0.0f32; 8];
-        let mut hi_arr = [0.0f32; 8];
-        _mm256_storeu_ps(lo_arr.as_mut_ptr(), vmin);
-        _mm256_storeu_ps(hi_arr.as_mut_ptr(), vmax);
-        let mut lo = lo_arr[0];
-        let mut hi = hi_arr[0];
-        for k in 1..8 {
-            if lo_arr[k] < lo {
-                lo = lo_arr[k];
-            }
-            if hi_arr[k] > hi {
-                hi = hi_arr[k];
-            }
-        }
+        let mut lo = ops::hmin(vmin);
+        let mut hi = ops::hmax(vmax);
         while i < n {
             let v = *ptr.add(i);
             if !v.is_finite() {
@@ -666,371 +567,7 @@ mod simd {
         FlatOp, FlatTap, OpennessKind, RAD_TO_DEG, RayPattern, TapKind, shadow_lit_from_max_tan,
     };
 
-    #[cfg(target_arch = "aarch64")]
-    pub(super) mod ops {
-        use std::arch::aarch64::*;
-
-        pub(super) const LANES: usize = 4;
-        pub(super) type V = float32x4_t;
-        pub(super) type Mask = uint32x4_t;
-
-        #[inline(always)]
-        pub(super) unsafe fn splat(x: f32) -> V {
-            unsafe { vdupq_n_f32(x) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn load(ptr: *const f32) -> V {
-            unsafe { vld1q_f32(ptr) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn store(ptr: *mut f32, v: V) {
-            unsafe { vst1q_f32(ptr, v) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn add(a: V, b: V) -> V {
-            unsafe { vaddq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn sub(a: V, b: V) -> V {
-            unsafe { vsubq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn mul(a: V, b: V) -> V {
-            unsafe { vmulq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn div(a: V, b: V) -> V {
-            unsafe { vdivq_f32(a, b) }
-        }
-        /// Computes `a * b + c`.
-        #[inline(always)]
-        pub(super) unsafe fn fma(a: V, b: V, c: V) -> V {
-            unsafe { vfmaq_f32(c, a, b) }
-        }
-        /// Computes `c - a * b`.
-        #[inline(always)]
-        pub(super) unsafe fn fnmadd(a: V, b: V, c: V) -> V {
-            unsafe { vfmsq_f32(c, a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn max(a: V, b: V) -> V {
-            unsafe { vmaxq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn min(a: V, b: V) -> V {
-            unsafe { vminq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn abs_and_sign(x: V) -> (V, Mask) {
-            unsafe {
-                let sign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x8000_0000));
-                (vabsq_f32(x), sign)
-            }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn apply_sign(x: V, sign: Mask) -> V {
-            unsafe { vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(x), sign)) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn gt(a: V, b: V) -> Mask {
-            unsafe { vcgtq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn ge(a: V, b: V) -> Mask {
-            unsafe { vcgeq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn le(a: V, b: V) -> Mask {
-            unsafe { vcleq_f32(a, b) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn select(mask: Mask, if_true: V, if_false: V) -> V {
-            unsafe { vbslq_f32(mask, if_true, if_false) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn all_true(mask: Mask) -> bool {
-            unsafe { vminvq_u32(mask) != 0 }
-        }
-        /// `max_tan / sqrt(1 + max_tan^2)` using NEON `vrsqrteq_f32` + 2 Newton-Raphson steps (~24-bit).
-        #[inline(always)]
-        pub(super) unsafe fn sin_atan_nonneg(max_tan: V) -> V {
-            unsafe {
-                let v_one = vdupq_n_f32(1.0);
-                let x2_1 = vfmaq_f32(v_one, max_tan, max_tan);
-                let r0 = vrsqrteq_f32(x2_1);
-                let r1 = vmulq_f32(r0, vrsqrtsq_f32(vmulq_f32(x2_1, r0), r0));
-                let r2 = vmulq_f32(r1, vrsqrtsq_f32(vmulq_f32(x2_1, r1), r1));
-                let res = vmulq_f32(max_tan, r2);
-                let huge = vcgtq_f32(max_tan, vdupq_n_f32(1e18));
-                vbslq_f32(huge, v_one, res)
-            }
-        }
-        /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
-        #[inline(always)]
-        pub(super) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
-            unsafe {
-                let l0 = vld1q_f32(p);
-                let l1 = vld1q_f32(p.add(4));
-                let l2 = vld1q_f32(p.add(8));
-                let l3 = vld1q_f32(p.add(12));
-                let r0 = vextq_f32::<1>(l0, l1);
-                let r1 = vextq_f32::<1>(l1, l2);
-                let r2 = vextq_f32::<1>(l2, l3);
-                let r3 = vld1q_f32(p.add(13));
-                ([l0, l1, l2, l3], [r0, r1, r2, r3])
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) mod ops {
-        use std::arch::x86_64::*;
-
-        pub(super) const LANES: usize = 8;
-        pub(super) type V = __m256;
-        pub(super) type Mask = __m256;
-
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn splat(x: f32) -> V {
-            _mm256_set1_ps(x)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn load(ptr: *const f32) -> V {
-            unsafe { _mm256_loadu_ps(ptr) }
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn store(ptr: *mut f32, v: V) {
-            unsafe { _mm256_storeu_ps(ptr, v) }
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn add(a: V, b: V) -> V {
-            _mm256_add_ps(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn sub(a: V, b: V) -> V {
-            _mm256_sub_ps(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn mul(a: V, b: V) -> V {
-            _mm256_mul_ps(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn div(a: V, b: V) -> V {
-            _mm256_div_ps(a, b)
-        }
-        /// Computes `a * b + c`.
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn fma(a: V, b: V, c: V) -> V {
-            _mm256_fmadd_ps(a, b, c)
-        }
-        /// Computes `c - a * b`.
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn fnmadd(a: V, b: V, c: V) -> V {
-            _mm256_fnmadd_ps(a, b, c)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn max(a: V, b: V) -> V {
-            _mm256_max_ps(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn min(a: V, b: V) -> V {
-            _mm256_min_ps(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn abs_and_sign(x: V) -> (V, Mask) {
-            let sign_mask = _mm256_set1_ps(-0.0);
-            (_mm256_andnot_ps(sign_mask, x), _mm256_and_ps(x, sign_mask))
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn apply_sign(x: V, sign: Mask) -> V {
-            _mm256_or_ps(x, sign)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn gt(a: V, b: V) -> Mask {
-            _mm256_cmp_ps::<_CMP_GT_OQ>(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn ge(a: V, b: V) -> Mask {
-            _mm256_cmp_ps::<_CMP_GE_OQ>(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn le(a: V, b: V) -> Mask {
-            _mm256_cmp_ps::<_CMP_LE_OQ>(a, b)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn select(mask: Mask, if_true: V, if_false: V) -> V {
-            _mm256_blendv_ps(if_false, if_true, mask)
-        }
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn all_true(mask: Mask) -> bool {
-            _mm256_movemask_ps(mask) == 0xff
-        }
-        /// `max_tan / sqrt(1 + max_tan^2)` using `_mm256_rsqrt_ps` + 1 Newton-Raphson step (~23-bit).
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn sin_atan_nonneg(max_tan: V) -> V {
-            let v_one = _mm256_set1_ps(1.0);
-            let v_half = _mm256_set1_ps(0.5);
-            let v_three_half = _mm256_set1_ps(1.5);
-            let x2_1 = _mm256_fmadd_ps(max_tan, max_tan, v_one);
-            let r0 = _mm256_rsqrt_ps(x2_1);
-            let r = _mm256_mul_ps(
-                r0,
-                _mm256_fnmadd_ps(_mm256_mul_ps(v_half, x2_1), _mm256_mul_ps(r0, r0), v_three_half),
-            );
-            let res = _mm256_mul_ps(max_tan, r);
-            let huge = _mm256_cmp_ps::<_CMP_GT_OQ>(max_tan, _mm256_set1_ps(1e18));
-            _mm256_blendv_ps(res, v_one, huge)
-        }
-        /// Load 4 consecutive 8-lane vectors and their +1-shifted right neighbors.
-        #[target_feature(enable = "avx2", enable = "fma")]
-        #[inline]
-        pub(super) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
-            unsafe {
-                (
-                    [
-                        _mm256_loadu_ps(p),
-                        _mm256_loadu_ps(p.add(8)),
-                        _mm256_loadu_ps(p.add(16)),
-                        _mm256_loadu_ps(p.add(24)),
-                    ],
-                    [
-                        _mm256_loadu_ps(p.add(1)),
-                        _mm256_loadu_ps(p.add(9)),
-                        _mm256_loadu_ps(p.add(17)),
-                        _mm256_loadu_ps(p.add(25)),
-                    ],
-                )
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    pub(super) mod ops {
-        use core::arch::wasm32::*;
-
-        pub(super) const LANES: usize = 4;
-        pub(super) type V = v128;
-        pub(super) type Mask = v128;
-
-        #[inline(always)]
-        pub(super) unsafe fn splat(x: f32) -> V {
-            f32x4_splat(x)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn load(ptr: *const f32) -> V {
-            unsafe { v128_load(ptr as *const v128) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn store(ptr: *mut f32, v: V) {
-            unsafe { v128_store(ptr as *mut v128, v) }
-        }
-        #[inline(always)]
-        pub(super) unsafe fn add(a: V, b: V) -> V {
-            f32x4_add(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn sub(a: V, b: V) -> V {
-            f32x4_sub(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn mul(a: V, b: V) -> V {
-            f32x4_mul(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn div(a: V, b: V) -> V {
-            f32x4_div(a, b)
-        }
-        /// Computes `a * b + c`.
-        #[inline(always)]
-        pub(super) unsafe fn fma(a: V, b: V, c: V) -> V {
-            f32x4_add(f32x4_mul(a, b), c)
-        }
-        /// Computes `c - a * b`.
-        #[inline(always)]
-        pub(super) unsafe fn fnmadd(a: V, b: V, c: V) -> V {
-            f32x4_sub(c, f32x4_mul(a, b))
-        }
-        #[inline(always)]
-        pub(super) unsafe fn max(a: V, b: V) -> V {
-            f32x4_pmax(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn min(a: V, b: V) -> V {
-            f32x4_pmin(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn abs_and_sign(x: V) -> (V, Mask) {
-            let sign = v128_and(x, u32x4_splat(0x8000_0000));
-            (f32x4_abs(x), sign)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn apply_sign(x: V, sign: Mask) -> V {
-            v128_or(x, sign)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn gt(a: V, b: V) -> Mask {
-            f32x4_gt(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn ge(a: V, b: V) -> Mask {
-            f32x4_ge(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn le(a: V, b: V) -> Mask {
-            f32x4_le(a, b)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn select(mask: Mask, if_true: V, if_false: V) -> V {
-            v128_bitselect(if_true, if_false, mask)
-        }
-        #[inline(always)]
-        pub(super) unsafe fn all_true(mask: Mask) -> bool {
-            u32x4_all_true(mask)
-        }
-        /// `max_tan / sqrt(1 + max_tan^2)` using WASM SIMD128 `f32x4_sqrt` + `f32x4_div`.
-        #[inline(always)]
-        pub(super) unsafe fn sin_atan_nonneg(max_tan: V) -> V {
-            let v_one = f32x4_splat(1.0);
-            let denom = f32x4_sqrt(f32x4_add(v_one, f32x4_mul(max_tan, max_tan)));
-            let res = f32x4_div(max_tan, denom);
-            let huge = f32x4_gt(max_tan, f32x4_splat(1e18));
-            v128_bitselect(v_one, res, huge)
-        }
-        /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
-        #[inline(always)]
-        pub(super) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
-            unsafe {
-                let l0 = v128_load(p as *const v128);
-                let l1 = v128_load(p.add(4) as *const v128);
-                let l2 = v128_load(p.add(8) as *const v128);
-                let l3 = v128_load(p.add(12) as *const v128);
-                let r0 = u32x4_shuffle::<1, 2, 3, 4>(l0, l1);
-                let r1 = u32x4_shuffle::<1, 2, 3, 4>(l1, l2);
-                let r2 = u32x4_shuffle::<1, 2, 3, 4>(l2, l3);
-                let r3 = v128_load(p.add(13) as *const v128);
-                ([l0, l1, l2, l3], [r0, r1, r2, r3])
-            }
-        }
-    }
+    use crate::simd_f32::ops;
 
     #[cfg(test)]
     pub(super) const LANES: usize = ops::LANES;
