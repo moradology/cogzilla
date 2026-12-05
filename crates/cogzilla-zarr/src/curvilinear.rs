@@ -344,6 +344,46 @@ impl CurvilinearGrid2D {
         eval_quad_forward(p00, p10, p01, p11, s, t, self.is_geographic)
     }
 
+    /// Outer cell footprint corners `[(col, row), (col+1, row), (col+1, row+1), (col, row+1)]`
+    /// in native CRS coordinates.
+    ///
+    /// Returns `None` if `(col, row)` is out of bounds, its cell center is non-finite, no adjacent
+    /// coordinate quad is valid, or any outer corner evaluates to a non-finite coordinate.
+    pub fn cell_corners(&self, col: u32, row: u32) -> Option<[(f64, f64); 4]> {
+        if col >= self.width || row >= self.height {
+            return None;
+        }
+        let w = self.width as usize;
+        let c = col as usize;
+        let r = row as usize;
+        let center_idx = r * w + c;
+        if !(self.xs[center_idx].is_finite() && self.ys[center_idx].is_finite()) {
+            return None;
+        }
+        let ci = c as isize;
+        let ri = r as isize;
+        let has_valid_quad = self.quad_is_valid(ci - 1, ri - 1)
+            || self.quad_is_valid(ci, ri - 1)
+            || self.quad_is_valid(ci - 1, ri)
+            || self.quad_is_valid(ci, ri);
+        if !has_valid_quad {
+            return None;
+        }
+        let cf = col as f64;
+        let rf = row as f64;
+        let corners = [
+            self.pixel_to_crs(cf, rf),
+            self.pixel_to_crs(cf + 1.0, rf),
+            self.pixel_to_crs(cf + 1.0, rf + 1.0),
+            self.pixel_to_crs(cf, rf + 1.0),
+        ];
+        if corners.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+            Some(corners)
+        } else {
+            None
+        }
+    }
+
     fn find_nearest_valid_quad(&self, ix0: usize, iy0: usize, u: f64, v: f64) -> Option<(usize, usize)> {
         let mut best: Option<(f64, usize, usize)> = None;
         for dy in -1isize..=1 {
@@ -1742,38 +1782,63 @@ fn aabb3_intersects(a: &[f64; 6], b: &[f64; 6]) -> bool {
 }
 
 fn sphere_aabb_for_lonlat_bbox(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> [f64; 6] {
-    let lon_span = (max_lon - min_lon).abs();
-    let la0 = min_lat.clamp(-90.0, 90.0);
-    let la1 = max_lat.clamp(-90.0, 90.0);
-    if lon_span >= 180.0 {
-        // Wide box: conservative latitude band on unit sphere
-        let min_z = la0.to_radians().sin();
-        let max_z = la1.to_radians().sin();
-        let max_r = la0.abs().min(la1.abs()).to_radians().cos().max(if la0 <= 0.0 && la1 >= 0.0 { 1.0 } else { 0.0 });
-        return [-max_r, -max_r, min_z - 1e-4, max_r, max_r, max_z + 1e-4];
-    }
-    let mut mn = [f64::INFINITY; 3];
-    let mut mx = [f64::NEG_INFINITY; 3];
-    let steps = 4usize;
-    for j in 0..=steps {
-        let lat = la0 + (la1 - la0) * (j as f64 / steps as f64);
-        for i in 0..=steps {
-            let lon = min_lon + (max_lon - min_lon) * (i as f64 / steps as f64);
-            let u = lonlat_to_unit(lon, lat);
-            for k in 0..3 {
-                mn[k] = mn[k].min(u[k]);
-                mx[k] = mx[k].max(u[k]);
-            }
+    let la0 = min_lat.min(max_lat).clamp(-90.0, 90.0);
+    let la1 = min_lat.max(max_lat).clamp(-90.0, 90.0);
+    let lo0 = min_lon.min(max_lon);
+    let lo1 = min_lon.max(max_lon);
+
+    let min_z = la0.to_radians().sin();
+    let max_z = la1.to_radians().sin();
+    let c0 = la0.to_radians().cos().max(0.0);
+    let c1 = la1.to_radians().cos().max(0.0);
+    let r_min = c0.min(c1);
+    let r_max = if la0 <= 0.0 && la1 >= 0.0 {
+        1.0
+    } else {
+        c0.max(c1)
+    };
+
+    let contains_angle = |angle_deg: f64| -> bool {
+        ((lo0 - angle_deg) / 360.0).ceil() <= ((lo1 - angle_deg) / 360.0).floor()
+    };
+
+    let (cos_min, cos_max, sin_min, sin_max) = if (lo1 - lo0) >= 360.0 {
+        (-1.0_f64, 1.0_f64, -1.0_f64, 1.0_f64)
+    } else {
+        let (s0, k0) = lo0.to_radians().sin_cos();
+        let (s1, k1) = lo1.to_radians().sin_cos();
+        let mut cmin = k0.min(k1);
+        let mut cmax = k0.max(k1);
+        let mut smin = s0.min(s1);
+        let mut smax = s0.max(s1);
+        if contains_angle(0.0) {
+            cmax = 1.0;
         }
-    }
-    let pad = 0.05;
+        if contains_angle(180.0) {
+            cmin = -1.0;
+        }
+        if contains_angle(90.0) {
+            smax = 1.0;
+        }
+        if contains_angle(270.0) {
+            smin = -1.0;
+        }
+        (cmin, cmax, smin, smax)
+    };
+
+    let min_x = if cos_min < 0.0 { r_max * cos_min } else { r_min * cos_min };
+    let max_x = if cos_max > 0.0 { r_max * cos_max } else { r_min * cos_max };
+    let min_y = if sin_min < 0.0 { r_max * sin_min } else { r_min * sin_min };
+    let max_y = if sin_max > 0.0 { r_max * sin_max } else { r_min * sin_max };
+
+    const EPS: f64 = 1e-6;
     [
-        mn[0] - pad,
-        mn[1] - pad,
-        mn[2] - pad,
-        mx[0] + pad,
-        mx[1] + pad,
-        mx[2] + pad,
+        min_x - EPS,
+        min_y - EPS,
+        min_z - EPS,
+        max_x + EPS,
+        max_y + EPS,
+        max_z + EPS,
     ]
 }
 
