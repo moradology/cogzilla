@@ -105,6 +105,7 @@ pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     )))
 }
 
+#[cfg(feature = "parquet")]
 fn non_wgs84_epsg(code: u16, label: &str) -> Result<Option<CrsModel>, TilerError> {
     let model = CrsModel::from_epsg(code)
         .map_err(|e| TilerError::BadRequest(format!("unsupported {label} EPSG:{code}: {e}")))?;
