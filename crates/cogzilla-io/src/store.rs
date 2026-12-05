@@ -205,6 +205,24 @@ use crate::limiter::{AimdLimiter, OriginLimiterPool, upstream_origin_key};
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+
+/// Reuse the strip when the first remote read already contains the whole object.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn prefetched_single_strip(index: &CogIndex, response: &crate::RangeResponse) -> Option<bytes::Bytes> {
+    let len = response.bytes.len() as u64;
+    if response.total_size != Some(len) || len > INITIAL_HEADER_FETCH_BYTES {
+        return None;
+    }
+    let [ifd] = &index.ifds[..] else { return None };
+    if !ifd.is_stripped || ifd.mask_ifd.is_some() || !ifd.extra_samples.is_empty() {
+        return None;
+    }
+    let ([offset], [count]) = (&ifd.tile_offsets[..], &ifd.tile_byte_counts[..]) else { return None };
+    let start = usize::try_from(*offset).ok()?;
+    let end = start.checked_add(*count as usize)?;
+    (*count != 0 && end <= response.bytes.len()).then(|| response.bytes.slice(start..end))
+}
+
 /// Maximum cumulative bytes fetched during incremental TIFF header/IFD discovery
 /// (`open_cog_with_store` and `CogStore` remote open).
 pub const MAX_HEADER_DISCOVERY_BYTES: u64 = 32 * 1024 * 1024;
@@ -3649,10 +3667,10 @@ impl CogStore {
             let guard = self.inner.uri_flights.guard(uri.to_string(), my_flight);
             let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
-            let open_res: Result<Arc<OpenedCog>, IoError> = async {
+            let open_res: Result<_, IoError> = async {
                 let source = self.open_source_unchecked(uri)?;
 
-                let (index, freshness) = match &source {
+                let (index, freshness, prefetched_strip) = match &source {
                     CogSource::LocalFile { .. } => {
                         let local_path = crate::backend::resolve_local_or_reject_scheme(uri)?;
                         let meta = source.local_metadata()?.ok_or_else(|| {
@@ -3665,7 +3683,7 @@ impl CogStore {
                             mtime: meta.modified().ok(),
                             inode: file_inode(&meta),
                         };
-                        (idx, fresh)
+                        (idx, fresh, None)
                     }
                     CogSource::RemoteS3 { .. }
                     | CogSource::RemoteHttp { .. }
@@ -3675,12 +3693,12 @@ impl CogStore {
                         // array lies further in the file (e.g. non-COG GeoTIFFs with trailing IFDs),
                         // jump directly to its offset with a bounded range request instead of
                         // downloading the intervening pixel data.
-                        let first_resp = source
+                        let mut first_resp = source
                             .fetch_range_with_meta(0, INITIAL_HEADER_FETCH_BYTES, None)
                             .await?;
                         let validator = crate::backend::RemoteValidator {
-                            etag: first_resp.etag,
-                            last_modified: first_resp.last_modified,
+                            etag: first_resp.etag.take(),
+                            last_modified: first_resp.last_modified.take(),
                         };
                         let source_ref = &source;
                         let validator_ref = &validator;
@@ -3705,7 +3723,12 @@ impl CogStore {
                             last_checked_ms: AtomicU64::new(0),
                             revalidate_lock: tokio::sync::Mutex::new(()),
                         };
-                        (idx, fresh)
+                        let strip = if self.raw_cache.is_enabled() {
+                            prefetched_single_strip(&idx, &first_resp)
+                        } else {
+                            None
+                        };
+                        (idx, fresh, strip)
                     }
                 };
 
@@ -3716,7 +3739,7 @@ impl CogStore {
                     SourceFreshness::Local { .. } => None,
                 };
                 let n_ifds = index.ifds.len();
-                Ok(Arc::new(OpenedCog {
+                let cog = Arc::new(OpenedCog {
                     id,
                     source_id: id,
                     sparse_fill,
@@ -3729,15 +3752,20 @@ impl CogStore {
                     ),
                     source: Some(source),
                     freshness: Some(freshness),
-                }))
+                });
+                Ok((cog, prefetched_strip))
             }
             .await;
 
             match open_res {
-                Ok(cog) => {
+                Ok((cog, prefetched_strip)) => {
                     let published = guard
                         .finish(Ok(Arc::clone(&cog)), |c| {
                             if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                                if let Some(strip) = &prefetched_strip {
+                                    let key = BlockKey { dataset_id: c.id, ifd_idx: 0, tile_idx: 0 };
+                                    self.raw_cache.put_prefetched_strip(key, strip);
+                                }
                                 self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c));
                                 true
                             } else {
@@ -7920,6 +7948,52 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             .await
             .unwrap();
         assert_eq!(status, crate::UriFreshness::Unknown);
+    }
+
+    #[tokio::test]
+    async fn small_remote_strip_reuses_header_bytes_for_its_source_generation() {
+        use crate::test_http::{MockHttpServer, MockResponse};
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64_with_options};
+        use std::sync::atomic::AtomicU8;
+
+        let make_strip = |size: u32, value| {
+            write_geotiff_typed_f64_with_options(
+                &vec![value; (size * size) as usize],
+                1,
+                SampleType::Uint8,
+                GeoTiffGridSpec::uncompressed(size, size, [0.0, 0.0, 1.0, 1.0], 4326, false),
+            )
+        };
+        let strips = [make_strip(32, 7.0), make_strip(32, 19.0), make_strip(512, 31.0)];
+        let version = Arc::new(AtomicU8::new(0));
+        let server = MockHttpServer::spawn({
+            let version = Arc::clone(&version);
+            move |req| {
+                let current = version.load(Ordering::Relaxed);
+                MockResponse::range_bytes(&req, &strips[current as usize])
+                    .header("ETag", format!("\"strip-{current}\""))
+            }
+        }).await;
+        let uri = format!("{}/strip.tif", server.url());
+        let store = CogStore::new(4 * 1024 * 1024);
+        let mut previous = None;
+        for (revision, value, gets) in [(0, 7, 1), (1, 19, 1), (2, 31, 2)] {
+            version.store(revision, Ordering::Relaxed);
+            if let Some(id) = previous {
+                store.invalidate_uri(&uri, Some(id));
+            }
+            let before = server.hits();
+            let cog = store.open_uri(&uri).await.unwrap();
+            assert_ne!(Some(cog.source_id), previous);
+            let blocks = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+            let cogzilla_codec::BandData::U8 { data, .. } = &blocks[0].as_ref().unwrap().bands[0].data else {
+                panic!("expected an unsigned byte strip");
+            };
+            assert!(data.iter().all(|&sample| sample == value));
+            assert_eq!(server.hits() - before, gets, "revision {revision}");
+            previous = Some(cog.source_id);
+        }
     }
 
     #[tokio::test]
