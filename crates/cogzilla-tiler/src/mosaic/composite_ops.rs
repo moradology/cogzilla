@@ -764,6 +764,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
     let dst_crs = CrsModel::Geographic;
+    let mut tracker = SceneErrorTracker::default();
 
     if let Some(mask) = poly_mask
         && opts.width.is_none()
@@ -772,7 +773,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         && scenes.iter().all(|s| s.len() == 1)
     {
         let mut opened: Vec<(String, Arc<OpenedCog>)> = Vec::with_capacity(scenes.len());
-        let mut open_tracker = SceneErrorTracker::default();
         for scene in scenes {
             let u = &scene[0];
             match tiler
@@ -781,11 +781,11 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 .map(|c| tiler.store.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => opened.push((u.clone(), c)),
-                Err(e) => open_tracker.record_open_error(scene, e, true, false)?,
+                Err(e) => tracker.record_open_error(scene, e, true, false)?,
             }
         }
         if opened.is_empty() {
-            return Err(open_tracker.last_err.unwrap_or_else(|| {
+            return Err(tracker.last_err.unwrap_or_else(|| {
                 TilerError::NotFound("no readable mosaic scenes intersect requested bounds".into())
             }));
         }
@@ -815,7 +815,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         )
         .await?
         {
-            return Ok((exact.0, exact.1, open_tracker.failed_assets));
+            return Ok((exact.0, exact.1, tracker.failed_assets));
         }
     }
 
@@ -829,11 +829,16 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
-    let mut tracker = SceneErrorTracker::default();
+    // Scenes the exact fast path already failed to open stay recorded in `tracker` (so they still
+    // reach `X-Failed-Assets` when `First` finishes early) and are not re-fetched here.
+    let fast_path_failed = tracker.failed_assets.len();
 
     for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
+        }
+        if scene.first().is_some_and(|u| tracker.failed_assets[..fast_path_failed].contains(u)) {
+            continue;
         }
         let Some(cogs) =
             try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker).await?

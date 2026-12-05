@@ -1,6 +1,7 @@
 //! Thin HTTP/NDJSON facade over [`crate::api::statistics`] and
 //! [`cogzilla_tiler::zonal_ext::zones`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use cogzilla_tiler::deps::proj::CrsModel;
@@ -19,21 +20,30 @@ use crate::http::request_helpers::fc_worker_count;
 pub(super) use core_stats::{reject_zones_url_with_body, wants_ndjson};
 pub(super) use core_zones::intersect_dataset_and_query_bbox;
 
-/// Assets skipped as unreadable across every per-geometry statistics computation of one
-/// request, surfaced on the finished response as `X-Failed-Assets` with `no-store`.
+/// Distinct assets skipped as unreadable across every per-geometry statistics computation of
+/// one request, in first-seen order, surfaced on the finished response as `X-Failed-Assets`
+/// with `no-store`.
 #[derive(Clone, Default)]
-pub(super) struct FailedAssetSink(Arc<std::sync::Mutex<Vec<String>>>);
+pub(super) struct FailedAssetSink(Arc<std::sync::Mutex<(Vec<String>, HashSet<String>)>>);
 
 impl FailedAssetSink {
     pub(super) fn extend(&self, failed: Vec<String>) {
-        if !failed.is_empty() {
-            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(failed);
+        if failed.is_empty() {
+            return;
+        }
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (order, seen) = &mut *guard;
+        for label in failed {
+            if !seen.contains(&label) {
+                seen.insert(label.clone());
+                order.push(label);
+            }
         }
     }
 
     pub(super) fn attach(&self, resp: &mut Resp) {
-        let failed = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::tile_cache::attach_failed_assets(resp, &failed);
+        let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tile_cache::attach_failed_assets(resp, &guard.0);
     }
 }
 

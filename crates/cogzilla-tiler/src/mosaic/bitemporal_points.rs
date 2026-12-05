@@ -302,7 +302,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(
+            let sampled = sample_cog_points_at_ifd(
                 ctx,
                 &cog,
                 ifd_idx,
@@ -313,7 +313,12 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 None,
                 max_batch_blocks,
             )
-            .await?;
+            .await;
+            let Some(mat) =
+                tracker.observe_render(sampled, std::slice::from_ref(&asset_url), true)?
+            else {
+                continue;
+            };
             if ref_names.is_none() {
                 ref_names = Some(mat.band_names.clone());
             }
