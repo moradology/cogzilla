@@ -13,7 +13,9 @@ use sha2::Sha256;
 use crate::error::{IoError, IoMetrics};
 pub use crate::retry::read_response_capped;
 use crate::limiter::AimdLimiter;
-use crate::s3::{CredentialError, attach_credential_diagnostic, format_reqwest_error};
+use crate::s3::{
+    CREDENTIAL_FETCH_STAGES, CredentialError, attach_credential_diagnostic, fetch_credential_text,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -383,34 +385,22 @@ pub async fn exchange_gcs_service_account_token(
     let body = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}"
     );
-    let resp = client
-        .post(&sa.token_uri)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .timeout(Duration::from_secs(5))
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| CredentialError::new("gcs-sa", "request", format_reqwest_error(e)))?;
-    if !resp.status().is_success() {
-        return Err(CredentialError::new(
-            "gcs-sa",
-            "status",
-            format!("OAuth2 token endpoint returned HTTP {}", resp.status().as_u16()),
-        ));
-    }
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CredentialError::new("gcs-sa", "body", format_reqwest_error(e)))?;
-    let tok = extract_json_str(&text, "access_token")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CredentialError::new(
-                "gcs-sa",
-                "parse",
-                "malformed OAuth2 JSON response (missing access_token)",
-            )
-        })?;
+    let text = fetch_credential_text(
+        client
+            .post(&sa.token_uri)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .timeout(Duration::from_secs(5))
+            .body(body),
+        "gcs-sa",
+        CREDENTIAL_FETCH_STAGES,
+        "OAuth2 token endpoint",
+    )
+    .await?;
+    let tok = require_access_token(
+        &text,
+        "gcs-sa",
+        "malformed OAuth2 JSON response (missing access_token)",
+    )?;
     let ttl = extract_json_u64(&text, "expires_in").unwrap_or(3600);
     Ok((tok, ttl))
 }
@@ -549,33 +539,21 @@ impl SingleflightTokenCache {
 }
 
 async fn fetch_gcs_metadata_token(client: &reqwest::Client) -> Result<(String, u64), CredentialError> {
-    let resp = client
-        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
-        .header("Metadata-Flavor", "Google")
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map_err(|e| CredentialError::new("gcs-metadata", "request", format_reqwest_error(e)))?;
-    if !resp.status().is_success() {
-        return Err(CredentialError::new(
-            "gcs-metadata",
-            "status",
-            format!("GCE metadata server returned HTTP {}", resp.status().as_u16()),
-        ));
-    }
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CredentialError::new("gcs-metadata", "body", format_reqwest_error(e)))?;
-    let tok = extract_json_str(&text, "access_token")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CredentialError::new(
-                "gcs-metadata",
-                "parse",
-                "malformed GCE metadata JSON response (missing access_token)",
-            )
-        })?;
+    let text = fetch_credential_text(
+        client
+            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+            .header("Metadata-Flavor", "Google")
+            .timeout(Duration::from_secs(2)),
+        "gcs-metadata",
+        CREDENTIAL_FETCH_STAGES,
+        "GCE metadata server",
+    )
+    .await?;
+    let tok = require_access_token(
+        &text,
+        "gcs-metadata",
+        "malformed GCE metadata JSON response (missing access_token)",
+    )?;
     let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
     Ok((tok, ttl))
 }
@@ -724,30 +702,18 @@ async fn fetch_azure_token_with_params(
     } else {
         req = req.header("Metadata", "true");
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| CredentialError::new(provider, "request", format_reqwest_error(e)))?;
-    if !resp.status().is_success() {
-        return Err(CredentialError::new(
-            provider,
-            "status",
-            format!("Azure token endpoint returned HTTP {}", resp.status().as_u16()),
-        ));
-    }
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CredentialError::new(provider, "body", format_reqwest_error(e)))?;
-    let tok = extract_json_str(&text, "access_token")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CredentialError::new(
-                provider,
-                "parse",
-                "malformed Azure token JSON response (missing access_token)",
-            )
-        })?;
+    let text = fetch_credential_text(
+        req,
+        provider,
+        CREDENTIAL_FETCH_STAGES,
+        "Azure token endpoint",
+    )
+    .await?;
+    let tok = require_access_token(
+        &text,
+        provider,
+        "malformed Azure token JSON response (missing access_token)",
+    )?;
     let ttl = extract_json_u64(&text, "expires_on")
         .or_else(|| {
             extract_json_str(&text, "expires_on")
@@ -2034,6 +2000,17 @@ fn format_rfc1123_now() -> String {
 }
 
 /// Top-level keys only. Accepts string values only. Ignores a leading BOM. Invalid JSON returns `None`.
+/// Non-empty `access_token` from a token-endpoint JSON body, else a `parse`-stage error.
+fn require_access_token(
+    text: &str,
+    provider: &'static str,
+    detail: &'static str,
+) -> Result<String, CredentialError> {
+    extract_json_str(text, "access_token")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CredentialError::new(provider, "parse", detail))
+}
+
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
