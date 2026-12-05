@@ -251,14 +251,21 @@ impl ParquetFixtureBuilder {
                 fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
                 fmd.write_i64_field(&mut cm, 7, ch.comp as i64);
                 fmd.write_i64_field(&mut cm, 9, ch.offset);
-                if let (Some(mn), Some(mx)) = (&ch.min_value, &ch.max_value) {
+                if ch.min_value.is_some()
+                    || ch.max_value.is_some()
+                    || ch.null_count.is_some_and(|n| n > 0)
+                {
                     fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
                     let mut st = 0i16;
                     if let Some(nc) = ch.null_count {
                         fmd.write_i64_field(&mut st, 3, nc);
                     }
-                    fmd.write_binary_field(&mut st, 5, mx);
-                    fmd.write_binary_field(&mut st, 6, mn);
+                    if let Some(mx) = &ch.max_value {
+                        fmd.write_binary_field(&mut st, 5, mx);
+                    }
+                    if let Some(mn) = &ch.min_value {
+                        fmd.write_binary_field(&mut st, 6, mn);
+                    }
                     if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double) {
                         fmd.write_i64_field(&mut st, 9, 0);
                     }
