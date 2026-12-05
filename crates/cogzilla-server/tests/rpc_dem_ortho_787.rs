@@ -18,7 +18,7 @@ use cogzilla_io::CogStore;
 use cogzilla_proj::RpcModel;
 use cogzilla_server::engine::TileEngine;
 use cogzilla_tiff::RpcCoeffs;
-use common::{MockHttpRangeServer, TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
+use common::{GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -203,167 +203,33 @@ fn write_f32_tiled_cog(
     tag_50844: Option<&[f64; 92]>,
     pixel_val: impl Fn(u32, u32) -> f32,
 ) {
-    let tile_w = 64u32.min(width);
-    let tile_h = 64u32.min(height);
-    let ntx = width.div_ceil(tile_w);
-    let nty = height.div_ceil(tile_h);
-    let num_tiles = (ntx * nty) as usize;
-    let tile_bytes = (tile_w * tile_h * 4) as usize;
-
-    let num_tags: u16 = 12
-        + if geo_4326.is_some() { 3 } else { 0 }
-        + u16::from(gdal_metadata.is_some())
-        + u16::from(tag_50844.is_some());
-
-    let extra_start = 8u32 + 2 + u32::from(num_tags) * 12 + 4;
-    let mut cur = extra_start;
-    let offsets_off = cur;
-    cur += (num_tiles as u32) * 4;
-    let counts_off = cur;
-    cur += (num_tiles as u32) * 4;
-
-    let geo_offs = if geo_4326.is_some() {
-        let scale_off = cur;
-        cur += 24;
-        let tie_off = cur;
-        cur += 48;
-        let gk_off = cur;
-        cur += 32;
-        Some((scale_off, tie_off, gk_off))
-    } else {
-        None
-    };
-
-    let meta_off = gdal_metadata.map(|s| {
-        let off = cur;
-        cur += s.len() as u32;
-        off
-    });
-    let rpc_off = tag_50844.map(|_| {
-        let off = cur;
-        cur += 92 * 8;
-        off
-    });
-    let data_start = cur;
-
-    let mut tile_offsets = Vec::with_capacity(num_tiles);
-    let mut tile_counts = Vec::with_capacity(num_tiles);
-    let mut payloads = Vec::with_capacity(num_tiles * tile_bytes);
-    let mut tile_cur = data_start;
-
+    let (tile_w, tile_h) = (64u32.min(width), 64u32.min(height));
+    let (ntx, nty) = (width.div_ceil(tile_w), height.div_ceil(tile_h));
+    let mut tiles = Vec::with_capacity((ntx * nty) as usize);
     for ty in 0..nty {
         for tx in 0..ntx {
-            tile_offsets.push(tile_cur);
-            tile_counts.push(tile_bytes as u32);
-            tile_cur += tile_bytes as u32;
+            let mut tile = Vec::with_capacity((tile_w * tile_h * 4) as usize);
             for py in 0..tile_h {
                 for px in 0..tile_w {
-                    let gx = tx * tile_w + px;
-                    let gy = ty * tile_h + py;
-                    let v = if gx < width && gy < height {
-                        pixel_val(gx, gy)
-                    } else {
-                        f32::NAN
-                    };
-                    payloads.extend_from_slice(&v.to_le_bytes());
+                    let (gx, gy) = (tx * tile_w + px, ty * tile_h + py);
+                    let v = if gx < width && gy < height { pixel_val(gx, gy) } else { f32::NAN };
+                    tile.extend_from_slice(&v.to_le_bytes());
                 }
             }
+            tiles.push(tile);
         }
     }
-
-    let mut buf = Vec::with_capacity(tile_cur as usize);
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    buf.extend_from_slice(&num_tags.to_le_bytes());
-
-    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
-        b.extend_from_slice(&tag.to_le_bytes());
-        b.extend_from_slice(&ty.to_le_bytes());
-        b.extend_from_slice(&count.to_le_bytes());
-        b.extend_from_slice(&val.to_le_bytes());
-    };
-
-    // Strict ascending tag order:
-    push_entry(&mut buf, 256, 4, 1, width);
-    push_entry(&mut buf, 257, 4, 1, height);
-    push_entry(&mut buf, 258, 3, 1, 32);
-    push_entry(&mut buf, 259, 3, 1, 1);
-    push_entry(&mut buf, 262, 3, 1, 1);
-    push_entry(&mut buf, 277, 3, 1, 1);
-    push_entry(&mut buf, 284, 3, 1, 1);
-    push_entry(&mut buf, 322, 4, 1, tile_w);
-    push_entry(&mut buf, 323, 4, 1, tile_h);
-    push_entry(
-        &mut buf,
-        324,
-        4,
-        num_tiles as u32,
-        if num_tiles == 1 {
-            tile_offsets[0]
-        } else {
-            offsets_off
-        },
-    );
-    push_entry(
-        &mut buf,
-        325,
-        4,
-        num_tiles as u32,
-        if num_tiles == 1 {
-            tile_counts[0]
-        } else {
-            counts_off
-        },
-    );
-    push_entry(&mut buf, 339, 3, 1, 3); // Float32
-    if let Some((scale_off, tie_off, gk_off)) = geo_offs {
-        push_entry(&mut buf, 33550, 12, 3, scale_off);
-        push_entry(&mut buf, 33922, 12, 6, tie_off);
-        push_entry(&mut buf, 34735, 3, 16, gk_off);
-    }
-    if let (Some(s), Some(off)) = (gdal_metadata, meta_off) {
-        assert!(s.len() > 4);
-        push_entry(&mut buf, 42112, 2, s.len() as u32, off);
-    }
-    if tag_50844.is_some()
-        && let Some(off) = rpc_off
-    {
-        push_entry(&mut buf, 50844, 12, 92, off);
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    for off in &tile_offsets {
-        buf.extend_from_slice(&off.to_le_bytes());
-    }
-    for cnt in &tile_counts {
-        buf.extend_from_slice(&cnt.to_le_bytes());
-    }
-    if let Some([origin_lon, origin_lat, px_w, px_h]) = geo_4326 {
-        for v in [px_w, px_h, 0.0f64] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [0.0f64, 0.0, 0.0, origin_lon, origin_lat, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        let gks: [u16; 16] = [
-            1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326,
-        ];
-        for k in gks {
-            buf.extend_from_slice(&k.to_le_bytes());
-        }
+    let mut b = GeoTiffBuilder::new(width, height).bps(32).sample_format(3).tiled(tile_w, tile_h).tiles_bytes(tiles);
+    if let Some([lon, lat, sx, sy]) = geo_4326 {
+        b = b.geo_4326_xy(lon, lat, sx, sy);
     }
     if let Some(s) = gdal_metadata {
-        buf.extend_from_slice(s.as_bytes());
+        b = b.gdal_metadata(s);
     }
     if let Some(arr) = tag_50844 {
-        for v in arr {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
+        b = b.rpc(arr.to_vec());
     }
-    assert_eq!(buf.len() as u32, data_start);
-    buf.extend_from_slice(&payloads);
-    std::fs::write(path, buf).unwrap();
+    b.write(path);
 }
 
 /// Bilinear value of synthetic continuous pattern `col * 100.0 + row` matches exact floating `(u, v)`.
