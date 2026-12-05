@@ -53,10 +53,10 @@ pub(crate) fn resize_lease(
 }
 
 /// Run `n` indexed async items with bounded `concurrency`, returning results in input order.
-/// On an `is_busy` error the item is requeued (at most twice) and concurrency drops to the
-/// number of items still running, so the batch keeps as much parallelism as memory allows
-/// (#1755). A busy item with nothing else running gets one serial retry before the error is
-/// returned.
+/// On an `is_busy` error concurrency drops to the number of items still running (#1755) and
+/// the item is requeued, at most twice. An item still busy after that waits until every other
+/// item has finished, then gets one attempt on its own, so an item that fits alone never fails
+/// because a sibling held memory.
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn run_batch_with_busy_fallback<T, E, F, Fut, B, J>(
     n: usize,
@@ -80,25 +80,38 @@ where
         let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(n).collect();
         let mut pending: std::collections::VecDeque<(usize, u8)> = (0..n).map(|i| (i, 0)).collect();
         let mut cap = concurrency.min(n);
+        let mut deferred = Vec::new();
         let mut set = tokio::task::JoinSet::new();
         while !pending.is_empty() || !set.is_empty() {
             while set.len() < cap
                 && let Some((i, retries)) = pending.pop_front()
             {
-                let (run, parallel) = (Arc::clone(&run), cap > 1);
-                set.spawn(async move { (i, retries, parallel, run(i).await) });
+                let run = Arc::clone(&run);
+                set.spawn(async move { (i, retries, run(i).await) });
             }
             let Some(joined) = set.join_next().await else {
                 break;
             };
-            let (i, retries, parallel, res) = joined.map_err(|e| on_join_err(e.to_string()))?;
+            let (i, retries, res) = joined.map_err(|e| on_join_err(e.to_string()))?;
             match res {
                 Ok(val) => slots[i] = Some(val),
-                Err(err) if is_busy(&err) && retries < MAX_BUSY_RETRIES && (parallel || !set.is_empty()) => {
+                Err(err) if is_busy(&err) => {
                     cap = set.len().max(1);
-                    pending.push_front((i, retries + 1));
+                    if retries < MAX_BUSY_RETRIES && !set.is_empty() {
+                        pending.push_front((i, retries + 1));
+                    } else {
+                        deferred.push(i);
+                    }
                 }
                 Err(err) => return Err(err),
+            }
+        }
+        deferred.sort_unstable();
+        for i in deferred {
+            let run = Arc::clone(&run);
+            set.spawn(async move { (i, 0, run(i).await) });
+            if let Some(joined) = set.join_next().await {
+                slots[i] = Some(joined.map_err(|e| on_join_err(e.to_string()))?.2?);
             }
         }
         return slots
@@ -155,5 +168,33 @@ mod tests {
             payload.len()
         };
         assert_eq!((len, budget.live_bytes()), (64, 0));
+    }
+
+    /// An item that fits alone must not fail because a long-running sibling held memory
+    /// through its throttled retries; results stay in input order.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn busy_item_waits_for_siblings_to_drain() {
+        let budget = Arc::new(WorkingMemoryBudget::new(40));
+        let jobs: [(u64, u64); 4] = [(20, 60), (8, 5), (8, 10), (21, 1)];
+        let b = Arc::clone(&budget);
+        let out = super::run_batch_with_busy_fallback(
+            jobs.len(),
+            4,
+            move |i| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (bytes, ms) = jobs[i];
+                    let _lease = b.try_acquire(bytes)?;
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    Ok::<_, WorkError>(i)
+                }
+            },
+            |e| matches!(e, WorkError::Busy { .. }),
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, vec![0, 1, 2, 3]);
     }
 }
