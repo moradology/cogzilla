@@ -109,6 +109,48 @@ struct ExprParams {
     _pad3: u32,
 }
 
+impl ExprParams {
+    /// Common `ExprParams` base populated from `slab` and destination grid geometry, with neutral
+    /// defaults for rescale/formula/padding fields so each `prepare_*` only overrides its specific
+    /// fields.
+    #[inline]
+    fn base(
+        slab: &GpuMultiBandSlab,
+        dst_w: usize,
+        dst_h: usize,
+        resample_mode: u32,
+        coord_mode: u32,
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Self {
+        Self {
+            src_w: slab.width,
+            src_h: slab.height,
+            src_stride: slab.stride,
+            band_stride: slab.band_stride,
+            dst_w: dst_w as u32,
+            dst_h: dst_h as u32,
+            num_bands: slab.num_bands,
+            num_instrs: 0,
+            resample_mode,
+            formula_flags: 0,
+            coord_mode,
+            _pad1: 0,
+            rescale_min: 0.0,
+            inv_range_255: 1.0,
+            inv_range_254: 1.0,
+            saturation: 1.0,
+            rgb_min: [0.0; 4],
+            rgb_inv_255: [1.0; 4],
+            rgb_nodata_fill: [0.0; 4],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SpeckleParams {
@@ -1870,6 +1912,29 @@ struct PreparedDispatch {
 }
 
 impl PreparedDispatch {
+    #[inline]
+    fn single(
+        slot_idx: usize,
+        output: PreparedOutput,
+        wg_x: u32,
+        wg_y: u32,
+        wg_z: u32,
+        pipe_kind: PipeKind,
+        bind_group: wgpu::BindGroup,
+    ) -> Self {
+        Self {
+            slot_idx,
+            output,
+            pre_passes: Vec::new(),
+            wg_x,
+            wg_y,
+            wg_z,
+            pipe_kind,
+            bind_group,
+            pan_bind_group: None,
+        }
+    }
+
     fn into_job(self, staging_byte_off: u64, reply: ReplyFn) -> PreparedJob {
         PreparedJob {
             slot_idx: self.slot_idx,
@@ -2046,100 +2111,6 @@ enum TerrainSource {
         slab: Arc<GpuMultiBandSlab>,
         instrs: Vec<GpuInstr>,
     },
-}
-
-struct PrepareColormapArgs {
-    slab: Arc<GpuSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    rescale_min: f32,
-    rescale_max: f32,
-    lut_u32: [u32; 256],
-    output: CoalescedOutput,
-}
-
-struct PrepareTerrainArgs {
-    terrain_src: TerrainSource,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    alg: DemAlgorithm,
-    pixel_size_x_m: f32,
-    pixel_size_y_m: f32,
-    rescale_min: f32,
-    rescale_max: f32,
-    lut_u32: [u32; 256],
-    formula: Option<GpuColorFormula>,
-    output: CoalescedOutput,
-}
-
-struct PrepareExprArgs {
-    slab: Arc<GpuMultiBandSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    instrs: Vec<GpuInstr>,
-    rescale_min: f32,
-    rescale_max: f32,
-    lut_u32: [u32; 256],
-    output: CoalescedOutput,
-}
-
-struct PrepareRgbArgs {
-    is_sar: bool,
-    slab: Arc<GpuMultiBandSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    nodata_fill: [f32; 3],
-    formula: GpuColorFormula,
-    lupton: Option<[f32; 2]>,
-    output: CoalescedOutput,
-}
-
-struct PrepareExprRgbArgs {
-    slab: Arc<GpuMultiBandSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    instrs: Vec<GpuInstr>,
-    lens: [u8; 3],
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    formula: GpuColorFormula,
-}
-
-struct PrepareExprRgbF32Args {
-    slab: Arc<GpuMultiBandSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    instrs: Vec<GpuInstr>,
-    lens: [u8; 3],
-}
-
-struct PrepareSpeckleArgs {
-    slab: Arc<GpuMultiBandSlab>,
-    plan: OwnedCoordPlan,
-    mode: GpuColormapMode,
-    alg: SpeckleAlgorithm,
-    post: GpuSpecklePost,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    lut_u32: [u32; 256],
-    formula: GpuColorFormula,
-    output: CoalescedOutput,
-}
-
-struct PreparePansharpenArgs<'a> {
-    ms_slab: Arc<GpuMultiBandSlab>,
-    ms_plan: &'a OwnedCoordPlan,
-    ms_mode: GpuColormapMode,
-    pan_slab: Arc<GpuSlab>,
-    pan_plan: &'a OwnedCoordPlan,
-    pan_mode: GpuColormapMode,
-    params: PansharpenParams,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    formula: GpuColorFormula,
-    output: CoalescedOutput,
 }
 
 struct TerrainAlgUniforms {
@@ -2642,257 +2613,21 @@ impl WorkerGpu {
         job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
         match job {
-            CoalescedJob::Colormap {
-                slab,
-                plan,
-                mode,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                output,
-            } => self.prepare_colormap(
-                slot_idx,
-                slot,
-                PrepareColormapArgs {
-                    slab,
-                    plan,
-                    mode,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    output,
-                },
-            ),
-            CoalescedJob::Terrain {
-                slab,
-                plan,
-                mode,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            } => self.prepare_terrain(
-                slot_idx,
-                slot,
-                PrepareTerrainArgs {
-                    terrain_src: TerrainSource::Direct(slab),
-                    plan,
-                    mode,
-                    alg,
-                    pixel_size_x_m,
-                    pixel_size_y_m,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    formula,
-                    output,
-                },
-            ),
-            CoalescedJob::TerrainFromExpr {
-                slab,
-                plan,
-                mode,
-                instrs,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            } => self.prepare_terrain(
-                slot_idx,
-                slot,
-                PrepareTerrainArgs {
-                    terrain_src: TerrainSource::FromExpr { slab, instrs },
-                    plan,
-                    mode,
-                    alg,
-                    pixel_size_x_m,
-                    pixel_size_y_m,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    formula,
-                    output,
-                },
-            ),
-            CoalescedJob::Expr {
-                slab,
-                plan,
-                mode,
-                instrs,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                output,
-            } => self.prepare_expr(
-                slot_idx,
-                slot,
-                PrepareExprArgs {
-                    slab,
-                    plan,
-                    mode,
-                    instrs,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    output,
-                },
-            ),
-            CoalescedJob::Rgb {
-                slab,
-                plan,
-                mode,
-                rescale_min,
-                rescale_max,
-                nodata_fill,
-                formula,
-                lupton,
-                output,
-            } => self.prepare_rgb(
-                slot_idx,
-                slot,
-                PrepareRgbArgs {
-                    is_sar: false,
-                    slab,
-                    plan,
-                    mode,
-                    rescale_min,
-                    rescale_max,
-                    nodata_fill,
-                    formula,
-                    lupton,
-                    output,
-                },
-            ),
-            CoalescedJob::SarRgb {
-                slab,
-                plan,
-                mode,
-                rescale_min,
-                rescale_max,
-                formula,
-            } => self.prepare_rgb(
-                slot_idx,
-                slot,
-                PrepareRgbArgs {
-                    is_sar: true,
-                    slab,
-                    plan,
-                    mode,
-                    rescale_min,
-                    rescale_max,
-                    nodata_fill: [0.0; 3],
-                    formula,
-                    lupton: None,
-                    output: CoalescedOutput::Rgba8,
-                },
-            ),
-            CoalescedJob::ExprRgb {
-                slab,
-                plan,
-                mode,
-                instrs,
-                lens,
-                rescale_min,
-                rescale_max,
-                formula,
-            } => self.prepare_expr_rgb(
-                slot_idx,
-                slot,
-                PrepareExprRgbArgs {
-                    slab,
-                    plan,
-                    mode,
-                    instrs,
-                    lens,
-                    rescale_min,
-                    rescale_max,
-                    formula,
-                },
-            ),
+            j @ CoalescedJob::Colormap { .. } => self.prepare_colormap(slot_idx, slot, j),
+            j @ (CoalescedJob::Terrain { .. } | CoalescedJob::TerrainFromExpr { .. }) => {
+                self.prepare_terrain(slot_idx, slot, j)
+            }
+            j @ CoalescedJob::Expr { .. } => self.prepare_expr(slot_idx, slot, j),
+            j @ (CoalescedJob::Rgb { .. } | CoalescedJob::SarRgb { .. }) => {
+                self.prepare_rgb(slot_idx, slot, j)
+            }
+            j @ CoalescedJob::ExprRgb { .. } => self.prepare_expr_rgb(slot_idx, slot, j),
             CoalescedJob::MultiBandF32 { slab, plan, mode } => {
                 self.prepare_multi_band_f32(slot_idx, slot, slab, plan, mode)
             }
-            CoalescedJob::ExprRgbF32 {
-                slab,
-                plan,
-                mode,
-                instrs,
-                lens,
-            } => self.prepare_expr_rgb_f32(
-                slot_idx,
-                slot,
-                PrepareExprRgbF32Args {
-                    slab,
-                    plan,
-                    mode,
-                    instrs,
-                    lens,
-                },
-            ),
-            CoalescedJob::Speckle {
-                slab,
-                plan,
-                mode,
-                alg,
-                post,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            } => self.prepare_speckle(
-                slot_idx,
-                slot,
-                PrepareSpeckleArgs {
-                    slab,
-                    plan,
-                    mode,
-                    alg,
-                    post,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    formula,
-                    output,
-                },
-            ),
-            CoalescedJob::Pansharpen {
-                ms_slab,
-                ms_plan,
-                ms_mode,
-                pan_slab,
-                pan_plan,
-                pan_mode,
-                params,
-                rescale_min,
-                rescale_max,
-                formula,
-                output,
-            } => self.prepare_pansharpen(
-                slot_idx,
-                slot,
-                PreparePansharpenArgs {
-                    ms_slab,
-                    ms_plan: &ms_plan,
-                    ms_mode,
-                    pan_slab,
-                    pan_plan: &pan_plan,
-                    pan_mode,
-                    params,
-                    rescale_min,
-                    rescale_max,
-                    formula,
-                    output,
-                },
-            ),
+            j @ CoalescedJob::ExprRgbF32 { .. } => self.prepare_expr_rgb_f32(slot_idx, slot, j),
+            j @ CoalescedJob::Speckle { .. } => self.prepare_speckle(slot_idx, slot, j),
+            j @ CoalescedJob::Pansharpen { .. } => self.prepare_pansharpen(slot_idx, slot, j),
         }
     }
 
@@ -2912,9 +2647,9 @@ impl WorkerGpu {
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareColormapArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareColormapArgs {
+        let CoalescedJob::Colormap {
             slab,
             plan,
             mode,
@@ -2922,7 +2657,10 @@ impl WorkerGpu {
             rescale_max,
             lut_u32,
             output,
-        } = args;
+        } = job
+        else {
+            unreachable!()
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 1);
@@ -2965,26 +2703,24 @@ impl WorkerGpu {
             }
             _ => (PipeKind::CmF32, (dst_w as u32).div_ceil(16)),
         };
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
+            out,
             wg_x,
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
+            (dst_h as u32).div_ceil(16),
+            1,
             pipe_kind,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_terrain(
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareTerrainArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareTerrainArgs {
+        let (
             terrain_src,
             plan,
             mode,
@@ -2996,7 +2732,60 @@ impl WorkerGpu {
             lut_u32,
             formula,
             output,
-        } = args;
+        ) = match job {
+            CoalescedJob::Terrain {
+                slab,
+                plan,
+                mode,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min,
+                rescale_max,
+                lut_u32,
+                formula,
+                output,
+            } => (
+                TerrainSource::Direct(slab),
+                plan,
+                mode,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min,
+                rescale_max,
+                lut_u32,
+                formula,
+                output,
+            ),
+            CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode,
+                instrs,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min,
+                rescale_max,
+                lut_u32,
+                formula,
+                output,
+            } => (
+                TerrainSource::FromExpr { slab, instrs },
+                plan,
+                mode,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min,
+                rescale_max,
+                lut_u32,
+                formula,
+                output,
+            ),
+            _ => unreachable!(),
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let alg_mode = alg.gpu_mode().ok_or_else(|| {
             GpuError::Unsupported("unsupported GPU DEM algorithm".into())
@@ -3079,29 +2868,16 @@ impl WorkerGpu {
                 let scratch_words = (slab.width as usize) * (slab.height as usize);
                 slot.ensure_scratch_slab(&self.device, scratch_words)?;
                 let ep = ExprParams {
-                    src_w: slab.width,
-                    src_h: slab.height,
-                    src_stride: slab.stride,
-                    band_stride: slab.band_stride,
-                    dst_w: slab.width,
-                    dst_h: slab.height,
-                    num_bands: slab.num_bands,
                     num_instrs: instrs.len() as u32,
-                    resample_mode: 0,
-                    formula_flags: 0,
-                    coord_mode: 0,
-                    _pad1: 0,
-                    rescale_min: 0.0,
-                    inv_range_255: 1.0,
-                    inv_range_254: 1.0,
-                    saturation: 1.0,
-                    rgb_min: [0.0; 4],
-                    rgb_inv_255: [1.0; 4],
-                    rgb_nodata_fill: [0.0; 4],
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                    _pad2: 0,
-                    _pad3: 0,
+                    ..ExprParams::base(
+                        slab,
+                        slab.width as usize,
+                        slab.height as usize,
+                        0,
+                        0,
+                        1.0,
+                        1.0,
+                    )
                 };
                 self.queue
                     .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
@@ -3238,9 +3014,9 @@ impl WorkerGpu {
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareExprArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareExprArgs {
+        let CoalescedJob::Expr {
             slab,
             plan,
             mode,
@@ -3249,7 +3025,10 @@ impl WorkerGpu {
             rescale_max,
             lut_u32,
             output,
-        } = args;
+        } = job
+        else {
+            unreachable!()
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         if instrs.is_empty() || instrs.len() > 256 {
             return Err(GpuError::InvalidDimensions(
@@ -3263,29 +3042,11 @@ impl WorkerGpu {
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
         let params = ExprParams {
-            src_w: slab.width,
-            src_h: slab.height,
-            src_stride: slab.stride,
-            band_stride: slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
-            num_bands: slab.num_bands,
             num_instrs: instrs.len() as u32,
-            resample_mode: mode.as_u32(),
-            formula_flags: 0,
-            coord_mode,
-            _pad1: 0,
             rescale_min,
             inv_range_255,
             inv_range_254,
-            saturation: 1.0,
-            rgb_min: [0.0; 4],
-            rgb_inv_255: [1.0; 4],
-            rgb_nodata_fill: [0.0; 4],
-            scale_x,
-            scale_y,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3305,26 +3066,24 @@ impl WorkerGpu {
             }
             _ => ((dst_w as u32).div_ceil(16), PipeKind::ExprF32),
         };
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
+            out,
             wg_x,
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
+            (dst_h as u32).div_ceil(16),
+            1,
             pipe_kind,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_rgb(
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareRgbArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareRgbArgs {
+        let (
             is_sar,
             slab,
             plan,
@@ -3335,7 +3094,50 @@ impl WorkerGpu {
             formula,
             lupton,
             output,
-        } = args;
+        ) = match job {
+            CoalescedJob::Rgb {
+                slab,
+                plan,
+                mode,
+                rescale_min,
+                rescale_max,
+                nodata_fill,
+                formula,
+                lupton,
+                output,
+            } => (
+                false,
+                slab,
+                plan,
+                mode,
+                rescale_min,
+                rescale_max,
+                nodata_fill,
+                formula,
+                lupton,
+                output,
+            ),
+            CoalescedJob::SarRgb {
+                slab,
+                plan,
+                mode,
+                rescale_min,
+                rescale_max,
+                formula,
+            } => (
+                true,
+                slab,
+                plan,
+                mode,
+                rescale_min,
+                rescale_max,
+                [0.0; 3],
+                formula,
+                None,
+                CoalescedOutput::Rgba8,
+            ),
+            _ => unreachable!(),
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let min_bands = if is_sar { 2 } else { 3 };
         if slab.num_bands < min_bands {
@@ -3362,29 +3164,13 @@ impl WorkerGpu {
             crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max)
         };
         let params = ExprParams {
-            src_w: slab.width,
-            src_h: slab.height,
-            src_stride: slab.stride,
-            band_stride: slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
             num_bands: min_bands,
-            num_instrs: 0,
-            resample_mode: mode.as_u32(),
             formula_flags: flags,
-            coord_mode,
-            _pad1: 0,
-            rescale_min: 0.0,
-            inv_range_255: 1.0,
-            inv_range_254: 1.0,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255,
             rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
-            scale_x,
-            scale_y,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3403,26 +3189,24 @@ impl WorkerGpu {
         } else {
             PipeKind::RgbFormula
         };
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
+            out,
+            (dst_w as u32).div_ceil(16),
+            (dst_h as u32).div_ceil(16),
+            1,
             pipe_kind,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_expr_rgb(
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareExprRgbArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareExprRgbArgs {
+        let CoalescedJob::ExprRgb {
             slab,
             plan,
             mode,
@@ -3431,7 +3215,10 @@ impl WorkerGpu {
             rescale_min,
             rescale_max,
             formula,
-        } = args;
+        } = job
+        else {
+            unreachable!()
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
         if total_len == 0 || total_len > 256 || total_len != instrs.len() {
@@ -3446,29 +3233,12 @@ impl WorkerGpu {
         let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
         let params = ExprParams {
-            src_w: slab.width,
-            src_h: slab.height,
-            src_stride: slab.stride,
-            band_stride: slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
-            num_bands: slab.num_bands,
             num_instrs: packed_lens,
-            resample_mode: mode.as_u32(),
             formula_flags: flags,
-            coord_mode,
-            _pad1: 0,
-            rescale_min: 0.0,
-            inv_range_255: 1.0,
-            inv_range_254: 1.0,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
-            rgb_nodata_fill: [0.0; 4],
-            scale_x,
-            scale_y,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3478,17 +3248,15 @@ impl WorkerGpu {
 
         let bind_group =
             self.bind_group_expr("coal-expr-rgb-bg", &slab.buffer, slot, &slot.out_buf);
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
-            pipe_kind: PipeKind::ExprRgbFormula,
+            out,
+            (dst_w as u32).div_ceil(16),
+            (dst_h as u32).div_ceil(16),
+            1,
+            PipeKind::ExprRgbFormula,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_multi_band_f32(
@@ -3509,63 +3277,41 @@ impl WorkerGpu {
         let out = PreparedOutput::RawF32 { dst_w, dst_h, planes: slab.num_bands as usize };
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out.staging_words())?;
 
-        let params = ExprParams {
-            src_w: slab.width,
-            src_h: slab.height,
-            src_stride: slab.stride,
-            band_stride: slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
-            num_bands: slab.num_bands,
-            num_instrs: 0,
-            resample_mode: mode.as_u32(),
-            formula_flags: 0,
-            coord_mode,
-            _pad1: 0,
-            rescale_min: 0.0,
-            inv_range_255: 1.0,
-            inv_range_254: 1.0,
-            saturation: 1.0,
-            rgb_min: [0.0; 4],
-            rgb_inv_255: [1.0; 4],
-            rgb_nodata_fill: [0.0; 4],
-            scale_x,
-            scale_y,
-            _pad2: 0,
-            _pad3: 0,
-        };
+        let params =
+            ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y);
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
         self.upload_coords(slot, u_slice, v_slice);
 
         let bind_group =
             self.bind_group_expr("coal-mb-f32-bg", &slab.buffer, slot, &slot.out_buf);
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: slab.num_bands,
-            pipe_kind: PipeKind::MbResampleF32,
+            out,
+            (dst_w as u32).div_ceil(16),
+            (dst_h as u32).div_ceil(16),
+            slab.num_bands,
+            PipeKind::MbResampleF32,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_expr_rgb_f32(
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareExprRgbF32Args,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareExprRgbF32Args {
+        let CoalescedJob::ExprRgbF32 {
             slab,
             plan,
             mode,
             instrs,
             lens,
-        } = args;
+        } = job
+        else {
+            unreachable!()
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
         if total_len == 0 || total_len > 256 || total_len != instrs.len() {
@@ -3579,29 +3325,8 @@ impl WorkerGpu {
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
         let params = ExprParams {
-            src_w: slab.width,
-            src_h: slab.height,
-            src_stride: slab.stride,
-            band_stride: slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
-            num_bands: slab.num_bands,
             num_instrs: packed_lens,
-            resample_mode: mode.as_u32(),
-            formula_flags: 0,
-            coord_mode,
-            _pad1: 0,
-            rescale_min: 0.0,
-            inv_range_255: 1.0,
-            inv_range_254: 1.0,
-            saturation: 1.0,
-            rgb_min: [0.0; 4],
-            rgb_inv_255: [1.0; 4],
-            rgb_nodata_fill: [0.0; 4],
-            scale_x,
-            scale_y,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3611,26 +3336,24 @@ impl WorkerGpu {
 
         let bind_group =
             self.bind_group_expr("coal-expr-rgb-f32-bg", &slab.buffer, slot, &slot.out_buf);
-        Ok(PreparedDispatch {
+        Ok(PreparedDispatch::single(
             slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
-            pipe_kind: PipeKind::ExprRgbF32,
+            out,
+            (dst_w as u32).div_ceil(16),
+            (dst_h as u32).div_ceil(16),
+            1,
+            PipeKind::ExprRgbF32,
             bind_group,
-            pan_bind_group: None,
-        })
+        ))
     }
 
     fn prepare_speckle(
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PrepareSpeckleArgs,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PrepareSpeckleArgs {
+        let CoalescedJob::Speckle {
             slab,
             plan,
             mode,
@@ -3641,7 +3364,10 @@ impl WorkerGpu {
             lut_u32,
             formula,
             output,
-        } = args;
+        } = job
+        else {
+            unreachable!()
+        };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let nb = slab.num_bands as usize;
         let expr_valid = match &post {
@@ -3725,17 +3451,15 @@ impl WorkerGpu {
                 CoalescedOutput::IndexedU8 => (PipeKind::SpeckleIndexed, 1),
                 CoalescedOutput::RawF32 => (PipeKind::SpeckleF32, slab.num_bands),
             };
-            return Ok(PreparedDispatch {
+            return Ok(PreparedDispatch::single(
                 slot_idx,
-                output: out,
-                pre_passes: Vec::new(),
-                wg_x: (dst_w as u32).div_ceil(16),
-                wg_y: (dst_h as u32).div_ceil(16),
+                out,
+                (dst_w as u32).div_ceil(16),
+                (dst_h as u32).div_ceil(16),
                 wg_z,
                 pipe_kind,
                 bind_group,
-                pan_bind_group: None,
-            });
+            ));
         }
 
         let scratch_words = dst_w * dst_h * nb;
@@ -3783,25 +3507,23 @@ impl WorkerGpu {
             src_h: dst_h as u32,
             src_stride: dst_w as u32,
             band_stride: (dst_w * dst_h) as u32,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
-            num_bands: slab.num_bands,
             num_instrs,
-            resample_mode: 3, // Nearest exact 1:1 read from scratch_buf
             formula_flags: flags,
-            coord_mode: 5, // Identity (px, py)
-            _pad1: 0,
             rescale_min: rescale_min[0],
             inv_range_255,
             inv_range_254,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
-            rgb_nodata_fill: [0.0; 4],
-            scale_x: 1.0,
-            scale_y: 1.0,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(
+                &slab,
+                dst_w,
+                dst_h,
+                3, // Nearest exact 1:1 read from scratch_buf
+                5, // Identity (px, py)
+                1.0,
+                1.0,
+            )
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
@@ -3841,9 +3563,9 @@ impl WorkerGpu {
         &self,
         slot_idx: usize,
         slot: &mut JobSlot,
-        args: PreparePansharpenArgs<'_>,
+        job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let PreparePansharpenArgs {
+        let CoalescedJob::Pansharpen {
             ms_slab,
             ms_plan,
             ms_mode,
@@ -3855,10 +3577,13 @@ impl WorkerGpu {
             rescale_max,
             formula,
             output,
-        } = args;
-        let (ms_w, ms_h, ms_coord_mode, ms_u_slice, ms_v_slice) = Self::validate_plan(ms_plan)?;
+        } = job
+        else {
+            unreachable!()
+        };
+        let (ms_w, ms_h, ms_coord_mode, ms_u_slice, ms_v_slice) = Self::validate_plan(&ms_plan)?;
         let (dst_w, dst_h, pan_coord_mode, pan_u_slice, pan_v_slice) =
-            Self::validate_plan(pan_plan)?;
+            Self::validate_plan(&pan_plan)?;
         let expected_ms_bands = if params.has_nir { 4u32 } else { 3u32 };
         if output == CoalescedOutput::IndexedU8 {
             return Err(GpuError::Unsupported(
@@ -3888,29 +3613,12 @@ impl WorkerGpu {
             (0, 1.0)
         };
         let ep = ExprParams {
-            src_w: ms_slab.width,
-            src_h: ms_slab.height,
-            src_stride: ms_slab.stride,
-            band_stride: ms_slab.band_stride,
-            dst_w: dst_w as u32,
-            dst_h: dst_h as u32,
             num_bands: expected_ms_bands,
-            num_instrs: 0,
-            resample_mode: ms_mode.as_u32(),
             formula_flags: flags,
-            coord_mode: ms_coord_mode,
-            _pad1: 0,
-            rescale_min: 0.0,
-            inv_range_255: 1.0,
-            inv_range_254: 1.0,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
-            rgb_nodata_fill: [0.0; 4],
-            scale_x: 1.0,
-            scale_y: 1.0,
-            _pad2: 0,
-            _pad3: 0,
+            ..ExprParams::base(&ms_slab, dst_w, dst_h, ms_mode.as_u32(), ms_coord_mode, 1.0, 1.0)
         };
         let pp = PanParams {
             pan_src_w: pan_slab.width,
