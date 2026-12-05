@@ -197,8 +197,7 @@ impl TilerError {
         }
     }
 
-    /// True when this error is a transient [`cogzilla_raster::WorkError::Busy`] working-memory
-    /// admission denial, including through [`Self::Shared`] and `ZarrError::Work` wrappers.
+    /// True when this error is a transient [`cogzilla_raster::WorkError::Busy`] admission denial.
     pub fn is_work_busy(&self) -> bool {
         match self {
             Self::Work(cogzilla_raster::WorkError::Busy { .. }) => true,

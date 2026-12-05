@@ -501,20 +501,14 @@ where
         prepped.push((Arc::new(mask), bbox, id_val, props_obj, geom_json));
     }
 
-    let tasks: Arc<Vec<(Arc<PolygonMask>, [f64; 4])>> = Arc::new(
-        prepped
-            .iter()
-            .map(|(m, b, _, _, _)| (m.clone(), *b))
-            .collect(),
-    );
+    let tasks: Vec<_> = prepped.iter().map(|(m, b, _, _, _)| (m.clone(), *b)).collect();
     let compute = Arc::clone(compute);
     let results = crate::work::run_batch_with_busy_fallback(
         n,
         max_workers,
         move |i| {
             let (mask, bbox) = tasks[i].clone();
-            let compute_c = Arc::clone(&compute);
-            async move { compute_c(mask, bbox).await }
+            compute(mask, bbox)
         },
         TilerError::is_work_busy,
         |msg| TilerError::BadRequest(format!("zone worker failed: {msg}")),
@@ -677,12 +671,7 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
                 u64::MAX,
             ))
         })?;
-        crate::work::resize_lease(
-            Some(budget),
-            &mut work_lease,
-            cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-            exact_peak,
-        )?;
+        crate::work::resize_lease(budget, &mut work_lease, cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes, exact_peak)?;
     }
     let alpha = buf.mask.to_alpha_vec(n);
     let (mut planes, mut keys, mut names) =

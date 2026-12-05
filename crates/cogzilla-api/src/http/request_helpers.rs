@@ -472,51 +472,42 @@ where
         .ok_or_else(|| EngineError::BadRequest("FeatureCollection missing 'features' array".into()))?;
     check_feature_collection_len(features.len())?;
     let n_feats = features.len();
-    let parsed: Arc<Vec<_>> = Arc::new(
-        features
-            .iter()
-            .enumerate()
-            .map(|(idx, feat)| {
-                parse_feature_mask_or_null(feat, fc_crs)
-                    .map(|(m, b)| (Arc::new(m), b))
-                    .map_err(|e| wrap_feature_error(idx, feat, e))
-            })
-            .collect::<Result<_, _>>()?,
-    );
-    let compute = Arc::new(compute);
-    let upstream_tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
-    let concurrency = if n_feats <= 1 { 1 } else { fc_worker_count(n_feats) };
+    let parsed: Vec<_> = features
+        .iter()
+        .enumerate()
+        .map(|(idx, feat)| {
+            parse_feature_mask_or_null(feat, fc_crs)
+                .map(|(m, b)| (Arc::new(m), b))
+                .map_err(|e| wrap_feature_error(idx, feat, e))
+        })
+        .collect::<Result<_, _>>()?;
+    let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
     let results = cogzilla_tiler::run_batch_with_busy_fallback(
         n_feats,
-        concurrency,
+        fc_worker_count(n_feats),
         move |idx| {
             let (mask, bbox) = parsed[idx].clone();
-            let compute_c = Arc::clone(&compute);
-            let tracker_c = upstream_tracker.clone();
+            let (fut, tracker) = (compute(mask, bbox), tracker.clone());
             async move {
-                cogzilla_tiler::deps::io::maybe_scope_upstream_wait(
-                    tracker_c,
-                    compute_c(mask, bbox),
-                )
-                .await
-                .map_err(|e| (Some(idx), e))
+                cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, fut)
+                    .await
+                    .map_err(|e| (Some(idx), e))
             }
         },
         |(_, err)| err.is_work_busy(),
         |msg| (None, EngineError::BadRequest(format!("statistics worker failed: {msg}"))),
     )
     .await
-    .map_err(|(idx, err)| match idx {
-        Some(i) => wrap_feature_error(i, &features[i], err),
-        None => err,
-    })?;
+    .map_err(|(idx, err)| if let Some(i) = idx { wrap_feature_error(i, &features[i], err) } else { err })?;
 
-    let mut extras = Vec::with_capacity(n_feats);
-    for (feat, (stats, extra)) in features.iter_mut().zip(results) {
-        insert_feature_stats(feat, stats);
-        extras.push(extra);
-    }
-    Ok(extras)
+    Ok(features
+        .iter_mut()
+        .zip(results)
+        .map(|(feat, (stats, extra))| {
+            insert_feature_stats(feat, stats);
+            extra
+        })
+        .collect())
 }
 
 async fn read_limited_body_with_limit_and_timeout<B>(

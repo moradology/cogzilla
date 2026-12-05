@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
+use cogzilla_raster::WorkingMemorySite;
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
     ZarrGrid, ZarrStore,
@@ -22,6 +23,7 @@ use serde_json::Value;
 
 use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
+use crate::work::resize_lease;
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrWindowReadParams, configure_band_source, read_zarr_window,
@@ -216,12 +218,7 @@ impl PreparedZarrZone {
                         u64::MAX,
                     ))
                 })?;
-            crate::work::resize_lease(
-                Some(budget),
-                work_lease,
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                prep_bytes,
-            )?;
+            resize_lease(budget, work_lease, WorkingMemorySite::NativeZonal, prep_bytes)?;
         }
 
         let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
@@ -257,12 +254,7 @@ impl PreparedZarrZone {
             cov,
             geom,
         };
-        crate::work::resize_lease(
-            working_mem,
-            work_lease,
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            base_retained_bytes.saturating_add(zone.retained_bytes()),
-        )?;
+        work_lease.shrink_to(base_retained_bytes.saturating_add(zone.retained_bytes()));
         Ok(Some(zone))
     }
 
@@ -527,12 +519,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         } else {
             expr_base_bytes
         };
-        crate::work::resize_lease(
-            Some(&caches.working_mem),
-            &mut zone_lease,
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            init_target,
-        )?;
+        resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
             let wb = read_zarr_window(&ZarrWindowReadParams {
@@ -590,12 +577,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    crate::work::resize_lease(
-                        Some(&caches.working_mem),
-                        &mut zone_lease,
-                        cogzilla_raster::WorkingMemorySite::NativeZonal,
-                        expr_with_cpu_bytes,
-                    )?;
+                    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, expr_with_cpu_bytes)?;
                     compute_typed_weighted_band_stats(
                         &eval_pixels,
                         &zone.weighted_params(area_weighted, expr_name, &expr_opts),
@@ -646,12 +628,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     } else {
         plane_base_bytes
     };
-    crate::work::resize_lease(
-        Some(&caches.working_mem),
-        &mut zone_lease,
-        cogzilla_raster::WorkingMemorySite::NativeZonal,
-        init_target,
-    )?;
+    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
     for (label, selection) in bands {
         let wb = read_zarr_window(&ZarrWindowReadParams {
             store,
@@ -729,12 +706,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    crate::work::resize_lease(
-                        Some(&caches.working_mem),
-                        &mut zone_lease,
-                        cogzilla_raster::WorkingMemorySite::NativeZonal,
-                        plane_with_cpu_bytes,
-                    )?;
+                    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, plane_with_cpu_bytes)?;
                     compute_typed_weighted_band_stats(
                         &pixels,
                         &zone.weighted_params(area_weighted, var_name, opts),
@@ -1264,7 +1236,7 @@ mod tests {
     use super::*;
     use cogzilla_proj::CrsModel;
     use cogzilla_raster::Affine2D;
-    use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
+use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
 
     fn test_zarr_geo(crs: CrsModel, grid: ZarrGrid, width: u32, height: u32, bounds: [f64; 4]) -> ZarrGeo {
         ZarrGeo {

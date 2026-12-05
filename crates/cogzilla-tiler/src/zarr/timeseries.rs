@@ -198,24 +198,14 @@ pub(crate) fn prepare_mask_slots_into_lease(
                     u64::MAX,
                 ))
             })?;
-        crate::work::resize_lease(
-            Some(budget),
-            req_lease,
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            peak_bytes,
-        )?;
+        crate::work::resize_lease(budget, req_lease, cogzilla_raster::WorkingMemorySite::NativeZonal, peak_bytes)?;
     }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
     let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
     drop(zone);
     let new_retained = base.saturating_add(retained_pixels_bytes);
-    crate::work::resize_lease(
-        working_mem,
-        req_lease,
-        cogzilla_raster::WorkingMemorySite::NativeZonal,
-        new_retained,
-    )?;
+    req_lease.shrink_to(new_retained);
     *cumulative_retained = new_retained;
     let mut mapped = Vec::with_capacity(chunk_slots.len());
     for cs in chunk_slots {

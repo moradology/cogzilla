@@ -7,6 +7,7 @@ use std::sync::Arc;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::CrsModel;
+use cogzilla_raster::{WorkingMemoryLease, WorkingMemorySite};
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::zones::ZoneFeature;
@@ -19,6 +20,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::block_in_place_if_multithread;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+use crate::work::resize_lease;
 use crate::bbox::grid::validate_multi_cog_grid;
 #[cfg(feature = "mosaic")]
 use crate::zonal_native::{MAX_EXACT_BLOCKS, band_description, select_default_bands};
@@ -250,13 +252,8 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
                     u64::MAX,
                 ))
             })?;
-    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
-    crate::work::resize_lease(
-        Some(&ctx.working_mem),
-        &mut work_lease,
-        cogzilla_raster::WorkingMemorySite::NativeZonal,
-        total_est_bytes,
-    )?;
+    let mut work_lease = WorkingMemoryLease::inert();
+    resize_lease(&ctx.working_mem, &mut work_lease, WorkingMemorySite::NativeZonal, total_est_bytes)?;
 
     let fetch_futs = ref_slots.iter().map(|&b1| {
         let slot = (b1 - 1) as usize;
@@ -526,13 +523,8 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 ))
             },
         )?;
-    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
-    crate::work::resize_lease(
-        Some(&ctx.working_mem),
-        &mut work_lease,
-        cogzilla_raster::WorkingMemorySite::NativeZonal,
-        init_est_bytes,
-    )?;
+    let mut work_lease = WorkingMemoryLease::inert();
+    resize_lease(&ctx.working_mem, &mut work_lease, WorkingMemorySite::NativeZonal, init_est_bytes)?;
 
     let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
     let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
@@ -572,12 +564,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                             u64::MAX,
                         ))
                     })?;
-            crate::work::resize_lease(
-                Some(&ctx.working_mem),
-                &mut work_lease,
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                grown_est,
-            )?;
+            resize_lease(&ctx.working_mem, &mut work_lease, WorkingMemorySite::NativeZonal, grown_est)?;
         }
         scene_buf.fill(f32::NAN);
         let eff_nodata = nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from)));
