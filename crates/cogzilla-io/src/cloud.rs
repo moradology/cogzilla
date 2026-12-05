@@ -2056,16 +2056,9 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
-    use http_body_util::Full;
-    use hyper::service::service_fn;
-    use hyper::{Request, Response, StatusCode};
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder as ServerBuilder;
-    use std::convert::Infallible;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::test_http::{MockHttpServer, MockResponse};
 
     #[test]
     fn parses_gcs_and_azure_uris() {
@@ -2122,82 +2115,27 @@ mod tests {
 
     #[tokio::test]
     async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let gcs_attempts = Arc::new(AtomicUsize::new(0));
         let gcs_att_srv = gcs_attempts.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let io = TokioIo::new(stream);
-                let att = gcs_att_srv.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let att = att.clone();
-                        async move {
-                            let path = req.uri().path().to_string();
-                            let query = req.uri().query().unwrap_or("").to_string();
-                            let range = req
-                                .headers()
-                                .get("range")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("");
-                            assert_eq!(range, "bytes=0-7");
-
-                            if path == "/gcs-bkt/scene.tif" {
-                                let auth = req
-                                    .headers()
-                                    .get("authorization")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("");
-                                assert_eq!(auth, "Bearer gcs-secret-token");
-                                let proj = req
-                                    .headers()
-                                    .get("x-goog-user-project")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("");
-                                assert_eq!(proj, "my-gcp-proj");
-                                if att.fetch_add(1, Ordering::SeqCst) == 0 {
-                                    let mut r = Response::new(Full::new(Bytes::from_static(b"slow")));
-                                    *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                                    r.headers_mut().insert(
-                                        hyper::header::RETRY_AFTER,
-                                        hyper::header::HeaderValue::from_static("0"),
-                                    );
-                                    return Ok::<_, Infallible>(r);
-                                }
-                                let mut r = Response::new(Full::new(Bytes::from_static(b"GCS_DATA")));
-                                *r.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                return Ok(r);
-                            }
-
-                            if path == "/az-cont/scene.tif" {
-                                assert_eq!(query, "sv=2020-10-02&sig=test");
-                                assert_eq!(
-                                    req.headers()
-                                        .get("x-ms-version")
-                                        .and_then(|v| v.to_str().ok()),
-                                    Some(AZURE_API_VERSION)
-                                );
-                                let mut r = Response::new(Full::new(Bytes::from_static(b"AZR_DATA")));
-                                *r.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                return Ok(r);
-                            }
-
-                            let mut r = Response::new(Full::new(Bytes::new()));
-                            *r.status_mut() = StatusCode::NOT_FOUND;
-                            Ok(r)
-                        }
-                    });
-                    let _ = ServerBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
-                });
+        let srv = MockHttpServer::spawn(move |req| {
+            assert_eq!(req.header("range"), Some("bytes=0-7"));
+            if req.path == "/gcs-bkt/scene.tif" {
+                assert_eq!(req.header("authorization"), Some("Bearer gcs-secret-token"));
+                assert_eq!(req.header("x-goog-user-project"), Some("my-gcp-proj"));
+                if gcs_att_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return MockResponse::status(503, b"slow").header("Retry-After", "0");
+                }
+                return MockResponse::status(206, b"GCS_DATA");
             }
-        });
+            if req.path == "/az-cont/scene.tif" {
+                assert_eq!(req.query, "sv=2020-10-02&sig=test");
+                assert_eq!(req.header("x-ms-version"), Some(AZURE_API_VERSION));
+                return MockResponse::status(206, b"AZR_DATA");
+            }
+            MockResponse::status(404, "")
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = IoMetrics::default();
