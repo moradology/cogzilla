@@ -8,6 +8,10 @@ use crate::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     write_geotiff_typed_f64_with_nodata_and_options, write_geotiff_with_options,
 };
+use crate::types::{
+    Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig,
+    Predictor,
+};
 
 /// Fluent builder for synthetic GeoTIFF/COG byte buffers in unit and integration tests.
 #[derive(Debug, Clone)]
@@ -372,5 +376,261 @@ impl GeoTiffBuilder {
         tiff.extend_from_slice(&0u32.to_le_bytes());
         tiff.extend_from_slice(&extra);
         tiff
+    }
+}
+
+/// Fluent builder for synthetic in-memory [`IfdMeta`] test stubs with an automatically
+/// synchronized [`BlockLayout`] and inverted `crs_to_pixel` transform.
+#[derive(Debug, Clone)]
+pub struct IfdMetaBuilder {
+    width: u32,
+    height: u32,
+    tile_width: u32,
+    tile_height: u32,
+    sample_type: SampleType,
+    samples_per_pixel: u16,
+    planar_config: PlanarConfig,
+    compression: Compression,
+    predictor: Predictor,
+    photometric: Option<u16>,
+    extra_samples: Vec<u16>,
+    is_stripped: bool,
+    pixel_to_crs: Affine2D,
+    tile_offsets: Option<Vec<u64>>,
+    tile_byte_counts: Option<Vec<u32>>,
+    default_tile_byte_count: u32,
+}
+
+impl IfdMetaBuilder {
+    /// Start a single-tile `Uint8` Chunky uncompressed IFD stub with identity transform.
+    #[must_use]
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            tile_width: width,
+            tile_height: height,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: None,
+            extra_samples: Vec::new(),
+            is_stripped: false,
+            pixel_to_crs: Affine2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: 1.0,
+                f: 0.0,
+            },
+            tile_offsets: None,
+            tile_byte_counts: None,
+            default_tile_byte_count: 128,
+        }
+    }
+
+    #[must_use] pub fn tile_size(mut self, tw: u32, th: u32) -> Self { self.tile_width = tw; self.tile_height = th; self }
+    #[must_use] pub fn sample_type(mut self, st: SampleType) -> Self { self.sample_type = st; self }
+    #[must_use] pub fn bands(mut self, spp: u16) -> Self { self.samples_per_pixel = spp; self }
+    #[must_use] pub fn planar(mut self, pc: PlanarConfig) -> Self { self.planar_config = pc; self }
+    #[must_use] pub fn compression(mut self, c: Compression) -> Self { self.compression = c; self }
+    #[must_use] pub fn predictor(mut self, p: Predictor) -> Self { self.predictor = p; self }
+    #[must_use] pub fn photometric(mut self, p: u16) -> Self { self.photometric = Some(p); self }
+    #[must_use] pub fn extra_samples(mut self, es: Vec<u16>) -> Self { self.extra_samples = es; self }
+    #[must_use] pub fn stripped(mut self, is_stripped: bool) -> Self { self.is_stripped = is_stripped; self }
+    #[must_use] pub fn pixel_to_crs(mut self, affine: Affine2D) -> Self { self.pixel_to_crs = affine; self }
+    #[must_use] pub fn offsets_and_counts(mut self, offsets: Vec<u64>, counts: Vec<u32>) -> Self {
+        self.tile_offsets = Some(offsets);
+        self.tile_byte_counts = Some(counts);
+        self
+    }
+    #[must_use] pub fn default_tile_byte_count(mut self, len: u32) -> Self { self.default_tile_byte_count = len; self }
+
+    /// Set `pixel_to_crs` from `[min_x, min_y, max_x, max_y]` (north-up, `e < 0`).
+    #[must_use]
+    pub fn bbox(mut self, bbox: [f64; 4]) -> Self {
+        let rx = (bbox[2] - bbox[0]) / f64::from(self.width.max(1));
+        let ry = (bbox[3] - bbox[1]) / f64::from(self.height.max(1));
+        self.pixel_to_crs = Affine2D { a: rx, b: 0.0, c: bbox[0], d: 0.0, e: -ry, f: bbox[3] };
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> IfdMeta {
+        let tw = self.tile_width.max(1);
+        let th = self.tile_height.max(1);
+        let tiles_across = self.width.div_ceil(tw);
+        let tiles_down = self.height.div_ceil(th);
+        let n_planes = match self.planar_config {
+            PlanarConfig::Chunky => 1usize,
+            PlanarConfig::Planar => usize::from(self.samples_per_pixel.max(1)),
+        };
+        let n_tiles = (tiles_across as usize) * (tiles_down as usize) * n_planes;
+        let photometric = self
+            .photometric
+            .unwrap_or(if self.samples_per_pixel >= 3 { 2 } else { 1 });
+        let crs_to_pixel = self.pixel_to_crs.invert().unwrap_or(self.pixel_to_crs);
+        let tile_offsets = self
+            .tile_offsets
+            .unwrap_or_else(|| vec![0u64; n_tiles])
+            .into_boxed_slice();
+        let tile_byte_counts = self
+            .tile_byte_counts
+            .unwrap_or_else(|| vec![self.default_tile_byte_count; n_tiles])
+            .into_boxed_slice();
+        let layout = BlockLayout {
+            tile_width: self.tile_width,
+            tile_height: self.tile_height,
+            sample_type: self.sample_type,
+            samples_per_pixel: self.samples_per_pixel,
+            planar_config: self.planar_config,
+            compression: self.compression,
+            predictor: self.predictor,
+            byte_order: ByteOrder::Little,
+            photometric,
+            extra_samples: self.extra_samples.clone(),
+            jpeg_tables: None,
+            is_stripped: self.is_stripped,
+            ycbcr: None,
+        };
+        IfdMeta {
+            width: self.width,
+            height: self.height,
+            tile_width: self.tile_width,
+            tile_height: self.tile_height,
+            tiles_across,
+            tiles_down,
+            sample_type: self.sample_type,
+            samples_per_pixel: self.samples_per_pixel,
+            planar_config: self.planar_config,
+            compression: self.compression,
+            predictor: self.predictor,
+            photometric,
+            extra_samples: self.extra_samples,
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: self.is_stripped,
+            layout,
+            pixel_to_crs: self.pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets,
+            tile_byte_counts,
+        }
+    }
+}
+
+/// Fluent builder for synthetic in-memory [`CogIndex`] test stubs.
+#[derive(Debug, Clone)]
+pub struct CogIndexBuilder {
+    ifds: Vec<IfdMeta>,
+    geo_keys: GeoKeys,
+    is_georeferenced: bool,
+    has_geo_transform: bool,
+    nodata: Option<f64>,
+    scales: Option<Vec<f32>>,
+    offsets: Option<Vec<f32>>,
+}
+
+impl CogIndexBuilder {
+    /// Start a [`CogIndex`] stub containing a single IFD (defaulting to EPSG:3857).
+    #[must_use]
+    pub fn from_ifd(ifd: IfdMeta) -> Self {
+        Self::from_ifds(vec![ifd])
+    }
+
+    /// Start a [`CogIndex`] stub from a list of IFDs (may be empty for GeoKeys-only tests).
+    #[must_use]
+    pub fn from_ifds(ifds: Vec<IfdMeta>) -> Self {
+        Self {
+            ifds,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+            is_georeferenced: true,
+            has_geo_transform: true,
+            nodata: None,
+            scales: None,
+            offsets: None,
+        }
+    }
+
+    /// Populate `geo_keys` for either geographic (`4326`) or projected EPSG codes.
+    #[must_use]
+    pub fn epsg(mut self, epsg: u16) -> Self {
+        self.geo_keys = if epsg == 4326 {
+            GeoKeys {
+                model_type: Some(2),
+                geographic_type: Some(4326),
+                ..GeoKeys::default()
+            }
+        } else {
+            GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(epsg),
+                ..GeoKeys::default()
+            }
+        };
+        self
+    }
+
+    #[must_use] pub fn geo_keys(mut self, geo_keys: GeoKeys) -> Self { self.geo_keys = geo_keys; self }
+    #[must_use] pub fn nodata(mut self, nodata: f64) -> Self { self.nodata = Some(nodata); self }
+    #[must_use] pub fn scales_offsets(mut self, scales: Vec<f32>, offsets: Vec<f32>) -> Self {
+        self.scales = Some(scales);
+        self.offsets = Some(offsets);
+        self
+    }
+    #[must_use] pub fn georeferenced(mut self, is_georeferenced: bool) -> Self {
+        self.is_georeferenced = is_georeferenced;
+        self.has_geo_transform = is_georeferenced;
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> CogIndex {
+        let n_bands = self
+            .ifds
+            .first()
+            .map_or(1, |i| usize::from(i.samples_per_pixel.max(1)));
+        let scales = self.scales.unwrap_or_else(|| vec![1.0; n_bands]);
+        let offsets = self.offsets.unwrap_or_else(|| vec![0.0; n_bands]);
+        let scales_f64 = scales.iter().map(|&v| f64::from(v)).collect();
+        let offsets_f64 = offsets.iter().map(|&v| f64::from(v)).collect();
+        let ifd_offsets = if self.ifds.is_empty() {
+            vec![8]
+        } else {
+            (0..self.ifds.len()).map(|i| 8 + (i as u64) * 256).collect()
+        };
+        CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: self.is_georeferenced,
+            has_geo_transform: self.has_geo_transform,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets,
+            gcp_residual_px: None,
+            nodata: self.nodata.map(|v| v as f32),
+            nodata_f64: self.nodata,
+            nodata_i64: None,
+            nodata_u64: None,
+            nodata_raw: None,
+            scales,
+            offsets,
+            scales_f64,
+            offsets_f64,
+            band_metadata: vec![Vec::new(); n_bands],
+            band_descriptions: vec![String::new(); n_bands],
+            color_map: None,
+            geo_keys: self.geo_keys,
+            ifds: self.ifds.into(),
+        }
     }
 }

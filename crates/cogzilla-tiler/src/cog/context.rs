@@ -762,10 +762,7 @@ mod tests {
     use cogzilla_codec::{DecodedBand, DecodedTile};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_proj::TileCoord;
-    use cogzilla_raster::{Affine2D, AlignedF32Slab, BandData, BlockStats, SampleType};
-    use cogzilla_tiff::{
-        BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, Predictor,
-    };
+    use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats};
 
     fn make_const_band(w: u32, h: u32, val: f32) -> DecodedBand {
         DecodedBand {
@@ -794,86 +791,16 @@ mod tests {
         offsets: Vec<f32>,
     ) -> OpenedCog {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let tile_size = 256u32;
-        let res_x = (max_x - min_x) / tile_size as f64;
-        let res_y = (max_y - min_y) / tile_size as f64;
-        let pixel_to_crs = Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: min_x,
-            d: 0.0,
-            e: -res_y,
-            f: max_y,
-        };
-        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
-        let ifd = IfdMeta {
-            width: tile_size,
-            height: tile_size,
-            tile_width: tile_size,
-            tile_height: tile_size,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel,
-            planar_config,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: if samples_per_pixel >= 3 { 2 } else { 1 },
-            extra_samples: extra_samples.clone(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: tile_size,
-                tile_height: tile_size,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel,
-                planar_config,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: if samples_per_pixel >= 3 { 2 } else { 1 },
-                extra_samples,
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: tile_offsets.into_boxed_slice(),
-            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
-        };
-        let n_bands = samples_per_pixel as usize;
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(3857),
-                ..GeoKeys::default()
-            },
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: scales.clone(),
-            offsets: offsets.clone(),
-            scales_f64: scales.iter().map(|&v| f64::from(v)).collect(),
-            offsets_f64: offsets.iter().map(|&v| f64::from(v)).collect(),
-            band_metadata: vec![Vec::new(); n_bands],
-            band_descriptions: vec![String::new(); n_bands],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+            .bands(samples_per_pixel)
+            .planar(planar_config)
+            .extra_samples(extra_samples)
+            .bbox([min_x, min_y, max_x, max_y])
+            .offsets_and_counts(tile_offsets, tile_byte_counts)
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .scales_offsets(scales, offsets)
+            .build();
         OpenedCog::from_index(101, uri, index)
     }
 
