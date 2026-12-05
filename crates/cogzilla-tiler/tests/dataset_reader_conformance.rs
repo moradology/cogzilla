@@ -274,9 +274,31 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         ("SingleBand+MVT", &geobox, RenderPlan::new(plan.style.clone(), TilerOutputFormat::Mvt)),
         ("const DEM math", &geobox, RenderPlan::new(dem_const, png)),
         ("zero width+pad", &zero_w, padded),
+        ("pad overflow", &geobox, RenderPlan { buffer_px: u32::MAX, ..plan.clone() }),
     ] {
         let res = reader.render(gb, &p).await;
         assert!(matches!(res, Err(TilerError::BadRequest(_))), "{label}: {name} got {res:?}");
+    }
+
+    // 3c. A grid rotated 90 degrees over the same extent either renders at the requested size
+    //     or is refused with NotImplemented, never another error.
+    let aff = geobox.affine;
+    let rotated = GeoBox::new(
+        CrsModel::Geographic,
+        cogzilla_tms::Affine2D { a: 0.0, b: aff.a, c: aff.c, d: aff.e, e: 0.0, f: aff.f },
+        geobox.height,
+        geobox.width,
+    )
+    .unwrap();
+    match reader.render(&rotated, &plan).await {
+        Ok(out) => {
+            // PNG IHDR: big-endian width and height at bytes 16..24.
+            assert!(out.bytes.starts_with(PNG_MAGIC), "{label}: rotated render must be PNG");
+            let dim = |i: usize| u32::from_be_bytes(out.bytes[i..i + 4].try_into().unwrap());
+            assert_eq!((dim(16), dim(20)), (rotated.width, rotated.height), "{label}");
+        }
+        Err(TilerError::NotImplemented(_)) => {}
+        Err(e) => panic!("{label}: rotated grid must render or return NotImplemented, got {e:?}"),
     }
 
     // 4. point(): in-bounds returns finite values matching band count; OOB returns None or Err
