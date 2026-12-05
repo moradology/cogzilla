@@ -136,7 +136,8 @@ impl PilotCase {
     pub fn matches(got: f64, want: f64, rel: f64) -> bool {
         (got.is_nan() && want.is_nan())
             || (got.is_sign_negative() == want.is_sign_negative()
-                && (got == want || (got - want).abs() <= rel * want.abs()))
+                && (got == want
+                    || (got.is_finite() && want.is_finite() && (got - want).abs() <= rel * want.abs())))
     }
 }
 
@@ -192,6 +193,13 @@ mod tests {
 
     /// Tile tolerance: the fast row `atan2` kernels are a few ulps from libm.
     const TILE_REL: f64 = 4e-6;
+
+    #[test]
+    fn pilot_case_requires_exact_infinity() {
+        assert!(PilotCase::matches(f64::INFINITY, f64::INFINITY, TILE_REL));
+        assert!(!PilotCase::matches(f64::MAX, f64::INFINITY, TILE_REL));
+        assert!(!PilotCase::matches(-f64::MAX, f64::NEG_INFINITY, TILE_REL));
+    }
 
     /// Every declared case through `point_expr`, the scalar VM, and the row VM under every tile
     /// spelling. Rows run each case alone (4 SIMD lanes plus a scalar tail) and all cases
