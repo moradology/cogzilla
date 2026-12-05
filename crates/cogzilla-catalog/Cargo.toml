@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["native-io", "c-codecs", "brotli"]
-test-fixtures = []
+test-fixtures = ["cogzilla-parquet/test-util"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 brotli = ["cogzilla-codec/brotli"]
 native-io = [
@@ -42,6 +42,7 @@ ahash = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+cogzilla-parquet = { workspace = true, features = ["test-util"] }
 tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

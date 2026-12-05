@@ -780,6 +780,44 @@ fn write_scalar_chunk(
     }
 }
 
+/// Scalar page encoding result returned to [`crate::fixture`] so scalar encoders and
+/// compression are shared with [`write_parquet`] without duplicating page logic.
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) struct EncodedScalarChunk {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) num_values: i64,
+    pub(crate) total_uncompressed_size: i64,
+    pub(crate) total_compressed_size: i64,
+    pub(crate) null_count: i64,
+    pub(crate) nan_count: Option<i64>,
+    pub(crate) min_value: Option<Vec<u8>>,
+    pub(crate) max_value: Option<Vec<u8>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) fn encode_scalar_chunk_for_fixture(
+    data: &WriteColumnData,
+    nullable: bool,
+    codec: CompressionCodec,
+) -> Result<EncodedScalarChunk, ParquetError> {
+    let mut bytes = Vec::new();
+    let opts = ParquetWriterOptions {
+        compression: codec,
+        ..ParquetWriterOptions::default()
+    };
+    let chunk = write_scalar_chunk(&mut bytes, 0, data, 0..data.len(), nullable, &opts)?;
+    Ok(EncodedScalarChunk {
+        bytes,
+        num_values: chunk.num_values,
+        total_uncompressed_size: chunk.total_uncompressed_size,
+        total_compressed_size: chunk.total_compressed_size,
+        null_count: chunk.null_count,
+        nan_count: chunk.nan_count,
+        min_value: chunk.min_value,
+        max_value: chunk.max_value,
+    })
+}
+
 fn encode_file_metadata(
     columns: &[WriteColumn],
     leaves: &[LeafSpec],

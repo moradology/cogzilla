@@ -675,6 +675,7 @@ name = "cogzilla-parquet"
 version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
+ "cogzilla-parquet",
  "cogzilla-raster",
  "serde_json",
  "snap",

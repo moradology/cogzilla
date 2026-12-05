@@ -60,6 +60,9 @@ use std::future::Future;
 pub mod compact;
 pub mod encoding;
 pub mod file;
+/// Declarative Parquet file builder for test fixtures.
+#[cfg(any(test, feature = "test-util"))]
+pub mod fixture;
 pub mod geoparquet;
 pub mod metadata;
 pub mod writer;

@@ -29,6 +29,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "brotli", "c-codecs"] }
+cogzilla-parquet = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -2,8 +2,9 @@ use super::test_fixtures::*;
 use super::*;
 use crate::datetime::{DatetimeRange, parse_rfc3339_to_utc_ns};
 use cogzilla_io::is_local_or_non_remote_uri;
-use cogzilla_parquet::compact::{CompactType, CompactWriter};
-use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+use cogzilla_parquet::fixture::{Chunk, ColumnOrders, Fixture, Node, StatsOverride};
+use cogzilla_parquet::writer::WriteColumnData;
+use cogzilla_parquet::{CompressionCodec, PARQUET_MAGIC, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn build_three_rg_stac_geoparquet(
@@ -458,114 +459,54 @@ fn build_minimal_geoparquet(
     legacy_stats: bool,
     all_null_rg: bool,
 ) -> Vec<u8> {
-    let mut pfile = Vec::from(*PARQUET_MAGIC);
-    let vals = [(-122.5f64, "xmin"), (37.0, "ymin"), (-122.0, "xmax"), (38.0, "ymax")];
-    let mut col_meta = Vec::new();
-    for (val, name) in vals {
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_f64_page(&[val]);
-        pfile.extend_from_slice(&pg);
-        col_meta.push((PhysicalType::Double, vec!["bbox", name], off, u, c, Some(val)));
-    }
-    let href_off = pfile.len() as i64;
-    let (hpg, hu, hc) = req_str_page(&["https://cdn.example/scene.tif"]);
-    pfile.extend_from_slice(&hpg);
-    col_meta.push((PhysicalType::ByteArray, vec!["href"], href_off, hu, hc, None));
-
-    let mut fmd = CompactWriter::new();
-    let mut fl = 0;
-    fmd.write_i32_field(&mut fl, 1, 2); // version
-    // schema: root(2 kids: bbox, href), bbox(4 kids), xmin, ymin, xmax, ymax, href -> 7 elements
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 7);
-    let mut l = 0;
-    fmd.write_str_field(&mut l, 4, "schema");
-    fmd.write_i32_field(&mut l, 5, 2);
-    fmd.write_stop();
-    let mut l = 0;
-    fmd.write_i32_field(&mut l, 3, Repetition::Optional as i32);
-    fmd.write_str_field(&mut l, 4, "bbox");
-    fmd.write_i32_field(&mut l, 5, 4);
-    fmd.write_stop();
-    for name in ["xmin", "ymin", "xmax", "ymax"] {
-        let mut l = 0;
-        fmd.write_i32_field(&mut l, 1, PhysicalType::Double as i32);
-        fmd.write_i32_field(&mut l, 3, Repetition::Optional as i32);
-        fmd.write_str_field(&mut l, 4, name);
-        fmd.write_stop();
-    }
-    let mut l = 0;
-    fmd.write_i32_field(&mut l, 1, PhysicalType::ByteArray as i32);
-    fmd.write_i32_field(&mut l, 3, Repetition::Required as i32);
-    fmd.write_str_field(&mut l, 4, "href");
-    fmd.write_stop();
-
-    fmd.write_i64_field(&mut fl, 3, 1); // num_rows
-
-    // row_groups: 1
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut rl = 0;
-    fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, col_meta.len());
-    for (pt, path, off, u, c, val_opt) in &col_meta {
-        let mut cc = 0;
-        fmd.write_i64_field(&mut cc, 2, *off);
-        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-        let mut cm = 0;
-        fmd.write_i32_field(&mut cm, 1, *pt as i32);
-        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-        fmd.write_list_header(CompactType::I32, 1);
-        fmd.write_i32(Encoding::Plain as i32);
-        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-        fmd.write_list_header(CompactType::Binary, path.len());
-        for seg in path {
-            fmd.write_binary(seg.as_bytes());
-        }
-        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-        fmd.write_i64_field(&mut cm, 5, 1);
-        fmd.write_i64_field(&mut cm, 6, *u as i64);
-        fmd.write_i64_field(&mut cm, 7, *c as i64);
-        fmd.write_i64_field(&mut cm, 9, *off);
-        if let Some(v) = val_opt {
-            fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-            let mut sl = 0;
-            let bytes = v.to_le_bytes();
-            if legacy_stats {
-                // Legacy fields 1 (max) and 2 (min)
-                fmd.write_binary_field(&mut sl, 1, &bytes);
-                fmd.write_binary_field(&mut sl, 2, &bytes);
-                fmd.write_i64_field(&mut sl, 3, if all_null_rg { 1 } else { 0 });
-            } else {
-                fmd.write_i64_field(&mut sl, 3, if all_null_rg { 1 } else { 0 });
-                fmd.write_binary_field(&mut sl, 5, &bytes);
-                fmd.write_binary_field(&mut sl, 6, &bytes);
-                fmd.write_i64_field(&mut sl, 9, 0);
-            }
-            fmd.write_stop();
-        }
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_i64_field(&mut rl, 2, 128);
-    fmd.write_i64_field(&mut rl, 3, 1);
-    fmd.write_stop();
-
+    let vals = [-122.5f64, 37.0, -122.0, 38.0];
+    let mut fixture = Fixture::new(vec![
+        Node::group(
+            "bbox",
+            Repetition::Optional,
+            vec![
+                Node::leaf("xmin", Repetition::Optional, PhysicalType::Double),
+                Node::leaf("ymin", Repetition::Optional, PhysicalType::Double),
+                Node::leaf("xmax", Repetition::Optional, PhysicalType::Double),
+                Node::leaf("ymax", Repetition::Optional, PhysicalType::Double),
+            ],
+        ),
+        Node::leaf("href", Repetition::Required, PhysicalType::ByteArray),
+    ]);
+    fixture.codec = CompressionCodec::Zstd;
+    fixture.column_orders = ColumnOrders::Omit;
     if let Some(geo) = geo_json {
-        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut kl = 0;
-        fmd.write_str_field(&mut kl, 1, "geo");
-        fmd.write_str_field(&mut kl, 2, geo);
-        fmd.write_stop();
+        fixture.metadata.insert("geo".into(), geo.to_string());
     }
-    fmd.write_stop();
 
-    let meta_len = fmd.buf.len() as u32;
-    pfile.extend_from_slice(&fmd.buf);
-    pfile.extend_from_slice(&meta_len.to_le_bytes());
-    pfile.extend_from_slice(PARQUET_MAGIC);
-    pfile
+    let null_count = Some(if all_null_rg { 1 } else { 0 });
+    let mut chunks = Vec::with_capacity(5);
+    for v in vals {
+        let bytes = v.to_le_bytes().to_vec();
+        let stats = if legacy_stats {
+            StatsOverride::Legacy {
+                min: Some(bytes.clone()),
+                max: Some(bytes),
+                null_count,
+            }
+        } else {
+            StatsOverride::V2 {
+                min: Some(bytes.clone()),
+                max: Some(bytes),
+                null_count,
+                nan_count: Some(0),
+            }
+        };
+        chunks.push(Chunk::plain(WriteColumnData::Float64(vec![Some(v)])).with_stats(stats));
+    }
+    chunks.push(
+        Chunk::plain(WriteColumnData::Utf8(vec![Some(
+            "https://cdn.example/scene.tif".into(),
+        )]))
+        .with_stats(StatsOverride::None),
+    );
+    fixture.push_row_group(1, chunks);
+    fixture.finish().unwrap().0
 }
 
 #[tokio::test]
@@ -880,31 +821,6 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-fn nullable_str_page(vals: &[Option<&str>]) -> (Vec<u8>, usize, usize) {
-    let num_groups = vals.len().div_ceil(8).max(1);
-    let mut def_rle = Vec::with_capacity(1 + num_groups);
-    def_rle.push(((num_groups as u8) << 1) | 1);
-    for g in 0..num_groups {
-        let mut byte = 0u8;
-        for b in 0..8 {
-            let idx = g * 8 + b;
-            if idx < vals.len() && vals[idx].is_some() {
-                byte |= 1 << b;
-            }
-        }
-        def_rle.push(byte);
-    }
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&def_rle);
-    for s in vals.iter().flatten() {
-        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        raw.extend_from_slice(s.as_bytes());
-    }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
-
 struct ParityRow<'a> {
     id: &'a str,
     bbox: [f64; 4],
@@ -915,187 +831,55 @@ struct ParityRow<'a> {
 }
 
 fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
-    let mut pfile = Vec::from(*PARQUET_MAGIC);
-    struct ColOut {
-        pt: PhysicalType,
-        path: Vec<&'static str>,
-        off: i64,
-        uncomp: usize,
-        comp: usize,
-        nvals: usize,
-        min_v: Option<Vec<u8>>,
-        max_v: Option<Vec<u8>>,
-    }
-    let mut all_rg_cols: Vec<(usize, Vec<ColOut>)> = Vec::with_capacity(row_groups.len());
-    let mut total_rows = 0i64;
     let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut fixture = Fixture::new(vec![
+        Node::bbox(),
+        Node::leaf("id", Repetition::Required, PhysicalType::ByteArray),
+        Node::leaf("assets", Repetition::Required, PhysicalType::ByteArray),
+        Node::leaf("datetime", Repetition::Optional, PhysicalType::ByteArray),
+        Node::leaf("start_datetime", Repetition::Optional, PhysicalType::ByteArray),
+        Node::leaf("end_datetime", Repetition::Optional, PhysicalType::ByteArray),
+    ]);
+    fixture.codec = CompressionCodec::Zstd;
 
     for rg_rows in row_groups {
-        let n = rg_rows.len();
-        total_rows += n as i64;
-        let mut cols = Vec::new();
-        let mut xmins = Vec::with_capacity(n);
-        let mut ymins = Vec::with_capacity(n);
-        let mut xmaxs = Vec::with_capacity(n);
-        let mut ymaxs = Vec::with_capacity(n);
-        let mut ids = Vec::with_capacity(n);
-        let mut dts = Vec::with_capacity(n);
-        let mut starts = Vec::with_capacity(n);
-        let mut ends = Vec::with_capacity(n);
-        let mut assets = Vec::with_capacity(n);
+        let mut boxes = Vec::with_capacity(rg_rows.len());
+        let mut ids = Vec::with_capacity(rg_rows.len());
+        let mut assets = Vec::with_capacity(rg_rows.len());
+        let mut dts = Vec::with_capacity(rg_rows.len());
+        let mut starts = Vec::with_capacity(rg_rows.len());
+        let mut ends = Vec::with_capacity(rg_rows.len());
 
         for r in rg_rows {
             overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
             overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
             overall_bbox[2] = overall_bbox[2].max(r.bbox[2]);
             overall_bbox[3] = overall_bbox[3].max(r.bbox[3]);
-            xmins.push(r.bbox[0]);
-            ymins.push(r.bbox[1]);
-            xmaxs.push(r.bbox[2]);
-            ymaxs.push(r.bbox[3]);
-            ids.push(r.id);
-            dts.push(r.datetime);
-            starts.push(r.start_datetime);
-            ends.push(r.end_datetime);
-            assets.push(r.assets_json);
+            boxes.push(r.bbox);
+            ids.push(Some(r.id.to_string()));
+            assets.push(Some(r.assets_json.to_string()));
+            dts.push(r.datetime.map(str::to_string));
+            starts.push(r.start_datetime.map(str::to_string));
+            ends.push(r.end_datetime.map(str::to_string));
         }
 
-        for (name, vals) in [
-            ("xmin", &xmins),
-            ("ymin", &ymins),
-            ("xmax", &xmaxs),
-            ("ymax", &ymaxs),
-        ] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_f64_page(vals);
-            pfile.extend_from_slice(&pg);
-            let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            cols.push(ColOut {
-                pt: PhysicalType::Double,
-                path: vec!["bbox", name],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: n,
-                min_v: Some(lo.to_le_bytes().to_vec()),
-                max_v: Some(hi.to_le_bytes().to_vec()),
-            });
+        let mut chunks = Vec::with_capacity(9);
+        for (axis, ch) in Chunk::bbox_chunks(&boxes).into_iter().enumerate() {
+            let lo = boxes.iter().map(|b| b[axis]).fold(f64::INFINITY, f64::min);
+            let hi = boxes.iter().map(|b| b[axis]).fold(f64::NEG_INFINITY, f64::max);
+            chunks.push(ch.with_stats(StatsOverride::V2 {
+                min: Some(lo.to_le_bytes().to_vec()),
+                max: Some(hi.to_le_bytes().to_vec()),
+                null_count: None,
+                nan_count: Some(0),
+            }));
         }
-
-        for (name, vals) in [("id", &ids), ("assets", &assets)] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_str_page(vals);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::ByteArray,
-                path: vec![name],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: n,
-                min_v: None,
-                max_v: None,
-            });
-        }
-
-        for (name, vals) in [
-            ("datetime", &dts),
-            ("start_datetime", &starts),
-            ("end_datetime", &ends),
-        ] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = nullable_str_page(vals);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::ByteArray,
-                path: vec![name],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: n,
-                min_v: None,
-                max_v: None,
-            });
-        }
-
-        all_rg_cols.push((n, cols));
-    }
-
-    let mut fmd = CompactWriter::new();
-    let mut fl = 0;
-    fmd.write_i32_field(&mut fl, 1, 2);
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    // 11 schema elements: root, bbox(4), id, assets, datetime, start_datetime, end_datetime
-    fmd.write_list_header(CompactType::Struct, 11);
-    let write_group = |w: &mut CompactWriter, name: &str, rep: Repetition, kids: i32| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 3, rep as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_i32_field(&mut l, 5, kids);
-        w.write_stop();
-    };
-    let write_leaf = |w: &mut CompactWriter, pt: PhysicalType, rep: Repetition, name: &str| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 1, pt as i32);
-        w.write_i32_field(&mut l, 3, rep as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_stop();
-    };
-    write_group(&mut fmd, "schema", Repetition::Required, 6);
-    write_group(&mut fmd, "bbox", Repetition::Required, 4);
-    for c in ["xmin", "ymin", "xmax", "ymax"] {
-        write_leaf(&mut fmd, PhysicalType::Double, Repetition::Required, c);
-    }
-    write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Required, "id");
-    write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Required, "assets");
-    write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "datetime");
-    write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "start_datetime");
-    write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "end_datetime");
-
-    fmd.write_i64_field(&mut fl, 3, total_rows);
-
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
-    for (nrows, cols) in &all_rg_cols {
-        let mut rl = 0;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, cols.len());
-        for c in cols {
-            let mut cl = 0;
-            fmd.write_i64_field(&mut cl, 2, c.off);
-            fmd.write_field_hdr(&mut cl, 3, CompactType::Struct);
-            let mut ml = 0;
-            fmd.write_i32_field(&mut ml, 1, c.pt as i32);
-            fmd.write_field_hdr(&mut ml, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, 1);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_field_hdr(&mut ml, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, c.path.len());
-            for seg in &c.path {
-                fmd.write_binary(seg.as_bytes());
-            }
-            fmd.write_i32_field(&mut ml, 4, CompressionCodec::Zstd as i32);
-            fmd.write_i64_field(&mut ml, 5, c.nvals as i64);
-            fmd.write_i64_field(&mut ml, 6, c.uncomp as i64);
-            fmd.write_i64_field(&mut ml, 7, c.comp as i64);
-            fmd.write_i64_field(&mut ml, 9, c.off);
-            if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
-                fmd.write_field_hdr(&mut ml, 12, CompactType::Struct);
-                let mut sl = 0;
-                fmd.write_binary_field(&mut sl, 5, mx);
-                fmd.write_binary_field(&mut sl, 6, mn);
-                if matches!(c.pt, PhysicalType::Float | PhysicalType::Double) {
-                    fmd.write_i64_field(&mut sl, 9, 0);
-                }
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut rl, 2, 1024);
-        fmd.write_i64_field(&mut rl, 3, *nrows as i64);
-        fmd.write_stop();
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(ids)).with_stats(StatsOverride::None));
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(assets)).with_stats(StatsOverride::None));
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(dts)).with_stats(StatsOverride::None));
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(starts)).with_stats(StatsOverride::None));
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(ends)).with_stats(StatsOverride::None));
+        fixture.push_row_group(rg_rows.len(), chunks);
     }
 
     let geo = serde_json::json!({
@@ -1113,27 +897,8 @@ fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
         }
     })
     .to_string();
-    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut kl = 0;
-    fmd.write_str_field(&mut kl, 1, "geo");
-    fmd.write_str_field(&mut kl, 2, &geo);
-    fmd.write_stop();
-
-    fmd.write_field_hdr(&mut fl, 7, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 9);
-    for _ in 0..9 {
-        let mut ol = 0;
-        fmd.write_field_hdr(&mut ol, 1, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_stop();
-
-    pfile.extend_from_slice(&fmd.buf);
-    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-    pfile.extend_from_slice(PARQUET_MAGIC);
-    pfile
+    fixture.metadata.insert("geo".into(), geo);
+    fixture.finish().unwrap().0
 }
 
 #[tokio::test]
@@ -1607,187 +1372,46 @@ fn build_int64_precision_geoparquet(
     rows: &[Int64PrecisionRow<'_>],
     write_filter_stats: bool,
 ) -> Vec<u8> {
-    let mut pfile = Vec::from(*PARQUET_MAGIC);
-    struct ColOut {
-        pt: PhysicalType,
-        path: Vec<&'static str>,
-        off: i64,
-        uncomp: usize,
-        comp: usize,
-        nvals: usize,
-        min_v: Option<Vec<u8>>,
-        max_v: Option<Vec<u8>>,
-    }
-
-    let mut all_rg_cols: Vec<Vec<ColOut>> = Vec::with_capacity(rows.len());
     let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut fixture = Fixture::new(vec![
+        Node::bbox(),
+        Node::leaf("id", Repetition::Required, PhysicalType::ByteArray),
+        Node::leaf("scene_no", Repetition::Required, PhysicalType::Int64),
+        Node::leaf("neg_scene_no", Repetition::Required, PhysicalType::Int64),
+        Node::leaf("cloud_cover", Repetition::Required, PhysicalType::Double),
+        Node::assets_struct(&["visual"]),
+    ]);
+    fixture.codec = CompressionCodec::Zstd;
 
     for &(id, bbox, scene_no, neg_scene_no, cloud_cover, href) in rows {
         overall_bbox[0] = overall_bbox[0].min(bbox[0]);
         overall_bbox[1] = overall_bbox[1].min(bbox[1]);
         overall_bbox[2] = overall_bbox[2].max(bbox[2]);
         overall_bbox[3] = overall_bbox[3].max(bbox[3]);
-        let mut cols = Vec::new();
-        for (name, val) in [
-            ("xmin", bbox[0]),
-            ("ymin", bbox[1]),
-            ("xmax", bbox[2]),
-            ("ymax", bbox[3]),
-        ] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_f64_page(&[val]);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::Double,
-                path: vec!["bbox", name],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: 1,
-                min_v: Some(val.to_le_bytes().to_vec()),
-                max_v: Some(val.to_le_bytes().to_vec()),
-            });
-        }
 
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_str_page(&[id]);
-        pfile.extend_from_slice(&pg);
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            path: vec!["id"],
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: 1,
-            min_v: Some(id.as_bytes().to_vec()),
-            max_v: Some(id.as_bytes().to_vec()),
-        });
-
-        for (col_name, val) in [("scene_no", scene_no), ("neg_scene_no", neg_scene_no)] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_i64_page(&[val]);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::Int64,
-                path: vec![col_name],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: 1,
-                min_v: write_filter_stats.then(|| val.to_le_bytes().to_vec()),
-                max_v: write_filter_stats.then(|| val.to_le_bytes().to_vec()),
-            });
-        }
-
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_f64_page(&[cloud_cover]);
-        pfile.extend_from_slice(&pg);
-        cols.push(ColOut {
-            pt: PhysicalType::Double,
-            path: vec!["cloud_cover"],
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: 1,
-            min_v: write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec()),
-            max_v: write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec()),
-        });
-
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_str_page(&[href]);
-        pfile.extend_from_slice(&pg);
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            path: vec!["assets", "visual", "href"],
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: 1,
-            min_v: None,
-            max_v: None,
-        });
-
-        all_rg_cols.push(cols);
-    }
-
-    let mut fmd = CompactWriter::default();
-    let mut fl = 0;
-    fmd.write_i32_field(&mut fl, 1, 2);
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 13);
-
-    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_i32_field(&mut l, 5, kids);
-        w.write_stop();
-    };
-    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 1, pt as i32);
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_stop();
-    };
-
-    write_group(&mut fmd, "schema", 6);
-    write_group(&mut fmd, "bbox", 4);
-    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
-    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
-    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
-    write_leaf(&mut fmd, "scene_no", PhysicalType::Int64);
-    write_leaf(&mut fmd, "neg_scene_no", PhysicalType::Int64);
-    write_leaf(&mut fmd, "cloud_cover", PhysicalType::Double);
-    write_group(&mut fmd, "assets", 1);
-    write_group(&mut fmd, "visual", 1);
-    write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
-
-    fmd.write_i64_field(&mut fl, 3, rows.len() as i64);
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
-    for rg_cols in &all_rg_cols {
-        let mut rl = 0;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, rg_cols.len());
-        for c in rg_cols {
-            let mut cc = 0;
-            fmd.write_i64_field(&mut cc, 2, c.off);
-            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-            let mut cm = 0;
-            fmd.write_i32_field(&mut cm, 1, c.pt as i32);
-            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, 1);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, c.path.len());
-            for seg in &c.path {
-                fmd.write_binary(seg.as_bytes());
-            }
-            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-            fmd.write_i64_field(&mut cm, 5, c.nvals as i64);
-            fmd.write_i64_field(&mut cm, 6, c.uncomp as i64);
-            fmd.write_i64_field(&mut cm, 7, c.comp as i64);
-            fmd.write_i64_field(&mut cm, 9, c.off);
-            if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
-                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                let mut st = 0;
-                fmd.write_i64_field(&mut st, 3, 0);
-                fmd.write_binary_field(&mut st, 5, mx);
-                fmd.write_binary_field(&mut st, 6, mn);
-                if matches!(c.pt, PhysicalType::Float | PhysicalType::Double) {
-                    fmd.write_i64_field(&mut st, 9, 0);
-                }
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut rl, 2, 128);
-        fmd.write_i64_field(&mut rl, 3, 1);
-        fmd.write_stop();
+        let filter_stats = if write_filter_stats {
+            StatsOverride::Auto
+        } else {
+            StatsOverride::None
+        };
+        let mut chunks = Vec::with_capacity(9);
+        chunks.extend(Chunk::bbox_chunks(&[bbox]));
+        chunks.push(Chunk::plain(WriteColumnData::Utf8(vec![Some(id.to_string())])));
+        chunks.push(
+            Chunk::plain(WriteColumnData::Int64(vec![Some(scene_no)])).with_stats(filter_stats.clone()),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Int64(vec![Some(neg_scene_no)]))
+                .with_stats(filter_stats.clone()),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Float64(vec![Some(cloud_cover)])).with_stats(filter_stats),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![Some(href.to_string())]))
+                .with_stats(StatsOverride::None),
+        );
+        fixture.push_row_group(1, chunks);
     }
 
     let geo_json = serde_json::json!({
@@ -1802,28 +1426,8 @@ fn build_int64_precision_geoparquet(
             }
         }
     });
-    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut kl = 0;
-    fmd.write_str_field(&mut kl, 1, "geo");
-    fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
-    fmd.write_stop();
-
-    // column_orders (field 7): 9 TypeDefinedOrder entries
-    fmd.write_field_hdr(&mut fl, 7, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 9);
-    for _ in 0..9 {
-        let mut co = 0;
-        fmd.write_field_hdr(&mut co, 1, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_stop();
-
-    pfile.extend_from_slice(&fmd.buf);
-    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-    pfile.extend_from_slice(PARQUET_MAGIC);
-    pfile
+    fixture.metadata.insert("geo".into(), geo_json.to_string());
+    fixture.finish().unwrap().0
 }
 
 #[tokio::test]
@@ -2221,139 +1825,12 @@ fn build_two_rg_partial_stats_stac_geoparquet(
     rg0: ([f64; 4], &str, &str),
     rg1: ([f64; 4], &str, &str),
 ) -> Vec<u8> {
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
-
-    let mut file = Vec::from(*PARQUET_MAGIC);
-    let rgs = [(rg0, true), (rg1, false)];
-    struct ChunkInfo {
-        pt: PhysicalType,
-        path: Vec<&'static str>,
-        off: i64,
-        uncomp: usize,
-        comp: usize,
-        min_max: Option<(Vec<u8>, Vec<u8>)>,
-    }
-    let mut all_rgs: Vec<Vec<ChunkInfo>> = Vec::new();
-
-    for ((bb, id, href), emit_bbox_stats) in rgs {
-        let mut chunks = Vec::new();
-        for (name, val) in [("xmin", bb[0]), ("ymin", bb[1]), ("xmax", bb[2]), ("ymax", bb[3])] {
-            let off = file.len() as i64;
-            let raw = val.to_le_bytes();
-            let (pg, u, c) = cogzilla_parquet::writer::wrap_data_page_v1(
-                raw.len(),
-                &raw,
-                1,
-                Encoding::Plain,
-            );
-            file.extend_from_slice(&pg);
-            chunks.push(ChunkInfo {
-                pt: PhysicalType::Double,
-                path: vec!["bbox", name],
-                off,
-                uncomp: u,
-                comp: c,
-                min_max: emit_bbox_stats.then(|| (raw.to_vec(), raw.to_vec())),
-            });
-        }
-        for (col_name, s) in [("id", id), ("href", href)] {
-            let off = file.len() as i64;
-            let mut raw = Vec::new();
-            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-            let (pg, u, c) = cogzilla_parquet::writer::wrap_data_page_v1(
-                raw.len(),
-                &raw,
-                1,
-                Encoding::Plain,
-            );
-            file.extend_from_slice(&pg);
-            chunks.push(ChunkInfo {
-                pt: PhysicalType::ByteArray,
-                path: vec![col_name],
-                off,
-                uncomp: u,
-                comp: c,
-                min_max: None,
-            });
-        }
-        all_rgs.push(chunks);
-    }
-
-    let mut fmd = CompactWriter::new();
-    let mut fl = 0i16;
-    fmd.write_i32_field(&mut fl, 1, 2);
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    // schema: root(3: bbox, id, href), bbox(4), xmin, ymin, xmax, ymax, id, href -> 8 elements
-    fmd.write_list_header(CompactType::Struct, 8);
-    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
-        let mut l = 0i16;
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_i32_field(&mut l, 5, kids);
-        w.write_stop();
-    };
-    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
-        let mut l = 0i16;
-        w.write_i32_field(&mut l, 1, pt as i32);
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_stop();
-    };
-    write_group(&mut fmd, "schema", 3);
-    write_group(&mut fmd, "bbox", 4);
-    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
-    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
-    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
-    write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
-
-    fmd.write_i64_field(&mut fl, 3, 2);
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, all_rgs.len());
-    for rg_chunks in &all_rgs {
-        let mut rl = 0i16;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, rg_chunks.len());
-        for ch in rg_chunks {
-            let mut cc = 0i16;
-            fmd.write_i64_field(&mut cc, 2, ch.off);
-            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-            let mut cm = 0i16;
-            fmd.write_i32_field(&mut cm, 1, ch.pt as i32);
-            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, 1);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, ch.path.len());
-            for seg in &ch.path {
-                fmd.write_binary(seg.as_bytes());
-            }
-            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
-            fmd.write_i64_field(&mut cm, 5, 1);
-            fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
-            fmd.write_i64_field(&mut cm, 7, ch.comp as i64);
-            fmd.write_i64_field(&mut cm, 9, ch.off);
-            if let Some((mn, mx)) = &ch.min_max {
-                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                let mut st = 0i16;
-                fmd.write_i64_field(&mut st, 3, 0);
-                fmd.write_binary_field(&mut st, 5, mx);
-                fmd.write_binary_field(&mut st, 6, mn);
-                if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double) {
-                    fmd.write_i64_field(&mut st, 9, 0);
-                }
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut rl, 2, 128);
-        fmd.write_i64_field(&mut rl, 3, 1);
-        fmd.write_stop();
-    }
+    let mut fixture = Fixture::new(vec![
+        Node::bbox(),
+        Node::leaf("id", Repetition::Required, PhysicalType::ByteArray),
+        Node::leaf("href", Repetition::Required, PhysicalType::ByteArray),
+    ]);
+    fixture.column_orders = ColumnOrders::Omit;
     // GeoParquet metadata intentionally omits file-level "bbox"
     let geo_json = serde_json::json!({
         "version": "1.1.0",
@@ -2365,18 +1842,28 @@ fn build_two_rg_partial_stats_stac_geoparquet(
             }
         }
     });
-    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut kl = 0i16;
-    fmd.write_str_field(&mut kl, 1, "geo");
-    fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
-    fmd.write_stop();
-    fmd.write_stop();
+    fixture.metadata.insert("geo".into(), geo_json.to_string());
 
-    file.extend_from_slice(&fmd.buf);
-    file.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-    file.extend_from_slice(PARQUET_MAGIC);
-    file
+    for ((bb, id, href), emit_bbox_stats) in [(rg0, true), (rg1, false)] {
+        let mut chunks = Vec::with_capacity(6);
+        for ch in Chunk::bbox_chunks(&[bb]) {
+            chunks.push(if emit_bbox_stats {
+                ch
+            } else {
+                ch.with_stats(StatsOverride::None)
+            });
+        }
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![Some(id.to_string())]))
+                .with_stats(StatsOverride::None),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![Some(href.to_string())]))
+                .with_stats(StatsOverride::None),
+        );
+        fixture.push_row_group(1, chunks);
+    }
+    fixture.finish().unwrap().0
 }
 
 #[tokio::test]
@@ -2904,131 +2391,55 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
     // Parquet stats follow the Parquet spec (NaN excluded from min_value/max_value, so stats
     // report [100.0..110.0, 10.0..20.0], null_count = 0, and nan_count = 1).
     let build_nan_parquet = |emit_nan_count: Option<i64>| -> Vec<u8> {
-        let mut pfile = Vec::from(*PARQUET_MAGIC);
-        let bbox_data: [(&str, [f64; 2], f64, f64); 4] = [
-            ("xmin", [100.0, f64::NAN], 100.0, 100.0),
-            ("ymin", [10.0, f64::NAN], 10.0, 10.0),
-            ("xmax", [110.0, f64::NAN], 110.0, 110.0),
-            ("ymax", [20.0, f64::NAN], 20.0, 20.0),
+        let mut fixture = Fixture::new(vec![
+            Node::bbox(),
+            Node::leaf("geometry", Repetition::Required, PhysicalType::ByteArray),
+            Node::leaf("id", Repetition::Required, PhysicalType::ByteArray),
+            Node::leaf("href", Repetition::Required, PhysicalType::ByteArray),
+        ]);
+        fixture.codec = CompressionCodec::Zstd;
+        fixture.column_orders = ColumnOrders::Omit;
+
+        let bbox_data: [([f64; 2], f64, f64); 4] = [
+            ([100.0, f64::NAN], 100.0, 100.0),
+            ([10.0, f64::NAN], 10.0, 10.0),
+            ([110.0, f64::NAN], 110.0, 110.0),
+            ([20.0, f64::NAN], 20.0, 20.0),
         ];
-        let mut col_meta = Vec::new();
-        for (name, vals, mn, mx) in bbox_data {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_f64_page(&vals);
-            pfile.extend_from_slice(&pg);
-            col_meta.push((
-                PhysicalType::Double,
-                vec!["bbox", name],
-                off,
-                u,
-                c,
-                Some((mn.to_le_bytes().to_vec(), mx.to_le_bytes().to_vec())),
-            ));
+        let mut chunks = Vec::with_capacity(7);
+        for (vals, mn, mx) in bbox_data {
+            chunks.push(
+                Chunk::plain(WriteColumnData::Float64(vec![Some(vals[0]), Some(vals[1])]))
+                    .with_stats(StatsOverride::V2 {
+                        min: Some(mn.to_le_bytes().to_vec()),
+                        max: Some(mx.to_le_bytes().to_vec()),
+                        null_count: Some(0),
+                        nan_count: emit_nan_count,
+                    }),
+            );
         }
-        let geom_off = pfile.len() as i64;
         let wkb0 = encode_wkb_rect_polygon_le([100.0, 10.0, 110.0, 20.0]);
         let wkb1 = encode_wkb_rect_polygon_le([0.0, 0.0, 5.0, 5.0]);
-        let mut geom_raw = Vec::new();
-        for w in [&wkb0, &wkb1] {
-            geom_raw.extend_from_slice(&(w.len() as u32).to_le_bytes());
-            geom_raw.extend_from_slice(w);
-        }
-        let geom_comp = cogzilla_codec::compress_zstd(&geom_raw, 1).unwrap();
-        let (gpg, gu, gc) = wrap_v1(2, &geom_raw, &geom_comp);
-        pfile.extend_from_slice(&gpg);
-        col_meta.push((PhysicalType::ByteArray, vec!["geometry"], geom_off, gu, gc, None));
-
-        let id_off = pfile.len() as i64;
-        let (ipg, iu, ic) = req_str_page(&["distant-finite", "matching-nan-bbox"]);
-        pfile.extend_from_slice(&ipg);
-        col_meta.push((PhysicalType::ByteArray, vec!["id"], id_off, iu, ic, None));
-
-        let href_off = pfile.len() as i64;
-        let (hpg, hu, hc) = req_str_page(&[
-            "https://cdn.example/distant.tif",
-            "https://cdn.example/matching_nan.tif",
-        ]);
-        pfile.extend_from_slice(&hpg);
-        col_meta.push((PhysicalType::ByteArray, vec!["href"], href_off, hu, hc, None));
-
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0;
-        fmd.write_i32_field(&mut fl, 1, 2);
-        // schema: root(4 kids: bbox, geometry, id, href), bbox(4 kids), xmin..ymax, geometry, id, href -> 9
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 9);
-        let mut l = 0;
-        fmd.write_str_field(&mut l, 4, "schema");
-        fmd.write_i32_field(&mut l, 5, 4);
-        fmd.write_stop();
-        let mut l = 0;
-        fmd.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        fmd.write_str_field(&mut l, 4, "bbox");
-        fmd.write_i32_field(&mut l, 5, 4);
-        fmd.write_stop();
-        for name in ["xmin", "ymin", "xmax", "ymax"] {
-            let mut l = 0;
-            fmd.write_i32_field(&mut l, 1, PhysicalType::Double as i32);
-            fmd.write_i32_field(&mut l, 3, Repetition::Required as i32);
-            fmd.write_str_field(&mut l, 4, name);
-            fmd.write_stop();
-        }
-        for name in ["geometry", "id", "href"] {
-            let mut l = 0;
-            fmd.write_i32_field(&mut l, 1, PhysicalType::ByteArray as i32);
-            fmd.write_i32_field(&mut l, 3, Repetition::Required as i32);
-            fmd.write_str_field(&mut l, 4, name);
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut fl, 3, 2);
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut rl = 0;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, col_meta.len());
-        for (pt, path, off, u, c, stat_opt) in &col_meta {
-            let mut cc = 0;
-            fmd.write_i64_field(&mut cc, 2, *off);
-            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-            let mut cm = 0;
-            fmd.write_i32_field(&mut cm, 1, *pt as i32);
-            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, 1);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, path.len());
-            for seg in path {
-                fmd.write_binary(seg.as_bytes());
-            }
-            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-            fmd.write_i64_field(&mut cm, 5, 2);
-            fmd.write_i64_field(&mut cm, 6, *u as i64);
-            fmd.write_i64_field(&mut cm, 7, *c as i64);
-            fmd.write_i64_field(&mut cm, 9, *off);
-            if let Some((mn, mx)) = stat_opt {
-                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                let mut sl = 0;
-                fmd.write_i64_field(&mut sl, 3, 0); // null_count = 0
-                fmd.write_binary_field(&mut sl, 5, mx);
-                fmd.write_binary_field(&mut sl, 6, mn);
-                if let Some(nc) = emit_nan_count {
-                    fmd.write_i64_field(&mut sl, 9, nc);
-                }
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut rl, 2, 256);
-        fmd.write_i64_field(&mut rl, 3, 2);
-        fmd.write_stop();
-        fmd.write_stop();
-
-        let meta_len = fmd.buf.len() as u32;
-        pfile.extend_from_slice(&fmd.buf);
-        pfile.extend_from_slice(&meta_len.to_le_bytes());
-        pfile.extend_from_slice(PARQUET_MAGIC);
-        pfile
+        chunks.push(
+            Chunk::plain(WriteColumnData::Binary(vec![Some(wkb0), Some(wkb1)]))
+                .with_stats(StatsOverride::None),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![
+                Some("distant-finite".into()),
+                Some("matching-nan-bbox".into()),
+            ]))
+            .with_stats(StatsOverride::None),
+        );
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![
+                Some("https://cdn.example/distant.tif".into()),
+                Some("https://cdn.example/matching_nan.tif".into()),
+            ]))
+            .with_stats(StatsOverride::None),
+        );
+        fixture.push_row_group(2, chunks);
+        fixture.finish().unwrap().0
     };
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -3350,199 +2761,47 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
     asset_names: &[&str],
     pad_byte: u8,
 ) -> Vec<u8> {
-    let mut pfile = Vec::from(*PARQUET_MAGIC);
-    struct ColOut {
-        pt: PhysicalType,
-        codec: CompressionCodec,
-        path: Vec<String>,
-        off: i64,
-        uncomp: usize,
-        comp: usize,
-        nvals: usize,
-        min_v: Option<Vec<u8>>,
-        max_v: Option<Vec<u8>>,
-    }
-
     let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut all_rg_cols: Vec<Vec<ColOut>> = Vec::with_capacity(rows.len());
-    let pad = vec![pad_byte; 96 * 1024];
+    let mut fixture = Fixture::new(vec![
+        Node::bbox(),
+        Node::leaf("id", Repetition::Required, PhysicalType::ByteArray),
+        Node::assets_struct(asset_names),
+        Node::leaf("pad", Repetition::Required, PhysicalType::ByteArray),
+    ]);
+    fixture.codec = CompressionCodec::Zstd;
+    fixture.column_orders = ColumnOrders::Omit;
 
+    let pad = vec![pad_byte; 96 * 1024];
     for (idx, &(id, bbox, href)) in rows.iter().enumerate() {
         overall_bbox[0] = overall_bbox[0].min(bbox[0]);
         overall_bbox[1] = overall_bbox[1].min(bbox[1]);
         overall_bbox[2] = overall_bbox[2].max(bbox[2]);
         overall_bbox[3] = overall_bbox[3].max(bbox[3]);
-        let mut cols = Vec::new();
-        for (name, val) in [
-            ("xmin", bbox[0]),
-            ("ymin", bbox[1]),
-            ("xmax", bbox[2]),
-            ("ymax", bbox[3]),
-        ] {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_f64_page(&[val]);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::Double,
-                codec: CompressionCodec::Zstd,
-                path: vec!["bbox".into(), name.into()],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: 1,
-                min_v: Some(val.to_le_bytes().to_vec()),
-                max_v: Some(val.to_le_bytes().to_vec()),
-            });
+
+        let mut chunks = Vec::with_capacity(6 + asset_names.len());
+        chunks.extend(Chunk::bbox_chunks(&[bbox]));
+        chunks.push(
+            Chunk::plain(WriteColumnData::Utf8(vec![Some(id.to_string())]))
+                .with_stats(StatsOverride::None),
+        );
+        for _ in asset_names {
+            chunks.push(
+                Chunk::plain(WriteColumnData::Utf8(vec![Some(href.to_string())]))
+                    .with_stats(StatsOverride::None),
+            );
         }
-
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_str_page(&[id]);
-        pfile.extend_from_slice(&pg);
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            codec: CompressionCodec::Zstd,
-            path: vec!["id".into()],
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: 1,
-            min_v: None,
-            max_v: None,
-        });
-
-        for &aname in asset_names {
-            let off = pfile.len() as i64;
-            let (pg, u, c) = req_str_page(&[href]);
-            pfile.extend_from_slice(&pg);
-            cols.push(ColOut {
-                pt: PhysicalType::ByteArray,
-                codec: CompressionCodec::Zstd,
-                path: vec!["assets".into(), aname.into(), "href".into()],
-                off,
-                uncomp: u,
-                comp: c,
-                nvals: 1,
-                min_v: None,
-                max_v: None,
-            });
-        }
-
-        // Write 96 KiB pad on the last row group so all earlier columns sit outside the 64 KiB tail.
-        let pad_slice: &[u8] = if idx + 1 == rows.len() { &pad } else { &[pad_byte] };
-        let off = pfile.len() as i64;
-        let mut raw = Vec::with_capacity(4 + pad_slice.len());
-        raw.extend_from_slice(&(pad_slice.len() as u32).to_le_bytes());
-        raw.extend_from_slice(pad_slice);
-        let mut pg = CompactWriter::default();
-        let mut hl = 0;
-        pg.write_i32_field(&mut hl, 1, 0);
-        pg.write_i32_field(&mut hl, 2, raw.len() as i32);
-        pg.write_i32_field(&mut hl, 3, raw.len() as i32);
-        pg.write_field_hdr(&mut hl, 5, CompactType::Struct);
-        let mut dl = 0;
-        pg.write_i32_field(&mut dl, 1, 1);
-        pg.write_i32_field(&mut dl, 2, 0);
-        pg.write_i32_field(&mut dl, 3, 3);
-        pg.write_i32_field(&mut dl, 4, 3);
-        pg.write_stop();
-        pg.write_stop();
-        let mut page_bytes = pg.buf;
-        page_bytes.extend_from_slice(&raw);
-        let page_len = page_bytes.len();
-        pfile.extend_from_slice(&page_bytes);
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            codec: CompressionCodec::Uncompressed,
-            path: vec!["pad".into()],
-            off,
-            uncomp: page_len,
-            comp: page_len,
-            nvals: 1,
-            min_v: None,
-            max_v: None,
-        });
-
-        all_rg_cols.push(cols);
-    }
-
-    let mut fmd = CompactWriter::default();
-    let mut fl = 0;
-    fmd.write_i32_field(&mut fl, 1, 2);
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    // schema + bbox + 4 bbox leaves + id + assets + 2*asset_names + pad
-    let schema_elems = 1 + 1 + 4 + 1 + 1 + (2 * asset_names.len()) + 1;
-    fmd.write_list_header(CompactType::Struct, schema_elems);
-
-    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_i32_field(&mut l, 5, kids);
-        w.write_stop();
-    };
-    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 1, pt as i32);
-        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_stop();
-    };
-
-    write_group(&mut fmd, "schema", 4);
-    write_group(&mut fmd, "bbox", 4);
-    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
-    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
-    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
-    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
-    write_group(&mut fmd, "assets", asset_names.len() as i32);
-    for &aname in asset_names {
-        write_group(&mut fmd, aname, 1);
-        write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
-    }
-    write_leaf(&mut fmd, "pad", PhysicalType::ByteArray);
-
-    fmd.write_i64_field(&mut fl, 3, rows.len() as i64);
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
-    for rg_cols in &all_rg_cols {
-        let mut rl = 0;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, rg_cols.len());
-        let mut total_bytes: i64 = 0;
-        for c in rg_cols {
-            total_bytes += c.comp as i64;
-            let mut cl = 0;
-            fmd.write_i64_field(&mut cl, 2, c.off);
-            fmd.write_field_hdr(&mut cl, 3, CompactType::Struct);
-            let mut ml = 0;
-            fmd.write_i32_field(&mut ml, 1, c.pt as i32);
-            fmd.write_field_hdr(&mut ml, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, 1);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_field_hdr(&mut ml, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, c.path.len());
-            for seg in &c.path {
-                fmd.write_binary(seg.as_bytes());
-            }
-            fmd.write_i32_field(&mut ml, 4, c.codec as i32);
-            fmd.write_i64_field(&mut ml, 5, c.nvals as i64);
-            fmd.write_i64_field(&mut ml, 6, c.uncomp as i64);
-            fmd.write_i64_field(&mut ml, 7, c.comp as i64);
-            fmd.write_i64_field(&mut ml, 9, c.off);
-            if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
-                fmd.write_field_hdr(&mut ml, 12, CompactType::Struct);
-                let mut sl = 0;
-                fmd.write_binary_field(&mut sl, 5, mx);
-                fmd.write_binary_field(&mut sl, 6, mn);
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut rl, 2, total_bytes);
-        fmd.write_i64_field(&mut rl, 3, 1);
-        fmd.write_stop();
+        // Write 96 KiB uncompressed pad on the last row group so all earlier columns sit outside the 64 KiB tail.
+        let pad_val = if idx + 1 == rows.len() {
+            pad.clone()
+        } else {
+            vec![pad_byte]
+        };
+        chunks.push(
+            Chunk::plain(WriteColumnData::Binary(vec![Some(pad_val)]))
+                .with_codec(CompressionCodec::Uncompressed)
+                .with_stats(StatsOverride::None),
+        );
+        fixture.push_row_group(1, chunks);
     }
 
     let geo_json = serde_json::json!({
@@ -3564,18 +2823,8 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
         }
     })
     .to_string();
-    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut kl = 0;
-    fmd.write_str_field(&mut kl, 1, "geo");
-    fmd.write_str_field(&mut kl, 2, &geo_json);
-    fmd.write_stop();
-    fmd.write_stop();
-
-    pfile.extend_from_slice(&fmd.buf);
-    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-    pfile.extend_from_slice(PARQUET_MAGIC);
-    pfile
+    fixture.metadata.insert("geo".into(), geo_json);
+    fixture.finish().unwrap().0
 }
 
 #[tokio::test]

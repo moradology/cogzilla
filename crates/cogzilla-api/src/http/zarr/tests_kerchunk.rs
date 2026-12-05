@@ -207,40 +207,9 @@ async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalesc
 
 #[tokio::test]
 async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
-
-    fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-        let mut hdr = CompactWriter::new();
-        let (mut last, mut dh) = (0, 0);
-        hdr.write_i32_field(&mut last, 1, 0);
-        hdr.write_i32_field(&mut last, 2, raw.len() as i32);
-        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
-        hdr.write_i32_field(&mut dh, 1, num_values as i32);
-        hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
-        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-        hdr.write_stop();
-        hdr.write_stop();
-        let mut page = hdr.buf;
-        page.extend_from_slice(comp);
-        let clen = page.len();
-        (page, raw.len(), clen)
-    }
-    fn opt_bytes(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {
-        let bits = vals.iter().enumerate().fold(0u8, |b, (i, v)| b | (u8::from(v.is_some()) << i));
-        let mut raw = vec![2, 0, 0, 0, 0x03, bits];
-        for v in vals.iter().flatten() {
-            raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            raw.extend_from_slice(v);
-        }
-        wrap_v1(vals.len(), &raw, &cogzilla_tiler::deps::codec::compress_zstd(&raw, 3).unwrap())
-    }
-    fn req_i64(vals: &[i64]) -> (Vec<u8>, usize, usize) {
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        wrap_v1(vals.len(), &raw, &cogzilla_tiler::deps::codec::compress_zstd(&raw, 3).unwrap())
-    }
+    use cogzilla_parquet::fixture::{Chunk, ColumnOrders, Fixture, Node, StatsOverride};
+    use cogzilla_parquet::writer::WriteColumnData;
+    use cogzilla_parquet::{CompressionCodec, PhysicalType, Repetition};
 
     let mk_chunk = |r0: usize, c0: usize| {
         let vals: Vec<f32> = (0..16)
@@ -263,81 +232,39 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
     let (addr, _, srv) = spawn_mock_http_server(
         move |addr| {
             let nc_uri = format!("http://{addr}/netcdf/pq_granule.nc");
-            let rows: Vec<_> = (0..4).map(|i| (nc_uri.as_str(), offs[i], chunks[i].len() as i64, None::<&[u8]>)).collect();
-            let mut pfile = Vec::from(*PARQUET_MAGIC);
-            let mut rgs_meta = Vec::new();
-            for (rg_i, rg) in rows.chunks(2).enumerate() {
-                let mut cols = Vec::new();
-                for (pt, name, page) in [
-                    (PhysicalType::ByteArray, "path", opt_bytes(&[Some(rg[0].0.as_bytes()), Some(rg[1].0.as_bytes())])),
-                    (PhysicalType::Int64, "offset", req_i64(&[rg[0].1, rg[1].1])),
-                    (PhysicalType::Int64, "size", req_i64(&[rg[0].2, rg[1].2])),
-                    (PhysicalType::ByteArray, "raw", opt_bytes(&[rg[0].3, rg[1].3])),
-                ] {
-                    let off = pfile.len() as i64;
-                    pfile.extend_from_slice(&page.0);
-                    cols.push((pt, name, off, page.1, page.2));
-                }
-                if rg_i == 0 {
-                    rg0_end_set.store(pfile.len(), Ordering::Relaxed);
-                    pfile.resize(pfile.len() + 96 * 1024, 0u8); // Pad 96 KiB so speculative 64 KiB suffix stays above RG0
-                }
-                rgs_meta.push(cols);
+            let mut fixture = Fixture::new(vec![
+                Node::leaf("path", Repetition::Optional, PhysicalType::ByteArray),
+                Node::leaf("offset", Repetition::Required, PhysicalType::Int64),
+                Node::leaf("size", Repetition::Required, PhysicalType::Int64),
+                Node::leaf("raw", Repetition::Optional, PhysicalType::ByteArray),
+            ]);
+            fixture.codec = CompressionCodec::Zstd;
+            fixture.padding_between = 96 * 1024; // Pad 96 KiB so speculative 64 KiB suffix stays above RG0
+            fixture.column_orders = ColumnOrders::Omit;
+
+            for rg in [(0usize, 1usize), (2, 3)] {
+                fixture.push_row_group(
+                    2,
+                    vec![
+                        Chunk::plain(WriteColumnData::Utf8(vec![
+                            Some(nc_uri.clone()),
+                            Some(nc_uri.clone()),
+                        ]))
+                        .with_stats(StatsOverride::None),
+                        Chunk::plain(WriteColumnData::Int64(vec![Some(offs[rg.0]), Some(offs[rg.1])]))
+                            .with_stats(StatsOverride::None),
+                        Chunk::plain(WriteColumnData::Int64(vec![
+                            Some(chunks[rg.0].len() as i64),
+                            Some(chunks[rg.1].len() as i64),
+                        ]))
+                        .with_stats(StatsOverride::None),
+                        Chunk::plain(WriteColumnData::Binary(vec![None, None]))
+                            .with_stats(StatsOverride::None),
+                    ],
+                );
             }
-            let mut fmd = CompactWriter::new();
-            let (mut fl, mut sl) = (0, 0);
-            fmd.write_i32_field(&mut fl, 1, 2);
-            fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, 5);
-            fmd.write_str_field(&mut sl, 4, "schema");
-            fmd.write_i32_field(&mut sl, 5, 4);
-            fmd.write_stop();
-            for (name, pt, rep) in [
-                ("path", PhysicalType::ByteArray, Repetition::Optional),
-                ("offset", PhysicalType::Int64, Repetition::Required),
-                ("size", PhysicalType::Int64, Repetition::Required),
-                ("raw", PhysicalType::ByteArray, Repetition::Optional),
-            ] {
-                let mut s = 0;
-                fmd.write_i32_field(&mut s, 1, pt as i32);
-                fmd.write_i32_field(&mut s, 3, rep as i32);
-                fmd.write_str_field(&mut s, 4, name);
-                fmd.write_stop();
-            }
-            fmd.write_i64_field(&mut fl, 3, 4);
-            fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, rgs_meta.len());
-            for rg_cols in &rgs_meta {
-                let mut rl = 0;
-                fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-                fmd.write_list_header(CompactType::Struct, rg_cols.len());
-                for &(pt, name, off, uncomp, comp) in rg_cols {
-                    let (mut cc, mut cm) = (0, 0);
-                    fmd.write_i64_field(&mut cc, 2, off);
-                    fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-                    fmd.write_i32_field(&mut cm, 1, pt as i32);
-                    fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                    fmd.write_list_header(CompactType::I32, 1);
-                    fmd.write_i32(Encoding::Plain as i32);
-                    fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-                    fmd.write_list_header(CompactType::Binary, 1);
-                    fmd.write_binary(name.as_bytes());
-                    fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-                    fmd.write_i64_field(&mut cm, 5, 2);
-                    fmd.write_i64_field(&mut cm, 6, uncomp as i64);
-                    fmd.write_i64_field(&mut cm, 7, comp as i64);
-                    fmd.write_i64_field(&mut cm, 9, off);
-                    fmd.write_stop();
-                    fmd.write_stop();
-                }
-                fmd.write_i64_field(&mut rl, 2, 128);
-                fmd.write_i64_field(&mut rl, 3, 2);
-                fmd.write_stop();
-            }
-            fmd.write_stop();
-            pfile.extend_from_slice(&fmd.buf);
-            pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-            pfile.extend_from_slice(PARQUET_MAGIC);
+            let (pfile, spans) = fixture.finish().unwrap();
+            rg0_end_set.store(spans[0].1, Ordering::Relaxed);
 
             let zmeta = json!({
                 "zarr_consolidated_format": 1, "record_size": 100000,
