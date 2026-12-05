@@ -280,6 +280,35 @@ fn decompress_deflate_capped(
     }
 }
 
+#[cfg(any(
+    feature = "brotli",
+    all(
+        any(feature = "deflate", feature = "zstd"),
+        not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+    )
+))]
+fn read_to_vec_capped(
+    reader: &mut dyn std::io::Read,
+    init_cap: usize,
+    max_bytes: usize,
+    on_err: impl Fn(std::io::Error) -> CodecError,
+    on_limit: impl FnOnce(usize) -> CodecError,
+) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::with_capacity(init_cap.min(max_bytes));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(&on_err)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let next_len = out.len().saturating_add(n);
+        if next_len > max_bytes {
+            return Err(on_limit(next_len));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 #[cfg(all(
     feature = "deflate",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
@@ -289,42 +318,20 @@ fn decompress_deflate_capped(
     max_bytes: usize,
     wrapper: DeflateWrapper,
 ) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     validate_deflate_header(src, wrapper)?;
-    let mut out = Vec::with_capacity(src.len().min(max_bytes));
-    let mut buf = [0u8; 8192];
-    let mut read_capped = |reader: &mut dyn Read| -> Result<(), CodecError> {
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| {
-                CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()))
-            })?;
-            if n == 0 {
-                return Ok(());
-            }
-            if out.len().saturating_add(n) > max_bytes {
-                return Err(CodecError::SizeMismatch {
-                    expected: max_bytes,
-                    got: out.len().saturating_add(n),
-                });
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-    };
+    let on_err = |e| CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()));
+    let on_limit = |got| CodecError::SizeMismatch { expected: max_bytes, got };
     match wrapper {
         DeflateWrapper::Gzip => {
-            let mut dec = flate2::read::GzDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::GzDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
         DeflateWrapper::Zlib => {
-            let mut dec = flate2::read::ZlibDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::ZlibDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
         DeflateWrapper::Raw => {
-            let mut dec = flate2::read::DeflateDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::DeflateDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
     }
-    Ok(out)
 }
 
 #[cfg(not(feature = "deflate"))]
@@ -370,36 +377,8 @@ fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
 }
 
 /// Compress a byte slice into a gzip stream (RFC 1952) at default level.
-#[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
-    let max_sz = compressor.gzip_compress_bound(input.len());
-    let mut out = vec![0u8; max_sz];
-    let n = compressor
-        .gzip_compress(input, &mut out)
-        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
-    out.truncate(n);
-    Ok(out)
-}
-
-#[cfg(all(
-    feature = "deflate",
-    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
-))]
-pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(input)
-        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
-    enc.finish()
-        .map_err(|e| CodecError::Deflate(format!("gzip compress finish error: {e}")))
-}
-
-#[cfg(not(feature = "deflate"))]
-pub fn compress_gzip(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    Err(CodecError::Unsupported(
-        "gzip compression requires the `deflate` feature".into(),
-    ))
+    compress_deflate_level(input, 6, true)
 }
 
 /// Compress a byte slice into a zlib stream (RFC 1950) at default level.
@@ -553,28 +532,17 @@ pub fn compress_brotli(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// Decompress a Brotli-encoded buffer with an upper bound on decompressed size.
 #[cfg(feature = "brotli")]
 pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     if max_out_bytes == 0 {
         return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
     let mut reader = brotli::Decompressor::new(input, 4096);
-    let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| CodecError::Brotli(format!("brotli decompress error: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::OutputLimitExceeded {
-                limit: max_out_bytes,
-            });
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Ok(out)
+    read_to_vec_capped(
+        &mut reader,
+        input.len(),
+        max_out_bytes,
+        |e| CodecError::Brotli(format!("brotli decompress error: {e}")),
+        |_| CodecError::OutputLimitExceeded { limit: max_out_bytes },
+    )
 }
 
 #[cfg(not(feature = "brotli"))]
@@ -589,89 +557,26 @@ pub fn decompress_brotli_limited(
 
 /// Decompress a gzip-encoded buffer with an upper bound on decompressed size
 /// to guard against decompression bombs.
-#[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    if max_out_bytes == 0 {
-        return Err(CodecError::OutputLimitExceeded { limit: 0 });
+    #[cfg(not(feature = "deflate"))]
+    {
+        let _ = (input, max_out_bytes);
+        Err(CodecError::Unsupported(
+            "gzip decompression requires the `deflate` feature".into(),
+        ))
     }
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err(CodecError::Deflate("invalid gzip header".into()));
-    }
-    let isize_hint = u32::from_le_bytes([
-        input[input.len() - 4],
-        input[input.len() - 3],
-        input[input.len() - 2],
-        input[input.len() - 1],
-    ]) as usize;
-    // Cap initial allocation against an attacker-controlled ISIZE trailer; legitimate high-ratio
-    // streams still grow smoothly via the 2x `InsufficientSpace` loop up to `max_out_bytes`.
-    let max_initial = input.len().saturating_mul(16).max(65_536);
-    let min_cap = 4096usize.min(max_out_bytes);
-    let mut cap = isize_hint
-        .min(max_initial)
-        .max(input.len().saturating_mul(2))
-        .clamp(min_cap, max_out_bytes);
-    loop {
-        let mut out = vec![0u8; cap];
-        let res = CODEC_STATE.with(|cell| cell.borrow_mut().deflate.gzip_decompress(input, &mut out));
-        match res {
-            Ok(n) => {
-                out.truncate(n);
-                return Ok(out);
-            }
-            Err(libdeflater::DecompressionError::InsufficientSpace) => {
-                if cap >= max_out_bytes {
-                    return Err(CodecError::OutputLimitExceeded {
-                        limit: max_out_bytes,
-                    });
-                }
-                cap = cap.saturating_mul(2).min(max_out_bytes);
-            }
-            Err(e) => return Err(CodecError::Deflate(format!("gzip decompression failed: {e}"))),
+    #[cfg(feature = "deflate")]
+    {
+        if max_out_bytes == 0 {
+            return Err(CodecError::OutputLimitExceeded { limit: 0 });
         }
-    }
-}
-
-#[cfg(all(
-    feature = "deflate",
-    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
-))]
-pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
-    if max_out_bytes == 0 {
-        return Err(CodecError::OutputLimitExceeded { limit: 0 });
-    }
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err(CodecError::Deflate("invalid gzip header".into()));
-    }
-    let mut dec = flate2::read::GzDecoder::new(input);
-    let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = dec
-            .read(&mut buf)
-            .map_err(|e| CodecError::Deflate(format!("gzip decompression failed: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::OutputLimitExceeded {
+        decompress_deflate_capped(input, max_out_bytes, DeflateWrapper::Gzip).map_err(|e| match e {
+            CodecError::SizeMismatch { .. } => CodecError::OutputLimitExceeded {
                 limit: max_out_bytes,
-            });
-        }
-        out.extend_from_slice(&buf[..n]);
+            },
+            other => other,
+        })
     }
-    Ok(out)
-}
-
-#[cfg(not(feature = "deflate"))]
-pub fn decompress_gzip_limited(
-    _input: &[u8],
-    _max_out_bytes: usize,
-) -> Result<Vec<u8>, CodecError> {
-    Err(CodecError::Unsupported(
-        "gzip decompression requires the `deflate` feature".into(),
-    ))
 }
 
 /// High-level cause classification for [`CodecError`] and downstream codec/container errors.
@@ -1218,29 +1123,19 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     if max_out_bytes == 0 {
         return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
     }
     validate_zstd_header(src, max_out_bytes)?;
     let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-    let mut out = Vec::with_capacity(src.len().min(max_out_bytes));
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = dec.read(&mut buf).map_err(|_| CodecError::Zstd(1))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::SizeMismatch {
-                expected: max_out_bytes,
-                got: out.len().saturating_add(n),
-            });
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+    read_to_vec_capped(
+        &mut dec,
+        src.len(),
+        max_out_bytes,
+        |_| CodecError::Zstd(1),
+        |got| CodecError::SizeMismatch { expected: max_out_bytes, got },
+    )
 }
 
 #[cfg(not(feature = "zstd"))]
