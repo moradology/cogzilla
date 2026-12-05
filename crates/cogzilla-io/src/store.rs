@@ -7484,78 +7484,27 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
     #[tokio::test]
     async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         let state = Arc::new(std::sync::Mutex::new((
             "\"s3-v1\"".to_string(),
             build_two_tile_u8_tiff(16, 10),
         )));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let state_srv = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let st = Arc::clone(&state_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let (mut if_match, mut if_none_match, mut range_spec) = (None, None, None);
-                    for line in req.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':') {
-                            match k.trim().to_ascii_lowercase().as_str() {
-                                "if-match" => if_match = Some(v.trim().to_string()),
-                                "if-none-match" => if_none_match = Some(v.trim().to_string()),
-                                "range" => range_spec = Some(v.trim().to_string()),
-                                _ => {}
-                            }
-                        }
-                    }
-                    let (etag, data) = st.lock().unwrap().clone();
-                    if if_match.as_deref().is_some_and(|im| im != etag) {
-                        let resp = format!(
-                            "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    if if_none_match.as_deref() == Some(etag.as_str()) {
-                        let resp = format!(
-                            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    let total = data.len();
-                    let (s, e) = range_spec
-                        .as_deref()
-                        .and_then(|r| r.strip_prefix("bytes="))
-                        .and_then(|spec| spec.split_once('-'))
-                        .map(|(a, b)| {
-                            let s = a.parse::<usize>().unwrap_or(0);
-                            let e = b
-                                .parse::<usize>()
-                                .unwrap_or(total - 1)
-                                .min(total - 1);
-                            (s, e)
-                        })
-                        .unwrap_or((0, total - 1));
-                    let slice = &data[s..=e];
-                    let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(slice).await;
-                    let _ = sock.shutdown().await;
-                });
+        let server = MockHttpServer::spawn(move |req| {
+            let (etag, data) = state_srv.lock().unwrap().clone();
+            if req.header("if-match").is_some_and(|im| im != etag) {
+                return MockResponse::status(412, "").header("ETag", &etag);
             }
-        });
+            if req.header("if-none-match") == Some(etag.as_str()) {
+                return MockResponse::status(304, "").header("ETag", &etag);
+            }
+            let total = data.len();
+            let (s, e) = req.range_span(total).unwrap_or((0, total - 1));
+            MockResponse::partial(&data[s..=e], s, e, total).header("ETag", &etag)
+        })
+        .await;
+        let addr = server.addr();
 
         let disk_dir = std::env::temp_dir().join(format!(
             "cogzilla_s3_reval_dc_{}_{}",
@@ -7661,7 +7610,7 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         };
         assert!(px_z2.iter().all(|&p| p == 77));
 
-        server.abort();
+        drop(server);
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
 
@@ -8806,8 +8755,7 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
     #[tokio::test]
     async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
         let tmp = std::env::temp_dir().join(format!(
@@ -8829,18 +8777,8 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
         // 2. Remote HTTP URI with range coalescing enabled: single-range overflow must bypass
         //    the coalescer fast path and fail before opening any upstream connection.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((_sock, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| MockResponse::ok("")).await;
+        let addr = srv.addr();
 
         let mut coalesced_store = CogStore::new(1024 * 1024);
         coalesced_store.range_coalescer =
@@ -8859,36 +8797,18 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             "expected InvalidUri overflow error for remote single range, got {err:?}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hits(),
             0,
             "overflowing range must be rejected before issuing any upstream request"
         );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn cloud_conditional_probe_403_propagates_without_second_get_1901() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let srv = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = "HTTP/1.1 403 Forbidden\r\n\
-                    Content-Length: 0\r\n\
-                    Connection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| MockResponse::status(403, "")).await;
+        let addr = srv.addr();
 
         let cfg = crate::s3::S3Config {
             endpoint_url: Some(format!("http://{addr}")),
@@ -8916,11 +8836,9 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             "expected HttpStatus 403 from cloud conditional probe, got {err:?}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hits(),
             1,
             "403 from revalidate_remote must propagate without issuing a second GET"
         );
-
-        srv.abort();
     }
 }

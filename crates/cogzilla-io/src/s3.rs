@@ -1779,34 +1779,24 @@ mod uri_tests {
 
     #[tokio::test]
     async fn pp1_web_identity_exchange_posts_form_and_parses_temp_creds() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
         let tmp = std::env::temp_dir().join(format!("cgz_irsa_{}", std::process::id()));
         std::fs::write(&tmp, "eyJhbGciOiJSUzI1NiJ9.payload+foo/bar=\n").unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(req.starts_with("POST / HTTP/1.1"));
-            assert!(req.contains("Action=AssumeRoleWithWebIdentity"));
-            assert!(req.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fmy-role"));
-            assert!(req.contains("WebIdentityToken=eyJhbGciOiJSUzI1NiJ9.payload%2Bfoo%2Fbar%3D"));
+        let srv = MockHttpServer::spawn(|req| {
+            assert!(req.raw.starts_with("POST / HTTP/1.1"));
+            assert!(req.raw.contains("Action=AssumeRoleWithWebIdentity"));
+            assert!(req.raw.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fmy-role"));
+            assert!(req.raw.contains("WebIdentityToken=eyJhbGciOiJSUzI1NiJ9.payload%2Bfoo%2Fbar%3D"));
             let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAIRSA</AccessKeyId><SecretAccessKey>SECRETIRSA</SecretAccessKey><SessionToken>TOKIRSA</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                xml.len(),
-                xml
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+            MockResponse::ok(xml).header("Content-Type", "text/xml")
+        })
+        .await;
 
         let client = reqwest::Client::new();
         let creds = fetch_web_identity_credentials_from(
             &client,
-            &format!("http://{addr}/"),
+            &format!("{}/", srv.url()),
             tmp.to_str().unwrap(),
             "arn:aws:iam::123456789012:role/my-role",
             "test-sess",
@@ -1816,13 +1806,13 @@ mod uri_tests {
         assert_eq!(creds.access_key, "ASIAIRSA");
         assert_eq!(creds.secret_key, "SECRETIRSA");
         assert_eq!(creds.session_token.as_deref(), Some("TOKIRSA"));
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 1);
         let _ = std::fs::remove_file(&tmp);
     }
 
     #[tokio::test]
     async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         let client = reqwest::Client::new();
 
@@ -1874,44 +1864,18 @@ mod uri_tests {
         ));
         std::fs::write(&tok_path, secret_token).unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
+        let srv = MockHttpServer::spawn_seq([
             // Request 1: HTTP 403 from STS with secret in body
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await.unwrap();
-            let body = format!("<Error><Message>{secret_body_leak}</Message></Error>");
-            let resp = format!(
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::status(403, format!("<Error><Message>{secret_body_leak}</Message></Error>")),
             // Request 2: HTTP 200 with malformed STS XML containing a secret
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let bad_xml = format!("<Broken>{secret_body_leak}</Broken>");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                bad_xml.len(),
-                bad_xml
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::ok(format!("<Broken>{secret_body_leak}</Broken>")),
             // Request 3: ECS metadata endpoint returns 500
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::status(500, "fail"),
             // Request 4: ECS metadata endpoint returns 200 with malformed JSON
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+            MockResponse::ok("{}"),
+        ])
+        .await;
+        let addr = srv.addr();
 
         let err_status = fetch_web_identity_credentials_from(
             &client,
@@ -1955,19 +1919,12 @@ mod uri_tests {
         assert_eq!(err_ecs_parse.provider, "aws-ecs");
         assert_eq!(err_ecs_parse.stage, "parse");
 
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 4);
         let _ = std::fs::remove_file(&tok_path);
 
         // 4. Subsequent anonymous S3 403 surfaces cached CredentialError in IoError::HttpStatus
-        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let s3_addr = s3_listener.local_addr().unwrap();
-        let s3_srv = tokio::spawn(async move {
-            let (mut sock, _) = s3_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+        let s3_srv = MockHttpServer::spawn(|_| MockResponse::status(403, "")).await;
+        let s3_addr = s3_srv.addr();
 
         let cache = Arc::new(DynamicCredsCache::default());
         cache
@@ -2004,7 +1961,7 @@ mod uri_tests {
             }
             other => panic!("expected HttpStatus 403, got {other:?}"),
         }
-        s3_srv.await.unwrap();
+        assert_eq!(s3_srv.hits(), 1);
     }
 
     #[test]
@@ -2385,24 +2342,13 @@ mod uri_tests {
 
     #[tokio::test]
     async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let resp = concat!(
-                "HTTP/1.1 206 Partial Content\r\n",
-                "ETag: \"etag-new\"\r\n",
-                "Content-Range: bytes 0-3/100\r\n",
-                "Content-Length: 4\r\n",
-                "\r\n",
-                "ABCD",
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
+        let srv = MockHttpServer::spawn(|_| {
+            MockResponse::partial(b"ABCD", 0, 3, 100).header("ETag", "\"etag-new\"")
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let cfg = S3Config {
@@ -2437,7 +2383,7 @@ mod uri_tests {
             )
             .await
             .unwrap_err();
-            srv.await.unwrap();
+            assert_eq!(srv.hits(), 1);
             err
         })
         .await
@@ -2460,23 +2406,15 @@ mod uri_tests {
 
     #[tokio::test]
     async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed_1901() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                ETag: \"v2\"\r\n\
-                Content-Range: bytes */64\r\n\
-                Content-Length: 0\r\n\
-                Connection: close\r\n\r\n";
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.flush().await;
-        });
+        let srv = MockHttpServer::spawn(|_| {
+            MockResponse::status(416, "")
+                .header("ETag", "\"v2\"")
+                .header("Content-Range", "bytes */64")
+        })
+        .await;
+        let addr = srv.addr();
 
         let cfg = S3Config {
             endpoint_url: Some(format!("http://{addr}")),
@@ -2508,7 +2446,7 @@ mod uri_tests {
         )
         .await
         .unwrap_err();
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 1);
 
         assert!(
             matches!(err, IoError::SourceChanged { .. }),
@@ -2518,22 +2456,13 @@ mod uri_tests {
 
     #[tokio::test]
     async fn s3_bare_416_under_strong_etag_pin_returns_http_status_416_1901() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                Content-Range: bytes */64\r\n\
-                Content-Length: 0\r\n\
-                Connection: close\r\n\r\n";
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.flush().await;
-        });
+        let srv = MockHttpServer::spawn(|_| {
+            MockResponse::status(416, "").header("Content-Range", "bytes */64")
+        })
+        .await;
+        let addr = srv.addr();
 
         let cfg = S3Config {
             endpoint_url: Some(format!("http://{addr}")),
@@ -2565,7 +2494,7 @@ mod uri_tests {
         )
         .await
         .unwrap_err();
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 1);
 
         assert!(
             matches!(err, IoError::HttpStatus { status: 416, .. }),
@@ -2575,24 +2504,10 @@ mod uri_tests {
 
     #[tokio::test]
     async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = "HTTP/1.1 200 OK\r\n\
-                    Content-Length: 10\r\n\
-                    Connection: close\r\n\r\n\
-                    0123456789";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| MockResponse::ok("0123456789")).await;
+        let addr = srv.addr();
 
         let cfg = S3Config {
             endpoint_url: Some(format!("http://{addr}")),
@@ -2621,6 +2536,6 @@ mod uri_tests {
             );
         }
 
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 2);
     }
 }
