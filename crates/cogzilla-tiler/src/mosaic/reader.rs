@@ -17,8 +17,6 @@ use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::cog_reader::{encode_vector_grid, vector_sample_geobox};
 use crate::cog_reader::{CogReader, raster_buffer_to_statistics};
 use crate::encode::{encode_mosaic_rgba_format, raster_content_type};
 use crate::error::TilerError;
@@ -798,19 +796,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             TilerOutputFormat::Auto => OutputFormat::Png,
             _ => return None,
         };
-        let fast_check = crate::plan::XyzFastPathCheck {
-            style: &plan.style,
-            format: if npy && fmt == OutputFormat::Npy { OutputFormat::RawF32 } else { fmt },
-            resample: plan.resample,
-            unscale: plan.unscale,
-            tile_size: geobox.width,
-            has_buffer: plan.buffer_px != 0,
-            has_nodata_override: plan.nodata_override.is_some(),
-            has_custom_colormap: plan.custom_colormap.is_some(),
-            has_color_formula: plan.color_formula.is_some(),
-            return_mask: plan.return_mask,
-            mosaic_mode: true,
-        };
+        let fast_check = crate::plan::XyzFastPathCheck::from_plan(
+            plan,
+            if npy && fmt == OutputFormat::Npy { OutputFormat::RawF32 } else { fmt },
+            geobox.width,
+            plan.nodata_override.is_some(),
+            true,
+        );
         if !fast_check.can_use_fast_path() {
             return None;
         }
@@ -1419,10 +1411,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         async move {
             use crate::output::product::ValidatedProduct;
 
-            let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-            let target_geobox =
-                crate::plan::grid::ValidatedGrid::try_new(&geobox)?.padded_geobox(plan.buffer_px)?;
-            crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+            let (product, target_geobox) =
+                crate::reader::prepare_render_target(&geobox, &plan)?;
 
             if matches!(
                 product,
@@ -1434,44 +1424,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let RenderStyle::Vector {
-                        band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
-                    } = plan.style
-                    else {
-                        unreachable!();
-                    };
-                    let bands = match math {
-                        Some(prog) => BandSelection::Expr(prog.clone()),
-                        None => BandSelection::Indices(vec![band_1based]),
-                    };
-                    let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
-                    let read_opts = ReadOpts {
-                        bands,
-                        resample: plan.resample,
-                        unscale: plan.unscale,
-                        nodata_override: plan.nodata_override,
-                        return_mask: true,
-                        ortho: plan.ortho.clone(),
-                    };
+                    let (sample_geobox, read_opts) =
+                        crate::reader::prepare_vector_read(&target_geobox, &plan)?;
                     let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
-                    let plane = buf
-                        .band_to_f32(0)
-                        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                    return encode_vector_grid(
-                        grid_vals,
-                        &crate::cog_reader::EncodeVectorGridParams {
-                            target_geobox: &target_geobox,
-                            clip_bbox: geobox.bounds(),
-                            grid_w: sample_geobox.width,
-                            grid_h: sample_geobox.height,
-                            mode,
-                            spec: &spec,
-                            mvt_buffer,
-                            corner_lattice,
-                            format: &plan.format,
-                            geojson_crs: None,
-                        },
+                    return crate::reader::encode_vector_from_buffer(
+                        &buf,
+                        &target_geobox,
+                        geobox.bounds(),
+                        &sample_geobox,
+                        &plan,
                     );
                 }
             }

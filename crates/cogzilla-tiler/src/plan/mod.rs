@@ -559,7 +559,30 @@ pub(crate) struct XyzFastPathCheck<'a> {
     pub(crate) mosaic_mode: bool,
 }
 
-impl XyzFastPathCheck<'_> {
+impl<'a> XyzFastPathCheck<'a> {
+    /// Build a fast-path eligibility check directly from a `RenderPlan`.
+    pub(crate) fn from_plan(
+        plan: &'a RenderPlan,
+        format: OutputFormat,
+        tile_size: u32,
+        has_nodata_override: bool,
+        mosaic_mode: bool,
+    ) -> Self {
+        Self {
+            style: &plan.style,
+            format,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            tile_size,
+            has_buffer: plan.buffer_px != 0,
+            has_nodata_override,
+            has_custom_colormap: plan.custom_colormap.is_some(),
+            has_color_formula: plan.color_formula.is_some(),
+            return_mask: plan.return_mask,
+            mosaic_mode,
+        }
+    }
+
     /// Returns `true` when the fused WebMercator XYZ tile fast path can render this
     /// request with bit-for-bit parity against the general CRS bbox path.
     pub(crate) fn can_use_fast_path(&self) -> bool {

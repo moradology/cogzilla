@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::ExprProgram;
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+#[cfg(test)]
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
@@ -13,7 +14,7 @@ use crate::block_store::CogBlockStore;
 use crate::buffer::RasterBuffer;
 use crate::cog::TilerContext;
 use crate::cog_reader::{
-    CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
+    CogReader, raster_buffer_to_statistics,
 };
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
@@ -439,25 +440,8 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 product,
                 ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
             ) {
-                let RenderStyle::Vector {
-                    band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
-                } = plan.style
-                else {
-                    unreachable!();
-                };
-                let bands = match math {
-                    Some(prog) => BandSelection::Expr(prog.clone()),
-                    None => BandSelection::Indices(vec![band_1based]),
-                };
-                let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
-                let read_opts = ReadOpts {
-                    bands,
-                    resample: plan.resample,
-                    unscale: plan.unscale,
-                    nodata_override: plan.nodata_override,
-                    return_mask: true,
-                    ortho: plan.ortho.clone(),
-                };
+                let (sample_geobox, read_opts) =
+                    crate::reader::prepare_vector_read(&target_geobox, &plan)?;
                 let buf = read_mixed_raster_geobox(
                     &ctx,
                     &poly,
@@ -467,24 +451,12 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     &read_opts,
                 )
                 .await?;
-                let plane = buf
-                    .band_to_f32(0)
-                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                return encode_vector_grid(
-                    grid_vals,
-                    &crate::cog_reader::EncodeVectorGridParams {
-                        target_geobox: &target_geobox,
-                        clip_bbox: geobox.bounds(),
-                        grid_w: sample_geobox.width,
-                        grid_h: sample_geobox.height,
-                        mode,
-                        spec: &spec,
-                        mvt_buffer,
-                        corner_lattice,
-                        format: &plan.format,
-                        geojson_crs: None,
-                    },
+                return crate::reader::encode_vector_from_buffer(
+                    &buf,
+                    &target_geobox,
+                    geobox.bounds(),
+                    &sample_geobox,
+                    &plan,
                 );
             }
 
@@ -569,50 +541,32 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                             })
                         })
                     };
-                    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                        width: target_geobox.width,
-                        height: target_geobox.height,
-                        bbox: target_geobox.bounds(),
-                        epsg,
-                        return_mask: plan.return_mask,
-                        options: gt_opts,
-                    };
-                    let tif_bytes = if use_wide_f64 {
-                        let n_px = (target_geobox.width as usize)
-                            .saturating_mul(target_geobox.height as usize);
-                        let vals: Vec<f64> = raw
-                            .as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|c| f64::from_le_bytes(*c))
-                            .collect();
-                        let bands = if n_px > 0 && vals.len() >= n_px {
-                            vals.len() / n_px
-                        } else {
-                            1
-                        };
-                        cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options(
-                            &vals,
-                            bands,
-                            out_sample_type,
-                            nodata,
-                            grid_spec,
-                        )
-                    } else {
-                        write_geotiff_typed_f32_chw_with_options(
+                    return if use_wide_f64 {
+                        Ok(crate::reader::encode_geotiff_f64_chw_output(
+                            &target_geobox,
+                            target_geobox.bounds(),
+                            epsg,
                             &raw,
                             out_sample_type,
-                            None,
                             nodata,
-                            |v| v,
-                            grid_spec,
+                            plan.return_mask,
+                            gt_opts,
+                            RenderPath::FusedCpu,
+                        ))
+                    } else {
+                        crate::reader::encode_geotiff_f32_chw_output(
+                            &target_geobox,
+                            target_geobox.bounds(),
+                            epsg,
+                            &raw,
+                            out_sample_type,
+                            nodata,
+                            plan.return_mask,
+                            gt_opts,
+                            false,
+                            RenderPath::FusedCpu,
                         )
                     };
-                    return Ok(EncodedOutput {
-                        bytes: tif_bytes,
-                        content_type: "image/tiff; application=geotiff",
-                        path: RenderPath::FusedCpu,
-                    });
                 }
                 ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
                 ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
