@@ -6,7 +6,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
 use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
-use crate::http::mosaic_render::{paint_selected, prepare_mosaic_pq};
+use crate::http::mosaic_render::{paint_rescales_from_pq, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
@@ -51,7 +51,12 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),
-        |sel, px, bands, lut| paint_selected(sel, px, bands, pq, lut),
+        |sel, px, bands, lut| {
+            let rescales = paint_rescales_from_pq(pq, bands, sel.bands)?;
+            Ok(cogzilla_tiler::mosaic::render_ops::paint_selected(
+                sel, px, bands, &rescales, pq.colormap, lut, cf.as_ref(),
+            ))
+        },
         |data, f, staged| {
             let gt_opts = if staged { geotiff_stage_options(pq, f, ct, typed) } else { pq.geotiff_write_options() };
             let fallback_nodata;

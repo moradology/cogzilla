@@ -21,7 +21,7 @@ use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_ove
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
-use crate::http::stac_helpers::resolve_bbox_dst_crs;
+use crate::http::stac::helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
 use hyper::{Method, Request, StatusCode};

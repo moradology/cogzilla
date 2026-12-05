@@ -12,10 +12,9 @@ use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_poi
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, cache_control_header, tagged_binary_response};
+use crate::http::responses::{attach_tile_geo_headers, cache_control_header, cached_binary_response};
 use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
 use hyper::{Method, StatusCode};
-use hyper::header::HeaderValue;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -393,23 +392,14 @@ fn finish_cached_tile(
     match rendered {
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-            let etag = crate::tile_cache::compute_tile_etag(Some(meta.validator), &cached.bytes);
-            let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag, meta.if_none_match);
+            let mut resp = cached_binary_response(
+                cached.bytes, cached.content_type, None, Some(meta.validator), cache_control_header().clone(), meta.if_none_match,
+            ).map(super::super::RespBody::Full);
             attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
             Ok(resp)
         }
         Err(e) => Err(e),
     }
-}
-
-fn cached_resp_with_etag(
-    bytes: Bytes,
-    content_type: &'static str,
-    etag_hv: HeaderValue,
-    if_none_match: Option<&str>,
-) -> super::super::Resp {
-    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
-        .map(super::super::RespBody::Full)
 }
 
 #[derive(Debug, Clone, Copy)]

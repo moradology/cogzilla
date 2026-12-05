@@ -763,6 +763,7 @@ where
                 out_dim,
                 out_dim,
                 treq.format,
+                None,
                 opts.return_mask,
             ));
         }
@@ -1042,15 +1043,20 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
         // behind `alpha == 0` / nodata to match `/cog/tiles`.
         let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
+        let carry_npy_alpha = matches!(treq.format, OutputFormat::Npy) && opts.return_mask;
         let (scene_fmt, mut acc) = match treq.format {
             OutputFormat::RawF64 | OutputFormat::NpyF64 => {
                 (OutputFormat::RawF64, FirstAccumulator::f64(n_px, None))
+            }
+            OutputFormat::Npy if carry_npy_alpha => {
+                (OutputFormat::Npy, FirstAccumulator::f32(n_px, None))
             }
             OutputFormat::RawF32 | OutputFormat::Npy => {
                 (OutputFormat::RawF32, FirstAccumulator::f32(n_px, None))
             }
             _ => (OutputFormat::RawRgba, FirstAccumulator::rgba(n_px)),
         };
+        let mut alpha_out = carry_npy_alpha.then(|| vec![0.0f32; n_px]);
         let mut tracker = SceneErrorTracker::default();
         {
             let mut opens = OrderedLoads::new((0..scenes.len()).map(|scene_i| {
@@ -1122,6 +1128,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                         });
                         acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize, round)?;
                     }
+                    OutputFormat::Npy => {
+                        if let Some(alpha_buf) = alpha_out.as_mut() {
+                            acc.push_f32_npy_with_alpha(&raw, out_dim as usize, out_dim as usize, alpha_buf);
+                        }
+                    }
                     OutputFormat::RawF32 => {
                         acc.push_f32_bytes(&raw, false);
                     }
@@ -1167,6 +1178,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 out_dim,
                 out_dim,
                 treq.format,
+                alpha_out.as_deref(),
                 opts.return_mask,
             );
             return Ok(MosaicStyledTile { bytes, has_unfilled_pixels });

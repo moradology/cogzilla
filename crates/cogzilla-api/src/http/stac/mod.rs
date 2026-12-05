@@ -18,7 +18,7 @@ use crate::stac::{StacItem, StacSource};
 use crate::stats::build_map_html;
 use hyper::{Method, Request};
 use std::sync::Arc;
-mod helpers;
+pub(in crate::http) mod helpers;
 mod metadata;
 mod point;
 mod render;

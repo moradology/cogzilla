@@ -19,41 +19,6 @@ use super::stats::{handle_post_feature, handle_post_points, handle_post_profile,
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
 use super::{record_zarr_cap_refusal, zarr_error_to_response_with_caches};
 
-fn binary_ok_with_etag_hdr(
-    body: Bytes,
-    content_type: &'static str,
-    etag_hdr: HeaderValue,
-    if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
-    crate::http::responses::tagged_binary_response(
-        body,
-        content_type,
-        etag_hdr,
-        crate::config::Config::global().zarr_cache_control_header().clone(),
-        if_none_match,
-    )
-}
-
-pub(super) fn binary_ok_with_etag(
-    body: Bytes,
-    content_type: &'static str,
-    etag_key: &str,
-    if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
-    let etag_hdr = crate::tile_cache::compute_tile_etag(Some(etag_key), &body);
-    binary_ok_with_etag_hdr(body, content_type, etag_hdr, if_none_match)
-}
-
-pub(super) fn binary_ok_from_cached_tile(
-    tile: crate::tile_cache::CachedTile,
-    if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
-    let etag_hdr = tile
-        .etag
-        .unwrap_or_else(|| crate::tile_cache::compute_tile_etag(None, &tile.bytes));
-    binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match)
-}
-
 fn finish_engine_resp(
     caches: &cogzilla_tiler::zarr::ZarrCaches,
     res: Result<super::super::Resp, crate::engine::EngineError>,
@@ -99,32 +64,31 @@ where
         Box<dyn std::future::Future<Output = super::super::Resp> + Send + '_>,
     > = Box::pin(async move {
     let caches = &engine.tiler.zarr_caches;
-    let dm = if method == Method::HEAD { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
     if let Err(err) = q.validate_resample() {
         return zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full);
     }
 
-    if (dm == Method::GET || dm == Method::POST) && sub == ["statistics"] {
-        let r = handle_statistics(engine, &dm, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
+    if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
+        let r = handle_statistics(engine, &method, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
         return finish_engine_resp(caches, r);
     }
     if sub == ["timeseries"] {
-        if dm != Method::POST {
+        if method != Method::POST {
             return crate::http::ogc::method_not_allowed_resp("POST");
         }
         let r = handle_post_timeseries(engine, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
         return finish_engine_resp(caches, r);
     }
     if let ["timeseries", coords] = sub {
-        if dm != Method::GET {
+        if method != Method::GET {
             return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
         }
         let r = handle_get_timeseries_point(engine, &q, &percent_decode(coords), accept_hdr.as_deref()).await;
         return finish_engine_resp(caches, r);
     }
 
-    let result: Result<Response<Full<Bytes>>, ZarrError> = match (dm, sub) {
+    let result: Result<Response<Full<Bytes>>, ZarrError> = match (method, sub) {
         (Method::GET, ["info"]) => handle_info(engine, &q, false).await,
         (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await,
         (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await,
@@ -228,9 +192,8 @@ mod tests {
     use crate::engine::{EngineError, TileEngine};
     use crate::http::query::{FamilyParams, parse_zarr_request};
     use crate::http::{RequestCtx, RespBody, handle_request};
-    use crate::tile_cache::CachedTile;
     use http_body_util::BodyExt;
-    use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_LENGTH, ETAG};
+    use hyper::header::{ALLOW, CONTENT_LENGTH, ETAG};
     use serde_json::Value;
     use super::super::test_fixtures::{make_temp_dir, write_geo_zarr_v3_grid};
     use std::sync::Arc;
@@ -290,60 +253,6 @@ mod tests {
             Request::new(Full::new(body)),
         )
         .await
-    }
-
-    #[tokio::test]
-    async fn binary_ok_with_etag_sets_headers_and_handles_if_none_match() {
-        let body = Bytes::from_static(b"tile-payload");
-        let resp = binary_ok_with_etag(body.clone(), "image/png", "key-a", None);
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
-        assert_eq!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
-        assert!(resp.headers().get(CACHE_CONTROL).is_some());
-        let etag = resp.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(bytes, body);
-
-        // Matching ETag -> 304 Not Modified with empty body.
-        let resp_304 = binary_ok_with_etag(body.clone(), "image/png", "key-a", Some(&etag));
-        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(resp_304.headers().get(ETAG).unwrap().to_str().unwrap(), etag);
-        assert_eq!(resp_304.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
-        assert!(resp_304.into_body().collect().await.unwrap().to_bytes().is_empty());
-
-        // Non-matching ETag -> 200 OK.
-        let resp_miss = binary_ok_with_etag(body.clone(), "image/png", "key-a", Some("\"other\""));
-        assert_eq!(resp_miss.status(), StatusCode::OK);
-
-        // Different etag_key produces a distinct ETag.
-        let resp_b = binary_ok_with_etag(body, "image/png", "key-b", None);
-        assert_ne!(resp_b.headers().get(ETAG).unwrap().to_str().unwrap(), etag);
-    }
-
-    #[tokio::test]
-    async fn binary_ok_from_cached_tile_uses_stored_or_computed_etag() {
-        let tile_with_etag = CachedTile {
-            bytes: Bytes::from_static(b"abc"),
-            content_type: "image/png",
-            etag: Some(HeaderValue::from_static("\"custom-etag\"")),
-            has_failed_assets: false,
-            extra_headers: Arc::from([]),
-        };
-        let resp_304 = binary_ok_from_cached_tile(tile_with_etag, Some("\"custom-etag\""));
-        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(resp_304.headers().get(ETAG).unwrap(), "\"custom-etag\"");
-
-        let tile_no_etag = CachedTile {
-            bytes: Bytes::from_static(b"xyz"),
-            content_type: "image/webp",
-            etag: None,
-            has_failed_assets: false,
-            extra_headers: Arc::from([]),
-        };
-        let resp_ok = binary_ok_from_cached_tile(tile_no_etag, None);
-        assert_eq!(resp_ok.status(), StatusCode::OK);
-        assert_eq!(resp_ok.headers().get(CONTENT_TYPE).unwrap(), "image/webp");
-        assert!(resp_ok.headers().get(ETAG).is_some());
     }
 
     #[tokio::test]

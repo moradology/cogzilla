@@ -1,15 +1,13 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::CustomColormap;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
-use crate::http::stac_helpers::names_in_expression;
+use cogzilla_tiler::stac::tile_helpers::names_in_expression;
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::render_ops::{self, MosaicTileRenderOpts, MosaicTileSpec};
 
@@ -76,35 +74,22 @@ pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[
     render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await
 }
 
-pub(super) fn paint_selected(
-    selected: Selected,
-    pixels: usize,
-    bands: &RenderStyle,
+pub(super) fn paint_rescales_from_pq(
     pq: &ParsedQuery,
-    custom: Option<&CustomColormap>,
-) -> Result<Vec<u8>, EngineError> {
-    let formula = pq.parse_color_formula()?;
-    let rescales = if matches!(bands, RenderStyle::MultiBand { .. }) && !pq.rescale.is_empty() {
-        let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-        if selected.bands >= 3 {
-            let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
-            let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
-            vec![r0, r1, r2]
-        } else {
-            vec![r0]
-        }
+    bands: &RenderStyle,
+    selected_bands: usize,
+) -> Result<Vec<(f32, f32)>, EngineError> {
+    if !matches!(bands, RenderStyle::MultiBand { .. }) || pq.rescale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+    if selected_bands >= 3 {
+        let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
+        let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
+        Ok(vec![r0, r1, r2])
     } else {
-        Vec::new()
-    };
-    Ok(render_ops::paint_selected(
-        selected,
-        pixels,
-        bands,
-        &rescales,
-        pq.colormap,
-        custom,
-        formula.as_ref(),
-    ))
+        Ok(vec![r0])
+    }
 }
 
 pub(super) async fn render_mosaic_tile_styled(
@@ -112,15 +97,8 @@ pub(super) async fn render_mosaic_tile_styled(
     first_has_colormap: bool, failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
     let scenes: Vec<Vec<String>> = urls.iter().map(|u| vec![u.clone()]).collect();
-    render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, true, failed_out).await
-}
-
-pub(super) async fn render_mosaic_scenes_styled(
-    engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
-    first_has_colormap: bool, first_on_one_grid: bool, failed_out: &mut Vec<String>,
-) -> Result<Bytes, EngineError> {
     render_mosaic_scenes_styled_with_coverage(
-        engine, scenes, treq, pq, first_has_colormap, first_on_one_grid, false, failed_out,
+        engine, &scenes, treq, pq, first_has_colormap, true, false, failed_out,
     )
     .await
     .map(|out| out.bytes)
@@ -152,7 +130,10 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         |b, cogs| apply_unscale_cogs(b, cogs, None),
         |cog, b| resolve_custom_lut(pq, cog, b),
         |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),
-        |sel, px, b, lut| paint_selected(sel, px, b, pq, lut),
+        |sel, px, b, lut| {
+            let rescales = paint_rescales_from_pq(pq, b, sel.bands)?;
+            Ok(render_ops::paint_selected(sel, px, b, &rescales, pq.colormap, lut, cf.as_ref()))
+        },
     ).await
 }
 
@@ -258,60 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn paint_selected_single_band_gray_handles_nan_rescale_custom_lut_and_formula() {
-        let pq = parse_query(Some("rescale=0,100"));
-        let sel = Selected { values: vec![0.0, 50.0, 100.0, f32::NAN], bands: 1 };
+    fn paint_rescales_from_pq_respects_selected_band_count() {
         let style = RenderStyle::MultiBand { bands_1based: vec![1] };
+        let pq_one = parse_query(Some("rescale=0,100"));
+        assert_eq!(paint_rescales_from_pq(&pq_one, &style, 1).unwrap(), vec![(0.0, 100.0)]);
+        assert_eq!(paint_rescales_from_pq(&pq_one, &style, 3).unwrap(), vec![(0.0, 100.0); 3]);
 
-        let rgba = paint_selected(sel.clone(), 4, &style, &pq, None).unwrap();
-        assert_eq!(rgba.len(), 16);
-        // 0 -> [0,0,0,255], 50 -> ~128, 100 -> [255,255,255,255], NaN -> [0,0,0,0]
-        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert!((rgba[4] as i32 - 128).abs() <= 1);
-        assert_eq!(rgba[7], 255);
-        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
-        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
-
-        // Custom colormap path: maps finite pixels via LUT, keeps NaN transparent.
-        let lut = CustomColormap::from_json_str(r#"{"0":[10,20,30,255],"100":[200,210,220,255]}"#, false).unwrap();
-        let rgba_lut = paint_selected(sel.clone(), 4, &style, &pq, Some(&lut)).unwrap();
-        assert_eq!(&rgba_lut[0..4], &[10, 20, 30, 255]);
-        assert_eq!(&rgba_lut[8..12], &[200, 210, 220, 255]);
-        assert_eq!(&rgba_lut[12..16], &[0, 0, 0, 0]);
-
-        // Color formula path (Gamma RGB 2.0 brightens mid-gray 0.5 -> ~0.707).
-        let pq_gamma = parse_query(Some("rescale=0,100&color_formula=Gamma%20RGB%202.0"));
-        let rgba_gamma = paint_selected(sel.clone(), 4, &style, &pq_gamma, None).unwrap();
-        assert!(rgba_gamma[4] > rgba[4], "gamma 2.0 should brighten mid-gray");
-        assert_eq!(&rgba_gamma[12..16], &[0, 0, 0, 0]);
-
-        // Invalid color formula returns BadRequest.
-        let pq_bad = parse_query(Some("color_formula=NotARealOp%20RGB%201.0"));
-        let err = paint_selected(sel, 4, &style, &pq_bad, None).unwrap_err();
-        assert!(matches!(err, EngineError::BadRequest(_)));
-    }
-
-    #[test]
-    fn paint_selected_three_band_rgb_supports_multiband_rescale_and_fallback() {
-        let sel = Selected { values: vec![0.0, 100.0, 50.0, 200.0, 100.0, 100.0], bands: 3 };
-        let pq_rescale = parse_query(Some("rescale=0,100&rescale=0,200&rescale=0,100"));
-        let style = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3] };
-
-        let rgba = paint_selected(sel.clone(), 2, &style, &pq_rescale, None).unwrap();
-        assert_eq!(rgba.len(), 8);
-        assert_eq!(rgba[3], 255);
-        assert_eq!(rgba[7], 255);
-
-        // Fallback RGB [0, 255] when style is SingleBand / no rescale on 3-band Selected.
-        let pq_plain = parse_query(None);
-        let style_single = RenderStyle::SingleBand {
-            band_1based: 1,
-            colormap: pq_plain.colormap,
-            rescale: (0.0, 255.0),
-        };
-        let rgba_fb = paint_selected(sel, 2, &style_single, &pq_plain, None).unwrap();
-        assert_eq!(rgba_fb.len(), 8);
-        assert_eq!(rgba_fb[3], 255);
-        assert_eq!(rgba_fb[7], 255);
+        // Unused 2nd channel percentile does not fail a 1-band gray selection, but fails 3-band RGB.
+        let pq_extra_pct = parse_query(Some("rescale=0,100&rescale=p2,p98"));
+        assert_eq!(paint_rescales_from_pq(&pq_extra_pct, &style, 1).unwrap(), vec![(0.0, 100.0)]);
+        assert!(matches!(paint_rescales_from_pq(&pq_extra_pct, &style, 3), Err(EngineError::BadRequest(_))));
     }
 }

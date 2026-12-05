@@ -30,7 +30,7 @@ use super::responses::json_payload_ok as json_ok;
 use crate::http::mosaic_render::prepare_mosaic_pq;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac_helpers::stac_entry_options;
+use crate::http::stac::helpers::stac_entry_options;
 
 pub(super) use cogzilla_tiler::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,

@@ -18,11 +18,13 @@ use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, v
 use crate::http::ogc::{OgcTilesetParams, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::output::select::u16_png_render_format;
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
-use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
-use crate::tile_cache::{TileHeaders, attach_cached_headers};
+use crate::tile_cache::TileHeaders;
 use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
@@ -266,10 +268,16 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         if auto_fmt {
             treq.format = OutputFormat::RawRgba;
         } else if wants_u16_png(treq.format, ct, pq, Some(&first_cog), &treq.style, st) {
-            treq.format = OutputFormat::RawF32;
+            treq.format = if pq.return_mask && pq.urls.len() > 1 && pq.pixel_selection == Selection::First {
+                OutputFormat::Npy
+            } else {
+                u16_png_render_format(Some(&first_cog), pq.return_mask)
+            };
         }
         let (ts, fmt) = (treq.tile_size, treq.format);
-        let (out_dim, buf_bbox) = ((ts as f32 + 2.0 * pq.buffer).round() as u32, web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts));
+        let wm = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
+            .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
+        let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
         let mut failed = Vec::new();
         let b = render_mosaic_tile_styled(engine, &pq.urls, treq, pq, first_cog.index.color_map.is_some(), &mut failed).await?;
         let mut extra_headers = TileHeaders::new();
@@ -281,11 +289,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, data).await, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some((extra, has_failed)) = extra_headers {
-        attach_cached_headers(&mut resp, &extra, has_failed);
-    }
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
     resp
 }

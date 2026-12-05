@@ -5,7 +5,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
-use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options};
+use crate::http::stac::helpers::{expand_stac_asset_bidx, stac_entry_options};
 use crate::stac::StacSource;
 use hyper::Response;
 use std::sync::Arc;
@@ -56,7 +56,7 @@ pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Opt
     let open_opts = pq_ref.stac_zarr_open_opts(nodata, true);
     let (asked, assets, rw, sb, names_opt) = if items.len() == 1 {
         let Ok(names) = crate::stac::select_stac_asset_names(&items[0], &pq_ref.assets, expr.as_deref()) else { return data; };
-        let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &super::stac_helpers::stac_zarr_slot_opts(pq_ref, &names), expr.as_deref(), &open_opts).await else { return data; };
+        let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &super::stac::helpers::stac_zarr_slot_opts(pq_ref, &names), expr.as_deref(), &open_opts).await else { return data; };
         (asked.remap_staged_if_needed(&names), res.into_raster_assets(), rw, None, Some(names))
     } else {
         let Ok(plan) = crate::stac::plan_multi_epoch_stac(items, &pq_ref.asset_entries, &pq_ref.asset_bidx_by_name, expr.as_deref(), &pq_ref.bidx) else { return data; };

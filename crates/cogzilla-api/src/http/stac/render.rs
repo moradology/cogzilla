@@ -13,7 +13,7 @@ use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle,
 use crate::http::parsing::{parse_bbox4, parse_ext_format, resolve_input_bbox, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
-use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stac::{StacItem, StacSource};
 use crate::stats::PolygonMask;
 use hyper::Request;
