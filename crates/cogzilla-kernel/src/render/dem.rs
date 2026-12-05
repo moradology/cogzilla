@@ -5,13 +5,15 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::png_fast::{encode_filtered_png, encode_indexed_png, filter_sub_u8_row};
+use crate::png_fast::{encode_indexed_png, filter_sub_u8_row};
 use crate::source::BandSource;
 
-use super::single_band::encode_single_band_rows_with_scratch;
+use super::single_band::{
+    encode_opaque_filtered_png, encode_opaque_u8_index_rows, encode_single_band_rows_with_scratch,
+};
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
-    bilinear_row_flat_dispatch, build_plte_nodata, build_plte_opaque, coord_plan_scale,
+    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale,
     empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row,
     for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic,
     sample_general_unwidened, sample_kernel_widened, sample_nearest,
@@ -2069,12 +2071,7 @@ where
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
     }
     if !has_nodata && is_opaque_dem {
-        if is_gray {
-            encode_filtered_png(N as u32, N as u32, 0, &img_buf[..total])
-        } else {
-            let plte = build_plte_opaque(lut);
-            encode_indexed_png(N as u32, N as u32, plte, None, &img_buf[..total])
-        }
+        encode_opaque_filtered_png(N as u32, N as u32, style.colormap, &img_buf[..total])
     } else if is_opaque_dem && has_nodata {
         encode_single_band_rows_with_scratch::<N, false>(style, img_buf, row_buf, |py, row_f32| {
             for px in 0..N {
@@ -2314,38 +2311,28 @@ pub fn render_dem_algorithm<const N: usize>(
         {
             let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
             let min_val = style.rescale_min;
-            let lut = style.colormap.lut();
-            let stride = 1 + N;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N {
-                sc.row_buf.resize(N, 0);
-            }
-            for py in 0..N {
-                let r0 = py * pad;
-                let r1 = (py + 1) * pad;
-                let r2 = (py + 2) * pad;
-                let row_idx = &mut sc.row_buf[..N];
-                eval_hillshade_row_clean::<N>(
-                    [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
-                    HillshadeRowParams {
-                        azimuth_deg,
-                        altitude_deg,
-                        z_factor,
-                        inv_range,
-                        min_val,
-                    },
-                    row_idx,
-                );
-                filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                return encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total]);
-            }
-            let plte = build_plte_opaque(lut);
-            return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
+            let params = HillshadeRowParams {
+                azimuth_deg,
+                altitude_deg,
+                z_factor,
+                inv_range,
+                min_val,
+            };
+            return encode_opaque_u8_index_rows::<N>(
+                style,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                |py, row_idx| {
+                    let r0 = py * pad;
+                    let r1 = (py + 1) * pad;
+                    let r2 = (py + 2) * pad;
+                    eval_hillshade_row_clean::<N>(
+                        [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
+                        params,
+                        row_idx,
+                    );
+                },
+            );
         }
 
         if alg.is_horizon() {

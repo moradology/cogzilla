@@ -2368,7 +2368,34 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) tile buffer for the
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) `width x height` buffer
+/// for the `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
+#[inline]
+pub(super) fn encode_rgba_or_rgb_tail_wh(
+    width: u32,
+    height: u32,
+    buf: &[u8],
+    is_rgb: bool,
+    format: OutputFormat,
+) -> Bytes {
+    if is_rgb {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(width, height, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgb(width, height, buf, quality),
+            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
+            _ => unreachable!(),
+        }
+    } else {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(width, height, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgba(width, height, buf, quality),
+            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) square tile buffer for the
 /// `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
 #[inline]
 pub(super) fn encode_rgba_or_rgb_tail(
@@ -2377,21 +2404,7 @@ pub(super) fn encode_rgba_or_rgb_tail(
     is_rgb: bool,
     format: OutputFormat,
 ) -> Bytes {
-    if is_rgb {
-        match format {
-            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(size, size, buf, quality),
-            OutputFormat::Webp { quality } => encode_webp_rgb(size, size, buf, quality),
-            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
-            _ => unreachable!(),
-        }
-    } else {
-        match format {
-            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, buf, quality),
-            OutputFormat::Webp { quality } => encode_webp_rgba(size, size, buf, quality),
-            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-            _ => unreachable!(),
-        }
-    }
+    encode_rgba_or_rgb_tail_wh(size, size, buf, is_rgb, format)
 }
 
 /// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.

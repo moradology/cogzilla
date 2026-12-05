@@ -5,18 +5,13 @@ use bytes::Bytes;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, CodecError, DecodedBand};
 use cogzilla_raster::Size;
 
-use crate::colormap::{ColormapLut, ColormapName, nodata_index};
-use crate::jpeg_fast::{encode_jpeg_rgb, encode_jpeg_rgba};
-use crate::png_fast::{
-    encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
-};
 use crate::source::BandSource;
-use crate::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 
+use super::single_band::encode_single_band_f32_rows_wh;
 use super::{
-    OutputFormat, ResampleMode, SingleBandStyle, build_plte_nodata, build_plte_opaque,
-    encode_npy_header, kernel_widens, rescale_u8, safe_rescale_denom, sample_bilinear,
-    sample_cubic, sample_general_unwidened, sample_nearest, widened_plane_separable,
+    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_header, kernel_widens,
+    sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest,
+    widened_plane_separable,
 };
 
 /// Numeric encoding for a dense 2D `f32` array produced by [`encode_f32_array`].
@@ -174,148 +169,50 @@ pub fn render_f32_array(
 
     let w = width as usize;
     let h = height as usize;
-    let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let inv_range = 255.0 / range;
-    let min_val = style.rescale_min;
-
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            ensure_visual_format(style.format)?;
-            unreachable!("numeric formats rejected by ensure_visual_format")
-        }
-        OutputFormat::Png => {
-            let has_nan = data.iter().any(|v| v.is_nan());
-            let lut: &ColormapLut = style.colormap.lut();
-
-            if !has_nan {
-                let stride = 1 + w;
-                let mut filtered = vec![0u8; h * stride];
-                let mut row_idx = vec![0u8; w];
-                for py in 0..h {
-                    let src_row = &data[py * w..(py + 1) * w];
-                    for (dst, &val) in row_idx.iter_mut().zip(src_row.iter()) {
-                        *dst = rescale_u8(val, inv_range, min_val);
-                    }
-                    filter_sub_u8_row(&row_idx, &mut filtered[py * stride..(py + 1) * stride]);
-                }
-                let encoded = if matches!(style.colormap, ColormapName::Grayscale) {
-                    encode_filtered_png(width, height, 0, &filtered)
-                } else {
-                    let plte = build_plte_opaque(lut);
-                    encode_indexed_png(width, height, plte, None, &filtered)
-                };
-                Ok(encoded)
-            } else if matches!(style.colormap, ColormapName::Grayscale) {
-                let stride = 1 + w * 2;
-                let mut filtered = vec![0u8; h * stride];
-                let mut row_ga = vec![0u8; w * 2];
-                for py in 0..h {
-                    let src_row = &data[py * w..(py + 1) * w];
-                    for (px, &val) in src_row.iter().enumerate() {
-                        let off = px * 2;
-                        if val.is_nan() {
-                            row_ga[off] = 0;
-                            row_ga[off + 1] = 0;
-                        } else {
-                            row_ga[off] = rescale_u8(val, inv_range, min_val);
-                            row_ga[off + 1] = 255;
-                        }
-                    }
-                    filter_sub_ga_row(&row_ga, &mut filtered[py * stride..(py + 1) * stride]);
-                }
-                Ok(encode_filtered_png(width, height, 4, &filtered))
-            } else {
-                let (plte, merged) = build_plte_nodata(lut);
-                let stride = 1 + w;
-                let mut filtered = vec![0u8; h * stride];
-                let mut row_idx = vec![0u8; w];
-                for py in 0..h {
-                    let src_row = &data[py * w..(py + 1) * w];
-                    for (dst, &val) in row_idx.iter_mut().zip(src_row.iter()) {
-                        *dst = if val.is_nan() {
-                            0
-                        } else {
-                            nodata_index(rescale_u8(val, inv_range, min_val), merged)
-                        };
-                    }
-                    filter_sub_u8_row(&row_idx, &mut filtered[py * stride..(py + 1) * stride]);
-                }
-                Ok(encode_indexed_png(
-                    width,
-                    height,
-                    plte,
-                    Some(&[0u8]),
-                    &filtered,
-                ))
-            }
-        }
-        OutputFormat::Webp { quality } => {
-            let has_nan = data.iter().any(|v| v.is_nan());
-            let lut: &ColormapLut = style.colormap.lut();
-            let encoded = if !has_nan {
-                let mut rgb = vec![0u8; expected * 3];
-                for (px, &val) in data.iter().enumerate() {
-                    let c = lut.rgb[rescale_u8(val, inv_range, min_val) as usize];
-                    let off = px * 3;
-                    rgb[off] = c[0];
-                    rgb[off + 1] = c[1];
-                    rgb[off + 2] = c[2];
-                }
-                encode_webp_rgb(width, height, &rgb, quality)
-            } else {
-                let rgba = pack_rgba(data, lut, inv_range, min_val);
-                encode_webp_rgba(width, height, &rgba, quality)
-            };
-            if encoded.is_empty() {
+    let has_nan = data.iter().any(|v| v.is_nan());
+    let mut img_buf = Vec::new();
+    let mut row_buf = Vec::new();
+    let mut row_f32 = vec![0.0f32; w];
+    let copy_row = |py: usize, dst: &mut [f32]| {
+        dst.copy_from_slice(&data[py * w..(py + 1) * w]);
+    };
+    let encoded = if has_nan {
+        encode_single_band_f32_rows_wh::<false>(
+            w,
+            h,
+            style,
+            &mut img_buf,
+            &mut row_buf,
+            &mut row_f32,
+            copy_row,
+        )
+    } else {
+        encode_single_band_f32_rows_wh::<true>(
+            w,
+            h,
+            style,
+            &mut img_buf,
+            &mut row_buf,
+            &mut row_f32,
+            copy_row,
+        )
+    };
+    if encoded.is_empty() {
+        match style.format {
+            OutputFormat::Webp { .. } => {
                 return Err(CodecError::Unsupported(format!(
                     "WebP encoder rejected {width}x{height} image"
                 )));
             }
-            Ok(encoded)
-        }
-        OutputFormat::Jpeg { quality } => {
-            let has_nan = data.iter().any(|v| v.is_nan());
-            let lut: &ColormapLut = style.colormap.lut();
-            let encoded = if !has_nan {
-                let mut rgb = vec![0u8; expected * 3];
-                for (px, &val) in data.iter().enumerate() {
-                    let c = lut.rgb[rescale_u8(val, inv_range, min_val) as usize];
-                    let off = px * 3;
-                    rgb[off] = c[0];
-                    rgb[off + 1] = c[1];
-                    rgb[off + 2] = c[2];
-                }
-                encode_jpeg_rgb(width, height, &rgb, quality)
-            } else {
-                let rgba = pack_rgba(data, lut, inv_range, min_val);
-                encode_jpeg_rgba(width, height, &rgba, quality)
-            };
-            if encoded.is_empty() {
+            OutputFormat::Jpeg { .. } => {
                 return Err(CodecError::Unsupported(format!(
                     "JPEG encoder rejected {width}x{height} image"
                 )));
             }
-            Ok(encoded)
-        }
-        OutputFormat::RawRgba => {
-            let lut: &ColormapLut = style.colormap.lut();
-            Ok(Bytes::from(pack_rgba(data, lut, inv_range, min_val)))
+            _ => {}
         }
     }
-}
-
-fn pack_rgba(data: &[f32], lut: &ColormapLut, inv_range: f32, min_val: f32) -> Vec<u8> {
-    let mut rgba = vec![0u8; data.len() * 4];
-    for (px, &val) in data.iter().enumerate() {
-        let px_u32 = if val.is_nan() {
-            0
-        } else {
-            lut.rgba_u32[rescale_u8(val, inv_range, min_val) as usize]
-        };
-        let off = px * 4;
-        rgba[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
-    }
-    rgba
+    Ok(encoded)
 }
 
 /// Resample a row-major `src_w × src_h` single-band `f32` array to `dst_w × dst_h` using
@@ -449,6 +346,7 @@ pub fn render_f32_array_to_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::colormap::ColormapName;
 
     #[test]
     fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
