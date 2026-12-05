@@ -910,10 +910,72 @@ fn read_v1_levels(
     Ok((levels, rest))
 }
 
+#[inline(always)]
+fn decode_rle_runs(
+    mut src: &[u8],
+    bit_width: u8,
+    num_values: usize,
+    mut on_run: impl FnMut(u32, usize) -> Result<(), ParquetError>,
+) -> Result<(), ParquetError> {
+    let bw = bit_width as usize;
+    let byte_width = bw.div_ceil(8);
+    let mask = if bit_width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << bit_width) - 1
+    };
+    let mut emitted = 0usize;
+
+    while emitted < num_values {
+        let header = read_uleb128_u32(&mut src)?;
+        if (header & 1) == 1 {
+            // Bit-packed run: `(header >> 1)` groups of 8 values.
+            let num_groups = (header >> 1) as usize;
+            let total_bytes = num_groups
+                .checked_mul(bw)
+                .filter(|&b| b <= src.len())
+                .ok_or_else(|| ParquetError::Format("truncated bit-packed RLE run".into()))?;
+            let packed = &src[..total_bytes];
+            src = &src[total_bytes..];
+
+            let mut bit_pos = 0usize;
+            let take = num_groups.saturating_mul(8).min(num_values - emitted);
+            for _ in 0..take {
+                let byte_idx = bit_pos / 8;
+                let bit_off = bit_pos % 8;
+                let mut acc = 0u64;
+                for k in 0..byte_width.saturating_add(1) {
+                    if let Some(&b) = packed.get(byte_idx + k) {
+                        acc |= (b as u64) << (k * 8);
+                    }
+                }
+                on_run(((acc >> bit_off) as u32) & mask, 1)?;
+                bit_pos += bw;
+            }
+            emitted += take;
+        } else {
+            // Repeat run: `header >> 1` repetitions of `byte_width` LE bytes.
+            let count = (header >> 1) as usize;
+            if src.len() < byte_width {
+                return Err(ParquetError::Format("truncated RLE repeat value".into()));
+            }
+            let mut v = 0u32;
+            for (k, &b) in src[..byte_width].iter().enumerate() {
+                v |= (b as u32) << (k * 8);
+            }
+            src = &src[byte_width..];
+            let take = count.min(num_values - emitted);
+            on_run(v, take)?;
+            emitted += take;
+        }
+    }
+    Ok(())
+}
+
 /// Decode RLE/Bit-Packed hybrid levels directly into `Vec<u16>`, optionally tracking and bounding
 /// how many elements equal `max_def_level` before expanding repeat runs.
 fn decode_rle_levels_u16(
-    mut src: &[u8],
+    src: &[u8],
     bit_width: u8,
     num_values: usize,
     non_null_check: Option<(u16, Option<usize>)>,
@@ -946,85 +1008,33 @@ fn decode_rle_levels_u16(
     }
     let mut out = Vec::with_capacity(num_values.min(65536));
     let mut non_null = 0usize;
-    let bw = bit_width as usize;
-    let byte_width = bw.div_ceil(8);
-
-    while out.len() < num_values {
-        let header = read_uleb128_u32(&mut src)?;
-        if (header & 1) == 1 {
-            let num_groups = (header >> 1) as usize;
-            let total_bytes = num_groups
-                .checked_mul(bw)
-                .filter(|&b| b <= src.len())
-                .ok_or_else(|| ParquetError::Format("truncated bit-packed RLE run".into()))?;
-            let packed = &src[..total_bytes];
-            src = &src[total_bytes..];
-
-            let mask = (1u32 << bit_width) - 1;
-            let mut bit_pos = 0usize;
-            let run_vals = num_groups.saturating_mul(8);
-            for _ in 0..run_vals {
-                if out.len() >= num_values {
-                    break;
-                }
-                let byte_idx = bit_pos / 8;
-                let bit_off = bit_pos % 8;
-                let mut acc = 0u64;
-                for k in 0..byte_width.saturating_add(1) {
-                    if let Some(&b) = packed.get(byte_idx + k) {
-                        acc |= (b as u64) << (k * 8);
-                    }
-                }
-                let v = (((acc >> bit_off) as u32) & mask) as u16;
-                if let Some((max_def, max_nn)) = non_null_check
-                    && v == max_def
-                {
-                    non_null += 1;
-                    if let Some(cap) = max_nn
-                        && non_null > cap
-                    {
-                        return Err(ParquetError::Format(format!(
-                            "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
-                        )));
-                    }
-                }
-                out.push(v);
-                bit_pos += bw;
-            }
-        } else {
-            let count = (header >> 1) as usize;
-            if src.len() < byte_width {
-                return Err(ParquetError::Format("truncated RLE repeat value".into()));
-            }
-            let mut v = 0u32;
-            for (k, &b) in src[..byte_width].iter().enumerate() {
-                v |= (b as u32) << (k * 8);
-            }
-            src = &src[byte_width..];
-            let v16 = v as u16;
-            let take = count.min(num_values - out.len());
-            if let Some((max_def, max_nn)) = non_null_check
-                && v16 == max_def
+    decode_rle_runs(src, bit_width, num_values, |v, take| {
+        let v16 = v as u16;
+        if let Some((max_def, max_nn)) = non_null_check
+            && v16 == max_def
+        {
+            non_null += take;
+            if let Some(cap) = max_nn
+                && non_null > cap
             {
-                non_null += take;
-                if let Some(cap) = max_nn
-                    && non_null > cap
-                {
-                    return Err(ParquetError::Format(format!(
-                        "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
-                    )));
-                }
+                return Err(ParquetError::Format(format!(
+                    "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
+                )));
             }
+        }
+        if take == 1 {
+            out.push(v16);
+        } else {
             out.extend(std::iter::repeat_n(v16, take));
         }
-    }
-
+        Ok(())
+    })?;
     Ok((out, non_null))
 }
 
 /// Parquet RLE/Bit-Packed hybrid decoder.
 pub fn decode_rle_hybrid(
-    mut src: &[u8],
+    src: &[u8],
     bit_width: u8,
     num_values: usize,
 ) -> Result<Vec<u32>, ParquetError> {
@@ -1042,60 +1052,14 @@ pub fn decode_rle_hybrid(
         )));
     }
     let mut out = Vec::with_capacity(num_values.min(65536));
-    let bw = bit_width as usize;
-    let byte_width = bw.div_ceil(8);
-
-    while out.len() < num_values {
-        let header = read_uleb128_u32(&mut src)?;
-        if (header & 1) == 1 {
-            // Bit-packed run: `(header >> 1)` groups of 8 values.
-            let num_groups = (header >> 1) as usize;
-            let total_bytes = num_groups
-                .checked_mul(bw)
-                .filter(|&b| b <= src.len())
-                .ok_or_else(|| ParquetError::Format("truncated bit-packed RLE run".into()))?;
-            let packed = &src[..total_bytes];
-            src = &src[total_bytes..];
-
-            let mask = if bit_width == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bit_width) - 1
-            };
-            let mut bit_pos = 0usize;
-            let run_vals = num_groups.saturating_mul(8);
-            for _ in 0..run_vals {
-                if out.len() >= num_values {
-                    break;
-                }
-                let byte_idx = bit_pos / 8;
-                let bit_off = bit_pos % 8;
-                let mut acc = 0u64;
-                for k in 0..byte_width.saturating_add(1) {
-                    if let Some(&b) = packed.get(byte_idx + k) {
-                        acc |= (b as u64) << (k * 8);
-                    }
-                }
-                let v = ((acc >> bit_off) as u32) & mask;
-                out.push(v);
-                bit_pos += bw;
-            }
+    decode_rle_runs(src, bit_width, num_values, |v, take| {
+        if take == 1 {
+            out.push(v);
         } else {
-            // Repeat run: `header >> 1` repetitions of `byte_width` LE bytes.
-            let count = (header >> 1) as usize;
-            if src.len() < byte_width {
-                return Err(ParquetError::Format("truncated RLE repeat value".into()));
-            }
-            let mut v = 0u32;
-            for (k, &b) in src[..byte_width].iter().enumerate() {
-                v |= (b as u32) << (k * 8);
-            }
-            src = &src[byte_width..];
-            let take = count.min(num_values - out.len());
             out.extend(std::iter::repeat_n(v, take));
         }
-    }
-
+        Ok(())
+    })?;
     Ok(out)
 }
 
