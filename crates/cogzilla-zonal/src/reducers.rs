@@ -597,39 +597,21 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             let v1 = T::sort_key_to_f64(unit_keys[lo + 1]);
             return v0 + frac * (v1 - v0);
         }
-        let target = q * w_total;
-        let mut cum = 0.0_f64;
-        let mut prev_mid = 0.0_f64;
-        if w_eq_c {
-            if cov_vals.len() == 1 {
-                return T::sort_key_to_f64(cov_vals[0].0);
-            }
-            let mut prev_v = T::sort_key_to_f64(cov_vals[0].0);
-            for (idx, &(k, w)) in cov_vals.iter().enumerate() {
-                let v = T::sort_key_to_f64(k);
-                let mid = cum + 0.5 * w;
-                if idx == 0 {
-                    if target <= mid {
-                        return v;
-                    }
-                } else if target <= mid {
-                    let span = (mid - prev_mid).max(1e-30);
-                    let frac = ((target - prev_mid) / span).clamp(0.0, 1.0);
-                    return prev_v + frac * (v - prev_v);
-                }
-                cum += w;
-                prev_mid = mid;
-                prev_v = v;
-            }
-            prev_v
-        } else {
+        #[inline]
+        fn interp_weighted<K: Copy>(
+            iter: impl Iterator<Item = (K, f64)>,
+            to_f64: impl Fn(K) -> f64,
+            target: f64,
+        ) -> f64 {
+            let mut cum = 0.0_f64;
+            let mut prev_mid = 0.0_f64;
             let mut first = true;
             let mut prev_v = 0.0_f64;
-            for &(k, w, _) in &weighted_vals {
+            for (k, w) in iter {
                 if w <= 0.0 {
                     continue;
                 }
-                let v = T::sort_key_to_f64(k);
+                let v = to_f64(k);
                 let mid = cum + 0.5 * w;
                 if first {
                     if target <= mid {
@@ -647,6 +629,16 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             }
             prev_v
         }
+        let target = q * w_total;
+        if w_eq_c {
+            interp_weighted(cov_vals.iter().copied(), T::sort_key_to_f64, target)
+        } else {
+            interp_weighted(
+                weighted_vals.iter().map(|&(k, w, _)| (k, w)),
+                T::sort_key_to_f64,
+                target,
+            )
+        }
     };
 
     let median = weighted_quantile(50.0);
@@ -658,6 +650,44 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
     let mut maj_w = -1.0_f64;
     let mut min_val_freq = min_v;
     let mut min_w = f64::INFINITY;
+    let mut record_group = |k: T::SortKey, gc: f64| {
+        let v = T::sort_key_to_f64(k);
+        unique_count += 1;
+        if gc > maj_w {
+            maj_w = gc;
+            maj_val = v;
+        }
+        if gc < min_w {
+            min_w = gc;
+            min_val_freq = v;
+        }
+    };
+    #[inline]
+    fn scan_weighted_groups<E, K: Copy + Eq>(
+        items: &[E],
+        key_of: impl Fn(&E) -> K,
+        cov_of: impl Fn(&E) -> f64,
+        set_thresh: f64,
+        mut on_group: impl FnMut(K, f64),
+    ) {
+        let mut idx = 0;
+        while idx < items.len() {
+            let k = key_of(&items[idx]);
+            let mut gc = 0.0_f64;
+            let mut any_in_set = false;
+            while idx < items.len() && key_of(&items[idx]) == k {
+                let c = cov_of(&items[idx]);
+                if c > set_thresh {
+                    gc += c;
+                    any_in_set = true;
+                }
+                idx += 1;
+            }
+            if any_in_set {
+                on_group(k, gc);
+            }
+        }
+    }
     if all_unit {
         let mut idx = 0;
         while idx < unit_keys.len() {
@@ -667,74 +697,12 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             while idx < unit_keys.len() && unit_keys[idx] == k {
                 idx += 1;
             }
-            let gc = (idx - start) as f64;
-            let v = T::sort_key_to_f64(k);
-            unique_count += 1;
-            if gc > maj_w {
-                maj_w = gc;
-                maj_val = v;
-            }
-            if gc < min_w {
-                min_w = gc;
-                min_val_freq = v;
-            }
+            record_group(k, (idx - start) as f64);
         }
     } else if w_eq_c {
-        let mut idx = 0;
-        while idx < cov_vals.len() {
-            let k = cov_vals[idx].0;
-            let mut gc = 0.0_f64;
-            let mut any_in_set = false;
-            while idx < cov_vals.len() && cov_vals[idx].0 == k {
-                let c = cov_vals[idx].1;
-                if c > set_thresh {
-                    gc += c;
-                    any_in_set = true;
-                }
-                idx += 1;
-            }
-            if !any_in_set {
-                continue;
-            }
-            let v = T::sort_key_to_f64(k);
-            unique_count += 1;
-            if gc > maj_w {
-                maj_w = gc;
-                maj_val = v;
-            }
-            if gc < min_w {
-                min_w = gc;
-                min_val_freq = v;
-            }
-        }
+        scan_weighted_groups(&cov_vals, |e| e.0, |e| e.1, set_thresh, record_group);
     } else {
-        let mut idx = 0;
-        while idx < weighted_vals.len() {
-            let k = weighted_vals[idx].0;
-            let mut gc = 0.0_f64;
-            let mut any_in_set = false;
-            while idx < weighted_vals.len() && weighted_vals[idx].0 == k {
-                let c = weighted_vals[idx].2;
-                if c > set_thresh {
-                    gc += c;
-                    any_in_set = true;
-                }
-                idx += 1;
-            }
-            if !any_in_set {
-                continue;
-            }
-            let v = T::sort_key_to_f64(k);
-            unique_count += 1;
-            if gc > maj_w {
-                maj_w = gc;
-                maj_val = v;
-            }
-            if gc < min_w {
-                min_w = gc;
-                min_val_freq = v;
-            }
-        }
+        scan_weighted_groups(&weighted_vals, |e| e.0, |e| e.2, set_thresh, record_group);
     }
 
     let count_out = snap_near_int(count_cov);
@@ -746,31 +714,27 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         let mut cat_vals: Vec<f64> = Vec::new();
         let mut cats_obj = serde_json::Map::new();
         let mut cat_areas_obj = serde_json::Map::new();
+        let mut push_cat = |val: f64, cov_c: f64, area_c: f64| {
+            let cc = snap_near_int(cov_c);
+            let kstr = format_category_key(val);
+            cat_counts.push(cc);
+            cat_vals.push(val);
+            cats_obj.insert(kstr.clone(), serde_json::json!(cc));
+            if geom_kind == ZonalGeomKind::Polygon {
+                cat_areas_obj.insert(kstr, serde_json::json!(area_c));
+            }
+        };
         if let Some(ref cats) = opts.categories
             && !cats.is_empty()
         {
             for &c_val in cats {
                 let key = OrderedF64::new(c_val);
                 let (cov_c, area_c) = cat_map.get(&key).copied().unwrap_or((0.0, 0.0));
-                let cc = snap_near_int(cov_c);
-                let kstr = format_category_key(key.0);
-                cat_counts.push(cc);
-                cat_vals.push(key.0);
-                cats_obj.insert(kstr.clone(), serde_json::json!(cc));
-                if geom_kind == ZonalGeomKind::Polygon {
-                    cat_areas_obj.insert(kstr, serde_json::json!(area_c));
-                }
+                push_cat(key.0, cov_c, area_c);
             }
         } else {
             for (key, (cov_c, area_c)) in cat_map {
-                let cc = snap_near_int(cov_c);
-                let kstr = format_category_key(key.0);
-                cat_counts.push(cc);
-                cat_vals.push(key.0);
-                cats_obj.insert(kstr.clone(), serde_json::json!(cc));
-                if geom_kind == ZonalGeomKind::Polygon {
-                    cat_areas_obj.insert(kstr, serde_json::json!(area_c));
-                }
+                push_cat(key.0, cov_c, area_c);
             }
         }
         (
@@ -1248,23 +1212,22 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(pm.polygons.len());
     let mut total_poly_area_px_val = 0.0_f64;
     let mut planar = PlanarParts::new(pm.polygons.len(), lon_period_px(&p2c, is_geo));
+    let project_ring = |ring: &[(f64, f64)], shift: f64| {
+        densify_ring_lonlat_to_pixel(
+            ring,
+            &RingToPixelOpts {
+                crs: grid_crs,
+                crs_to_pixel: &c2p,
+                gcp_poly: None,
+                is_geo_dataset: true,
+                densify_lonlat: false,
+                lon_shift_deg: shift,
+                total_vertices_hint: total_verts,
+            },
+        )
+    };
     let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
-        poly.iter()
-            .map(|ring| {
-                densify_ring_lonlat_to_pixel(
-                    ring,
-                    &RingToPixelOpts {
-                        crs: grid_crs,
-                        crs_to_pixel: &c2p,
-                        gcp_poly: None,
-                        is_geo_dataset: true,
-                        densify_lonlat: false,
-                        lon_shift_deg: shift,
-                        total_vertices_hint: total_verts,
-                    },
-                )
-            })
-            .collect()
+        poly.iter().map(|ring| project_ring(ring, shift)).collect()
     };
     for poly in &pm.polygons {
         let shifts = poly
@@ -1281,18 +1244,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     let mut lines_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(pm.lines.len());
     for line in &pm.lines {
         for shift in grid_shifts(line) {
-            lines_px.push(densify_ring_lonlat_to_pixel(
-                line,
-                &RingToPixelOpts {
-                    crs: grid_crs,
-                    crs_to_pixel: &c2p,
-                    gcp_poly: None,
-                    is_geo_dataset: true,
-                    densify_lonlat: false,
-                    lon_shift_deg: shift,
-                    total_vertices_hint: total_verts,
-                },
-            ));
+            lines_px.push(project_ring(line, shift));
         }
     }
     let mut pts_px: Vec<(f64, f64)> = Vec::with_capacity(pm.points.len());
