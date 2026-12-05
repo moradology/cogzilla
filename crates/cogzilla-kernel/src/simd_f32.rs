@@ -136,6 +136,36 @@ pub(crate) mod ops {
             vbslq_f32(huge, v_one, res)
         }
     }
+    /// Compute `x0_f = floor(u)`, `fx = u - x0_f`, and integer column indices clamped to `[0, max_x]`.
+    #[inline(always)]
+    pub(crate) unsafe fn floor_clamp_indices(u: V, max_x: i32) -> ([i32; LANES], V) {
+        unsafe {
+            let x0_f = vrndmq_f32(u);
+            let fx = vsubq_f32(u, x0_f);
+            let idx = vminq_s32(vmaxq_s32(vcvtq_s32_f32(x0_f), vdupq_n_s32(0)), vdupq_n_s32(max_x));
+            let mut out = [0i32; 4];
+            vst1q_s32(out.as_mut_ptr(), idx);
+            (out, fx)
+        }
+    }
+    /// Gather `LANES` adjacent `(row[c], row[c + 1])` `f32` pairs using 64-bit loads + unzip.
+    #[inline(always)]
+    pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        unsafe {
+            let t0 = vld1_f32(ptr.add(idxs[0] as usize));
+            let t1 = vld1_f32(ptr.add(idxs[1] as usize));
+            let t2 = vld1_f32(ptr.add(idxs[2] as usize));
+            let t3 = vld1_f32(ptr.add(idxs[3] as usize));
+            let t01 = vcombine_f32(t0, t1);
+            let t23 = vcombine_f32(t2, t3);
+            (vuzp1q_f32(t01, t23), vuzp2q_f32(t01, t23))
+        }
+    }
+    /// Truncate `LANES` `f32` lanes toward zero into `i32` and store to `dst`.
+    #[inline(always)]
+    pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        unsafe { vst1q_s32(dst.as_mut_ptr(), vcvtq_s32_f32(v)) };
+    }
     /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
     #[inline(always)]
     pub(crate) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
@@ -327,6 +357,59 @@ pub(crate) mod ops {
         let huge = _mm256_cmp_ps::<_CMP_GT_OQ>(max_tan, _mm256_set1_ps(1e18));
         _mm256_blendv_ps(res, v_one, huge)
     }
+    /// Compute `x0_f = floor(u)`, `fx = u - x0_f`, and integer column indices clamped to `[0, max_x]`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn floor_clamp_indices(u: V, max_x: i32) -> ([i32; LANES], V) {
+        let x0_f = _mm256_floor_ps(u);
+        let fx = _mm256_sub_ps(u, x0_f);
+        let idx = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_cvtps_epi32(x0_f), _mm256_setzero_si256()),
+            _mm256_set1_epi32(max_x),
+        );
+        let mut out = [0i32; 8];
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, idx) };
+        (out, fx)
+    }
+    /// Gather `LANES` adjacent `(row[c], row[c + 1])` `f32` pairs using unaligned 64-bit loads + shuffle.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        let (p01, p23, p45, p67) = unsafe {
+            (
+                _mm_castpd_ps(_mm_set_pd(
+                    (ptr.add(idxs[1] as usize) as *const f64).read_unaligned(),
+                    (ptr.add(idxs[0] as usize) as *const f64).read_unaligned(),
+                )),
+                _mm_castpd_ps(_mm_set_pd(
+                    (ptr.add(idxs[3] as usize) as *const f64).read_unaligned(),
+                    (ptr.add(idxs[2] as usize) as *const f64).read_unaligned(),
+                )),
+                _mm_castpd_ps(_mm_set_pd(
+                    (ptr.add(idxs[5] as usize) as *const f64).read_unaligned(),
+                    (ptr.add(idxs[4] as usize) as *const f64).read_unaligned(),
+                )),
+                _mm_castpd_ps(_mm_set_pd(
+                    (ptr.add(idxs[7] as usize) as *const f64).read_unaligned(),
+                    (ptr.add(idxs[6] as usize) as *const f64).read_unaligned(),
+                )),
+            )
+        };
+        let lo0 = _mm_shuffle_ps::<0x88>(p01, p23);
+        let lo1 = _mm_shuffle_ps::<0xDD>(p01, p23);
+        let hi0 = _mm_shuffle_ps::<0x88>(p45, p67);
+        let hi1 = _mm_shuffle_ps::<0xDD>(p45, p67);
+        (
+            _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo0), hi0),
+            _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo1), hi1),
+        )
+    }
+    /// Truncate `LANES` `f32` lanes toward zero into `i32` and store to `dst`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_cvttps_epi32(v)) };
+    }
     /// Load 4 consecutive 8-lane vectors and their +1-shifted right neighbors.
     #[target_feature(enable = "avx2")]
     #[inline]
@@ -476,6 +559,42 @@ pub(crate) mod ops {
         let res = f32x4_div(max_tan, denom);
         let huge = f32x4_gt(max_tan, f32x4_splat(1e18));
         v128_bitselect(v_one, res, huge)
+    }
+    /// Compute `x0_f = floor(u)`, `fx = u - x0_f`, and integer column indices clamped to `[0, max_x]`.
+    #[inline(always)]
+    pub(crate) unsafe fn floor_clamp_indices(u: V, max_x: i32) -> ([i32; LANES], V) {
+        let x0_f = f32x4_floor(u);
+        let fx = f32x4_sub(u, x0_f);
+        let idx = i32x4_min(
+            i32x4_max(i32x4_trunc_sat_f32x4(x0_f), i32x4_splat(0)),
+            i32x4_splat(max_x),
+        );
+        let mut out = [0i32; 4];
+        unsafe { v128_store(out.as_mut_ptr() as *mut v128, idx) };
+        (out, fx)
+    }
+    /// Gather `LANES` adjacent `(row[c], row[c + 1])` `f32` pairs using 64-bit loads + shuffle.
+    #[inline(always)]
+    pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        unsafe {
+            let t01 = v128_load64_lane::<1>(
+                v128_load64_zero(ptr.add(idxs[0] as usize) as *const u64),
+                ptr.add(idxs[1] as usize) as *const u64,
+            );
+            let t23 = v128_load64_lane::<1>(
+                v128_load64_zero(ptr.add(idxs[2] as usize) as *const u64),
+                ptr.add(idxs[3] as usize) as *const u64,
+            );
+            (
+                u32x4_shuffle::<0, 2, 4, 6>(t01, t23),
+                u32x4_shuffle::<1, 3, 5, 7>(t01, t23),
+            )
+        }
+    }
+    /// Truncate `LANES` `f32` lanes toward zero into `i32` and store to `dst`.
+    #[inline(always)]
+    pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        unsafe { v128_store(dst.as_mut_ptr() as *mut v128, i32x4_trunc_sat_f32x4(v)) };
     }
     /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
     #[inline(always)]
