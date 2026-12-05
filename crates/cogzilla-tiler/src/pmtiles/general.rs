@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_codec::DecodedTile;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemPlaneGrid, OutputFormat, ResampleMode,
     apply_continuous_alpha_to_rgba, encode_terrain_plane_rgba, eval_dem_scalar_plane,
@@ -324,31 +324,19 @@ pub fn render_pmtiles_general_raster(
     let out_dim = layout.out_dim;
     let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
     let w = out_dim as usize;
-    let h = out_dim as usize;
+    let grid_layout = super::dispatch::PmTilesGridLayout {
+        tile_px: layout.tile_px,
+        tile_size: layout.tile_size,
+        buffer: layout.buffer,
+        ox: layout.ox,
+        oy: layout.oy,
+        grid_w,
+        grid_h,
+    };
 
     let sample_band = |b0: usize| -> Result<Vec<f32>, TilerError> {
-        if b0 >= n_channels {
-            return Err(TilerError::BadRequest(format!(
-                "band {} out of range (PMTiles tile has {n_channels} channels)",
-                b0 + 1
-            )));
-        }
-        let refs: Vec<Option<&DecodedBand>> = grid_tiles
-            .iter()
-            .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0)))
-            .collect();
-        let src = cogzilla_kernel::BandSource::new(
-            grid_w * layout.tile_px,
-            grid_h * layout.tile_px,
-            layout.tile_px,
-            layout.tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            &refs,
-        )
-        .with_nodata_override(opts.nodata);
+        let refs = super::dispatch::channel_refs(grid_tiles, n_channels, b0)?;
+        let src = grid_layout.band_source(&refs, opts.nodata);
         Ok(sample_general_plane(&src, layout, opts.resample, 0))
     };
 
@@ -374,22 +362,12 @@ pub fn render_pmtiles_general_raster(
                     opts.return_mask,
                 ));
             }
-            let mut rgba = vec![0u8; w * h * 4];
-            let d0 = cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]);
-            let d1 = cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]);
-            let d2 = cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]);
-            for i in 0..(w * h) {
-                let (v0, v1, v2) = (p0[i], p1[i], p2[i]);
-                if v0.is_finite() && v1.is_finite() && v2.is_finite() {
-                    rgba[i * 4] =
-                        (((v0 - rescale_min[0]) / d0) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] =
-                        (((v1 - rescale_min[1]) / d1) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] =
-                        (((v2 - rescale_min[2]) / d2) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
+            let mut rgba = super::dispatch::rescale_rgb_planes_to_rgba(
+                [&p0, &p1, &p2],
+                *rescale_min,
+                *rescale_max,
+                true,
+            );
             let alpha = sample_alpha_plane();
             Ok(finalize_pmtiles_rgba(
                 &mut rgba,
@@ -447,7 +425,7 @@ pub fn render_pmtiles_general_raster(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
     use cogzilla_kernel::{BandSource, ExprProgram};
     use cogzilla_raster::DemAlgorithm;
 
