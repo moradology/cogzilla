@@ -1135,45 +1135,12 @@ mod tests {
         });
         let (pm, _) = PolygonMask::from_geojson_in_crs(&line_json, None).unwrap();
 
-        let layout = cogzilla_codec::BlockLayout {
-            tile_width: 100,
-            tile_height: 100,
-            sample_type: cogzilla_raster::SampleType::Float32,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: cogzilla_codec::Compression::None,
-            predictor: cogzilla_codec::Predictor::None,
-            byte_order: cogzilla_codec::ByteOrder::Little,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: None,
-        };
-        let ifd = IfdMeta {
-            width: 100,
-            height: 100,
-            tile_width: 100,
-            tile_height: 100,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: cogzilla_raster::SampleType::Float32,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: cogzilla_codec::Compression::None,
-            predictor: cogzilla_codec::Predictor::None,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout,
-            pixel_to_crs: fit.affine,
-            crs_to_pixel: fit.affine.invert().unwrap(),
-            gcp_poly: Some(Box::new(gcp_poly)),
-            tile_offsets: Vec::new().into(),
-            tile_byte_counts: Vec::new().into(),
-        };
+        let mut ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(100, 100)
+            .sample_type(cogzilla_raster::SampleType::Float32)
+            .pixel_to_crs(fit.affine)
+            .offsets_and_counts(Vec::new(), Vec::new())
+            .build();
+        ifd.gcp_poly = Some(Box::new(gcp_poly));
 
         let proj = project_mask_to_ifd(&pm, &crs, &ifd, false, true, pm.vertex_count()).unwrap();
         let geom_gcp = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref())
@@ -1200,43 +1167,14 @@ mod tests {
 
     #[test]
     fn zonal_working_bytes_sizes_pinned_tiles_by_native_sample_width_1759() {
-        let make_ifd = |sample_type: cogzilla_raster::SampleType| IfdMeta {
-            width: 8192,
-            height: 8192,
-            tile_width: 512,
-            tile_height: 512,
-            tiles_across: 16,
-            tiles_down: 16,
-            sample_type,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: cogzilla_codec::Compression::None,
-            predictor: cogzilla_codec::Predictor::None,
-            photometric: 2,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: cogzilla_codec::BlockLayout {
-                tile_width: 512,
-                tile_height: 512,
-                sample_type,
-                samples_per_pixel: 3,
-                planar_config: PlanarConfig::Chunky,
-                compression: cogzilla_codec::Compression::None,
-                predictor: cogzilla_codec::Predictor::None,
-                byte_order: cogzilla_codec::ByteOrder::Little,
-                photometric: 2,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs: Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]),
-            crs_to_pixel: Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]),
-            gcp_poly: None,
-            tile_offsets: Vec::new().into(),
-            tile_byte_counts: Vec::new().into(),
+        let make_ifd = |sample_type: cogzilla_raster::SampleType| {
+            cogzilla_tiff::fixture::IfdMetaBuilder::new(8192, 8192)
+                .tile_size(512, 512)
+                .sample_type(sample_type)
+                .bands(3)
+                .pixel_to_crs(Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]))
+                .offsets_and_counts(Vec::new(), Vec::new())
+                .build()
         };
         let win = TileWindow {
             c0: 0,
