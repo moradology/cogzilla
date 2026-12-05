@@ -5,17 +5,14 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::png_fast::{
-    encode_filtered_png, encode_indexed_png, filter_sub_rgb_row, filter_sub_rgba_row,
-    filter_sub_u8_row,
-};
+use crate::png_fast::{encode_filtered_png, encode_indexed_png, filter_sub_u8_row};
 use crate::source::BandSource;
 
 use super::single_band::encode_single_band_rows_with_scratch;
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
     bilinear_row_flat_dispatch, build_plte_nodata, build_plte_opaque, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_or_rgb_tail, encode_rgba_tile, fast_floor_i32, fill_uv_row,
+    empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row,
     for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic,
     sample_general_unwidened, sample_kernel_widened, sample_nearest,
 };
@@ -307,75 +304,86 @@ pub fn render_terrain_tile<const N: usize>(
     };
 
     match format {
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            if clean {
-                let stride = 1 + N * 3;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            super::rgb::encode_rgb_f32_planes(plan, |u, v| {
+                let elev = sample_px(u, v);
+                if elev.is_nan() {
+                    missing_planes
+                } else {
+                    encode_px(elev).map(f32::from)
                 }
-                if sc.row_buf.len() < N * 3 {
-                    sc.row_buf.resize(N * 3, 0);
-                }
-                let flat_dem = if resample == ResampleMode::Bilinear && !widen {
+            })
+        }
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
+            SCRATCH.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let sc = &mut *guard;
+                let flat_dem = if matches!(format, OutputFormat::Png)
+                    && resample == ResampleMode::Bilinear
+                    && !widen
+                {
                     src.single_block_flat()
                 } else {
                     None
                 };
-                if sc.f32_row.len() < N {
+                if flat_dem.is_some() && sc.f32_row.len() < N {
                     sc.f32_row.resize(N, 0.0);
                 }
-                for py in 0..N {
-                    let row_rgb = &mut sc.row_buf[..N * 3];
-                    if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
-                        (plan, flat_dem)
-                    {
-                        let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-                        let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-                        let y0 = y0_raw.clamp(0, max_y) as usize;
-                        let r0_off = y0 * stride;
-                        let r1_off = r0_off + stride;
-                        let frow = &mut sc.f32_row[..N];
-                        bilinear_row_flat_dispatch::<N>(
-                            u,
-                            bc,
-                            &slice[r0_off..r0_off + stride],
-                            &slice[r1_off..r1_off + stride],
-                            fy,
-                            frow,
-                        );
-                        for px in 0..N {
-                            let [r, g, b] = encode_px(frow[px]);
-                            let off = px * 3;
-                            row_rgb[off] = r;
-                            row_rgb[off + 1] = g;
-                            row_rgb[off + 2] = b;
+                let frow = &mut sc.f32_row;
+                super::rgb::encode_packed_rgb_rows_with_scratch::<N, false>(
+                    format,
+                    &mut sc.img_buf,
+                    &mut sc.row_buf,
+                    |py, row_rgb| {
+                        if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
+                            (plan, flat_dem)
+                        {
+                            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
+                            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
+                            let y0 = y0_raw.clamp(0, max_y) as usize;
+                            let r0_off = y0 * stride;
+                            let r1_off = r0_off + stride;
+                            let frow = &mut frow[..N];
+                            bilinear_row_flat_dispatch::<N>(
+                                u,
+                                bc,
+                                &slice[r0_off..r0_off + stride],
+                                &slice[r1_off..r1_off + stride],
+                                fy,
+                                frow,
+                            );
+                            for px in 0..N {
+                                let [r, g, b] = encode_px(frow[px]);
+                                let off = px * 3;
+                                row_rgb[off] = r;
+                                row_rgb[off + 1] = g;
+                                row_rgb[off + 2] = b;
+                            }
+                        } else {
+                            for_each_pixel_in_row(plan, py, |px, u, v| {
+                                let [r, g, b] = encode_px(sample_px(u, v));
+                                let off = px * 3;
+                                row_rgb[off] = r;
+                                row_rgb[off + 1] = g;
+                                row_rgb[off + 2] = b;
+                            });
                         }
-                    } else {
-                        for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let [r, g, b] = encode_px(sample_px(u, v));
-                            let off = px * 3;
-                            row_rgb[off] = r;
-                            row_rgb[off + 1] = g;
-                            row_rgb[off + 2] = b;
-                        });
-                    }
-                    filter_sub_rgb_row(row_rgb, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                encode_filtered_png(N as u32, N as u32, 2, &sc.img_buf[..total])
-            } else {
-                let stride = 1 + N * 4;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N * 4 {
-                    sc.row_buf.resize(N * 4, 0);
-                }
-                for py in 0..N {
-                    let row_rgba = &mut sc.row_buf[..N * 4];
+                    },
+                )
+            })
+        }
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
+                if clean {
+                    for_each_pixel_in_row(plan, py, |px, u, v| {
+                        let [r, g, b] = encode_px(sample_px(u, v));
+                        let off = px * 4;
+                        row_rgba[off] = r;
+                        row_rgba[off + 1] = g;
+                        row_rgba[off + 2] = b;
+                        row_rgba[off + 3] = 255;
+                    });
+                } else {
                     for_each_pixel_in_row(plan, py, |px, u, v| {
                         let elev = sample_px(u, v);
                         let off = px * 4;
@@ -389,95 +397,7 @@ pub fn render_terrain_tile<const N: usize>(
                             row_rgba[off + 3] = 255;
                         }
                     });
-                    filter_sub_rgba_row(row_rgba, &mut sc.img_buf[py * stride..(py + 1) * stride]);
                 }
-                encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
-            }
-        }),
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let plane_bytes = N * N * 4;
-            let mut out = vec![0u8; plane_bytes * 3];
-            let (r_plane, rest) = out.split_at_mut(plane_bytes);
-            let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
-            for py in 0..N {
-                let row_off = py * N;
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let elev = sample_px(u, v);
-                    let off = (row_off + px) * 4;
-                    let [r, g, b] = if elev.is_nan() {
-                        missing_planes
-                    } else {
-                        encode_px(elev).map(f32::from)
-                    };
-                    r_plane[off..off + 4].copy_from_slice(&r.to_le_bytes());
-                    g_plane[off..off + 4].copy_from_slice(&g.to_le_bytes());
-                    b_plane[off..off + 4].copy_from_slice(&b.to_le_bytes());
-                });
-            }
-            Bytes::from(out)
-        }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 3;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let rgb = &mut sc.img_buf[..total];
-                for py in 0..N {
-                    let row_off = py * N * 3;
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let [r, g, b] = encode_px(sample_px(u, v));
-                        let off = row_off + px * 3;
-                        rgb[off] = r;
-                        rgb[off + 1] = g;
-                        rgb[off + 2] = b;
-                    });
-                }
-                encode_rgba_or_rgb_tail(N as u32, rgb, true, format)
-            })
-        }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let rgba = &mut sc.img_buf[..total];
-                if clean {
-                    for py in 0..N {
-                        let row_off = py * N * 4;
-                        for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let [r, g, b] = encode_px(sample_px(u, v));
-                            let off = row_off + px * 4;
-                            rgba[off] = r;
-                            rgba[off + 1] = g;
-                            rgba[off + 2] = b;
-                            rgba[off + 3] = 255;
-                        });
-                    }
-                } else {
-                    for py in 0..N {
-                        let row_off = py * N * 4;
-                        for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let elev = sample_px(u, v);
-                            let off = row_off + px * 4;
-                            if elev.is_nan() {
-                                rgba[off..off + 4].copy_from_slice(&missing);
-                            } else {
-                                let [r, g, b] = encode_px(elev);
-                                rgba[off] = r;
-                                rgba[off + 1] = g;
-                                rgba[off + 2] = b;
-                                rgba[off + 3] = 255;
-                            }
-                        });
-                    }
-                }
-                encode_rgba_tile(rgba, N as u32, clean || missing[3] == 255, format)
             })
         }
     }
