@@ -21,9 +21,10 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
-    FirstAccumulator, MosaicFoldState, SceneErrorTracker, encode_f32_raw_or_npy,
-    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
-    resolve_f64_npy_sample_type, scene_absent_f64, style_is_full_identity_bands,
+    FirstAccumulator, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
+    encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback,
+    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
+    style_is_full_identity_bands,
 };
 use crate::mosaic::loader::OrderedLoads;
 use crate::ortho::OrthoOptions;
@@ -188,13 +189,14 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
     }
 }
 
-pub(crate) struct RawSceneFoldParams<'a, T = f32> {
+pub(crate) struct RawSceneFoldParams<'a> {
     pub(crate) raw: &'a [u8],
     pub(crate) score_raw: Option<&'a [u8]>,
     pub(crate) n_px: usize,
     pub(crate) method: Selection,
+    pub(crate) dtype_rule: DtypeRule,
     pub(crate) integer: bool,
-    pub(crate) absent: T,
+    pub(crate) absent: f64,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) limit_hint: &'a str,
     /// The scene's [`SceneRounding`], put on `raw` as it enters the fold.
@@ -204,24 +206,11 @@ pub(crate) struct RawSceneFoldParams<'a, T = f32> {
     pub(crate) score_round: Option<SceneRounding>,
 }
 
-/// Add one scene to `f`, with separate score planes when it has them.
-fn add_scene<T: cogzilla_kernel::pixel_selection::Sample>(
-    f: &mut Fold<T>,
-    vals: impl Iterator<Item = T>,
-    score: Option<&[T]>,
-    integer: bool,
-) {
-    match score {
-        Some(score) => f.add_with_score_planes(vals, score, integer),
-        None => f.add(vals, integer),
-    }
-}
-
 fn push_raw_scene_to_fold<'a, T>(
-    fold: &mut Option<Fold<T>>,
+    step: &mut Option<FoldStep<T>>,
     taken: &mut usize,
     nb: usize,
-    p: &RawSceneFoldParams<'a, T>,
+    p: &RawSceneFoldParams<'a>,
 ) -> Result<bool, TilerError>
 where
     T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel + crate::array_type::RoundSample,
@@ -231,6 +220,7 @@ where
         score_raw,
         n_px,
         method,
+        dtype_rule,
         integer,
         absent,
         quality_expr,
@@ -238,6 +228,9 @@ where
         round,
         score_round,
     } = *p;
+    if step.as_ref().is_some_and(FoldStep::is_done) {
+        return Ok(false);
+    }
     let stride_bytes = n_px * T::BYTES;
     let score_pair = match score_raw {
         Some(sr) if method.accepts_quality_expr() => {
@@ -253,8 +246,12 @@ where
         _ => None,
     };
     let score_nb = score_pair.map_or(nb, |(_, snb)| snb);
-    let f = match fold {
-        Some(f) => f,
+    let open = match step.take() {
+        Some(FoldStep::Continue(open)) => open,
+        Some(done @ FoldStep::Done(_)) => {
+            *step = Some(done);
+            return Ok(false);
+        }
         None => {
             if method.by_last_band() && nb < 2 {
                 return Err(TilerError::BadRequest(
@@ -263,45 +260,39 @@ where
             }
             Fold::<T>::check_working_limit(method, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
                 .map_err(catalog_err_to_tiler)?;
-            fold.insert(
-                Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
-                    .map_err(catalog_err_to_tiler)?
-                    .absent_as(absent),
-            )
+            let fold = Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
+                .map_err(catalog_err_to_tiler)?
+                .absent_as(T::from_f64(absent));
+            OpenFold::new(fold, dtype_rule.resolve().unwrap_or(SampleType::Float32), dtype_rule)
         }
     };
-    if f.bands() != nb || (score_pair.is_some() && f.score_bands() != score_nb) {
+    if open.bands() != nb || (method.accepts_quality_expr() && open.score_bands() != score_nb) {
+        *step = Some(FoldStep::Continue(open));
         return Ok(false);
     }
     *taken += 1;
-    Fold::<T>::check_held_limit(
-        method,
-        *taken,
-        nb,
-        n_px,
-        MAX_MEDIAN_BUFFER_BYTES,
-        limit_hint,
-    )
-    .map_err(catalog_err_to_tiler)?;
+    Fold::<T>::check_held_limit(method, *taken, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+        .map_err(catalog_err_to_tiler)?;
     let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
     let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
         Some(r) => read(sr).map(move |v| r.apply_to(v)).collect(),
         None => read(sr).collect(),
     });
-    match round {
-        Some(r) => add_scene(f, read(raw).map(move |v| r.apply_to(v)), score_vals.as_deref(), integer),
-        None => add_scene(f, read(raw), score_vals.as_deref(), integer),
-    }
+    let vals = read(raw).map(move |v| round.map_or(v, |r| r.apply_to(v)));
+    *step = Some(match score_vals.as_deref() {
+        Some(score) => open.push_scene_with_score_planes(vals, score, dtype_rule, integer),
+        None => open.push_scene(vals, dtype_rule, integer),
+    });
     Ok(true)
 }
 
 /// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
-/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// into `step`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
 /// did not match.
 pub(crate) fn push_raw_f32_scene_to_fold(
-    fold: &mut Option<Fold>,
+    step: &mut Option<FoldStep<f32>>,
     taken: &mut usize,
-    p: &RawSceneFoldParams<'_, f32>,
+    p: &RawSceneFoldParams<'_>,
 ) -> Result<bool, TilerError> {
     if p.n_px == 0 || !p.raw.len().is_multiple_of(p.n_px * 4) {
         return Ok(false);
@@ -310,28 +301,57 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     if nb == 0 {
         return Ok(false);
     }
-    push_raw_scene_to_fold(fold, taken, nb, p)
+    push_raw_scene_to_fold(step, taken, nb, p)
 }
 
 /// Validate, lazily initialize, check memory budgets, and fold one raw `f64` CHW scene
-/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// into `step`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
 /// did not match.
 pub(crate) fn push_raw_f64_scene_to_fold(
-    fold: &mut Option<Fold<f64>>,
+    step: &mut Option<FoldStep<f64>>,
     taken: &mut usize,
     expected_nb: usize,
-    p: &RawSceneFoldParams<'_, f64>,
+    p: &RawSceneFoldParams<'_>,
 ) -> Result<bool, TilerError> {
     if p.n_px == 0 {
         return Ok(false);
     }
     let nb = expected_nb.max(1);
     crate::buffer::ChwShape::new(nb, 1, p.n_px).validate_byte_len(8, p.raw.len())?;
-    push_raw_scene_to_fold(fold, taken, nb, p)
+    push_raw_scene_to_fold(step, taken, nb, p)
+}
+
+/// Render one scene's output buffer together with optional raw pre-expression score planes
+/// as a single fallible operation so callers can pass the pair through
+/// [`SceneErrorTracker::observe_render`] once.
+pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    has_expr: bool,
+    method: Selection,
+    data_bands: u16,
+    base: &SceneCrsBboxParams<'_>,
+) -> Result<(Bytes, Option<Bytes>), TilerError> {
+    let raw = render_scene_crs_bbox(tiler, base).await?;
+    let score_raw = if has_expr
+        && method.accepts_quality_expr()
+        && data_bands >= 1
+        && !style_is_full_identity_bands(base.bands, data_bands)
+    {
+        let raw_style = RenderStyle::MultiBand {
+            bands_1based: (1..=data_bands).collect(),
+        };
+        Some(
+            render_scene_crs_bbox(tiler, &SceneCrsBboxParams { bands: &raw_style, ..*base })
+                .await?,
+        )
+    } else {
+        None
+    };
+    Ok((raw, score_raw))
 }
 
 /// Parameters for [`render_scene_crs_bbox`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct SceneCrsBboxParams<'a> {
     pub cogs: &'a [Arc<OpenedCog>],
     pub bbox: [f64; 4],
@@ -557,14 +577,14 @@ where
             } else {
                 OutputFormat::RawF32
             };
-            let make_params = |bands| SceneCrsBboxParams {
+            let base_params = SceneCrsBboxParams {
                 cogs: &cogs,
                 bbox: bbox_3857,
                 dst_crs: &CrsModel::Epsg3857,
                 out_w: out_dim,
                 out_h: out_dim,
                 poly_mask: None,
-                bands,
+                bands: &scene_bands,
                 resample,
                 fmt,
                 nodata: None,
@@ -574,26 +594,21 @@ where
                 unscale: opts.unscale,
             };
             let rendered = local_tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_params(&scene_bands)).await,
+                render_scene_with_optional_score_raw(
+                    tiler,
+                    opts.has_expr,
+                    method,
+                    data_bands,
+                    &base_params,
+                )
+                .await,
                 scene,
                 true,
             );
-            let score_raw = if matches!(rendered, Ok(Some(_)))
-                && opts.has_expr
-                && method.accepts_quality_expr()
-                && data_bands >= 1
-                && !style_is_full_identity_bands(&scene_bands, data_bands)
-            {
-                let raw_style = RenderStyle::MultiBand {
-                    bands_1based: (1..=data_bands).collect(),
-                };
-                match render_scene_crs_bbox(tiler, &make_params(&raw_style)).await {
-                    Ok(bytes) => Some(bytes),
-                    Err(TilerError::NotFound(_)) => None,
-                    Err(e) => return Err(e),
-                }
-            } else {
-                None
+            let (rendered, score_raw) = match rendered {
+                Ok(Some((raw, score))) => (Ok(Some(raw)), score),
+                Ok(None) => (Ok(None), None),
+                Err(e) => (Err(e), None),
             };
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
                 && scene_dtype_rule.is_all_integer();
@@ -644,42 +659,28 @@ where
                 score_round,
                 absent,
             } = *opened;
-            fold_state.merge_dtype(scene_dtype_rule);
             if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
                 first_lut = resolve_lut(&first_cog, &scene_bands)?;
             }
             tracker.merge(local_tracker);
             if let Some(raw) = rendered? {
-                if wide_f64 {
-                    fold_state.push_f64(
-                        default_raw_band_count(&scene_bands, Selection::First),
-                        &RawSceneFoldParams {
-                            raw: &raw,
-                            score_raw: score_raw.as_deref(),
-                            n_px,
-                            method,
-                            integer,
-                            absent,
-                            quality_expr: opts.quality_expr,
-                            limit_hint: "tile_size, buffer, or band count",
-                            round,
-                            score_round,
-                        },
-                    )?;
-                } else {
-                    fold_state.push_f32(&RawSceneFoldParams {
+                fold_state.push_raw(
+                    wide_f64,
+                    default_raw_band_count(&scene_bands, Selection::First),
+                    &RawSceneFoldParams {
                         raw: &raw,
                         score_raw: score_raw.as_deref(),
                         n_px,
                         method,
+                        dtype_rule: scene_dtype_rule,
                         integer,
-                        absent: absent as f32,
+                        absent,
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
                         round,
                         score_round,
-                    })?;
-                }
+                    },
+                )?;
             }
         }
     }
@@ -1776,7 +1777,7 @@ mod tests {
         let raw_a = to_bytes(&vals_a);
         let raw_b = to_bytes(&vals_b);
 
-        let mut fold: Option<Fold<f64>> = None;
+        let mut fold: Option<FoldStep<f64>> = None;
         let mut taken = 0usize;
         for raw in [&raw_a, &raw_b] {
             assert!(
@@ -1789,6 +1790,7 @@ mod tests {
                         score_raw: None,
                         n_px: 4,
                         method: Selection::Highest,
+                        dtype_rule: DtypeRule::of(SampleType::Float64),
                         integer: false,
                         absent: 0.0,
                         quality_expr: None,
@@ -1800,7 +1802,7 @@ mod tests {
                 .unwrap()
             );
         }
-        let sel = fold.unwrap().finish().unwrap();
+        let sel = fold.unwrap().into_closed().into_parts().0.finish().unwrap();
         assert_eq!(sel.bands, 1);
         assert_eq!(sel.values[0], 2_147_483_647.0);
         assert_eq!(sel.values[1], 4_294_967_295.0);
