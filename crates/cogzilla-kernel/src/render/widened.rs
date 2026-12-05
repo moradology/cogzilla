@@ -66,17 +66,7 @@ fn conv_kernel_radius(mode: ResampleMode) -> f32 {
     }
 }
 
-/// GDAL's kernel scale for one axis, in source pixels per output pixel (`>= 1`). Like the GDAL
-/// warper, a factor within 0.05 of a whole number snaps to it, so a near-1:1 request keeps the
-/// fixed kernel (and its fast paths).
-#[inline]
-pub fn gdal_kernel_scale(s: f32) -> f32 {
-    if !s.is_finite() || s <= 1.0 {
-        return 1.0;
-    }
-    let r = s.round();
-    if (s - r).abs() < 0.05 { r } else { s }
-}
+pub use cogzilla_raster::coord_scale::gdal_kernel_scale;
 
 /// Kernel scale actually used by the widened sampler (GDAL's scale, capped at `WIDE_MAX_TAPS`).
 #[inline(always)]

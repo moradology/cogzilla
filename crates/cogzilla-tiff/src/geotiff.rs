@@ -2128,8 +2128,6 @@ fn try_write_geotiff_placed(
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
     let n_strips = if planar { bands } else { 1 };
     let strip_bytes = pixel_bytes / n_strips;
-    let n_extra = spec.extra_samples.len();
-    let nodata_count = spec.nodata.map_or(0, |s| s.len() + 1);
     debug_assert!(spec.width >= 1 && spec.height >= 1 && bands >= 1);
     debug_assert!(spec.sample_format_tag || spec.sample.format() == 1);
 
@@ -2159,7 +2157,6 @@ fn try_write_geotiff_placed(
     backpatch_u64s(&mut buf, patches.offsets_at, patches.elem_bytes, &offsets)
         .and_then(|()| backpatch_u64s(&mut buf, patches.counts_at, patches.elem_bytes, &counts))
         .expect("invariant: Classic TIFF strip offsets/bytecounts fit in u32");
-    let _ = (n_extra, nodata_count);
 
     let before_pixels = buf.len();
     write_pixels(&mut buf);
