@@ -277,34 +277,10 @@ mod tests {
     use bytes::Bytes;
     use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
     use hyper::header::ALLOW;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::http::test_support::TempTestFile;
 
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempFileGuard(PathBuf);
-
-    impl TempFileGuard {
-        fn new(contents: &str) -> Self {
-            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_api_mosaicjson_mod_test_{}_{}.json",
-                std::process::id(),
-                n
-            ));
-            std::fs::write(&path, contents).expect("write temp mosaicjson");
-            Self(path)
-        }
-
-        fn path_str(&self) -> String {
-            self.0.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+    fn temp_json(contents: &str) -> TempTestFile {
+        TempTestFile::write_bytes("mosaicjson_mod", "json", contents.as_bytes())
     }
 
     const SAMPLE_MOSAICJSON: &str = r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/a.tif"]}}"#;
@@ -324,11 +300,7 @@ mod tests {
         uri: &str,
         body: Bytes,
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-        let req = Request::builder().method(method).uri(uri).body(body).unwrap();
-        let resp = handle_bytes_request(Arc::clone(engine), req).await;
-        let status = resp.status();
-        let hdrs = resp.headers().clone();
-        (status, hdrs, resp.into_body())
+        crate::http::test_support::send_req(engine, method, uri, &[], body).await
     }
 
     #[test]
@@ -387,7 +359,7 @@ mod tests {
         assert!(mj_missing.resolve_optional(&engine).await.unwrap().is_none());
 
         // MosaicJson with local file: resolves with deterministic #mj=<16-hex> source id.
-        let tmp = TempFileGuard::new(SAMPLE_MOSAICJSON);
+        let tmp = temp_json(SAMPLE_MOSAICJSON);
         let mj_local = MosaicEndpoint::MosaicJson { url: Some(tmp.path_str()) };
         let (resolved, sid) = mj_local.resolve_with_source_id(&engine).await.unwrap();
         assert!(matches!(resolved, ResolvedMosaic::MosaicJson(_)));
@@ -767,31 +739,18 @@ mod tests {
                 false,
             ),
         );
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let valid_tif_path = std::env::temp_dir().join(format!(
-            "cogzilla_api_mosaicjson_valid_{}_{}.tif",
-            std::process::id(),
-            n
-        ));
-        std::fs::write(&valid_tif_path, &tif_bytes).expect("write valid temp tif");
-        let _valid_guard = TempFileGuard(valid_tif_path.clone());
-        let valid_str = valid_tif_path.to_string_lossy().into_owned();
+        let _valid_guard = TempTestFile::write_bytes("mosaicjson_valid", "tif", &tif_bytes);
+        let valid_str = _valid_guard.url();
 
         let missing_path = std::env::temp_dir().join(format!(
-            "cogzilla_api_mosaicjson_missing_{}_{}.tif",
+            "cogzilla_api_mosaicjson_missing_{}.tif",
             std::process::id(),
-            n
         ));
         let missing_str = missing_path.to_string_lossy().into_owned();
 
         // A readable COG on a different grid (so the exact same-grid polygon fast path declines)
         // and a copy whose pixel data is cut off (opens, then fails at block read).
-        let extra_tif = |tag: &str, bytes: &[u8]| {
-            let path = std::env::temp_dir()
-                .join(format!("cogzilla_api_mosaicjson_{tag}_{}_{n}.tif", std::process::id()));
-            std::fs::write(&path, bytes).expect("write temp tif");
-            TempFileGuard(path)
-        };
+        let extra_tif = |tag: &str, bytes: &[u8]| TempTestFile::write_bytes(tag, "tif", bytes);
         let other_grid_tif = extra_tif(
             "other_grid",
             &cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
@@ -820,10 +779,10 @@ mod tests {
             "tiles": { "": [&missing_str, &valid_str] }
         })
         .to_string();
-        let partial_mj_file = TempFileGuard::new(&partial_mj);
+        let partial_mj_file = temp_json(&partial_mj);
         let mut hetero_mj: serde_json::Value = serde_json::from_str(&partial_mj).unwrap();
         hetero_mj["tiles"][""] = serde_json::json!([&valid_str, &missing_str, other_grid_tif.path_str()]);
-        let hetero_mj_file = TempFileGuard::new(&hetero_mj.to_string());
+        let hetero_mj_file = temp_json(&hetero_mj.to_string());
 
         let clean_mj = serde_json::json!({
             "mosaicjson": "0.0.2",
@@ -835,7 +794,7 @@ mod tests {
             "tiles": { "": [&valid_str] }
         })
         .to_string();
-        let clean_mj_file = TempFileGuard::new(&clean_mj);
+        let clean_mj_file = temp_json(&clean_mj);
 
         let engine = Arc::new(TileEngine::new(1024 * 1024));
         let feature_body = Bytes::from(
@@ -961,7 +920,7 @@ mod tests {
             })
         });
         let catalog = serde_json::json!({ "type": "FeatureCollection", "features": features }).to_string();
-        let catalog_file = TempFileGuard::new(&catalog);
+        let catalog_file = temp_json(&catalog);
         let partial = partial_mj_file.path_str();
         let hetero = hetero_mj_file.path_str();
         let feature = String::from_utf8_lossy(&feature_body);

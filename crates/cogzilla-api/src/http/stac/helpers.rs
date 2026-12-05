@@ -346,33 +346,17 @@ mod tests {
     use crate::stac::stac_item_from_json;
     use cogzilla_tiler::deps::proj::CrsModel;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
-    use std::path::PathBuf;
+    
+    
 
     fn parse_query(raw: &str) -> ParsedQuery {
         parse_query_opt((!raw.is_empty()).then_some(raw))
     }
 
-    struct TempFile(PathBuf);
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
+    use crate::http::test_support::TempTestFile;
 
-    fn write_tiny_cog(tag: &str, bounds: [f64; 4], fill: f64) -> TempFile {
-        let path = std::env::temp_dir().join(format!(
-            "cogzilla_stac_helpers_{tag}_{}.tif",
-            std::process::id()
-        ));
-        let tif = write_geotiff_typed_f64(
-            &[fill; 16],
-            1,
-            SampleType::Uint8,
-            GeoTiffGridSpec::uncompressed(4, 4, bounds, 4326, false),
-        );
-        std::fs::write(&path, tif.as_ref()).expect("write synthetic cog");
-        TempFile(path)
+    fn write_tiny_cog(tag: &str, bounds: [f64; 4], fill: f64) -> TempTestFile {
+        TempTestFile::write_geotiff(tag, 4326, bounds, 1, SampleType::Uint8, &[fill; 16], 4, 4)
     }
 
     fn item_json_with_assets(
@@ -432,13 +416,8 @@ mod tests {
         Arc::new(stac_item_from_json(&json, &base.to_string_lossy()))
     }
 
-    fn write_item_json(tag: &str, json: &serde_json::Value) -> TempFile {
-        let path = std::env::temp_dir().join(format!(
-            "cogzilla_stac_helpers_{tag}_{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&path, serde_json::to_vec(json).unwrap()).expect("write synthetic stac item");
-        TempFile(path)
+    fn write_item_json(tag: &str, json: &serde_json::Value) -> TempTestFile {
+        TempTestFile::write_json(tag, json)
     }
 
     #[test]
@@ -531,8 +510,8 @@ mod tests {
         let f2 = write_item_json("multi_plan_2", &j2);
 
         let src = StacSource::Urls(vec![
-            f1.0.to_string_lossy().into_owned(),
-            f2.0.to_string_lossy().into_owned(),
+            f1.url(),
+            f2.url(),
         ]);
         let pq = parse_query("assets=red&assets=temp");
         let plan = plan_stac_tile_assets(&engine, &src, &pq).await.unwrap();
@@ -566,8 +545,8 @@ mod tests {
         let engine = TileEngine::new(8 * 1024 * 1024);
         let cog1 = write_tiny_cog("ep1_red", [0.0, 0.0, 2.0, 2.0], 10.0);
         let cog2 = write_tiny_cog("ep2_red", [1.0, 1.0, 3.0, 3.0], 20.0);
-        let href1 = cog1.0.to_string_lossy().into_owned();
-        let href2 = cog2.0.to_string_lossy().into_owned();
+        let href1 = cog1.url();
+        let href2 = cog2.url();
 
         let item1 = item_with_assets("synth-1", [0.0, 0.0, 2.0, 2.0], &href1, &href1, None);
 
@@ -648,8 +627,8 @@ mod tests {
         let f1 = write_item_json("synth_item_1", &j1);
         let f2 = write_item_json("synth_item_2", &j2);
         let src2 = StacSource::Urls(vec![
-            f1.0.to_string_lossy().into_owned(),
-            f2.0.to_string_lossy().into_owned(),
+            f1.url(),
+            f2.url(),
         ]);
 
         let mut pq2 = parse_query("assets=red");

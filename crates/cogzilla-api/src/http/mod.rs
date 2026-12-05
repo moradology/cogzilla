@@ -41,6 +41,8 @@ mod statistics;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 
 /// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
