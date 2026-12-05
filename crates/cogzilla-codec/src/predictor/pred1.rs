@@ -2,7 +2,7 @@
 
 use crate::ByteOrder;
 
-use super::{check_val, check_val_f64, clamp_f64_stat, finalize_stats, validate_tile_buf};
+use super::{BandStatAcc, check_val, check_val_f64, finalize_stats, validate_tile_buf};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
@@ -294,10 +294,7 @@ pub fn reconstruct_predictor1(
         let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
             .map(|_| AlignedF32Slab::new_uninit(pixels))
             .collect();
-        let mut any_valid = vec![false; bands_in_tile];
-        let mut any_nodata = vec![false; bands_in_tile];
-        let mut min_val = vec![f32::INFINITY; bands_in_tile];
-        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+        let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
 
         for i in 0..pixels {
             for b in 0..bands_in_tile {
@@ -309,17 +306,7 @@ pub fn reconstruct_predictor1(
                 };
                 let (v, is_nd) = check_val(v_raw, finite_nodata);
                 slabs[b][i] = v;
-                if is_nd {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if v < min_val[b] {
-                        min_val[b] = v;
-                    }
-                    if v > max_val[b] {
-                        max_val[b] = v;
-                    }
-                }
+                stats[b].record(v, is_nd);
             }
         }
 
@@ -330,13 +317,69 @@ pub fn reconstruct_predictor1(
                 data: BandData::F32(data),
                 width: tile_w,
                 height: tile_h,
-                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+                stats: stats[b].finalize(),
             })
             .collect())
     }
 }
 
 /// Unpack MSB-first sub-byte (`bits == 1` or `bits == 4`) TIFF tiles into compact `BandData::U8`
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_packed_uint<T: Copy + Default + PartialEq + Into<f32>>(
+    raw: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    row_bytes: usize,
+    nd: Option<T>,
+    unpack: impl Fn(&[u8], usize) -> T,
+    into_band: impl Fn(Box<[T]>, Option<T>) -> BandData,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w.checked_mul(h).ok_or(CodecError::SizeMismatch {
+        expected: usize::MAX,
+        got: raw.len(),
+    })?;
+    let expected_bytes = row_bytes.checked_mul(h).ok_or(CodecError::SizeMismatch {
+        expected: usize::MAX,
+        got: raw.len(),
+    })?;
+    if raw.len() < expected_bytes {
+        return Err(CodecError::SizeMismatch {
+            expected: expected_bytes,
+            got: raw.len(),
+        });
+    }
+    let mut bufs: Vec<Vec<T>> = (0..bands_in_tile)
+        .map(|_| vec![T::default(); pixels])
+        .collect();
+    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
+
+    for y in 0..h {
+        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        let row_px = y * w;
+        for x in 0..w {
+            for b in 0..bands_in_tile {
+                let v = unpack(row, x * bands_in_tile + b);
+                bufs[b][row_px + x] = v;
+                stats[b].record(v.into(), nd == Some(v));
+            }
+        }
+    }
+    Ok(bufs
+        .into_iter()
+        .enumerate()
+        .map(|(b, data)| DecodedBand {
+            data: into_band(data.into_boxed_slice(), nd),
+            width: tile_w,
+            height: tile_h,
+            stats: stats[b].finalize(),
+        })
+        .collect())
+}
+
 /// bands (`0..=1` for 1-bit, `0..=15` for 4-bit), respecting TIFF's per-scanline byte padding.
 pub fn reconstruct_subbyte(
     raw: &[u8],
@@ -351,80 +394,40 @@ pub fn reconstruct_subbyte(
             "unsupported sub-byte bit depth {bits}"
         )));
     }
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let pixels = w.checked_mul(h).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
-    let samples_per_row = w.checked_mul(bands_in_tile).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
-    let row_bytes = if bits == 1 {
-        samples_per_row.div_ceil(8)
-    } else {
-        samples_per_row.div_ceil(2)
-    };
-    let expected_bytes = row_bytes.checked_mul(h).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
-    if raw.len() < expected_bytes {
-        return Err(CodecError::SizeMismatch {
-            expected: expected_bytes,
-            got: raw.len(),
-        });
-    }
-    let nd_u8: Option<u8> = nodata
+    let samples_per_row =
+        (tile_w as usize)
+            .checked_mul(bands_in_tile)
+            .ok_or(CodecError::SizeMismatch {
+                expected: usize::MAX,
+                got: raw.len(),
+            })?;
+    let nd_u8 = nodata
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 255.0 && v.fract() == 0.0)
         .map(|v| v as u8);
-    let mut bufs: Vec<Vec<u8>> = (0..bands_in_tile).map(|_| vec![0u8; pixels]).collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f32::INFINITY; bands_in_tile];
-    let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
-
-    for y in 0..h {
-        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        let row_px = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
-                let s = x * bands_in_tile + b;
-                let v = if bits == 1 {
-                    (row[s >> 3] >> (7 - (s & 7))) & 1
-                } else {
-                    (row[s >> 1] >> (4 * (1 - (s & 1)))) & 0x0F
-                };
-                bufs[b][row_px + x] = v;
-                if nd_u8 == Some(v) {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    let vf = v as f32;
-                    if vf < min_val[b] {
-                        min_val[b] = vf;
-                    }
-                    if vf > max_val[b] {
-                        max_val[b] = vf;
-                    }
-                }
-            }
-        }
+    let mk_u8 = |data, nodata| BandData::U8 { data, nodata };
+    if bits == 1 {
+        reconstruct_packed_uint(
+            raw,
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            samples_per_row.div_ceil(8),
+            nd_u8,
+            |row, s| (row[s >> 3] >> (7 - (s & 7))) & 1,
+            mk_u8,
+        )
+    } else {
+        reconstruct_packed_uint(
+            raw,
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            samples_per_row.div_ceil(2),
+            nd_u8,
+            |row, s| (row[s >> 1] >> (4 * (1 - (s & 1)))) & 0x0F,
+            mk_u8,
+        )
     }
-    Ok(bufs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::U8 {
-                data: data.into_boxed_slice(),
-                nodata: nd_u8,
-            },
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
-        })
-        .collect())
 }
 
 /// Unpack MSB-first 12-bit packed TIFF rows (`NBITS=12`, 2 samples per 3 bytes, rows padded to
@@ -436,16 +439,13 @@ pub fn reconstruct_uint12(
     bands_in_tile: usize,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let pixels = w.checked_mul(h).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
-    let samples_per_row = w.checked_mul(bands_in_tile).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
+    let samples_per_row =
+        (tile_w as usize)
+            .checked_mul(bands_in_tile)
+            .ok_or(CodecError::SizeMismatch {
+                expected: usize::MAX,
+                got: raw.len(),
+            })?;
     let row_bytes = samples_per_row
         .checked_mul(3)
         .map(|n| n.div_ceil(2))
@@ -453,66 +453,26 @@ pub fn reconstruct_uint12(
             expected: usize::MAX,
             got: raw.len(),
         })?;
-    let expected_bytes = row_bytes.checked_mul(h).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw.len(),
-    })?;
-    if raw.len() < expected_bytes {
-        return Err(CodecError::SizeMismatch {
-            expected: expected_bytes,
-            got: raw.len(),
-        });
-    }
-    let nd_u16: Option<u16> = nodata
+    let nd_u16 = nodata
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 4095.0 && v.fract() == 0.0)
         .map(|v| v as u16);
-    let mut bufs: Vec<Vec<u16>> = (0..bands_in_tile).map(|_| vec![0u16; pixels]).collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f32::INFINITY; bands_in_tile];
-    let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
-
-    for y in 0..h {
-        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        let row_px = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
-                let s = x * bands_in_tile + b;
-                let byte_off = (s >> 1) * 3;
-                let v = if (s & 1) == 0 {
-                    ((row[byte_off] as u16) << 4) | ((row[byte_off + 1] as u16) >> 4)
-                } else {
-                    (((row[byte_off + 1] & 0x0F) as u16) << 8) | (row[byte_off + 2] as u16)
-                };
-                bufs[b][row_px + x] = v;
-                if nd_u16 == Some(v) {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    let vf = v as f32;
-                    if vf < min_val[b] {
-                        min_val[b] = vf;
-                    }
-                    if vf > max_val[b] {
-                        max_val[b] = vf;
-                    }
-                }
+    reconstruct_packed_uint(
+        raw,
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        row_bytes,
+        nd_u16,
+        |row, s| {
+            let byte_off = (s >> 1) * 3;
+            if (s & 1) == 0 {
+                ((row[byte_off] as u16) << 4) | ((row[byte_off + 1] as u16) >> 4)
+            } else {
+                (((row[byte_off + 1] & 0x0F) as u16) << 8) | (row[byte_off + 2] as u16)
             }
-        }
-    }
-    Ok(bufs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::U16 {
-                data: data.into_boxed_slice(),
-                nodata: nd_u16,
-            },
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
-        })
-        .collect())
+        },
+        |data, nodata| BandData::U16 { data, nodata },
+    )
 }
 
 /// Convert IEEE 754 binary16 bit pattern to `f32`.
@@ -616,10 +576,7 @@ pub fn reconstruct_f16_uncompressed(
     let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f32::INFINITY; bands_in_tile];
-    let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
 
     for i in 0..pixels {
         for b in 0..bands_in_tile {
@@ -631,17 +588,7 @@ pub fn reconstruct_f16_uncompressed(
             };
             let (v, is_nd) = check_val(f16_to_f32(bits), finite_nodata);
             slabs[b].as_mut_slice()[i] = v;
-            if is_nd {
-                any_nodata[b] = true;
-            } else {
-                any_valid[b] = true;
-                if v < min_val[b] {
-                    min_val[b] = v;
-                }
-                if v > max_val[b] {
-                    max_val[b] = v;
-                }
-            }
+            stats[b].record(v, is_nd);
         }
     }
 
@@ -652,7 +599,7 @@ pub fn reconstruct_f16_uncompressed(
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            stats: stats[b].finalize(),
         })
         .collect())
 }
@@ -671,10 +618,7 @@ pub fn reconstruct_f64_uncompressed(
     let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile)
         .map(|_| vec![0.0f64; pixels])
         .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f64::INFINITY; bands_in_tile];
-    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
+    let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
 
     let (chunks, _) = raw.as_chunks::<8>();
     for i in 0..pixels {
@@ -686,17 +630,7 @@ pub fn reconstruct_f64_uncompressed(
             };
             let (v, is_nd) = check_val_f64(vf, finite_nodata);
             slabs[b][i] = v;
-            if is_nd {
-                any_nodata[b] = true;
-            } else {
-                any_valid[b] = true;
-                if v < min_val[b] {
-                    min_val[b] = v;
-                }
-                if v > max_val[b] {
-                    max_val[b] = v;
-                }
-            }
+            stats[b].record(v, is_nd);
         }
     }
 
@@ -707,12 +641,7 @@ pub fn reconstruct_f64_uncompressed(
             data: BandData::F64(data.into_boxed_slice()),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                clamp_f64_stat(min_val[b]),
-                clamp_f64_stat(max_val[b]),
-            ),
+            stats: stats[b].finalize(),
         })
         .collect())
 }
@@ -720,6 +649,7 @@ pub fn reconstruct_f64_uncompressed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::predictor::clamp_f64_stat;
     use crate::slab::BlockStats;
 
     fn assert_stats_eq(got: BlockStats, exp: BlockStats, ctx: &str) {

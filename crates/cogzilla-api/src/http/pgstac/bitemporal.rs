@@ -75,6 +75,9 @@ async fn resolve_pg_windows(
     if pq.has_percentile_rescale() {
         return Err(detail(StatusCode::BAD_REQUEST, "rescale=auto / percentile rescale is not supported on multi-scene pgSTAC mosaic routes; supply numeric min,max"));
     }
+    if pq.algorithm.is_some() {
+        return Err(detail(StatusCode::BAD_REQUEST, "algorithm is not supported on dual-window mosaic differencing"));
+    }
     let windows = pq.temporal_windows().map_err(|e| engine_error(&e))?;
     let query = check_temporal_mosaic_query(pq, pairs, windows.len())?;
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
@@ -274,7 +277,7 @@ async fn handle_temporal_tile(
 
     let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
         let mut pq_fmt = pq_c.clone();
-        (pq_fmt.expr_raw, pq_fmt.algorithm) = (None, None);
+        pq_fmt.expr_raw = None;
         let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
         let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
         let mut extra_headers = TileHeaders::new();
@@ -646,5 +649,40 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(resp_body_string(r).await.contains("rescale=auto"));
+    }
+
+    #[tokio::test]
+    async fn handle_pgstac_temporal_mosaic_rejects_algorithm_offline() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let pg = lazy_pgstac();
+        let rec = dummy_search_record("abc123");
+        let raw_query = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t2_b1-t1_b1&algorithm=hillshade";
+        let ctx = Ctx {
+            engine: &engine,
+            host: "http://localhost:8080",
+            forwarded_prefix: "",
+            path: "/searches/abc123",
+            raw_query,
+            if_none_match: None,
+            only: None,
+        };
+        let pq = crate::http::query::parse_query(Some(raw_query));
+        let pairs = super::super::query_pairs(raw_query);
+        let resp = handle_pgstac_temporal_mosaic(
+            &ctx,
+            &pg,
+            &PgTemporalMosaicReq {
+                base: "/searches/abc123",
+                rec: &rec,
+                rest: &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+                body: None,
+                as_posted: None,
+            },
+            pq,
+            &pairs,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp_body_string(resp).await.contains("algorithm is not supported"));
     }
 }

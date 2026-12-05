@@ -3,7 +3,7 @@
 use crate::ByteOrder;
 
 use super::{
-    check_complex_f32, check_complex_f64, check_val, check_val_f64, clamp_f64_stat, finalize_stats,
+    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64, finalize_stats,
     validate_tile_buf,
 };
 #[cfg(target_arch = "x86_64")]
@@ -1488,45 +1488,165 @@ pub fn reconstruct_u16(
     }
 
     // General path (Predictor 1, Big-Endian, or multi-band chunky u16) -> compact U16
-    let mut slabs: Vec<Box<[u16]>> = (0..bands_in_tile)
-        .map(|_| vec![0u16; pixels].into_boxed_slice())
+    Ok(reconstruct_compact_uint(
+        raw,
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        horizontal_diff,
+        nd_u16,
+        u16::MAX,
+        u16::MIN,
+        |buf, idx| {
+            let off = idx * 2;
+            match byte_order {
+                ByteOrder::Little => u16::from_le_bytes([buf[off], buf[off + 1]]),
+                ByteOrder::Big => u16::from_be_bytes([buf[off], buf[off + 1]]),
+            }
+        },
+        u16::wrapping_add,
+        |v| v as f32,
+        |data, nodata| BandData::U16 { data, nodata },
+    ))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_compact_uint<T: Copy + Default + Ord>(
+    raw: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    horizontal_diff: bool,
+    nd: Option<T>,
+    init_min: T,
+    init_max: T,
+    read_sample: impl Fn(&[u8], usize) -> T,
+    wrapping_add: impl Fn(T, T) -> T,
+    to_f32: impl Fn(T) -> f32,
+    into_band: impl Fn(Box<[T]>, Option<T>) -> BandData,
+) -> Vec<DecodedBand> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w * h;
+    let mut slabs: Vec<Box<[T]>> = (0..bands_in_tile)
+        .map(|_| vec![T::default(); pixels].into_boxed_slice())
         .collect();
     let mut any_valid = vec![false; bands_in_tile];
     let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_u = vec![u16::MAX; bands_in_tile];
-    let mut max_u = vec![u16::MIN; bands_in_tile];
-    let mut acc = vec![0u16; bands_in_tile];
+    let mut min_u = vec![init_min; bands_in_tile];
+    let mut max_u = vec![init_max; bands_in_tile];
+    let mut acc = vec![T::default(); bands_in_tile];
 
     for y in 0..h {
         if horizontal_diff {
-            acc.fill(0);
+            acc.fill(T::default());
         }
         let row_off = y * w;
         for x in 0..w {
             for b in 0..bands_in_tile {
-                let off = ((row_off + x) * bands_in_tile + b) * 2;
-                let sample = match byte_order {
-                    ByteOrder::Little => u16::from_le_bytes([raw[off], raw[off + 1]]),
-                    ByteOrder::Big => u16::from_be_bytes([raw[off], raw[off + 1]]),
-                };
-                let val_u16 = if horizontal_diff {
-                    acc[b] = acc[b].wrapping_add(sample);
+                let sample = read_sample(raw, (row_off + x) * bands_in_tile + b);
+                let val = if horizontal_diff {
+                    acc[b] = wrapping_add(acc[b], sample);
                     acc[b]
                 } else {
                     sample
                 };
-                slabs[b][row_off + x] = val_u16;
-                if nd_u16 == Some(val_u16) {
+                slabs[b][row_off + x] = val;
+                if nd == Some(val) {
                     any_nodata[b] = true;
                 } else {
                     any_valid[b] = true;
-                    if val_u16 < min_u[b] {
-                        min_u[b] = val_u16;
+                    if val < min_u[b] {
+                        min_u[b] = val;
                     }
-                    if val_u16 > max_u[b] {
-                        max_u[b] = val_u16;
+                    if val > max_u[b] {
+                        max_u[b] = val;
                     }
                 }
+            }
+        }
+    }
+
+    slabs
+        .into_iter()
+        .enumerate()
+        .map(|(b, data)| DecodedBand {
+            data: into_band(data, nd),
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid[b],
+                any_nodata[b],
+                if any_valid[b] {
+                    to_f32(min_u[b])
+                } else {
+                    f32::INFINITY
+                },
+                if any_valid[b] {
+                    to_f32(max_u[b])
+                } else {
+                    f32::NEG_INFINITY
+                },
+            ),
+        })
+        .collect()
+}
+
+/// Zero-cost generic integer reconstructor (Predictor 1 or Predictor 2) into `BandData::F32` / `F64`.
+#[derive(Debug, Clone, Copy)]
+struct IntTileSpec {
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    bytes_per_sample: usize,
+    horizontal_diff: bool,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_int_to_float<T: Copy + Default, F: Copy, S: std::ops::DerefMut<Target = [F]>>(
+    raw: &[u8],
+    spec: IntTileSpec,
+    new_slab: impl Fn(usize) -> S,
+    empty_stat: BandStatAcc<F>,
+    read_sample: impl Fn(&[u8], usize) -> T,
+    wrapping_add: impl Fn(T, T) -> T,
+    convert_and_record: impl Fn(T, &mut BandStatAcc<F>) -> F,
+    into_band: impl Fn(S) -> BandData,
+    finalize: impl Fn(BandStatAcc<F>) -> crate::slab::BlockStats,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let IntTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        bytes_per_sample,
+        horizontal_diff,
+    } = spec;
+    let (pixels, _, _) =
+        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+
+    let mut slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
+    let mut stats = vec![empty_stat; bands_in_tile];
+    let mut acc = vec![T::default(); bands_in_tile];
+
+    for y in 0..h {
+        if horizontal_diff {
+            acc.fill(T::default());
+        }
+        let row_off = y * w;
+        for x in 0..w {
+            for b in 0..bands_in_tile {
+                let sample = read_sample(raw, (row_off + x) * bands_in_tile + b);
+                let val = if horizontal_diff {
+                    acc[b] = wrapping_add(acc[b], sample);
+                    acc[b]
+                } else {
+                    sample
+                };
+                slabs[b][row_off + x] = convert_and_record(val, &mut stats[b]);
             }
         }
     }
@@ -1535,38 +1655,12 @@ pub fn reconstruct_u16(
         .into_iter()
         .enumerate()
         .map(|(b, data)| DecodedBand {
-            data: BandData::U16 {
-                data,
-                nodata: nd_u16,
-            },
+            data: into_band(data),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                if any_valid[b] {
-                    min_u[b] as f32
-                } else {
-                    f32::INFINITY
-                },
-                if any_valid[b] {
-                    max_u[b] as f32
-                } else {
-                    f32::NEG_INFINITY
-                },
-            ),
+            stats: finalize(stats[b]),
         })
         .collect())
-}
-
-/// Zero-cost generic integer reconstructor (Predictor 1 or Predictor 2) into `BandData::F32`.
-#[derive(Debug, Clone, Copy)]
-struct IntTileSpec {
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    bytes_per_sample: usize,
-    horizontal_diff: bool,
 }
 
 #[inline(always)]
@@ -1578,73 +1672,24 @@ fn reconstruct_int_to_f32<T: Copy + Default>(
     wrapping_add: impl Fn(T, T) -> T,
     to_f32: impl Fn(T) -> f32,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let IntTileSpec {
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        bytes_per_sample,
-        horizontal_diff,
-    } = spec;
-    let (pixels, _, _) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-
-    let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-        .map(|_| AlignedF32Slab::new_uninit(pixels))
-        .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f32::INFINITY; bands_in_tile];
-    let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
-    let mut acc = vec![T::default(); bands_in_tile];
-
-    for y in 0..h {
-        if horizontal_diff {
-            acc.fill(T::default());
-        }
-        let row_off = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
-                let idx = (row_off + x) * bands_in_tile + b;
-                let sample = read_sample(raw, idx);
-                let val = if horizontal_diff {
-                    acc[b] = wrapping_add(acc[b], sample);
-                    acc[b]
-                } else {
-                    sample
-                };
-                let (v, is_nd) = check_val(to_f32(val), finite_nodata);
-                slabs[b][row_off + x] = v;
-                if is_nd {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if v < min_val[b] {
-                        min_val[b] = v;
-                    }
-                    if v > max_val[b] {
-                        max_val[b] = v;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::F32(data),
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
-        })
-        .collect())
+    reconstruct_int_to_float(
+        raw,
+        spec,
+        AlignedF32Slab::new_uninit,
+        BandStatAcc::<f32>::EMPTY,
+        read_sample,
+        wrapping_add,
+        |val, stat| {
+            let (v, is_nd) = check_val(to_f32(val), finite_nodata);
+            stat.record(v, is_nd);
+            v
+        },
+        BandData::F32,
+        BandStatAcc::<f32>::finalize,
+    )
 }
 
-/// Zero-cost generic integer reconstructor (Predictor 1 or Predictor 2) into `BandData::F64`.
 #[inline(always)]
 fn reconstruct_int_to_f64<T: Copy + Default>(
     raw: &[u8],
@@ -1654,74 +1699,22 @@ fn reconstruct_int_to_f64<T: Copy + Default>(
     wrapping_add: impl Fn(T, T) -> T,
     to_f64: impl Fn(T) -> f64,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let IntTileSpec {
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        bytes_per_sample,
-        horizontal_diff,
-    } = spec;
-    let (pixels, _, _) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile)
-        .map(|_| vec![0.0f64; pixels])
-        .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f64::INFINITY; bands_in_tile];
-    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
-    let mut acc = vec![T::default(); bands_in_tile];
-
-    for y in 0..h {
-        if horizontal_diff {
-            acc.fill(T::default());
-        }
-        let row_off = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
-                let idx = (row_off + x) * bands_in_tile + b;
-                let sample = read_sample(raw, idx);
-                let val = if horizontal_diff {
-                    acc[b] = wrapping_add(acc[b], sample);
-                    acc[b]
-                } else {
-                    sample
-                };
-                let (v, is_nd) = check_val_f64(to_f64(val), finite_nodata);
-                slabs[b][row_off + x] = v;
-                if is_nd {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if v < min_val[b] {
-                        min_val[b] = v;
-                    }
-                    if v > max_val[b] {
-                        max_val[b] = v;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::F64(data.into_boxed_slice()),
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                clamp_f64_stat(min_val[b]),
-                clamp_f64_stat(max_val[b]),
-            ),
-        })
-        .collect())
+    reconstruct_int_to_float(
+        raw,
+        spec,
+        |n| vec![0.0f64; n],
+        BandStatAcc::<f64>::EMPTY,
+        read_sample,
+        wrapping_add,
+        |val, stat| {
+            let (v, is_nd) = check_val_f64(to_f64(val), finite_nodata);
+            stat.record(v, is_nd);
+            v
+        },
+        |d| BandData::F64(d.into_boxed_slice()),
+        BandStatAcc::<f64>::finalize,
+    )
 }
 
 /// Reconstruct `int16` Predictor 1 or Predictor 2 (SRTM / Copernicus DEMs, MODIS) -> `AlignedF32Slab`.
@@ -1829,101 +1822,78 @@ pub fn reconstruct_int64_exact(
     nodata_i64: Option<i64>,
     nodata_u64: Option<u64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let (pixels, _, _) =
+        validate_tile_buf(raw.len(), tile.tile_w, tile.tile_h, tile.bands_in_tile, 8)?;
+    let (chunks, _) = raw.as_chunks::<8>();
+
+    if signed {
+        Ok(reconstruct_64bit_int(
+            chunks,
+            tile,
+            pixels,
+            horizontal_diff,
+            nodata_i64,
+            i64::MAX,
+            i64::MIN,
+            |bits| bits as i64,
+            |v| (v as f32).clamp(f32::MIN, f32::MAX),
+            |data, nodata| BandData::I64 {
+                data,
+                nodata,
+                valid: None,
+            },
+        ))
+    } else {
+        Ok(reconstruct_64bit_int(
+            chunks,
+            tile,
+            pixels,
+            horizontal_diff,
+            nodata_u64,
+            u64::MAX,
+            u64::MIN,
+            |bits| bits,
+            |v| (v as f32).clamp(f32::MIN, f32::MAX),
+            |data, nodata| BandData::U64 {
+                data,
+                nodata,
+                valid: None,
+            },
+        ))
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_64bit_int<T: Copy + Default + Ord>(
+    chunks: &[[u8; 8]],
+    tile: super::ReconstructTileSpec,
+    pixels: usize,
+    horizontal_diff: bool,
+    nodata: Option<T>,
+    init_min: T,
+    init_max: T,
+    from_bits: impl Fn(u64) -> T,
+    to_stat_f32: impl Fn(T) -> f32,
+    into_band: impl Fn(Box<[T]>, Option<T>) -> BandData,
+) -> Vec<DecodedBand> {
     let super::ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
         byte_order,
     } = tile;
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
     let w = tile_w as usize;
     let h = tile_h as usize;
-    let (chunks, _) = raw.as_chunks::<8>();
-    let read_u64 = |idx: usize| -> u64 {
-        let bytes = chunks[idx];
-        match byte_order {
-            ByteOrder::Little => u64::from_le_bytes(bytes),
-            ByteOrder::Big => u64::from_be_bytes(bytes),
-        }
-    };
-
-    if signed {
-        let mut datas: Vec<Vec<i64>> = (0..bands_in_tile)
-            .map(|_| vec![0i64; pixels])
-            .collect();
-        let mut any_valid = vec![false; bands_in_tile];
-        let mut any_nodata = vec![false; bands_in_tile];
-        let mut min_val = vec![i64::MAX; bands_in_tile];
-        let mut max_val = vec![i64::MIN; bands_in_tile];
-        let mut acc = vec![0u64; bands_in_tile];
-        for row in 0..h {
-            if horizontal_diff {
-                acc.fill(0);
-            }
-            let row_px = row * w;
-            for col in 0..w {
-                let p = row_px + col;
-                let base = p * bands_in_tile;
-                for b in 0..bands_in_tile {
-                    let bits = if horizontal_diff {
-                        acc[b] = acc[b].wrapping_add(read_u64(base + b));
-                        acc[b]
-                    } else {
-                        read_u64(base + b)
-                    };
-                    let v = bits as i64;
-                    datas[b][p] = v;
-                    if nodata_i64 == Some(v) {
-                        any_nodata[b] = true;
-                    } else {
-                        any_valid[b] = true;
-                        if v < min_val[b] {
-                            min_val[b] = v;
-                        }
-                        if v > max_val[b] {
-                            max_val[b] = v;
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(datas
-            .into_iter()
-            .enumerate()
-            .map(|(b, data)| DecodedBand {
-                data: BandData::I64 {
-                    data: data.into_boxed_slice(),
-                    nodata: nodata_i64,
-                    valid: None,
-                },
-                width: tile_w,
-                height: tile_h,
-                stats: crate::slab::BlockStats {
-                    all_nodata: !any_valid[b],
-                    no_nodata: !any_nodata[b],
-                    min: if any_valid[b] {
-                        (min_val[b] as f32).clamp(f32::MIN, f32::MAX)
-                    } else {
-                        f32::NAN
-                    },
-                    max: if any_valid[b] {
-                        (max_val[b] as f32).clamp(f32::MIN, f32::MAX)
-                    } else {
-                        f32::NAN
-                    },
-                },
-            })
-            .collect());
-    }
-
-    let mut datas: Vec<Vec<u64>> = (0..bands_in_tile)
-        .map(|_| vec![0u64; pixels])
+    let mut datas: Vec<Vec<T>> = (0..bands_in_tile)
+        .map(|_| vec![T::default(); pixels])
         .collect();
     let mut any_valid = vec![false; bands_in_tile];
     let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![u64::MAX; bands_in_tile];
-    let mut max_val = vec![u64::MIN; bands_in_tile];
+    let mut min_val = vec![init_min; bands_in_tile];
+    let mut max_val = vec![init_max; bands_in_tile];
     let mut acc = vec![0u64; bands_in_tile];
+
     for row in 0..h {
         if horizontal_diff {
             acc.fill(0);
@@ -1933,14 +1903,19 @@ pub fn reconstruct_int64_exact(
             let p = row_px + col;
             let base = p * bands_in_tile;
             for b in 0..bands_in_tile {
-                let v = if horizontal_diff {
-                    acc[b] = acc[b].wrapping_add(read_u64(base + b));
+                let raw_u64 = match byte_order {
+                    ByteOrder::Little => u64::from_le_bytes(chunks[base + b]),
+                    ByteOrder::Big => u64::from_be_bytes(chunks[base + b]),
+                };
+                let bits = if horizontal_diff {
+                    acc[b] = acc[b].wrapping_add(raw_u64);
                     acc[b]
                 } else {
-                    read_u64(base + b)
+                    raw_u64
                 };
+                let v = from_bits(bits);
                 datas[b][p] = v;
-                if nodata_u64 == Some(v) {
+                if nodata == Some(v) {
                     any_nodata[b] = true;
                 } else {
                     any_valid[b] = true;
@@ -1954,33 +1929,30 @@ pub fn reconstruct_int64_exact(
             }
         }
     }
-    Ok(datas
+
+    datas
         .into_iter()
         .enumerate()
         .map(|(b, data)| DecodedBand {
-            data: BandData::U64 {
-                data: data.into_boxed_slice(),
-                nodata: nodata_u64,
-                valid: None,
-            },
+            data: into_band(data.into_boxed_slice(), nodata),
             width: tile_w,
             height: tile_h,
             stats: crate::slab::BlockStats {
                 all_nodata: !any_valid[b],
                 no_nodata: !any_nodata[b],
                 min: if any_valid[b] {
-                    (min_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                    to_stat_f32(min_val[b])
                 } else {
                     f32::NAN
                 },
                 max: if any_valid[b] {
-                    (max_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                    to_stat_f32(max_val[b])
                 } else {
                     f32::NAN
                 },
             },
         })
-        .collect())
+        .collect()
 }
 
 /// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into exact
@@ -1998,116 +1970,50 @@ pub fn reconstruct_int64(
     reconstruct_int64_exact(raw, tile, signed, horizontal_diff, nodata_i64, nodata_u64)
 }
 
-/// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
-/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
-/// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
-pub fn reconstruct_complex_int(
-    raw: &[u8],
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_complex_int_impl<
+    T: Copy + Default,
+    F: Copy,
+    S: std::ops::DerefMut<Target = [F]>,
+>(
+    raw_len: usize,
     tile: super::ReconstructTileSpec,
-    is_i32: bool,
+    bytes_per_complex: usize,
     horizontal_diff: bool,
-    nodata_f64: Option<f64>,
+    new_slab: impl Fn(usize) -> S,
+    empty_stat: BandStatAcc<F>,
+    read_comp: impl Fn(usize) -> T,
+    wrapping_add: impl Fn(T, T) -> T,
+    check: impl Fn(T, T, &mut BandStatAcc<F>) -> (F, F),
+    into_band: impl Fn(S, S) -> BandData,
+    finalize: impl Fn(BandStatAcc<F>) -> crate::slab::BlockStats,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let super::ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
-        byte_order,
+        ..
     } = tile;
-    let bytes_per_complex = if is_i32 { 8 } else { 4 };
     let (pixels, _, _) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_complex)?;
+        validate_tile_buf(raw_len, tile_w, tile_h, bands_in_tile, bytes_per_complex)?;
     let w = tile_w as usize;
     let h = tile_h as usize;
     let comp_stride = 2usize
         .checked_mul(bands_in_tile)
         .ok_or(CodecError::SizeMismatch {
             expected: usize::MAX,
-            got: raw.len(),
+            got: raw_len,
         })?;
 
-    if !is_i32 {
-        let finite_nodata = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
-        let mut re_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-            .map(|_| AlignedF32Slab::new_uninit(pixels))
-            .collect();
-        let mut im_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-            .map(|_| AlignedF32Slab::new_uninit(pixels))
-            .collect();
-        let mut any_valid = vec![false; bands_in_tile];
-        let mut any_nodata = vec![false; bands_in_tile];
-        let mut min_val = vec![f32::INFINITY; bands_in_tile];
-        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
-        let mut acc = vec![0i16; comp_stride];
+    let mut re_slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
+    let mut im_slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
+    let mut stats = vec![empty_stat; bands_in_tile];
+    let mut acc = vec![T::default(); comp_stride];
 
-        for y in 0..h {
-            if horizontal_diff {
-                acc.fill(0);
-            }
-            let row_off = y * w;
-            for x in 0..w {
-                for b in 0..bands_in_tile {
-                    let c_re = b * 2;
-                    let c_im = c_re + 1;
-                    let off_re = ((row_off + x) * comp_stride + c_re) * 2;
-                    let off_im = off_re + 2;
-                    let d_re = match byte_order {
-                        ByteOrder::Little => i16::from_le_bytes([raw[off_re], raw[off_re + 1]]),
-                        ByteOrder::Big => i16::from_be_bytes([raw[off_re], raw[off_re + 1]]),
-                    };
-                    let d_im = match byte_order {
-                        ByteOrder::Little => i16::from_le_bytes([raw[off_im], raw[off_im + 1]]),
-                        ByteOrder::Big => i16::from_be_bytes([raw[off_im], raw[off_im + 1]]),
-                    };
-                    let (re_i, im_i) = if horizontal_diff {
-                        acc[c_re] = acc[c_re].wrapping_add(d_re);
-                        acc[c_im] = acc[c_im].wrapping_add(d_im);
-                        (acc[c_re], acc[c_im])
-                    } else {
-                        (d_re, d_im)
-                    };
-                    let (re_v, im_v) = check_complex_f32(
-                        re_i as f32,
-                        im_i as f32,
-                        finite_nodata,
-                        &mut any_valid[b],
-                        &mut any_nodata[b],
-                        &mut min_val[b],
-                        &mut max_val[b],
-                    );
-                    re_slabs[b][row_off + x] = re_v;
-                    im_slabs[b][row_off + x] = im_v;
-                }
-            }
-        }
-
-        return Ok(re_slabs
-            .into_iter()
-            .zip(im_slabs)
-            .enumerate()
-            .map(|(b, (re, im))| DecodedBand {
-                data: BandData::ComplexF32 { re, im },
-                width: tile_w,
-                height: tile_h,
-                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
-            })
-            .collect());
-    }
-
-    // CInt32 path (`BandData::ComplexF64`).
-    let finite_nodata = nodata_f64.filter(|v| !v.is_nan());
-    let mut re_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
-    let mut im_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f64::INFINITY; bands_in_tile];
-    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
-    let mut acc = vec![0i32; comp_stride];
-
-    let (chunks, _) = raw.as_chunks::<4>();
     for y in 0..h {
         if horizontal_diff {
-            acc.fill(0);
+            acc.fill(T::default());
         }
         let row_off = y * w;
         for x in 0..w {
@@ -2115,32 +2021,16 @@ pub fn reconstruct_complex_int(
                 let c_re = b * 2;
                 let c_im = c_re + 1;
                 let idx_re = (row_off + x) * comp_stride + c_re;
-                let b_re = chunks[idx_re];
-                let b_im = chunks[idx_re + 1];
-                let d_re = match byte_order {
-                    ByteOrder::Little => i32::from_le_bytes(b_re),
-                    ByteOrder::Big => i32::from_be_bytes(b_re),
-                };
-                let d_im = match byte_order {
-                    ByteOrder::Little => i32::from_le_bytes(b_im),
-                    ByteOrder::Big => i32::from_be_bytes(b_im),
-                };
+                let d_re = read_comp(idx_re);
+                let d_im = read_comp(idx_re + 1);
                 let (re_i, im_i) = if horizontal_diff {
-                    acc[c_re] = acc[c_re].wrapping_add(d_re);
-                    acc[c_im] = acc[c_im].wrapping_add(d_im);
+                    acc[c_re] = wrapping_add(acc[c_re], d_re);
+                    acc[c_im] = wrapping_add(acc[c_im], d_im);
                     (acc[c_re], acc[c_im])
                 } else {
                     (d_re, d_im)
                 };
-                let (re_v, im_v) = check_complex_f64(
-                    f64::from(re_i),
-                    f64::from(im_i),
-                    finite_nodata,
-                    &mut any_valid[b],
-                    &mut any_nodata[b],
-                    &mut min_val[b],
-                    &mut max_val[b],
-                );
+                let (re_v, im_v) = check(re_i, im_i, &mut stats[b]);
                 re_slabs[b][row_off + x] = re_v;
                 im_slabs[b][row_off + x] = im_v;
             }
@@ -2152,20 +2042,87 @@ pub fn reconstruct_complex_int(
         .zip(im_slabs)
         .enumerate()
         .map(|(b, (re, im))| DecodedBand {
-            data: BandData::ComplexF64 {
+            data: into_band(re, im),
+            width: tile_w,
+            height: tile_h,
+            stats: finalize(stats[b]),
+        })
+        .collect())
+}
+
+/// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
+/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
+/// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
+pub fn reconstruct_complex_int(
+    raw: &[u8],
+    tile: super::ReconstructTileSpec,
+    is_i32: bool,
+    horizontal_diff: bool,
+    nodata_f64: Option<f64>,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let bo = tile.byte_order;
+    if !is_i32 {
+        let nd = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
+        let (chunks, _) = raw.as_chunks::<2>();
+        reconstruct_complex_int_impl(
+            raw.len(),
+            tile,
+            4,
+            horizontal_diff,
+            AlignedF32Slab::new_uninit,
+            BandStatAcc::<f32>::EMPTY,
+            |idx| match bo {
+                ByteOrder::Little => i16::from_le_bytes(chunks[idx]),
+                ByteOrder::Big => i16::from_be_bytes(chunks[idx]),
+            },
+            i16::wrapping_add,
+            |re, im, s| {
+                check_complex_f32(
+                    re as f32,
+                    im as f32,
+                    nd,
+                    &mut s.any_valid,
+                    &mut s.any_nodata,
+                    &mut s.min,
+                    &mut s.max,
+                )
+            },
+            |re, im| BandData::ComplexF32 { re, im },
+            BandStatAcc::<f32>::finalize,
+        )
+    } else {
+        let nd = nodata_f64.filter(|v| !v.is_nan());
+        let (chunks, _) = raw.as_chunks::<4>();
+        reconstruct_complex_int_impl(
+            raw.len(),
+            tile,
+            8,
+            horizontal_diff,
+            |n| vec![0.0f64; n],
+            BandStatAcc::<f64>::EMPTY,
+            |idx| match bo {
+                ByteOrder::Little => i32::from_le_bytes(chunks[idx]),
+                ByteOrder::Big => i32::from_be_bytes(chunks[idx]),
+            },
+            i32::wrapping_add,
+            |re, im, s| {
+                check_complex_f64(
+                    f64::from(re),
+                    f64::from(im),
+                    nd,
+                    &mut s.any_valid,
+                    &mut s.any_nodata,
+                    &mut s.min,
+                    &mut s.max,
+                )
+            },
+            |re, im| BandData::ComplexF64 {
                 re: re.into_boxed_slice(),
                 im: im.into_boxed_slice(),
             },
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                clamp_f64_stat(min_val[b]),
-                clamp_f64_stat(max_val[b]),
-            ),
-        })
-        .collect())
+            BandStatAcc::<f64>::finalize,
+        )
+    }
 }
 
 /// Reconstruct `uint8` Predictor 1 or Predictor 2 (Sentinel-2 TCI, visual RGB, masks) -> compact `BandData::U8` (1 B/px).
@@ -2437,72 +2394,20 @@ pub fn reconstruct_u8(
         }]);
     }
 
-    let mut slabs: Vec<Box<[u8]>> = (0..bands_in_tile)
-        .map(|_| vec![0u8; pixels].into_boxed_slice())
-        .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_u = vec![u8::MAX; bands_in_tile];
-    let mut max_u = vec![u8::MIN; bands_in_tile];
-    let mut acc = vec![0u8; bands_in_tile];
-
-    for y in 0..h {
-        if horizontal_diff {
-            acc.fill(0);
-        }
-        let row_off = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
-                let off = (row_off + x) * bands_in_tile + b;
-                let sample = raw[off];
-                let val_u8 = if horizontal_diff {
-                    acc[b] = acc[b].wrapping_add(sample);
-                    acc[b]
-                } else {
-                    sample
-                };
-                slabs[b][row_off + x] = val_u8;
-                if nd_u8 == Some(val_u8) {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if val_u8 < min_u[b] {
-                        min_u[b] = val_u8;
-                    }
-                    if val_u8 > max_u[b] {
-                        max_u[b] = val_u8;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::U8 {
-                data,
-                nodata: nd_u8,
-            },
-            width: tile_w,
-            height: tile_h,
-            stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                if any_valid[b] {
-                    min_u[b] as f32
-                } else {
-                    f32::INFINITY
-                },
-                if any_valid[b] {
-                    max_u[b] as f32
-                } else {
-                    f32::NEG_INFINITY
-                },
-            ),
-        })
-        .collect())
+    Ok(reconstruct_compact_uint(
+        raw,
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        horizontal_diff,
+        nd_u8,
+        u8::MAX,
+        u8::MIN,
+        |buf, idx| buf[idx],
+        u8::wrapping_add,
+        |v| v as f32,
+        |data, nodata| BandData::U8 { data, nodata },
+    ))
 }
 
 // ============================================================================

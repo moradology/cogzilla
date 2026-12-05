@@ -230,6 +230,66 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 use cogzilla_raster::LocalFileIdentity;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+enum CloudTarget<'a> {
+    S3 {
+        ctx: crate::s3::S3RequestContext<'a>,
+        bucket: &'a str,
+        key: &'a str,
+    },
+    Gcs {
+        ctx: crate::cloud::GcsRequestContext<'a>,
+        bucket: &'a str,
+        key: &'a str,
+    },
+    Azure {
+        ctx: crate::cloud::AzureRequestContext<'a>,
+        target: &'a AzureTarget,
+    },
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn local_read_len(n: u64, what: &str) -> Result<usize, IoError> {
+    usize::try_from(n).map_err(|_| {
+        IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} exceeds addressable memory"),
+        ))
+    })
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn normalize_suffix_response(
+    res: Result<RangeResponse, IoError>,
+    suffix_bytes: u64,
+) -> Result<Option<RangeResponse>, IoError> {
+    match res {
+        Ok(mut rr) => {
+            if rr.total_size.is_none() {
+                return Ok(None);
+            }
+            if rr.bytes.len() as u64 > suffix_bytes {
+                rr.bytes = rr.bytes.slice((rr.bytes.len() - suffix_bytes as usize)..);
+            }
+            Ok(Some(rr))
+        }
+        Err(IoError::HttpStatus { status: 416, .. })
+        | Err(IoError::RangeNotSupported { .. })
+        | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn map_size_status(res: Result<Option<u64>, IoError>) -> Result<Option<u64>, IoError> {
+    match res {
+        Ok(tot) => Ok(tot),
+        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn fetch_local_range(
     file: &File,
     initial_len: u64,
@@ -255,26 +315,17 @@ fn fetch_local_range(
             ),
         )));
     }
+    let resolve_etag = || want_etag.then(|| formatted_etag.unwrap_or_else(|| id_before.to_etag()));
     if start >= total_size {
-        let etag = if want_etag {
-            Some(formatted_etag.unwrap_or_else(|| id_before.to_etag()))
-        } else {
-            None
-        };
         return Ok(RangeResponse {
             bytes: Bytes::new(),
-            etag,
+            etag: resolve_etag(),
             last_modified: None,
             total_size: Some(total_size),
         });
     }
     let clamped_end = end.min(total_size);
-    let len = usize::try_from(clamped_end - start).map_err(|_| {
-        IoError::Fs(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "local range length exceeds addressable memory",
-        ))
-    })?;
+    let len = local_read_len(clamped_end - start, "local range length")?;
     let mut buf = vec![0u8; len];
     let got = pread_up_to(file, &mut buf, start)?;
     if got < len {
@@ -295,14 +346,9 @@ fn fetch_local_range(
             });
         }
     }
-    let etag = if want_etag {
-        Some(formatted_etag.unwrap_or_else(|| id_before.to_etag()))
-    } else {
-        None
-    };
     Ok(RangeResponse {
         bytes: Bytes::from(buf),
-        etag,
+        etag: resolve_etag(),
         last_modified: None,
         total_size: Some(total_size),
     })
@@ -442,6 +488,67 @@ impl CogSource {
         Ok(self.fetch_range_with_meta(start, end, None).await?.bytes)
     }
 
+    fn cloud_target(&self) -> Option<CloudTarget<'_>> {
+        match self {
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => Some(CloudTarget::S3 {
+                ctx: crate::s3::S3RequestContext {
+                    client,
+                    cfg: s3_cfg,
+                    dynamic_creds: Some(dynamic_creds),
+                    limiter: Some(limiter),
+                    metrics: Some(metrics),
+                },
+                bucket,
+                key,
+            }),
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => Some(CloudTarget::Gcs {
+                ctx: crate::cloud::GcsRequestContext {
+                    client,
+                    cfg,
+                    token_cache,
+                    metrics,
+                    limiter,
+                },
+                bucket,
+                key,
+            }),
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => Some(CloudTarget::Azure {
+                ctx: crate::cloud::AzureRequestContext {
+                    client,
+                    cfg,
+                    token_cache,
+                    metrics,
+                    limiter,
+                },
+                target,
+            }),
+            Self::LocalFile { .. } | Self::RemoteHttp { .. } => None,
+        }
+    }
+
     /// Fetch a byte range `[start, end)` (exclusive end), optionally sending `If-Match` and
     /// verifying that the response's `ETag` / `Last-Modified` match `validator` so a single read
     /// can never mix bytes from two versions of a replaced remote file.
@@ -459,36 +566,34 @@ impl CogSource {
                 total_size: None,
             });
         }
+        if let Some(cloud) = self.cloud_target() {
+            return match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => {
+                    let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
+                    let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
+                    crate::s3::fetch_s3_range_with_meta(
+                        &ctx,
+                        bucket,
+                        key,
+                        &range_hdr,
+                        expected_len,
+                        validator,
+                    )
+                    .await
+                }
+                CloudTarget::Gcs { ctx, bucket, key } => {
+                    crate::cloud::fetch_gcs_range_with_meta(&ctx, bucket, key, start, end, validator)
+                        .await
+                }
+                CloudTarget::Azure { ctx, target } => {
+                    crate::cloud::fetch_azure_range_with_meta(&ctx, target, start, end, validator)
+                        .await
+                }
+            };
+        }
         match self {
             Self::LocalFile { file, initial_len } => {
                 fetch_local_range(file, *initial_len, start, end, validator, true)
-            }
-            Self::RemoteS3 {
-                bucket,
-                key,
-                client,
-                s3_cfg,
-                dynamic_creds,
-                metrics,
-                limiter,
-            } => {
-                let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
-                let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
-                crate::s3::fetch_s3_range_with_meta(
-                    &crate::s3::S3RequestContext {
-                        client,
-                        cfg: s3_cfg,
-                        dynamic_creds: Some(dynamic_creds),
-                        limiter: Some(limiter),
-                        metrics: Some(metrics),
-                    },
-                    bucket,
-                    key,
-                    &range_hdr,
-                    expected_len,
-                    validator,
-                )
-                .await
             }
             Self::RemoteHttp {
                 url,
@@ -521,54 +626,7 @@ impl CogSource {
                 )
                 .await
             }
-            Self::RemoteGcs {
-                bucket,
-                key,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::fetch_gcs_range_with_meta(
-                    &crate::cloud::GcsRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    bucket,
-                    key,
-                    start,
-                    end,
-                    validator,
-                )
-                .await
-            }
-            Self::RemoteAzure {
-                target,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::fetch_azure_range_with_meta(
-                    &crate::cloud::AzureRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    target,
-                    start,
-                    end,
-                    validator,
-                )
-                .await
-            }
+            _ => unreachable!("cloud variants handled above"),
         }
     }
 
@@ -582,6 +640,28 @@ impl CogSource {
         if suffix_bytes == 0 || suffix_bytes > 64 * 1024 * 1024 {
             return Ok(None);
         }
+        if let Some(cloud) = self.cloud_target() {
+            let res = match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => {
+                    let range_hdr = format!("bytes=-{suffix_bytes}");
+                    crate::s3::fetch_s3_suffix_with_meta(
+                        &ctx,
+                        bucket,
+                        key,
+                        &range_hdr,
+                        suffix_bytes as usize,
+                    )
+                    .await
+                }
+                CloudTarget::Gcs { ctx, bucket, key } => {
+                    crate::cloud::fetch_gcs_suffix_with_meta(&ctx, bucket, key, suffix_bytes).await
+                }
+                CloudTarget::Azure { ctx, target } => {
+                    crate::cloud::fetch_azure_suffix_with_meta(&ctx, target, suffix_bytes).await
+                }
+            };
+            return normalize_suffix_response(res, suffix_bytes);
+        }
         match self {
             Self::LocalFile { file, .. } => {
                 let meta_before = file.metadata()?;
@@ -589,12 +669,7 @@ impl CogSource {
                 let total = id_before.len();
                 let n = suffix_bytes.min(total);
                 let start = total - n;
-                let len = usize::try_from(n).map_err(|_| {
-                    IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "suffix length exceeds addressable memory",
-                    ))
-                })?;
+                let len = local_read_len(n, "suffix length")?;
                 let mut buf = vec![0u8; len];
                 let got = pread_up_to(file, &mut buf, start)?;
                 buf.truncate(got);
@@ -634,124 +709,9 @@ impl CogSource {
                     metrics,
                 )
                 .await;
-                match res {
-                    Ok(mut rr) => {
-                        if rr.total_size.is_none() {
-                            return Ok(None);
-                        }
-                        if rr.bytes.len() as u64 > suffix_bytes {
-                            rr.bytes = rr
-                                .bytes
-                                .slice((rr.bytes.len() - suffix_bytes as usize)..);
-                        }
-                        Ok(Some(rr))
-                    }
-                    Err(IoError::HttpStatus { status: 416, .. })
-                    | Err(IoError::RangeNotSupported { .. })
-                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
-                    Err(e) => Err(e),
-                }
+                normalize_suffix_response(res, suffix_bytes)
             }
-            Self::RemoteS3 {
-                bucket,
-                key,
-                client,
-                s3_cfg,
-                dynamic_creds,
-                metrics,
-                limiter,
-            } => {
-                let range_hdr = format!("bytes=-{suffix_bytes}");
-                let res = crate::s3::fetch_s3_suffix_with_meta(
-                    &crate::s3::S3RequestContext {
-                        client,
-                        cfg: s3_cfg,
-                        dynamic_creds: Some(dynamic_creds),
-                        limiter: Some(limiter),
-                        metrics: Some(metrics),
-                    },
-                    bucket,
-                    key,
-                    &range_hdr,
-                    suffix_bytes as usize,
-                )
-                .await;
-                match res {
-                    Ok(mut rr) => {
-                        if rr.total_size.is_none() {
-                            return Ok(None);
-                        }
-                        if rr.bytes.len() as u64 > suffix_bytes {
-                            rr.bytes = rr
-                                .bytes
-                                .slice((rr.bytes.len() - suffix_bytes as usize)..);
-                        }
-                        Ok(Some(rr))
-                    }
-                    Err(IoError::HttpStatus { status: 416, .. })
-                    | Err(IoError::RangeNotSupported { .. })
-                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
-            Self::RemoteGcs {
-                bucket,
-                key,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                let res = crate::cloud::fetch_gcs_suffix_with_meta(
-                    &crate::cloud::GcsRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    bucket,
-                    key,
-                    suffix_bytes,
-                )
-                .await;
-                match res {
-                    Ok(rr) if rr.total_size.is_some() => Ok(Some(rr)),
-                    Ok(_)
-                    | Err(IoError::HttpStatus { status: 416, .. })
-                    | Err(IoError::RangeNotSupported { .. })
-                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
-            Self::RemoteAzure {
-                target,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                let res = crate::cloud::fetch_azure_suffix_with_meta_with_cache(
-                    client,
-                    target,
-                    cfg,
-                    token_cache,
-                    suffix_bytes,
-                    metrics,
-                    limiter,
-                )
-                .await;
-                match res {
-                    Ok(rr) if rr.total_size.is_some() => Ok(Some(rr)),
-                    Ok(_)
-                    | Err(IoError::HttpStatus { status: 416, .. })
-                    | Err(IoError::RangeNotSupported { .. })
-                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
+            _ => unreachable!("cloud variants handled above"),
         }
     }
 
@@ -774,85 +734,29 @@ impl CogSource {
     /// Return the total byte length of this source (`Ok(None)` on `404`), using a 1-byte
     /// `Range: bytes=0-0` GET on S3/GCS/Azure/HTTP when total size is needed.
     pub async fn fetch_size(&self) -> Result<Option<u64>, IoError> {
+        if let Some(cloud) = self.cloud_target() {
+            return match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => map_size_status(
+                    crate::s3::fetch_s3_suffix_with_size(&ctx, bucket, key, "bytes=0-0", 1)
+                        .await
+                        .map(|(_, tot)| tot),
+                ),
+                CloudTarget::Gcs { ctx, bucket, key } => {
+                    crate::cloud::fetch_gcs_size(&ctx, bucket, key).await
+                }
+                CloudTarget::Azure { ctx, target } => {
+                    crate::cloud::fetch_azure_size_ctx(&ctx, target).await
+                }
+            };
+        }
         match self {
             Self::LocalFile { file, .. } => Ok(Some(file.metadata()?.len())),
-            Self::RemoteHttp { .. } => {
-                let res = self.fetch_range_with_meta(0, 1, None).await;
-                match res {
-                    Ok(rr) => Ok(rr.total_size),
-                    Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-                    Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-                    Err(e) => Err(e),
-                }
-            }
-            Self::RemoteS3 {
-                bucket,
-                key,
-                client,
-                s3_cfg,
-                dynamic_creds,
-                metrics,
-                limiter,
-            } => {
-                let res = crate::s3::fetch_s3_suffix_with_size(
-                    &crate::s3::S3RequestContext {
-                        client,
-                        cfg: s3_cfg,
-                        dynamic_creds: Some(dynamic_creds),
-                        limiter: Some(limiter),
-                        metrics: Some(metrics),
-                    },
-                    bucket,
-                    key,
-                    "bytes=0-0",
-                    1,
-                )
-                .await;
-                match res {
-                    Ok((_, tot)) => Ok(tot),
-                    Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-                    Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-                    Err(e) => Err(e),
-                }
-            }
-            Self::RemoteGcs {
-                bucket,
-                key,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => crate::cloud::fetch_gcs_size(
-                &crate::cloud::GcsRequestContext {
-                    client,
-                    cfg,
-                    token_cache,
-                    metrics,
-                    limiter,
-                },
-                bucket,
-                key,
-            )
-            .await,
-            Self::RemoteAzure {
-                target,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::fetch_azure_size_with_cache(
-                    client,
-                    target,
-                    cfg,
-                    token_cache,
-                    metrics,
-                    limiter,
-                )
-                .await
-            }
+            Self::RemoteHttp { .. } => map_size_status(
+                self.fetch_range_with_meta(0, 1, None)
+                    .await
+                    .map(|rr| rr.total_size),
+            ),
+            _ => unreachable!("cloud variants handled above"),
         }
     }
 
@@ -862,6 +766,19 @@ impl CogSource {
     /// Returns `Ok(true)` if unchanged, `Ok(false)` if modified and must be re-opened, or `Err`
     /// if the origin reports an error (e.g. `404` when deleted).
     pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
+        if let Some(cloud) = self.cloud_target() {
+            return match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => {
+                    crate::s3::revalidate_s3_object(&ctx, bucket, key, validator).await
+                }
+                CloudTarget::Gcs { ctx, bucket, key } => {
+                    crate::cloud::revalidate_gcs_object(&ctx, bucket, key, validator).await
+                }
+                CloudTarget::Azure { ctx, target } => {
+                    crate::cloud::revalidate_azure_object(&ctx, target, validator).await
+                }
+            };
+        }
         match self {
             Self::LocalFile { .. } => Ok(false),
             Self::RemoteHttp {
@@ -889,73 +806,7 @@ impl CogSource {
                 )
                 .await
             }
-            Self::RemoteS3 {
-                bucket,
-                key,
-                client,
-                s3_cfg,
-                dynamic_creds,
-                metrics,
-                limiter,
-            } => {
-                crate::s3::revalidate_s3_object(
-                    &crate::s3::S3RequestContext {
-                        client,
-                        cfg: s3_cfg,
-                        dynamic_creds: Some(dynamic_creds),
-                        limiter: Some(limiter),
-                        metrics: Some(metrics),
-                    },
-                    bucket,
-                    key,
-                    validator,
-                )
-                .await
-            }
-            Self::RemoteGcs {
-                bucket,
-                key,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::revalidate_gcs_object(
-                    &crate::cloud::GcsRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    bucket,
-                    key,
-                    validator,
-                )
-                .await
-            }
-            Self::RemoteAzure {
-                target,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::revalidate_azure_object(
-                    &crate::cloud::AzureRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    target,
-                    validator,
-                )
-                .await
-            }
+            _ => unreachable!("cloud variants handled above"),
         }
     }
 
@@ -965,76 +816,18 @@ impl CogSource {
         &self,
         max_bytes: usize,
     ) -> Result<RangeResponse, IoError> {
-        match self {
-            Self::RemoteS3 {
-                bucket,
-                key,
-                client,
-                s3_cfg,
-                dynamic_creds,
-                metrics,
-                limiter,
-            } => {
-                crate::s3::fetch_s3_object_capped_with_meta(
-                    &crate::s3::S3RequestContext {
-                        client,
-                        cfg: s3_cfg,
-                        dynamic_creds: Some(dynamic_creds),
-                        limiter: Some(limiter),
-                        metrics: Some(metrics),
-                    },
-                    bucket,
-                    key,
-                    None,
-                    max_bytes,
-                )
-                .await
+        match self.cloud_target() {
+            Some(CloudTarget::S3 { ctx, bucket, key }) => {
+                crate::s3::fetch_s3_object_capped_with_meta(&ctx, bucket, key, None, max_bytes)
+                    .await
             }
-            Self::RemoteGcs {
-                bucket,
-                key,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::fetch_gcs_object_capped_with_meta(
-                    &crate::cloud::GcsRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    bucket,
-                    key,
-                    max_bytes,
-                )
-                .await
+            Some(CloudTarget::Gcs { ctx, bucket, key }) => {
+                crate::cloud::fetch_gcs_object_capped_with_meta(&ctx, bucket, key, max_bytes).await
             }
-            Self::RemoteAzure {
-                target,
-                client,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
-            } => {
-                crate::cloud::fetch_azure_object_capped_with_meta(
-                    &crate::cloud::AzureRequestContext {
-                        client,
-                        cfg,
-                        token_cache,
-                        metrics,
-                        limiter,
-                    },
-                    target,
-                    max_bytes,
-                )
-                .await
+            Some(CloudTarget::Azure { ctx, target }) => {
+                crate::cloud::fetch_azure_object_capped_with_meta(&ctx, target, max_bytes).await
             }
-            _ => Err(IoError::Unsupported(
+            None => Err(IoError::Unsupported(
                 "fetch_object_capped_with_meta is only supported for cloud sources".into(),
             )),
         }
@@ -1079,12 +872,7 @@ impl CogSource {
                     return Ok(Some(Vec::new()));
                 }
                 let to_read = max_len.min(total - offset);
-                let len = usize::try_from(to_read).map_err(|_| {
-                    IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "local read length exceeds addressable memory",
-                    ))
-                })?;
+                let len = local_read_len(to_read, "local read length")?;
                 let mut buf = vec![0u8; len];
                 let got = pread_up_to(file, &mut buf, offset)?;
                 buf.truncate(got);

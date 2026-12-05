@@ -281,19 +281,23 @@ impl<'a> BurnContext<'a> {
             max_bytes: DEFAULT_MAX_BURN_BYTES,
         })?;
 
+        let check_u32_alloc = || -> Result<(), ZonalError> {
+            let req = pixels.saturating_mul(std::mem::size_of::<u32>());
+            if req > DEFAULT_MAX_BURN_BYTES {
+                return Err(ZonalError::AllocationLimitExceeded {
+                    requested_bytes: req,
+                    max_bytes: DEFAULT_MAX_BURN_BYTES,
+                });
+            }
+            Ok(())
+        };
         let target = match &mode {
             BurnMode::Constant {
                 background,
                 all_touched,
                 ..
             } => {
-                let req = pixels.saturating_mul(std::mem::size_of::<i32>());
-                if req > DEFAULT_MAX_BURN_BYTES {
-                    return Err(ZonalError::AllocationLimitExceeded {
-                        requested_bytes: req,
-                        max_bytes: DEFAULT_MAX_BURN_BYTES,
-                    });
-                }
+                check_u32_alloc()?;
                 BurnTarget::I32 {
                     data: vec![*background; pixels],
                     occupied: None,
@@ -307,33 +311,19 @@ impl<'a> BurnContext<'a> {
                 merge,
                 ..
             } => {
-                let req = pixels.saturating_mul(std::mem::size_of::<i32>());
-                if req > DEFAULT_MAX_BURN_BYTES {
-                    return Err(ZonalError::AllocationLimitExceeded {
-                        requested_bytes: req,
-                        max_bytes: DEFAULT_MAX_BURN_BYTES,
-                    });
-                }
-                let occupied = (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels));
+                check_u32_alloc()?;
                 BurnTarget::I32 {
                     data: vec![*background; pixels],
-                    occupied,
+                    occupied: (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels)),
                     merge: *merge,
                     all_touched: *all_touched,
                 }
             }
             BurnMode::InstanceId { all_touched, merge } => {
-                let req = pixels.saturating_mul(std::mem::size_of::<u32>());
-                if req > DEFAULT_MAX_BURN_BYTES {
-                    return Err(ZonalError::AllocationLimitExceeded {
-                        requested_bytes: req,
-                        max_bytes: DEFAULT_MAX_BURN_BYTES,
-                    });
-                }
-                let occupied = (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels));
+                check_u32_alloc()?;
                 BurnTarget::U32 {
                     data: vec![0u32; pixels],
-                    occupied,
+                    occupied: (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels)),
                     merge: *merge,
                     all_touched: *all_touched,
                     next_instance_id: 0,
@@ -556,14 +546,7 @@ impl<'a> BurnContext<'a> {
                 },
                 FeatureLabel::I32(val),
             ) => {
-                let merge = *merge;
-                let all_touched = *all_touched;
-                let w = self.width;
-                let h = self.height;
-                let mut emit = |col: usize, row: usize| {
-                    let idx = row * w + col;
-                    write_discrete(data, occupied.as_mut(), idx, val, merge);
-                };
+                let (w, merge) = (self.width, *merge);
                 rasterize_discrete(
                     &projected,
                     RasterWindow {
@@ -572,10 +555,10 @@ impl<'a> BurnContext<'a> {
                         win_w,
                         win_h,
                         width: w,
-                        height: h,
+                        height: self.height,
                     },
-                    all_touched,
-                    &mut emit,
+                    *all_touched,
+                    &mut |col, row| write_discrete(data, occupied.as_mut(), row * w + col, val, merge),
                 );
             }
             (
@@ -588,14 +571,7 @@ impl<'a> BurnContext<'a> {
                 },
                 FeatureLabel::Instance,
             ) => {
-                let merge = *merge;
-                let all_touched = *all_touched;
-                let w = self.width;
-                let h = self.height;
-                let mut emit = |col: usize, row: usize| {
-                    let idx = row * w + col;
-                    write_discrete(data, occupied.as_mut(), idx, instance_id, merge);
-                };
+                let (w, merge) = (self.width, *merge);
                 rasterize_discrete(
                     &projected,
                     RasterWindow {
@@ -604,10 +580,12 @@ impl<'a> BurnContext<'a> {
                         win_w,
                         win_h,
                         width: w,
-                        height: h,
+                        height: self.height,
                     },
-                    all_touched,
-                    &mut emit,
+                    *all_touched,
+                    &mut |col, row| {
+                        write_discrete(data, occupied.as_mut(), row * w + col, instance_id, merge)
+                    },
                 );
             }
             _ => unreachable!(),
@@ -688,47 +666,28 @@ impl<'a> BurnContext<'a> {
             } else {
                 vec![0.0]
             };
-            for shift in shifts {
-                let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings.len());
-                let mut outer_ok = true;
-                for (ring_idx, ring) in rings.iter().enumerate() {
-                    let mut rpx: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
-                    for &[x, y] in ring {
+            self.collect_shifted_polygon(&shifts, rings.len(), out, |ring_idx, shift| {
+                rings[ring_idx]
+                    .iter()
+                    .filter_map(|&[x, y]| {
                         let (px, py) = self.c2p.forward(x + shift, y);
-                        if px.is_finite() && py.is_finite() {
-                            rpx.push((px, py));
-                        }
-                    }
-                    if rpx.len() < 3 || ring_area_px(&rpx) <= COV_EPS {
-                        if ring_idx == 0 {
-                            // Never promote a hole ring to exterior when outer ring is degenerate.
-                            outer_ok = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    for &(px, py) in &rpx {
-                        out.include_pt(px, py);
-                    }
-                    rings_px.push(rpx);
-                }
-                if outer_ok && !rings_px.is_empty() {
-                    out.polys_px.push(rings_px);
-                }
-            }
+                        (px.is_finite() && py.is_finite()).then_some((px, py))
+                    })
+                    .collect()
+            });
             return;
         }
 
         // Cross-CRS projection: source_crs -> lon/lat -> target_crs -> pixel.
         let mut rings_ll: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings.len());
         for (ring_idx, ring) in rings.iter().enumerate() {
-            let mut ll: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
-            for &[x, y] in ring {
-                let (lon, lat) = self.source_crs.to_lonlat_deg(x, y);
-                if lon.is_finite() && lat.is_finite() {
-                    ll.push((lon, lat));
-                }
-            }
+            let ll: Vec<(f64, f64)> = ring
+                .iter()
+                .filter_map(|&[x, y]| {
+                    let (lon, lat) = self.source_crs.to_lonlat_deg(x, y);
+                    (lon.is_finite() && lat.is_finite()).then_some((lon, lat))
+                })
+                .collect();
             if ll.len() < 3 {
                 if ring_idx == 0 {
                     return;
@@ -742,29 +701,26 @@ impl<'a> BurnContext<'a> {
         }
 
         let shifts = self.lon_shifts_for_ring(&rings_ll[0]);
-        let densify_lonlat = !self.is_target_geo;
-        for shift in shifts {
-            let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings_ll.len());
+        self.collect_shifted_polygon(&shifts, rings_ll.len(), out, |ring_idx, shift| {
+            self.project_lonlat_ring(&rings_ll[ring_idx], shift, total_verts)
+        });
+    }
+
+    fn collect_shifted_polygon(
+        &self,
+        shifts: &[f64],
+        ring_count: usize,
+        out: &mut ProjectedFeature,
+        mut project_ring: impl FnMut(usize, f64) -> Vec<(f64, f64)>,
+    ) {
+        for &shift in shifts {
+            let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(ring_count);
             let mut outer_ok = true;
-            for (ring_idx, ll) in rings_ll.iter().enumerate() {
-                let raw_px = densify_ring_lonlat_to_pixel(
-                    ll,
-                    &RingToPixelOpts {
-                        crs: self.target_crs,
-                        crs_to_pixel: &self.c2p,
-                        gcp_poly: None,
-                        is_geo_dataset: self.is_target_geo,
-                        densify_lonlat,
-                        lon_shift_deg: shift,
-                        total_vertices_hint: total_verts,
-                    },
-                );
-                let rpx: Vec<(f64, f64)> = raw_px
-                    .into_iter()
-                    .filter(|&(px, py)| px.is_finite() && py.is_finite())
-                    .collect();
+            for ring_idx in 0..ring_count {
+                let rpx = project_ring(ring_idx, shift);
                 if rpx.len() < 3 || ring_area_px(&rpx) <= COV_EPS {
                     if ring_idx == 0 {
+                        // Never promote a hole ring to exterior when outer ring is degenerate.
                         outer_ok = false;
                         break;
                     }
@@ -779,6 +735,29 @@ impl<'a> BurnContext<'a> {
                 out.polys_px.push(rings_px);
             }
         }
+    }
+
+    fn project_lonlat_ring(
+        &self,
+        ll: &[(f64, f64)],
+        shift: f64,
+        total_verts: usize,
+    ) -> Vec<(f64, f64)> {
+        densify_ring_lonlat_to_pixel(
+            ll,
+            &RingToPixelOpts {
+                crs: self.target_crs,
+                crs_to_pixel: &self.c2p,
+                gcp_poly: None,
+                is_geo_dataset: self.is_target_geo,
+                densify_lonlat: !self.is_target_geo,
+                lon_shift_deg: shift,
+                total_vertices_hint: total_verts,
+            },
+        )
+        .into_iter()
+        .filter(|&(px, py)| px.is_finite() && py.is_finite())
+        .collect()
     }
 
     fn project_line(&self, pts: &[[f64; 2]], total_verts: usize, out: &mut ProjectedFeature) {
@@ -810,24 +789,8 @@ impl<'a> BurnContext<'a> {
         if ll.len() < 2 {
             return;
         }
-        let shifts = self.lon_shifts_for_ring(&ll);
-        let densify_lonlat = !self.is_target_geo;
-        for shift in shifts {
-            let lpx: Vec<(f64, f64)> = densify_ring_lonlat_to_pixel(
-                &ll,
-                &RingToPixelOpts {
-                    crs: self.target_crs,
-                    crs_to_pixel: &self.c2p,
-                    gcp_poly: None,
-                    is_geo_dataset: self.is_target_geo,
-                    densify_lonlat,
-                    lon_shift_deg: shift,
-                    total_vertices_hint: total_verts,
-                },
-            )
-            .into_iter()
-            .filter(|&(px, py)| px.is_finite() && py.is_finite())
-            .collect();
+        for shift in self.lon_shifts_for_ring(&ll) {
+            let lpx = self.project_lonlat_ring(&ll, shift, total_verts);
             if lpx.len() >= 2 {
                 for &(px, py) in &lpx {
                     out.include_cell_pt(px, py);

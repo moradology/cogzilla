@@ -467,9 +467,9 @@ impl<'a> BandSource<'a> {
         self.sample_complex_inbounds(col as u32, row as u32)
     }
 
-    /// Sample complex `(re, im)` pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
+    /// Resolve an in-bounds pixel `(col, row)` to its containing block and linear pixel index.
     #[inline(always)]
-    pub fn sample_complex_inbounds(&self, col: u32, row: u32) -> (f32, f32) {
+    fn resolve_inbounds(&self, col: u32, row: u32) -> Option<(&'a DecodedBand, usize)> {
         let (tx, lx) = match self.shift_x {
             Some(s) => (col >> s, col & self.mask_x),
             None => (col / self.tile_w, col % self.tile_w),
@@ -481,18 +481,34 @@ impl<'a> BandSource<'a> {
         let gx = tx.wrapping_sub(self.tx0);
         let gy = ty.wrapping_sub(self.ty0);
         if gx >= self.grid_w || gy >= self.grid_h {
-            return (f32::NAN, f32::NAN);
+            return None;
         }
         let bidx = (gy * self.grid_w + gx) as usize;
         // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
         // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-        let (re, im) = match unsafe { *self.blocks.get_unchecked(bidx) } {
+        match unsafe { *self.blocks.get_unchecked(bidx) } {
             Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                blk.data.get_complex_f32(pidx)
+                Some((blk, (ly as usize) * (self.tile_w as usize) + (lx as usize)))
             }
-            _ => (f32::NAN, f32::NAN),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_checked(&self, col: i32, row: i32) -> Option<(&'a DecodedBand, usize)> {
+        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+            return None;
+        }
+        self.resolve_inbounds(col as u32, row as u32)
+    }
+
+    /// Sample complex `(re, im)` pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
+    #[inline(always)]
+    pub fn sample_complex_inbounds(&self, col: u32, row: u32) -> (f32, f32) {
+        let Some((blk, pidx)) = self.resolve_inbounds(col, row) else {
+            return (f32::NAN, f32::NAN);
         };
+        let (re, im) = blk.data.get_complex_f32(pidx);
         if !re.is_finite() || !im.is_finite() {
             return (f32::NAN, f32::NAN);
         }
@@ -511,34 +527,10 @@ impl<'a> BandSource<'a> {
     /// Exact `f64` complex `(re, im)` pixel read with bounds check.
     #[inline]
     pub fn sample_complex_f64_checked(&self, col: i32, row: i32) -> (f64, f64) {
-        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+        let Some((blk, pidx)) = self.resolve_checked(col, row) else {
             return (f64::NAN, f64::NAN);
-        }
-        let col = col as u32;
-        let row = row as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
         };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return (f64::NAN, f64::NAN);
-        }
-        let bidx = (gy * self.grid_w + gx) as usize;
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-        // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-        let (re, im) = match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                blk.data.get_complex_f64(pidx)
-            }
-            _ => (f64::NAN, f64::NAN),
-        };
+        let (re, im) = blk.data.get_complex_f64(pidx);
         if !re.is_finite() || !im.is_finite() {
             return (f64::NAN, f64::NAN);
         }
@@ -558,33 +550,12 @@ impl<'a> BandSource<'a> {
     /// Sample source pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
     #[inline(always)]
     pub fn sample_inbounds(&self, col: u32, row: u32) -> f32 {
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
+        let Some((blk, pidx)) = self.resolve_inbounds(col, row) else {
             return f32::NAN;
-        }
-        let bidx = (gy * self.grid_w + gx) as usize;
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-        // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                // SAFETY: `BandSource::try_new` enforces that `blk.data` has at least
-                // `(blk.height - 1) * tile_w + blk.width` accessible samples (and `channel < 3`
-                // for `RgbU8Channel`, and `re.len().min(im.len()) >= required` for complex bands).
-                // Since `ly < blk.height` and `lx < blk.width`, `pidx < required <= blk.data.len()`.
-                unsafe { blk.data.get_f32_unchecked(pidx) }
-            }
-            _ => f32::NAN,
         };
+        // SAFETY: `resolve_inbounds` checks `ly < blk.height && lx < blk.width`, and
+        // `BandSource::try_new` guarantees `pidx < blk.data.len()`.
+        let v = unsafe { blk.data.get_f32_unchecked(pidx) };
         if let Some(nd) = self.nodata_override
             && f64::from(v) == nd
         {
@@ -601,38 +572,12 @@ impl<'a> BandSource<'a> {
     /// Exact `f64` bounds-checked pixel read (for wide dtypes `Uint32`/`Int32`/`Uint64`/`Int64`/`Float64`).
     #[inline]
     pub fn sample_f64_checked(&self, col: i32, row: i32) -> f64 {
-        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+        let Some((blk, pidx)) = self.resolve_checked(col, row) else {
             return f64::NAN;
-        }
-        let col = col as u32;
-        let row = row as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
         };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return f64::NAN;
-        }
-        let bidx = (gy * self.grid_w + gx) as usize;
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-        // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                // SAFETY: `BandSource::try_new` enforces that `blk.data` has at least
-                // `(blk.height - 1) * tile_w + blk.width` accessible samples (and `channel < 3`
-                // for `RgbU8Channel`, and `re.len().min(im.len()) >= required` for complex bands).
-                // Since `ly < blk.height` and `lx < blk.width`, `pidx < required <= blk.data.len()`.
-                unsafe { blk.data.get_f64_unchecked(pidx) }
-            }
-            _ => f64::NAN,
-        };
+        // SAFETY: `resolve_checked` checks `ly < blk.height && lx < blk.width`, and
+        // `BandSource::try_new` guarantees `pidx < blk.data.len()`.
+        let v = unsafe { blk.data.get_f64_unchecked(pidx) };
         if let Some(nd) = self.nodata_override
             && !nd.is_nan()
             && v == nd
@@ -651,34 +596,9 @@ impl<'a> BandSource<'a> {
     /// masked, nodata, or not `BandData::I64`).
     #[inline]
     pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
-        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
-            return None;
-        }
-        let col = col as u32;
-        let row = row as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return None;
-        }
-        let bidx = (gy * self.grid_w + gx) as usize;
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` and
-        // `pidx < blk.data.len()` whenever `ly < blk.height && lx < blk.width`.
-        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                unsafe { blk.data.get_i64_unchecked(pidx) }
-            }
-            _ => None,
-        }?;
+        let (blk, pidx) = self.resolve_checked(col, row)?;
+        // SAFETY: `resolve_checked` guarantees `pidx < blk.data.len()`.
+        let v = unsafe { blk.data.get_i64_unchecked(pidx) }?;
         if let Some(nd) = self.nodata_override
             && cogzilla_raster::exact_i64_from_f64(nd) == Some(v)
         {
@@ -691,34 +611,9 @@ impl<'a> BandSource<'a> {
     /// masked, nodata, or not `BandData::U64`).
     #[inline]
     pub fn sample_u64_checked(&self, col: i32, row: i32) -> Option<u64> {
-        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
-            return None;
-        }
-        let col = col as u32;
-        let row = row as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return None;
-        }
-        let bidx = (gy * self.grid_w + gx) as usize;
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` and
-        // `pidx < blk.data.len()` whenever `ly < blk.height && lx < blk.width`.
-        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                unsafe { blk.data.get_u64_unchecked(pidx) }
-            }
-            _ => None,
-        }?;
+        let (blk, pidx) = self.resolve_checked(col, row)?;
+        // SAFETY: `resolve_checked` guarantees `pidx < blk.data.len()`.
+        let v = unsafe { blk.data.get_u64_unchecked(pidx) }?;
         if let Some(nd) = self.nodata_override
             && cogzilla_raster::exact_u64_from_f64(nd) == Some(v)
         {
@@ -1323,6 +1218,272 @@ impl<'a> BandSource<'a> {
     }
 }
 
+/// Validate source and destination bounds once up front (O(1), zero per-pixel cost)
+/// so malformed caller strides/offsets/slices never panic inside the row loops.
+#[allow(clippy::too_many_arguments)]
+fn validate_rect_copy_bounds(
+    data: &cogzilla_codec::BandData,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst_len: usize,
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+) -> bool {
+    use cogzilla_codec::BandData;
+    if copy_w == 0 || copy_h == 0 {
+        return false;
+    }
+    let Some(src_end) = ly0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(src_stride))
+        .and_then(|row| row.checked_add(lx0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return false;
+    };
+    let Some(dst_end) = dst_y0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(dst_stride))
+        .and_then(|row| row.checked_add(dst_x0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return false;
+    };
+    if dst_end > dst_len {
+        return false;
+    }
+    match data {
+        BandData::F32(slab) => src_end <= slab.len(),
+        BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::I64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
+        BandData::U64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
+        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::RgbU8Channel { rgb, channel, .. } => {
+            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
+        }
+        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
+        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
+    }
+}
+
+#[inline(always)]
+fn apply_f32_row(
+    drow: &mut [f32],
+    srow: &[f32],
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f32, f32)>,
+    reject_non_finite: bool,
+) {
+    for (d, &v) in drow.iter_mut().zip(srow) {
+        if reject_non_finite && !v.is_finite() {
+            *d = f32::NAN;
+            continue;
+        }
+        if let Some(nd) = nd_ovr
+            && f64::from(v) == nd
+        {
+            *d = f32::NAN;
+            continue;
+        }
+        *d = match scale_offset {
+            Some((sc, off)) if !v.is_nan() => v * sc + off,
+            _ => v,
+        };
+    }
+}
+
+#[inline(always)]
+fn apply_f64_row(
+    drow: &mut [f64],
+    srow: &[f64],
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
+    reject_non_finite: bool,
+) {
+    for (d, &v) in drow.iter_mut().zip(srow) {
+        if reject_non_finite && !v.is_finite() {
+            *d = f64::NAN;
+            continue;
+        }
+        if let Some(nd) = nd_ovr
+            && v == nd
+        {
+            *d = f64::NAN;
+            continue;
+        }
+        *d = match scale_offset {
+            Some((sc, off)) if !v.is_nan() => v * sc + off,
+            _ => v,
+        };
+    }
+}
+
+#[inline(always)]
+fn apply_f32_transform(
+    v: f32,
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f32, f32)>,
+    reject_non_finite: bool,
+) -> f32 {
+    if reject_non_finite && !v.is_finite() {
+        return f32::NAN;
+    }
+    if let Some(nd) = nd_ovr
+        && f64::from(v) == nd
+    {
+        return f32::NAN;
+    }
+    match scale_offset {
+        Some((sc, off)) if !v.is_nan() => v * sc + off,
+        _ => v,
+    }
+}
+
+#[inline(always)]
+fn apply_f64_to_f32_transform(
+    v64: f64,
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f32, f32)>,
+    reject_non_finite: bool,
+) -> f32 {
+    if reject_non_finite && !v64.is_finite() {
+        return f32::NAN;
+    }
+    if let Some(nd) = nd_ovr
+        && v64 == nd
+    {
+        return f32::NAN;
+    }
+    let v = v64 as f32;
+    if reject_non_finite && !v.is_finite() {
+        return f32::NAN;
+    }
+    match scale_offset {
+        Some((sc, off)) if !v.is_nan() => v * sc + off,
+        _ => v,
+    }
+}
+
+#[inline(always)]
+fn apply_f64_transform(
+    v: f64,
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
+    reject_non_finite: bool,
+) -> f64 {
+    if reject_non_finite && !v.is_finite() {
+        return f64::NAN;
+    }
+    if let Some(nd) = nd_ovr
+        && v == nd
+    {
+        return f64::NAN;
+    }
+    match scale_offset {
+        Some((sc, off)) if !v.is_nan() => v * sc + off,
+        _ => v,
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn copy_uint_slice_rect_to_f32<T: Copy + PartialEq + Into<f32>>(
+    sdata: &[T],
+    nd_t: Option<T>,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f32, f32)>,
+) {
+    if nd_t.is_none() && nd_ovr.is_none() && scale_offset.is_none() {
+        for dy in 0..copy_h {
+            let s0 = (ly0 + dy) * src_stride + lx0;
+            let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+            for (d, &s) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
+                *d = s.into();
+            }
+        }
+    } else {
+        for dy in 0..copy_h {
+            let s0 = (ly0 + dy) * src_stride + lx0;
+            let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+            for (d, &s) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
+                if nd_t == Some(s) {
+                    *d = f32::NAN;
+                    continue;
+                }
+                let v: f32 = s.into();
+                if let Some(nd) = nd_ovr
+                    && f64::from(v) == nd
+                {
+                    *d = f32::NAN;
+                    continue;
+                }
+                *d = match scale_offset {
+                    Some((sc, off)) => v * sc + off,
+                    None => v,
+                };
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn copy_uint_slice_rect_to_f64<T: Copy + PartialEq + Into<f64>>(
+    sdata: &[T],
+    nd_t: Option<T>,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst: &mut [f64],
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    nd_ovr: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
+) {
+    for dy in 0..copy_h {
+        let s0 = (ly0 + dy) * src_stride + lx0;
+        let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+        for (d, &s) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
+            if nd_t == Some(s) {
+                *d = f64::NAN;
+                continue;
+            }
+            let v: f64 = s.into();
+            if let Some(nd) = nd_ovr
+                && v == nd
+            {
+                *d = f64::NAN;
+                continue;
+            }
+            *d = match scale_offset {
+                Some((sc, off)) => v * sc + off,
+                None => v,
+            };
+        }
+    }
+}
+
 /// Copy a rectangular sub-region `(lx0..lx0+copy_w, ly0..ly0+copy_h)` from a decoded `BandData`
 /// tile into a destination `f32` buffer at `(dst_x0, dst_y0)` with `dst_stride`, applying both
 /// internal `GDAL_NODATA` and optional `nodata_override` + `(scale, offset)` using hoisted
@@ -1348,49 +1509,18 @@ pub fn copy_band_data_rect_to_f32(
 ) {
     use cogzilla_codec::BandData;
 
-    if copy_w == 0 || copy_h == 0 {
-        return;
-    }
-
-    // Validate source and destination bounds once up front (O(1), zero per-pixel cost)
-    // so malformed caller strides/offsets/slices never panic inside the row loops.
-    let Some(src_end) = ly0
-        .checked_add(copy_h - 1)
-        .and_then(|y| y.checked_mul(src_stride))
-        .and_then(|row| row.checked_add(lx0))
-        .and_then(|off| off.checked_add(copy_w))
-    else {
-        return;
-    };
-    let Some(dst_end) = dst_y0
-        .checked_add(copy_h - 1)
-        .and_then(|y| y.checked_mul(dst_stride))
-        .and_then(|row| row.checked_add(dst_x0))
-        .and_then(|off| off.checked_add(copy_w))
-    else {
-        return;
-    };
-    if dst_end > dst.len() {
-        return;
-    }
-    let src_ok = match data {
-        BandData::F32(slab) => src_end <= slab.len(),
-        BandData::F64(sdata) => src_end <= sdata.len(),
-        BandData::I64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
-        }
-        BandData::U64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
-        }
-        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
-        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
-        BandData::RgbU8Channel { rgb, channel, .. } => {
-            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
-        }
-        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
-        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
-    };
-    if !src_ok {
+    if !validate_rect_copy_bounds(
+        data,
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst.len(),
+        dst_stride,
+        dst_x0,
+        dst_y0,
+    ) {
         return;
     }
 
@@ -1409,24 +1539,13 @@ pub fn copy_band_data_rect_to_f32(
                 for dy in 0..copy_h {
                     let s0 = (ly0 + dy) * src_stride + lx0;
                     let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &v) in drow.iter_mut().zip(srow) {
-                        if reject_non_finite && !v.is_finite() {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        if let Some(nd) = nd_ovr
-                            && f64::from(v) == nd
-                        {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        *d = match scale_offset {
-                            Some((sc, off)) if !v.is_nan() => v * sc + off,
-                            _ => v,
-                        };
-                    }
+                    apply_f32_row(
+                        &mut dst[d0..d0 + copy_w],
+                        &sdata[s0..s0 + copy_w],
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
@@ -1434,9 +1553,7 @@ pub fn copy_band_data_rect_to_f32(
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let srow = &sdata[s0..s0 + copy_w];
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (d, &v64) in drow.iter_mut().zip(srow) {
+                for (d, &v64) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
                     if reject_non_finite && !v64.is_finite() {
                         *d = f32::NAN;
                         continue;
@@ -1460,111 +1577,49 @@ pub fn copy_band_data_rect_to_f32(
             }
         }
         BandData::I64 { .. } | BandData::U64 { .. } => {
-            let nd_ovr_f64 = nd_ovr;
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (dx, d) in drow.iter_mut().enumerate() {
-                    let v64 = data.get_f64(s0 + dx);
-                    if reject_non_finite && !v64.is_finite() {
-                        *d = f32::NAN;
-                        continue;
-                    }
-                    if let Some(nd) = nd_ovr_f64
-                        && v64 == nd
-                    {
-                        *d = f32::NAN;
-                        continue;
-                    }
-                    let v = v64 as f32;
-                    if reject_non_finite && !v.is_finite() {
-                        *d = f32::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) if !v.is_nan() => v * sc + off,
-                        _ => v,
-                    };
+                for (dx, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
+                    *d = apply_f64_to_f32_transform(
+                        data.get_f64(s0 + dx),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
-        BandData::U16 { data: sdata, nodata } => {
-            let nd_u16 = *nodata;
-            if nd_u16.is_none() && nd_ovr.is_none() && scale_offset.is_none() {
-                for dy in 0..copy_h {
-                    let s0 = (ly0 + dy) * src_stride + lx0;
-                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &s) in drow.iter_mut().zip(srow) {
-                        *d = s as f32;
-                    }
-                }
-            } else {
-                for dy in 0..copy_h {
-                    let s0 = (ly0 + dy) * src_stride + lx0;
-                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &s) in drow.iter_mut().zip(srow) {
-                        if nd_u16 == Some(s) {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        let v = s as f32;
-                        if let Some(nd) = nd_ovr
-                            && f64::from(v) == nd
-                        {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        *d = match scale_offset {
-                            Some((sc, off)) => v * sc + off,
-                            None => v,
-                        };
-                    }
-                }
-            }
-        }
-        BandData::U8 { data: sdata, nodata } => {
-            let nd_u8 = *nodata;
-            if nd_u8.is_none() && nd_ovr.is_none() && scale_offset.is_none() {
-                for dy in 0..copy_h {
-                    let s0 = (ly0 + dy) * src_stride + lx0;
-                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &s) in drow.iter_mut().zip(srow) {
-                        *d = s as f32;
-                    }
-                }
-            } else {
-                for dy in 0..copy_h {
-                    let s0 = (ly0 + dy) * src_stride + lx0;
-                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &s) in drow.iter_mut().zip(srow) {
-                        if nd_u8 == Some(s) {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        let v = s as f32;
-                        if let Some(nd) = nd_ovr
-                            && f64::from(v) == nd
-                        {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        *d = match scale_offset {
-                            Some((sc, off)) => v * sc + off,
-                            None => v,
-                        };
-                    }
-                }
-            }
-        }
+        BandData::U16 { data: sdata, nodata } => copy_uint_slice_rect_to_f32(
+            sdata,
+            *nodata,
+            src_stride,
+            lx0,
+            ly0,
+            copy_w,
+            copy_h,
+            dst,
+            dst_stride,
+            dst_x0,
+            dst_y0,
+            nd_ovr,
+            scale_offset,
+        ),
+        BandData::U8 { data: sdata, nodata } => copy_uint_slice_rect_to_f32(
+            sdata,
+            *nodata,
+            src_stride,
+            lx0,
+            ly0,
+            copy_w,
+            copy_h,
+            dst,
+            dst_stride,
+            dst_x0,
+            dst_y0,
+            nd_ovr,
+            scale_offset,
+        ),
         BandData::RgbU8Channel {
             rgb,
             channel,
@@ -1577,8 +1632,7 @@ pub fn copy_band_data_rect_to_f32(
                 for dy in 0..copy_h {
                     let s_base = ((ly0 + dy) * src_stride + lx0) * 3 + ch;
                     let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (i, d) in drow.iter_mut().enumerate() {
+                    for (i, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
                         *d = raw[s_base + i * 3] as f32;
                     }
                 }
@@ -1586,23 +1640,12 @@ pub fn copy_band_data_rect_to_f32(
                 for dy in 0..copy_h {
                     let s_base = ((ly0 + dy) * src_stride + lx0) * 3 + ch;
                     let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (i, d) in drow.iter_mut().enumerate() {
+                    for (i, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
                         let s = raw[s_base + i * 3];
-                        if nd_u8 == Some(s) {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        let v = s as f32;
-                        if let Some(nd) = nd_ovr
-                            && f64::from(v) == nd
-                        {
-                            *d = f32::NAN;
-                            continue;
-                        }
-                        *d = match scale_offset {
-                            Some((sc, off)) => v * sc + off,
-                            None => v,
+                        *d = if nd_u8 == Some(s) {
+                            f32::NAN
+                        } else {
+                            apply_f32_transform(s as f32, nd_ovr, scale_offset, false)
                         };
                     }
                 }
@@ -1612,23 +1655,13 @@ pub fn copy_band_data_rect_to_f32(
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (i, d) in drow.iter_mut().enumerate() {
-                    let v = data.get_f32(s0 + i);
-                    if reject_non_finite && !v.is_finite() {
-                        *d = f32::NAN;
-                        continue;
-                    }
-                    if let Some(nd) = nd_ovr
-                        && f64::from(v) == nd
-                    {
-                        *d = f32::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) if !v.is_nan() => v * sc + off,
-                        _ => v,
-                    };
+                for (i, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
+                    *d = apply_f32_transform(
+                        data.get_f32(s0 + i),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
@@ -1660,47 +1693,18 @@ pub fn copy_band_data_rect_to_f64(
 ) {
     use cogzilla_codec::BandData;
 
-    if copy_w == 0 || copy_h == 0 {
-        return;
-    }
-
-    let Some(src_end) = ly0
-        .checked_add(copy_h - 1)
-        .and_then(|y| y.checked_mul(src_stride))
-        .and_then(|row| row.checked_add(lx0))
-        .and_then(|off| off.checked_add(copy_w))
-    else {
-        return;
-    };
-    let Some(dst_end) = dst_y0
-        .checked_add(copy_h - 1)
-        .and_then(|y| y.checked_mul(dst_stride))
-        .and_then(|row| row.checked_add(dst_x0))
-        .and_then(|off| off.checked_add(copy_w))
-    else {
-        return;
-    };
-    if dst_end > dst.len() {
-        return;
-    }
-    let src_ok = match data {
-        BandData::F32(slab) => src_end <= slab.len(),
-        BandData::F64(sdata) => src_end <= sdata.len(),
-        BandData::I64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
-        }
-        BandData::U64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
-        }
-        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
-        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
-        BandData::RgbU8Channel { rgb, channel, .. } => {
-            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
-        }
-        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
-        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
-    };
-    if !src_ok {
+    if !validate_rect_copy_bounds(
+        data,
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst.len(),
+        dst_stride,
+        dst_x0,
+        dst_y0,
+    ) {
         return;
     }
 
@@ -1718,48 +1722,13 @@ pub fn copy_band_data_rect_to_f64(
                 for dy in 0..copy_h {
                     let s0 = (ly0 + dy) * src_stride + lx0;
                     let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                    let srow = &sdata[s0..s0 + copy_w];
-                    let drow = &mut dst[d0..d0 + copy_w];
-                    for (d, &v) in drow.iter_mut().zip(srow) {
-                        if reject_non_finite && !v.is_finite() {
-                            *d = f64::NAN;
-                            continue;
-                        }
-                        if let Some(nd) = nd_ovr
-                            && v == nd
-                        {
-                            *d = f64::NAN;
-                            continue;
-                        }
-                        *d = match scale_offset {
-                            Some((sc, off)) if !v.is_nan() => v * sc + off,
-                            _ => v,
-                        };
-                    }
-                }
-            }
-        }
-        BandData::I64 { .. } | BandData::U64 { .. } => {
-            for dy in 0..copy_h {
-                let s0 = (ly0 + dy) * src_stride + lx0;
-                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (dx, d) in drow.iter_mut().enumerate() {
-                    let v = data.get_f64(s0 + dx);
-                    if reject_non_finite && !v.is_finite() {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) if !v.is_nan() => v * sc + off,
-                        _ => v,
-                    };
+                    apply_f64_row(
+                        &mut dst[d0..d0 + copy_w],
+                        &sdata[s0..s0 + copy_w],
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
@@ -1768,79 +1737,46 @@ pub fn copy_band_data_rect_to_f64(
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let srow = &sdata[s0..s0 + copy_w];
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (d, &v32) in drow.iter_mut().zip(srow) {
-                    let v = f64::from(v32);
-                    if reject_non_finite && !v.is_finite() {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) if !v.is_nan() => v * sc + off,
-                        _ => v,
-                    };
+                for (d, &v32) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
+                    *d = apply_f64_transform(
+                        f64::from(v32),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
-        BandData::U16 { data: sdata, nodata } => {
-            let nd_u16 = *nodata;
-            for dy in 0..copy_h {
-                let s0 = (ly0 + dy) * src_stride + lx0;
-                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let srow = &sdata[s0..s0 + copy_w];
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (d, &s) in drow.iter_mut().zip(srow) {
-                    if nd_u16 == Some(s) {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    let v = f64::from(s);
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) => v * sc + off,
-                        None => v,
-                    };
-                }
-            }
-        }
-        BandData::U8 { data: sdata, nodata } => {
-            let nd_u8 = *nodata;
-            for dy in 0..copy_h {
-                let s0 = (ly0 + dy) * src_stride + lx0;
-                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let srow = &sdata[s0..s0 + copy_w];
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (d, &s) in drow.iter_mut().zip(srow) {
-                    if nd_u8 == Some(s) {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    let v = f64::from(s);
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) => v * sc + off,
-                        None => v,
-                    };
-                }
-            }
-        }
+        BandData::U16 { data: sdata, nodata } => copy_uint_slice_rect_to_f64(
+            sdata,
+            *nodata,
+            src_stride,
+            lx0,
+            ly0,
+            copy_w,
+            copy_h,
+            dst,
+            dst_stride,
+            dst_x0,
+            dst_y0,
+            nd_ovr,
+            scale_offset,
+        ),
+        BandData::U8 { data: sdata, nodata } => copy_uint_slice_rect_to_f64(
+            sdata,
+            *nodata,
+            src_stride,
+            lx0,
+            ly0,
+            copy_w,
+            copy_h,
+            dst,
+            dst_stride,
+            dst_x0,
+            dst_y0,
+            nd_ovr,
+            scale_offset,
+        ),
         BandData::RgbU8Channel {
             rgb,
             channel,
@@ -1852,48 +1788,30 @@ pub fn copy_band_data_rect_to_f64(
             for dy in 0..copy_h {
                 let s_base = ((ly0 + dy) * src_stride + lx0) * 3 + ch;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (i, d) in drow.iter_mut().enumerate() {
+                for (i, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
                     let s = raw[s_base + i * 3];
-                    if nd_u8 == Some(s) {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    let v = f64::from(s);
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) => v * sc + off,
-                        None => v,
+                    *d = if nd_u8 == Some(s) {
+                        f64::NAN
+                    } else {
+                        apply_f64_transform(f64::from(s), nd_ovr, scale_offset, false)
                     };
                 }
             }
         }
-        BandData::ComplexF32 { .. } | BandData::ComplexF64 { .. } => {
+        BandData::I64 { .. }
+        | BandData::U64 { .. }
+        | BandData::ComplexF32 { .. }
+        | BandData::ComplexF64 { .. } => {
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
-                let drow = &mut dst[d0..d0 + copy_w];
-                for (i, d) in drow.iter_mut().enumerate() {
-                    let v = data.get_f64(s0 + i);
-                    if reject_non_finite && !v.is_finite() {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    if let Some(nd) = nd_ovr
-                        && v == nd
-                    {
-                        *d = f64::NAN;
-                        continue;
-                    }
-                    *d = match scale_offset {
-                        Some((sc, off)) if !v.is_nan() => v * sc + off,
-                        _ => v,
-                    };
+                for (i, d) in dst[d0..d0 + copy_w].iter_mut().enumerate() {
+                    *d = apply_f64_transform(
+                        data.get_f64(s0 + i),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }

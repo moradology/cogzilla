@@ -229,16 +229,6 @@ impl GeoTiffSpec<'_> {
     }
 }
 
-const fn tiff_type_size(ty: u16) -> u64 {
-    match ty {
-        TYPE_ASCII => 1,
-        TYPE_SHORT => 2,
-        TYPE_LONG => 4,
-        TYPE_DOUBLE | TYPE_LONG8 => 8,
-        _ => 0,
-    }
-}
-
 /// A single IFD tag entry before serialization.
 enum TagData {
     Inline([u8; 8]),
@@ -278,6 +268,20 @@ struct WrittenIfdPatches {
     count: usize,
 }
 
+impl WrittenIfdPatches {
+    fn backpatch(
+        &self,
+        buf: &mut [u8],
+        offsets: &[u64],
+        counts: &[u64],
+    ) -> Result<(), cogzilla_codec::CodecError> {
+        debug_assert_eq!(offsets.len(), self.count);
+        debug_assert_eq!(counts.len(), self.count);
+        backpatch_u64s(buf, self.offsets_at, self.elem_bytes, offsets)?;
+        backpatch_u64s(buf, self.counts_at, self.elem_bytes, counts)
+    }
+}
+
 impl IfdBuilder {
     fn new(is_bigtiff: bool) -> Self {
         Self {
@@ -288,6 +292,23 @@ impl IfdBuilder {
 
     fn inline_limit(&self) -> usize {
         if self.is_bigtiff { 8 } else { 4 }
+    }
+
+    fn table_bytes(&self) -> usize {
+        if self.is_bigtiff {
+            8 + 20 * self.entries.len() + 8
+        } else {
+            2 + 12 * self.entries.len() + 4
+        }
+    }
+
+    #[inline]
+    fn put_word(&self, buf: &mut BytesMut, v: u64) {
+        if self.is_bigtiff {
+            buf.put_u64_le(v);
+        } else {
+            buf.put_u32_le(v as u32);
+        }
     }
 
     fn push_raw(&mut self, tag: u16, ty: u16, count: u64, payload: Vec<u8>) {
@@ -355,7 +376,6 @@ impl IfdBuilder {
         } else {
             (TYPE_LONG, 4usize)
         };
-        let _ = tiff_type_size(ty);
         self.entries.push(IfdEntry {
             tag,
             ty,
@@ -371,11 +391,6 @@ impl IfdBuilder {
     /// Total serialized byte footprint of this IFD (entry table + next-IFD pointer + out-of-line
     /// values, padded so the following section starts on an even word boundary).
     fn serialized_bytes(&self) -> usize {
-        let header_bytes = if self.is_bigtiff {
-            8 + 20 * self.entries.len() + 8
-        } else {
-            2 + 12 * self.entries.len() + 4
-        };
         let inline_limit = self.inline_limit();
         let mut ool = 0usize;
         for e in &self.entries {
@@ -394,7 +409,7 @@ impl IfdBuilder {
                 }
             }
         }
-        header_bytes + ool
+        self.table_bytes() + ool
     }
 
     /// Write this IFD and its out-of-line payload starting at `buf.len()`, returning patch
@@ -402,13 +417,7 @@ impl IfdBuilder {
     fn write_into(&self, buf: &mut BytesMut, next_ifd: u64) -> WrittenIfdPatches {
         let ifd_start = buf.len() as u64;
         let inline_limit = self.inline_limit();
-        let entry_size = if self.is_bigtiff { 20usize } else { 12usize };
-        let table_bytes = if self.is_bigtiff {
-            8 + entry_size * self.entries.len() + 8
-        } else {
-            2 + entry_size * self.entries.len() + 4
-        };
-        let mut ool_cursor = ifd_start + table_bytes as u64;
+        let mut ool_cursor = ifd_start + self.table_bytes() as u64;
 
         if self.is_bigtiff {
             buf.put_u64_le(self.entries.len() as u64);
@@ -418,28 +427,20 @@ impl IfdBuilder {
 
         let mut offsets_at = 0u64;
         let mut counts_at = 0u64;
-        let mut patch_elem_bytes = if self.is_bigtiff { 8 } else { 4 };
+        let mut patch_elem_bytes = inline_limit;
         let mut patch_count = 0usize;
 
         for e in &self.entries {
             buf.put_u16_le(e.tag);
             buf.put_u16_le(e.ty);
-            if self.is_bigtiff {
-                buf.put_u64_le(e.count);
-            } else {
-                buf.put_u32_le(e.count as u32);
-            }
+            self.put_word(buf, e.count);
             let val_field_at = buf.len() as u64;
             match &e.data {
                 TagData::Inline(arr) => {
                     buf.put_slice(&arr[..inline_limit]);
                 }
                 TagData::OutOfLine(bytes) => {
-                    if self.is_bigtiff {
-                        buf.put_u64_le(ool_cursor);
-                    } else {
-                        buf.put_u32_le(ool_cursor as u32);
-                    }
+                    self.put_word(buf, ool_cursor);
                     ool_cursor += bytes.len().next_multiple_of(2) as u64;
                 }
                 TagData::PatchSlots {
@@ -451,15 +452,11 @@ impl IfdBuilder {
                     patch_elem_bytes = *elem_bytes;
                     patch_count = *count;
                     let target_at = if total <= inline_limit {
-                        buf.extend_from_slice(&vec![0u8; inline_limit]);
+                        buf.put_slice(&[0u8; 8][..inline_limit]);
                         val_field_at
                     } else {
                         let at = ool_cursor;
-                        if self.is_bigtiff {
-                            buf.put_u64_le(at);
-                        } else {
-                            buf.put_u32_le(at as u32);
-                        }
+                        self.put_word(buf, at);
                         ool_cursor += total.next_multiple_of(2) as u64;
                         at
                     };
@@ -471,11 +468,7 @@ impl IfdBuilder {
             }
         }
 
-        if self.is_bigtiff {
-            buf.put_u64_le(next_ifd);
-        } else {
-            buf.put_u32_le(next_ifd as u32);
-        }
+        self.put_word(buf, next_ifd);
 
         // Write out-of-line tag payloads (word-aligned).
         for e in &self.entries {
@@ -747,8 +740,8 @@ fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
     dst
 }
 
-/// Compress (without predictor) and append a packed 1-bit mask strip or tile into `out_buf`.
-fn encode_and_append_mask_chunk(
+/// Compress (without predictor) and append a raw strip or tile payload into `out_buf`.
+fn compress_and_append_chunk(
     packed: &[u8],
     options: GeoTiffWriteOptions,
     comp_scratch: &mut Vec<u8>,
@@ -843,26 +836,7 @@ fn encode_and_append_chunk(
         }
     }
 
-    let offset = out_buf.len() as u64;
-    match options.compression {
-        Compression::None => {
-            out_buf.put_slice(tile_buf);
-            Ok((offset, tile_buf.len() as u64))
-        }
-        Compression::Deflate => {
-            cogzilla_codec::compress_zlib_into(tile_buf, comp_scratch)?;
-            out_buf.put_slice(comp_scratch);
-            Ok((offset, comp_scratch.len() as u64))
-        }
-        Compression::Zstd => {
-            cogzilla_codec::compress_zstd_into(tile_buf, options.zstd_level, comp_scratch)?;
-            out_buf.put_slice(comp_scratch);
-            Ok((offset, comp_scratch.len() as u64))
-        }
-        other => Err(cogzilla_codec::CodecError::Unsupported(format!(
-            "GeoTIFF writer does not support compression {other:?}"
-        ))),
-    }
+    compress_and_append_chunk(tile_buf, options, comp_scratch, out_buf)
 }
 
 /// Sample pad bytes (up to 8 bytes) for right/bottom partial-tile padding.
@@ -882,57 +856,25 @@ fn nodata_pad_sample(spec: &GeoTiffSpec<'_>) -> [u8; 8] {
         };
     }
     let mut out = [0u8; 8];
+    macro_rules! parse_le {
+        ($ty:ty) => {
+            if let Ok(v) = trimmed.parse::<$ty>() {
+                let b = v.to_le_bytes();
+                out[..b.len()].copy_from_slice(&b);
+            }
+        };
+    }
     match spec.sample {
-        GeoTiffSample::U8 => {
-            if let Ok(v) = trimmed.parse::<u8>() {
-                out[0] = v;
-            }
-        }
-        GeoTiffSample::I8 => {
-            if let Ok(v) = trimmed.parse::<i8>() {
-                out[0] = v as u8;
-            }
-        }
-        GeoTiffSample::U16 => {
-            if let Ok(v) = trimmed.parse::<u16>() {
-                out[..2].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::I16 => {
-            if let Ok(v) = trimmed.parse::<i16>() {
-                out[..2].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::U32 => {
-            if let Ok(v) = trimmed.parse::<u32>() {
-                out[..4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::I32 => {
-            if let Ok(v) = trimmed.parse::<i32>() {
-                out[..4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::U64 => {
-            if let Ok(v) = trimmed.parse::<u64>() {
-                out.copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::I64 => {
-            if let Ok(v) = trimmed.parse::<i64>() {
-                out.copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::F32 => {
-            if let Ok(v) = trimmed.parse::<f32>() {
-                out[..4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        GeoTiffSample::F64 => {
-            if let Ok(v) = trimmed.parse::<f64>() {
-                out.copy_from_slice(&v.to_le_bytes());
-            }
-        }
+        GeoTiffSample::U8 => parse_le!(u8),
+        GeoTiffSample::I8 => parse_le!(i8),
+        GeoTiffSample::U16 => parse_le!(u16),
+        GeoTiffSample::I16 => parse_le!(i16),
+        GeoTiffSample::U32 => parse_le!(u32),
+        GeoTiffSample::I32 => parse_le!(i32),
+        GeoTiffSample::U64 => parse_le!(u64),
+        GeoTiffSample::I64 => parse_le!(i64),
+        GeoTiffSample::F32 => parse_le!(f32),
+        GeoTiffSample::F64 => parse_le!(f64),
     }
     out
 }
@@ -1326,24 +1268,13 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             let valid_h = lh.saturating_sub(y0).min(ts as usize);
             let tile_row_bytes = (ts as usize) * sample_bytes;
             let copy_bytes = valid_w * sample_bytes;
-            if planar {
-                let lp_stride = lw * lh * bw;
-                let plane_off = (band as usize) * lp_stride;
-                let lrow_bytes = lw * bw;
-                for row in 0..valid_h {
-                    let src_off = plane_off + (y0 + row) * lrow_bytes + x0 * bw;
-                    let dst_off = row * tile_row_bytes;
-                    dst[dst_off..dst_off + copy_bytes]
-                        .copy_from_slice(&src[src_off..src_off + copy_bytes]);
-                }
-            } else {
-                let lrow_bytes = lw * bands * bw;
-                for row in 0..valid_h {
-                    let src_off = (y0 + row) * lrow_bytes + x0 * sample_bytes;
-                    let dst_off = row * tile_row_bytes;
-                    dst[dst_off..dst_off + copy_bytes]
-                        .copy_from_slice(&src[src_off..src_off + copy_bytes]);
-                }
+            let plane_off = if planar { (band as usize) * lw * lh * bw } else { 0 };
+            let lrow_bytes = lw * sample_bytes;
+            for row in 0..valid_h {
+                let src_off = plane_off + (y0 + row) * lrow_bytes + x0 * sample_bytes;
+                let dst_off = row * tile_row_bytes;
+                dst[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&src[src_off..src_off + copy_bytes]);
             }
         };
 
@@ -1427,29 +1358,16 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         }
         if let Some(ref mask_px) = internal_mask {
             let packed = pack_1bit_mask_rows(mask_px, spec.width as usize, spec.height as usize);
-            mask_loc = Some(encode_and_append_mask_chunk(&packed, options, comp, &mut out)?);
+            mask_loc = Some(compress_and_append_chunk(&packed, options, comp, &mut out)?);
         }
         Ok(())
     })?;
 
-    backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets)?;
-    backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts)?;
+    patches.backpatch(&mut out, &offsets, &counts)?;
     if let (Some(mp), Some((moff, mcnt))) = (mask_patches, mask_loc) {
-        backpatch_u64s(&mut out, mp.offsets_at, mp.elem_bytes, &[moff])?;
-        backpatch_u64s(&mut out, mp.counts_at, mp.elem_bytes, &[mcnt])?;
+        mp.backpatch(&mut out, &[moff], &[mcnt])?;
     }
-    let _ = (plane_stride_hint(spec), row_stride_hint(spec));
     Ok(out.freeze())
-}
-
-#[inline]
-const fn plane_stride_hint(_spec: &GeoTiffSpec<'_>) -> usize {
-    0
-}
-
-#[inline]
-const fn row_stride_hint(_spec: &GeoTiffSpec<'_>) -> usize {
-    0
 }
 
 /// Fallible tiled COG writer where `fill_tile(tx, ty, band, tile_buf)` populates the valid
@@ -1651,10 +1569,7 @@ where
             }
 
             let data_patch_idx = if mask_levels.is_some() { level * 2 } else { level };
-            let patches = &patches_all[data_patch_idx];
-            debug_assert_eq!(offsets.len(), patches.count);
-            backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets)?;
-            backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts)?;
+            patches_all[data_patch_idx].backpatch(&mut out, &offsets, &counts)?;
 
             if let Some(masks) = mask_levels {
                 let level_mask = &masks[level];
@@ -1677,15 +1592,12 @@ where
                         }
                         let packed = pack_1bit_mask_rows(&tile_mask_px, ts_us, ts_us);
                         let (off, cnt) =
-                            encode_and_append_mask_chunk(&packed, options, comp_buf, &mut out)?;
+                            compress_and_append_chunk(&packed, options, comp_buf, &mut out)?;
                         m_offsets.push(off);
                         m_counts.push(cnt);
                     }
                 }
-                let m_patches = &patches_all[data_patch_idx + 1];
-                debug_assert_eq!(m_offsets.len(), m_patches.count);
-                backpatch_u64s(&mut out, m_patches.offsets_at, m_patches.elem_bytes, &m_offsets)?;
-                backpatch_u64s(&mut out, m_patches.counts_at, m_patches.elem_bytes, &m_counts)?;
+                patches_all[data_patch_idx + 1].backpatch(&mut out, &m_offsets, &m_counts)?;
             }
         }
         Ok(())
@@ -1764,53 +1676,46 @@ fn parse_overview_nodata(sample: GeoTiffSample, nodata: Option<&str>) -> Overvie
         }
     };
 
+    let u_cap = match sample {
+        GeoTiffSample::U8 => Some(u64::from(u8::MAX)),
+        GeoTiffSample::U16 => Some(u64::from(u16::MAX)),
+        GeoTiffSample::U32 => Some(u64::from(u32::MAX)),
+        GeoTiffSample::U64 => Some(u64::MAX),
+        _ => None,
+    };
+    if let Some(max) = u_cap {
+        return parse_u64_exact()
+            .filter(|&v| v <= max)
+            .map_or(OverviewNodata::None, OverviewNodata::U64);
+    }
+    let i_range = match sample {
+        GeoTiffSample::I8 => Some(i64::from(i8::MIN)..=i64::from(i8::MAX)),
+        GeoTiffSample::I16 => Some(i64::from(i16::MIN)..=i64::from(i16::MAX)),
+        GeoTiffSample::I32 => Some(i64::from(i32::MIN)..=i64::from(i32::MAX)),
+        GeoTiffSample::I64 => Some(i64::MIN..=i64::MAX),
+        _ => None,
+    };
+    if let Some(range) = i_range {
+        return parse_i64_exact()
+            .filter(|v| range.contains(v))
+            .map_or(OverviewNodata::None, OverviewNodata::I64);
+    }
     match sample {
-        GeoTiffSample::U8 => parse_u64_exact()
-            .filter(|&v| v <= u64::from(u8::MAX))
-            .map_or(OverviewNodata::None, OverviewNodata::U64),
-        GeoTiffSample::U16 => parse_u64_exact()
-            .filter(|&v| v <= u64::from(u16::MAX))
-            .map_or(OverviewNodata::None, OverviewNodata::U64),
-        GeoTiffSample::U32 => parse_u64_exact()
-            .filter(|&v| v <= u64::from(u32::MAX))
-            .map_or(OverviewNodata::None, OverviewNodata::U64),
-        GeoTiffSample::U64 => {
-            parse_u64_exact().map_or(OverviewNodata::None, OverviewNodata::U64)
-        }
-        GeoTiffSample::I8 => parse_i64_exact()
-            .filter(|&v| (i64::from(i8::MIN)..=i64::from(i8::MAX)).contains(&v))
-            .map_or(OverviewNodata::None, OverviewNodata::I64),
-        GeoTiffSample::I16 => parse_i64_exact()
-            .filter(|&v| (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v))
-            .map_or(OverviewNodata::None, OverviewNodata::I64),
-        GeoTiffSample::I32 => parse_i64_exact()
-            .filter(|&v| (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v))
-            .map_or(OverviewNodata::None, OverviewNodata::I64),
-        GeoTiffSample::I64 => {
-            parse_i64_exact().map_or(OverviewNodata::None, OverviewNodata::I64)
-        }
         GeoTiffSample::F32 => trimmed
             .parse::<f32>()
             .ok()
             .or_else(|| crate::parse_gdal_nodata(trimmed).map(|v| v as f32))
             .map_or(OverviewNodata::None, |v| {
-                if v.is_nan() {
-                    OverviewNodata::Nan
-                } else {
-                    OverviewNodata::F32(v)
-                }
+                if v.is_nan() { OverviewNodata::Nan } else { OverviewNodata::F32(v) }
             }),
         GeoTiffSample::F64 => trimmed
             .parse::<f64>()
             .ok()
             .or_else(|| crate::parse_gdal_nodata(trimmed))
             .map_or(OverviewNodata::None, |v| {
-                if v.is_nan() {
-                    OverviewNodata::Nan
-                } else {
-                    OverviewNodata::F64(v)
-                }
+                if v.is_nan() { OverviewNodata::Nan } else { OverviewNodata::F64(v) }
             }),
+        _ => unreachable!(),
     }
 }
 
