@@ -957,32 +957,33 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
     if let RenderStyle::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
         let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, halo);
-        let mut comp_pairs = Vec::with_capacity(2);
-        for &b1 in bands_1based {
-            let src_band = slot_band_at(asset_bands, b1);
-            let slot = &slots[(b1 - 1) as usize];
-            let slot_params = SlotPlaneParams {
-                src_band,
-                eff_bbox: pad_bbox,
-                eff_crs,
-                w: pw,
-                h: ph,
-                poly_mask: None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                native_preview: false,
-            };
-            let re = slot
-                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Real))
+        let comp_pairs: Vec<(Vec<f32>, Vec<f32>)> = futures_util::future::try_join_all(
+            bands_1based.iter().map(|&b1| async move {
+                let src_band = slot_band_at(asset_bands, b1);
+                let slot = &slots[(b1 - 1) as usize];
+                let slot_params = SlotPlaneParams {
+                    src_band,
+                    eff_bbox: pad_bbox,
+                    eff_crs,
+                    w: pw,
+                    h: ph,
+                    poly_mask: None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    native_preview: false,
+                };
+                let (re, im) = futures_util::future::try_join(
+                    slot.sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Real)),
+                    slot.sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Imag)),
+                )
                 .await?;
-            let im = slot
-                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Imag))
-                .await?;
-            comp_pairs.push((re, im));
-        }
+                Ok::<_, TilerError>((re, im))
+            }),
+        )
+        .await?;
         let mut coh = cogzilla_kernel::eval_coherence_plane(
             &comp_pairs[0].0, &comp_pairs[0].1, &comp_pairs[1].0, &comp_pairs[1].1, w, h, halo,
         );
@@ -991,15 +992,15 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         }
         planes.push((0, coh));
     } else {
-        for &b1 in &needed {
-            let src_band = slot_band_at(asset_bands, b1);
-            let slot = &slots[(b1 - 1) as usize];
-            let vals = if any_halo > 0 {
-                let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
-                let padded = slot
-                    .sample_plane_preleased(
-                        ctx,
-                        &SlotPlaneParams {
+        let fetched: Vec<(u16, Vec<f32>)> = futures_util::future::try_join_all(
+            needed.iter().map(|&b1| {
+                let halo_poly_keep = halo_poly_keep.as_ref();
+                async move {
+                    let src_band = slot_band_at(asset_bands, b1);
+                    let slot = &slots[(b1 - 1) as usize];
+                    let vals = if any_halo > 0 {
+                        let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
+                        let params = SlotPlaneParams {
                             src_band,
                             eff_bbox: pad_bbox,
                             eff_crs,
@@ -1012,43 +1013,41 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
                             sub_unscale,
                             ortho,
                             native_preview: false,
-                        },
-                        None,
-                    )
-                    .await?;
-                if let Some((_, filter_alg)) = speckle_cfg {
-                    let mut filtered =
-                        cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
-                    if let Some(ref keep) = halo_poly_keep {
-                        apply_bool_mask_nan(&mut filtered, keep);
-                    }
-                    filtered
-                } else {
-                    padded
+                        };
+                        let padded = slot.sample_plane_preleased(ctx, &params, None).await?;
+                        if let Some((_, filter_alg)) = speckle_cfg {
+                            let mut filtered =
+                                cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
+                            if let Some(keep) = halo_poly_keep {
+                                apply_bool_mask_nan(&mut filtered, keep);
+                            }
+                            filtered
+                        } else {
+                            padded
+                        }
+                    } else {
+                        let params = SlotPlaneParams {
+                            src_band,
+                            eff_bbox,
+                            eff_crs,
+                            w,
+                            h,
+                            poly_mask,
+                            resample,
+                            nodata_override,
+                            return_mask,
+                            sub_unscale,
+                            ortho,
+                            native_preview: native_preview && slots.len() == 1,
+                        };
+                        slot.sample_plane_preleased(ctx, &params, slot_complex_mode).await?
+                    };
+                    Ok::<_, TilerError>((b1, vals))
                 }
-            } else {
-                slot.sample_plane_preleased(
-                    ctx,
-                    &SlotPlaneParams {
-                        src_band,
-                        eff_bbox,
-                        eff_crs,
-                        w,
-                        h,
-                        poly_mask,
-                        resample,
-                        nodata_override,
-                        return_mask,
-                        sub_unscale,
-                        ortho,
-                        native_preview: native_preview && slots.len() == 1,
-                    },
-                    slot_complex_mode,
-                )
-                .await?
-            };
-            planes.push((b1, vals));
-        }
+            }),
+        )
+        .await?;
+        planes.extend(fetched);
     }
 
     let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
