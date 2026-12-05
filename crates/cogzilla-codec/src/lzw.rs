@@ -86,10 +86,9 @@ impl LzwDecoder {
             Some(((chunk << bit_off) >> (64 - code_bits)) as u16)
         }
 
-        // Emit one normal code (`code < next_code && (code & !1) != CLEAR_CODE`) when
-        // `prev_code != CLEAR_CODE` is already guaranteed.
-        macro_rules! emit_normal_12 {
-            ($code:expr, $insert_table:expr) => {{
+        // The 12-bit batch has a fixed code width and can skip dictionary insertion once full.
+        macro_rules! emit_normal {
+            ($code:expr, insert: $insert_table:expr, grow_width: $variable_width:expr) => {{
                 // SAFETY: Caller verified `$code < next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked($code as usize) };
                 let len = (entry >> 48) as usize;
@@ -150,6 +149,10 @@ impl LzwDecoder {
                     // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
+                    if $variable_width && next_code == max_code && code_bits < 12 {
+                        code_bits += 1;
+                        max_code = (1u16 << code_bits) - 1;
+                    }
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
@@ -190,15 +193,15 @@ impl LzwDecoder {
                         && (c3 & !1) != CLEAR_CODE
                     {
                         if (next_code as usize) == MAX_TABLE {
-                            emit_normal_12!(c0, false);
-                            emit_normal_12!(c1, false);
-                            emit_normal_12!(c2, false);
-                            emit_normal_12!(c3, false);
+                            emit_normal!(c0, insert: false, grow_width: false);
+                            emit_normal!(c1, insert: false, grow_width: false);
+                            emit_normal!(c2, insert: false, grow_width: false);
+                            emit_normal!(c3, insert: false, grow_width: false);
                         } else {
-                            emit_normal_12!(c0, true);
-                            emit_normal_12!(c1, true);
-                            emit_normal_12!(c2, true);
-                            emit_normal_12!(c3, true);
+                            emit_normal!(c0, insert: true, grow_width: false);
+                            emit_normal!(c1, insert: true, grow_width: false);
+                            emit_normal!(c2, insert: true, grow_width: false);
+                            emit_normal!(c3, insert: true, grow_width: false);
                         }
                         prev_code = c3;
                         bit_pos += 48;
@@ -221,77 +224,8 @@ impl LzwDecoder {
             bit_pos += code_bits as usize;
 
             if code < next_code && (code & !1) != CLEAR_CODE {
-                // SAFETY: `code < next_code <= MAX_TABLE == entries.len()`.
-                let entry = unsafe { *entries.get_unchecked(code as usize) };
-                let len = (entry >> 48) as usize;
-                let first = entry as u8;
-
-                if len <= 6 {
-                    if out_pos + 8 <= out_len {
-                        // SAFETY: `out_pos + 8 <= out_len` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
-                        unsafe {
-                            (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry);
-                        }
-                    } else {
-                        let avail = (out_len - out_pos).min(len);
-                        let bytes = entry.to_le_bytes();
-                        // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                bytes.as_ptr(),
-                                out_ptr.add(out_pos),
-                                avail,
-                            );
-                        }
-                        if avail < len {
-                            return Ok(out_len);
-                        }
-                    }
-                } else if out_pos + len <= out_len {
-                    let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
-                    // SAFETY: Dictionary entry `off..off+len` precedes `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            out_ptr.add(off),
-                            out_ptr.add(out_pos),
-                            len,
-                        );
-                    }
-                } else {
-                    let avail = out_len - out_pos;
-                    let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
-                    // SAFETY: Dictionary entry `off..off+avail` precedes `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            out_ptr.add(off),
-                            out_ptr.add(out_pos),
-                            avail,
-                        );
-                    }
-                    return Ok(out_len);
-                }
-
-                if prev_code != CLEAR_CODE && (next_code as usize) < MAX_TABLE {
-                    let prev_len = prev_entry >> 48;
-                    let new_entry = if prev_len < 6 {
-                        (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
-                    } else {
-                        ((prev_len + 1) << 48)
-                            | ((prev_out_pos as u64) << 16)
-                            | (prev_entry & 0xFF)
-                    };
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
-                }
-                prev_out_pos = out_pos;
-                prev_entry = entry;
+                emit_normal!(code, insert: prev_code != CLEAR_CODE, grow_width: true);
                 prev_code = code;
-                out_pos += len;
                 continue;
             }
 
