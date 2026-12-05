@@ -137,46 +137,8 @@ fn try_build_grid2d_plan<const N: usize>(
         }
     }
 
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let last = GRID_DIM - 1;
-    let t_edge = ((cell_px - 1.0) / cell_px) as f32;
-    let mut track = |uu: f32, vv: f32| {
-        min_u = min_u.min(uu);
-        max_u = max_u.max(uu);
-        min_v = min_v.min(vv);
-        max_v = max_v.max(vv);
-    };
-    for gy in 0..last {
-        for gx in 0..last {
-            track(grid_u[gy * GRID_DIM + gx], grid_v[gy * GRID_DIM + gx]);
-        }
-        let i0 = gy * GRID_DIM + (last - 1);
-        let i1 = gy * GRID_DIM + last;
-        track(
-            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
-            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
-        );
-    }
-    for gx in 0..last {
-        let i0 = (last - 1) * GRID_DIM + gx;
-        let i1 = last * GRID_DIM + gx;
-        track(
-            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
-            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
-        );
-    }
-    let c00 = (last - 1) * GRID_DIM + (last - 1);
-    let c10 = (last - 1) * GRID_DIM + last;
-    let c01 = last * GRID_DIM + (last - 1);
-    let c11 = last * GRID_DIM + last;
-    let u_top = grid_u[c00] + t_edge * (grid_u[c10] - grid_u[c00]);
-    let u_bot = grid_u[c01] + t_edge * (grid_u[c11] - grid_u[c01]);
-    let v_top = grid_v[c00] + t_edge * (grid_v[c10] - grid_v[c00]);
-    let v_bot = grid_v[c01] + t_edge * (grid_v[c11] - grid_v[c01]);
-    track(u_top + t_edge * (u_bot - u_top), v_top + t_edge * (v_bot - v_top));
+    let [min_u, min_v, max_u, max_v] =
+        cogzilla_proj::plan::grid2d_sample_bounds::<N>(&grid_u, &grid_v);
 
     if !min_u.is_finite()
         || max_u < -0.5
