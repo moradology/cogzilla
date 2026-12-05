@@ -191,6 +191,7 @@ impl RawChw {
 /// Single contiguous `(C, H, W)` typed allocation for homogeneous multi-band reads,
 /// guaranteeing zero-copy handoff to `cogzilla-py` (`PyArray3`, `__dlpack__`; #859)
 /// and SafeTensors (#858).
+#[derive(Clone)]
 pub enum RasterPlanes {
     Bool(Vec<u8>),
     U8(Vec<u8>),
@@ -250,6 +251,48 @@ impl RasterPlanes {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// View the contiguous native-endian byte representation of all stored samples.
+    pub fn as_raw_bytes(&self) -> &[u8] {
+        use cogzilla_raster::slab::pod_slice_as_bytes;
+        use half::slice::HalfFloatSliceExt;
+        match self {
+            Self::Bool(v) | Self::U8(v) => v.as_slice(),
+            Self::I8(v) => pod_slice_as_bytes(v),
+            Self::U16(v) => pod_slice_as_bytes(v),
+            Self::I16(v) => pod_slice_as_bytes(v),
+            Self::U32(v) => pod_slice_as_bytes(v),
+            Self::I32(v) => pod_slice_as_bytes(v),
+            Self::U64(v) => pod_slice_as_bytes(v),
+            Self::I64(v) => pod_slice_as_bytes(v),
+            Self::F16(v) => pod_slice_as_bytes(v.reinterpret_cast()),
+            Self::F32(s) => pod_slice_as_bytes(s.as_slice()),
+            Self::F64(v) => pod_slice_as_bytes(v),
+            Self::ComplexF32(v) => pod_slice_as_bytes(v),
+            Self::ComplexF64(v) => pod_slice_as_bytes(v),
+        }
+    }
+
+    /// View the mutable contiguous native-endian byte representation of all stored samples.
+    pub fn as_mut_raw_bytes(&mut self) -> &mut [u8] {
+        use cogzilla_raster::slab::pod_slice_as_bytes_mut;
+        use half::slice::HalfFloatSliceExt;
+        match self {
+            Self::Bool(v) | Self::U8(v) => v.as_mut_slice(),
+            Self::I8(v) => pod_slice_as_bytes_mut(v),
+            Self::U16(v) => pod_slice_as_bytes_mut(v),
+            Self::I16(v) => pod_slice_as_bytes_mut(v),
+            Self::U32(v) => pod_slice_as_bytes_mut(v),
+            Self::I32(v) => pod_slice_as_bytes_mut(v),
+            Self::U64(v) => pod_slice_as_bytes_mut(v),
+            Self::I64(v) => pod_slice_as_bytes_mut(v),
+            Self::F16(v) => pod_slice_as_bytes_mut(v.reinterpret_cast_mut()),
+            Self::F32(s) => pod_slice_as_bytes_mut(s.as_mut_slice()),
+            Self::F64(v) => pod_slice_as_bytes_mut(v),
+            Self::ComplexF32(v) => pod_slice_as_bytes_mut(v),
+            Self::ComplexF64(v) => pod_slice_as_bytes_mut(v),
+        }
     }
 
     pub fn as_f32_slice(&self) -> Option<&[f32]> {

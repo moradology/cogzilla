@@ -33,22 +33,7 @@ impl PyRasterArray {
 
     fn dtype_name(&self) -> &'static str {
         match &self.buf.storage {
-            RasterStorage::ContiguousChw { data, .. } => match data {
-                RasterPlanes::Bool(_) => "bool",
-                RasterPlanes::U8(_) => "uint8",
-                RasterPlanes::I8(_) => "int8",
-                RasterPlanes::U16(_) => "uint16",
-                RasterPlanes::I16(_) => "int16",
-                RasterPlanes::U32(_) => "uint32",
-                RasterPlanes::I32(_) => "int32",
-                RasterPlanes::U64(_) => "uint64",
-                RasterPlanes::I64(_) => "int64",
-                RasterPlanes::F16(_) => "float16",
-                RasterPlanes::F32(_) => "float32",
-                RasterPlanes::F64(_) => "float64",
-                RasterPlanes::ComplexF32(_) => "complex64",
-                RasterPlanes::ComplexF64(_) => "complex128",
-            },
+            RasterStorage::ContiguousChw { data, .. } => data.sample_type().numpy_name(),
             RasterStorage::Heterogeneous(_) => "float32",
         }
     }
