@@ -60,6 +60,8 @@ use std::future::Future;
 pub mod compact;
 pub mod encoding;
 pub mod file;
+#[doc(hidden)]
+pub mod fixture;
 pub mod geoparquet;
 pub mod metadata;
 pub mod writer;
