@@ -25,13 +25,12 @@ use super::encoding::{
     MosaicColormap, encode_picture, npy_array, paint_bands, png_of_16_bits, rescale_byte,
 };
 use super::warp_io::{
-    ResampledPlanesParams, WarpNearestParams, resampled_planes, resampled_planes_f64, warp_nearest,
-    warp_nearest_f64,
+    PlaneFloat, ResampledPlanesParams, WarpNearestParams, resampled_planes_typed,
+    warp_nearest_typed,
 };
 use super::warp_math::{
-    AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, band_math, band_math_f64,
-    engine_gathers_too_little, fold_within_limits_with_score_bands, in_raster_type,
-    in_raster_type_f64, part_dims, resize_nearest, warped_resolution,
+    AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, engine_gathers_too_little,
+    fold_within_limits_with_score_bands, part_dims, resize_nearest, warped_resolution,
 };
 
 /// The most values, bands times pixels, one item's assets may be read into for an image.
@@ -144,70 +143,60 @@ impl Window {
         }
     }
 
-    /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
-    pub async fn read<S: CogBlockStore>(
+    async fn read_typed<T: PlaneFloat, S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
-    ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
+    ) -> Result<(Vec<Vec<T>>, SampleType), TilerError> {
         let WindowReadParams {
-            href,
-            bands_1based,
-            resampling,
-            reproject,
-            max_values,
-            pool,
-            nodata,
+            href, bands_1based, resampling, reproject, max_values, pool, nodata,
         } = *p;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
                 let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
-                let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
-                    if nodata.is_some()
-                        || !matches!(request.tile_size, 256 | 512)
-                        || engine_gathers_too_little(&crs, &cog, resample, request.tile.z)
-                    {
-                        let full = cog.index.full_res();
-                        let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
-                        let (w, s, e, n) = tile_bounds_3857(request.tile);
-                        let side = request.tile_size as usize;
-                        if wanted.len() * side * side > max_values {
-                            return Err(TilerError::BadRequest(format!(
-                                "{} bands of an asset are too many to hold for a tile; choose fewer with `bidx`",
-                                wanted.len()
-                            )));
-                        }
-                        let planes = match resampled_planes(
-                            tiler,
-                            &ResampledPlanesParams {
-                                cog: &cog,
-                                bounds: [w, s, e, n],
-                                mercator: true,
-                                size: (side, side),
-                                bands: &wanted,
-                                shape: None,
-                                resample,
-                                unscale: request.unscale,
-                                nodata,
-                            },
-                        )
-                        .await
-                        {
-                            Ok(planes) => planes,
-                            Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; side * side]; wanted.len()],
-                            Err(e) => return Err(e),
-                        };
-                        return Ok((in_raster_type(planes, full.sample_type, request.unscale), full.sample_type));
-                    }
-                    let (planes, sample_type) = tiler.raster_planes(href, bands_1based, request, resampling, reproject, nodata).await?;
-                    return Ok((in_raster_type(planes, sample_type, request.unscale), sample_type));
-                };
                 let full = cog.index.full_res();
                 let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
                 let (w, s, e, n) = tile_bounds_3857(request.tile);
                 let side = request.tile_size as usize;
+                let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
+                    if T::USE_RASTER_PLANES_FAST_PATH
+                        && nodata.is_none()
+                        && matches!(request.tile_size, 256 | 512)
+                        && !engine_gathers_too_little(&crs, &cog, resample, request.tile.z)
+                    {
+                        let (planes, sample_type) = tiler.raster_planes(href, bands_1based, request, resampling, reproject, nodata).await?;
+                        return Ok((T::in_raster_type(T::from_f32_planes(planes), sample_type, request.unscale), sample_type));
+                    }
+                    if wanted.len() * side * side > max_values {
+                        return Err(TilerError::BadRequest(format!(
+                            "{} bands of an asset are too many to hold for a tile; choose fewer with `bidx`",
+                            wanted.len()
+                        )));
+                    }
+                    let planes = match resampled_planes_typed::<T, S>(
+                        tiler,
+                        &ResampledPlanesParams {
+                            cog: &cog,
+                            bounds: [w, s, e, n],
+                            mercator: true,
+                            size: (side, side),
+                            bands: &wanted,
+                            shape: None,
+                            resample,
+                            unscale: request.unscale,
+                            nodata,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(planes) => planes,
+                        Err(TilerError::NotFound(_)) => vec![vec![T::NAN; side * side]; wanted.len()],
+                        Err(e) => return Err(e),
+                    };
+                    return Ok((T::in_raster_type(planes, full.sample_type, request.unscale), full.sample_type));
+                };
                 if wanted.len() * side * side > max_values {
                     return Err(TilerError::BadRequest(format!(
                         "{} bands of an asset are too many to hold for a tile; choose fewer with `bidx`",
@@ -215,7 +204,7 @@ impl Window {
                     )));
                 }
                 let own = |span: f64| ((span / res).round() as u64).max(1);
-                let read = warp_nearest(
+                let read = warp_nearest_typed::<T, S>(
                     tiler,
                     &WarpNearestParams {
                         cog: &cog,
@@ -264,8 +253,8 @@ impl Window {
         let lines_or_points = mask.as_ref().is_some_and(|(m, _)| !m.lines.is_empty() || !m.points.is_empty());
         if resample == ResampleMode::Nearest || mercator || lines_or_points {
             let out = (width as usize, height as usize);
-            let mut planes: Vec<Vec<f32>> = if resample != ResampleMode::Nearest {
-                match resampled_planes(
+            let mut planes: Vec<Vec<T>> = if resample != ResampleMode::Nearest {
+                match resampled_planes_typed::<T, S>(
                     tiler,
                     &ResampledPlanesParams {
                         cog: &cog,
@@ -281,8 +270,8 @@ impl Window {
                 )
                 .await
                 {
-                    Ok(planes) => in_raster_type(planes, sample_type, unscale),
-                    Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; out.0 * out.1]; wanted.len()],
+                    Ok(planes) => T::in_raster_type(planes, sample_type, unscale),
+                    Err(TilerError::NotFound(_)) => vec![vec![T::NAN; out.0 * out.1]; wanted.len()],
                     Err(e) => return Err(e),
                 }
             } else {
@@ -303,7 +292,7 @@ impl Window {
                         own.0, own.1
                     )));
                 }
-                let read = match warp_nearest(
+                let read = match warp_nearest_typed::<T, S>(
                     tiler,
                     &WarpNearestParams {
                         cog: &cog,
@@ -323,10 +312,10 @@ impl Window {
                 .await
                 {
                     Ok(read) => read,
-                    Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; own.0 * own.1]; all],
+                    Err(TilerError::NotFound(_)) => vec![vec![T::NAN; own.0 * own.1]; all],
                     Err(e) => return Err(e),
                 };
-                let mut planes: Vec<Vec<f32>> = Vec::with_capacity(wanted.len());
+                let mut planes: Vec<Vec<T>> = Vec::with_capacity(wanted.len());
                 for band in &wanted {
                     let plane = read.get(usize::from(*band) - 1).cloned().ok_or_else(|| {
                         TilerError::BadRequest("unexpected number of planes from the reader".into())
@@ -348,7 +337,7 @@ impl Window {
                 for plane in &mut planes {
                     for (v, inside) in plane.iter_mut().zip(inside) {
                         if !inside {
-                            *v = f32::NAN;
+                            *v = T::NAN;
                         }
                     }
                 }
@@ -356,7 +345,7 @@ impl Window {
             return Ok((planes, sample_type));
         }
         let shape = mask.as_ref().map(|(mask, _)| mask.as_ref());
-        let planes = resampled_planes(
+        let planes = resampled_planes_typed::<T, S>(
             tiler,
             &ResampledPlanesParams {
                 cog: &cog,
@@ -371,7 +360,16 @@ impl Window {
             },
         )
         .await?;
-        Ok((in_raster_type(planes, sample_type, unscale), sample_type))
+        Ok((T::in_raster_type(planes, sample_type, unscale), sample_type))
+    }
+
+    /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
+    pub async fn read<S: CogBlockStore>(
+        &self,
+        tiler: &TilerContext<S>,
+        p: &WindowReadParams<'_>,
+    ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
+        self.read_typed::<f32, S>(tiler, p).await
     }
 
     /// `f64` twin of [`Self::read`], preserving full precision for wide rasters.
@@ -380,228 +378,24 @@ impl Window {
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f64>>, SampleType), TilerError> {
-        let WindowReadParams {
-            href,
-            bands_1based,
-            resampling,
-            reproject,
-            max_values,
-            pool,
-            nodata,
-        } = *p;
-        let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
-            Window::Tile(request) => {
-                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
-                let crs = tiler.get_or_build_crs(&cog)?;
-                let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
-                let full = cog.index.full_res();
-                let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
-                let (w, s, e, n) = tile_bounds_3857(request.tile);
-                let side = request.tile_size as usize;
-                if wanted.len() * side * side > max_values {
-                    return Err(TilerError::BadRequest(format!(
-                        "{} bands of an asset are too many to hold for a tile; choose fewer with `bidx`",
-                        wanted.len()
-                    )));
-                }
-                if let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) {
-                    let own = |span: f64| ((span / res).round() as u64).max(1);
-                    let read = warp_nearest_f64(
-                        tiler,
-                        &WarpNearestParams {
-                            cog: &cog,
-                            crs: &crs,
-                            bounds: [w, s, e, n],
-                            mercator: true,
-                            size: (side, side),
-                            native: (own(e - w), own(n - s)),
-                            path: WarpPath::Direct,
-                            unscale: request.unscale,
-                            pool,
-                            only: &wanted,
-                            every_pixel: true,
-                            nodata,
-                        },
-                    )
-                    .await?;
-                    let mut planes = Vec::with_capacity(wanted.len());
-                    for band in &wanted {
-                        planes.push(read.get(usize::from(*band) - 1).cloned().ok_or_else(|| {
-                            TilerError::BadRequest("unexpected number of planes from the reader".into())
-                        })?);
-                    }
-                    return Ok((planes, full.sample_type));
-                }
-                let planes = match resampled_planes_f64(
-                    tiler,
-                    &ResampledPlanesParams {
-                        cog: &cog,
-                        bounds: [w, s, e, n],
-                        mercator: true,
-                        size: (side, side),
-                        bands: &wanted,
-                        shape: None,
-                        resample,
-                        unscale: request.unscale,
-                        nodata,
-                    },
-                )
-                .await
-                {
-                    Ok(planes) => planes,
-                    Err(TilerError::NotFound(_)) => vec![vec![f64::NAN; side * side]; wanted.len()],
-                    Err(e) => return Err(e),
-                };
-                return Ok((in_raster_type_f64(planes, full.sample_type, request.unscale), full.sample_type));
-            }
-            Window::Part { bbox, mercator, width, height, size, mask, burn_mask, unscale } => {
-                (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
-            }
-        };
-        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
-        let full = cog.index.full_res();
-        let sample_type = full.sample_type;
-        let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
-        let pixels = self.pixels();
-        if wanted.len() * pixels > max_values {
-            return Err(TilerError::BadRequest(format!(
-                "{} bands of an asset at {width}x{height} pixels are too many to hold; pass max_size, or width and height",
-                wanted.len()
-            )));
-        }
-        let resample = match tiler.get_or_build_crs(&cog)? {
-            CrsModel::Geographic if !mercator => resampling,
-            CrsModel::Epsg3857 if mercator => resampling,
-            _ => reproject,
-        };
-        let lines_or_points = mask.as_ref().is_some_and(|(m, _)| !m.lines.is_empty() || !m.points.is_empty());
-        if resample == ResampleMode::Nearest || mercator || lines_or_points {
-            let out = (width as usize, height as usize);
-            let mut planes: Vec<Vec<f64>> = if resample != ResampleMode::Nearest {
-                match resampled_planes_f64(
-                    tiler,
-                    &ResampledPlanesParams {
-                        cog: &cog,
-                        bounds: bbox,
-                        mercator,
-                        size: out,
-                        bands: &wanted,
-                        shape: None,
-                        resample,
-                        unscale,
-                        nodata,
-                    },
-                )
-                .await
-                {
-                    Ok(planes) => in_raster_type_f64(planes, sample_type, unscale),
-                    Err(TilerError::NotFound(_)) => vec![vec![f64::NAN; out.0 * out.1]; wanted.len()],
-                    Err(e) => return Err(e),
-                }
-            } else {
-                let crs = tiler.get_or_build_crs(&cog)?;
-                let res = warped_resolution(&crs, &cog, mercator)
-                    .ok_or_else(|| TilerError::BadRequest("cannot place an asset in WGS84".into()))?;
-                let native = part_dims(PartSize::Query { max_size: None, width: None, height: None }, bbox, res);
-                let (w, h) = part_dims(size, bbox, res);
-                let all = usize::from(full.samples_per_pixel);
-                let own = if w > u64::from(MAX_PART_SIDE) || h > u64::from(MAX_PART_SIDE) || all as u64 * w * h > max_values as u64 {
-                    (width as usize, height as usize)
-                } else {
-                    (w as usize, h as usize)
-                };
-                if all * own.0 * own.1 > max_values {
-                    return Err(TilerError::BadRequest(format!(
-                        "{all} bands of an asset at {}x{} pixels are too many to hold; pass max_size, or width and height",
-                        own.0, own.1
-                    )));
-                }
-                let read = match warp_nearest_f64(
-                    tiler,
-                    &WarpNearestParams {
-                        cog: &cog,
-                        crs: &crs,
-                        bounds: bbox,
-                        mercator,
-                        size: own,
-                        native,
-                        path: WarpPath::Direct,
-                        unscale,
-                        pool: true,
-                        only: &[],
-                        every_pixel: true,
-                        nodata,
-                    },
-                )
-                .await
-                {
-                    Ok(read) => read,
-                    Err(TilerError::NotFound(_)) => vec![vec![f64::NAN; own.0 * own.1]; all],
-                    Err(e) => return Err(e),
-                };
-                let mut planes: Vec<Vec<f64>> = Vec::with_capacity(wanted.len());
-                for band in &wanted {
-                    let plane = read.get(usize::from(*band) - 1).cloned().ok_or_else(|| {
-                        TilerError::BadRequest("unexpected number of planes from the reader".into())
-                    })?;
-                    planes.push(resize_nearest(plane, own, out));
-                }
-                planes
-            };
-            if let Some((mask, inside)) = mask {
-                let inside = inside
-                    .get_or_try_init(|| async {
-                        let mask = mask.clone();
-                        tiler
-                            .store
-                            .run_heavy_cpu(move || burn_mask(&mask, bbox, out, mercator))
-                            .await?
-                    })
-                    .await?;
-                for plane in &mut planes {
-                    for (v, inside) in plane.iter_mut().zip(inside) {
-                        if !inside {
-                            *v = f64::NAN;
-                        }
-                    }
-                }
-            }
-            return Ok((planes, sample_type));
-        }
-        let shape = mask.as_ref().map(|(mask, _)| mask.as_ref());
-        let planes = resampled_planes_f64(
-            tiler,
-            &ResampledPlanesParams {
-                cog: &cog,
-                bounds: bbox,
-                mercator: false,
-                size: (width as usize, height as usize),
-                bands: &wanted,
-                shape,
-                resample,
-                unscale,
-                nodata,
-            },
-        )
-        .await?;
-        Ok((in_raster_type_f64(planes, sample_type, unscale), sample_type))
+        self.read_typed::<f64, S>(tiler, p).await
     }
 }
 
 impl PlanesTile {
-    pub async fn asset<S: CogBlockStore>(
+    async fn asset_typed<T: PlaneFloat, S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
         href: &str,
         spec: &AssetSpec,
-    ) -> Result<AssetRead, TilerError> {
+    ) -> Result<AssetRead<T>, TilerError> {
         let wanted: &[u16] = match (&spec.expression, &spec.indexes) {
             (None, Some(indexes)) => indexes,
             _ => &[],
         };
         let (planes, sample_type) = self
             .window
-            .read(
+            .read_typed::<T, S>(
                 tiler,
                 &WindowReadParams {
                     href,
@@ -615,13 +409,22 @@ impl PlanesTile {
             )
             .await?;
         let planes = match &spec.expression {
-            Some(expression) => band_math(expression, &planes)?,
+            Some(expression) => T::eval_band_math(expression, &planes)?,
             None => planes,
         };
         if self.as_band && planes.len() != 1 {
             return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
         }
         Ok((planes, sample_type, spec.expression.is_none()))
+    }
+
+    pub async fn asset<S: CogBlockStore>(
+        &self,
+        tiler: &TilerContext<S>,
+        href: &str,
+        spec: &AssetSpec,
+    ) -> Result<AssetRead, TilerError> {
+        self.asset_typed::<f32, S>(tiler, href, spec).await
     }
 
     #[allow(clippy::type_complexity)]
@@ -668,13 +471,17 @@ impl PlanesTile {
         })
     }
 
-    pub async fn item<S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands, TilerError> {
-        let mut reads: Vec<Reading<'_, AssetRead>> = Vec::with_capacity(hrefs.len());
+    async fn item_typed<T: PlaneFloat, S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands<T>, TilerError> {
+        let mut reads: Vec<Reading<'_, AssetRead<T>>> = Vec::with_capacity(hrefs.len());
         for (href, spec) in hrefs.iter().zip(&self.assets) {
-            reads.push(Box::pin(self.asset(tiler, href, spec)));
+            reads.push(Box::pin(self.asset_typed::<T, S>(tiler, href, spec)));
         }
         let parts = futures_util::future::try_join_all(reads).await?;
-        self.assemble_item(parts, band_math)
+        self.assemble_item(parts, T::eval_band_math)
+    }
+
+    pub async fn item<S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands, TilerError> {
+        self.item_typed::<f32, S>(tiler, hrefs).await
     }
 
     async fn mosaic_items<T, F, I>(
@@ -799,57 +606,13 @@ impl PlanesTile {
         .await
     }
 
-    async fn asset_f64<S: CogBlockStore>(
-        &self,
-        tiler: &TilerContext<S>,
-        href: &str,
-        spec: &AssetSpec,
-    ) -> Result<AssetRead<f64>, TilerError> {
-        let wanted: &[u16] = match (&spec.expression, &spec.indexes) {
-            (None, Some(indexes)) => indexes,
-            _ => &[],
-        };
-        let (planes, sample_type) = self
-            .window
-            .read_f64(
-                tiler,
-                &WindowReadParams {
-                    href,
-                    bands_1based: wanted,
-                    resampling: self.resampling,
-                    reproject: self.reproject,
-                    max_values: MAX_PLANE_VALUES / self.assets.len().max(1),
-                    pool: self.pool,
-                    nodata: self.nodata,
-                },
-            )
-            .await?;
-        let planes = match &spec.expression {
-            Some(expression) => band_math_f64(expression, &planes)?,
-            None => planes,
-        };
-        if self.as_band && planes.len() != 1 {
-            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
-        }
-        Ok((planes, sample_type, spec.expression.is_none()))
-    }
-
-    async fn item_f64<S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands<f64>, TilerError> {
-        let mut reads: Vec<Reading<'_, AssetRead<f64>>> = Vec::with_capacity(hrefs.len());
-        for (href, spec) in hrefs.iter().zip(&self.assets) {
-            reads.push(Box::pin(self.asset_f64(tiler, href, spec)));
-        }
-        let parts = futures_util::future::try_join_all(reads).await?;
-        self.assemble_item(parts, band_math_f64)
-    }
-
     async fn mosaic_f64<S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
     ) -> Result<Option<(Selected<f64>, SampleType, SampleType)>, TilerError> {
         self.mosaic_items(
-            scenes.iter().map(|scene| self.item_f64(tiler, scene)),
+            scenes.iter().map(|scene| self.item_typed::<f64, S>(tiler, scene)),
             Fold::finish,
         )
         .await
