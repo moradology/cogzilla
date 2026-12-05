@@ -33,15 +33,7 @@ pub(super) fn stac_reader_from_assets(
     slot_bands: Option<Vec<u16>>,
     rewritten_expr: Option<String>,
 ) -> NativeStacReader {
-    let resolved = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-        cogzilla_tiler::stac::ResolvedAssets::AllCog(
-            assets.iter().filter_map(|a| a.as_cog().cloned()).collect(),
-        )
-    } else {
-        cogzilla_tiler::stac::ResolvedAssets::Mixed(
-            assets.iter().map(StacRasterAsset::to_tiler_asset).collect(),
-        )
-    };
+    let resolved = cogzilla_tiler::stac::ResolvedAssets::from_vec(assets.to_vec());
     NativeStacReader::from_opened(
         Arc::clone(&engine.tiler),
         Arc::clone(item),

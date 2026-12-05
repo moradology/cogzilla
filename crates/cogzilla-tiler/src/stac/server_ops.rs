@@ -336,7 +336,6 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::Zar
     let all_cog = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_)));
     let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
         .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let mut map = Map::new();
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
         let mut bands = RenderStyle::ExprVm {
@@ -371,7 +370,7 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::Zar
             let default_ortho = OrthoOptions::default();
             let pixels = render_expr_f32_plane(
                 ctx,
-                &tiler_assets,
+                assets,
                 &crate::bbox::BboxRenderRequest {
                     bbox,
                     dst_crs: eval_crs,
@@ -483,10 +482,9 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::stac::
         .await?;
         return Ok(json!({ "b1": stat }));
     }
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let raw = render_mixed_raster_bbox_with_ortho(
         ctx,
-        &tiler_assets,
+        assets,
         &crate::bbox::BboxRenderRequest {
             bbox: poly_bbox,
             dst_crs: &CrsModel::Geographic,
@@ -642,7 +640,6 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
     }
     let (def_w, def_h) = aspect_preserving_dims(eval_bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let mut rendered = Vec::with_capacity(compiled.len());
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
         let mut bands = RenderStyle::ExprVm {
@@ -655,7 +652,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
         }
         let pixels = render_expr_f32_plane(
             ctx,
-            &tiler_assets,
+            assets,
             &crate::bbox::BboxRenderRequest {
                 bbox: eval_bbox,
                 dst_crs: &eval_crs,

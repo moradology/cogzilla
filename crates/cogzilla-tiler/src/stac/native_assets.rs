@@ -4,196 +4,24 @@
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, OpenedCog};
-use cogzilla_raster::SampleType;
 
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
-use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
-use crate::stac::assets::selection_slot_count;
+pub use crate::stac::assets::AssetCrsAndBounds;
+use crate::stac::assets::{ResolvedAssets, StacRasterAsset};
 use crate::stac::item::{
     AssetFormat, BoundedStacCache, StacAssetMeta, StacItem, StacZarrSlotOpts,
     load_stac_item_with_cache,
 };
 #[cfg(feature = "zarr")]
-use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
-
-/// Asset CRS, dimensions, WGS84 bounds, overview factor, optional EPSG, and optional native bounds.
-pub type AssetCrsAndBounds =
-    (cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>);
+use crate::zarr::OpenedZarrAsset;
 
 /// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
-#[derive(Debug, Clone)]
-pub enum NativeStacAsset<S: ByteStore = cogzilla_io::CogStore> {
-    Cog(Arc<OpenedCog>),
-    #[cfg(feature = "zarr")]
-    Zarr(Arc<OpenedZarrAsset<Arc<S>>>),
-    #[cfg(not(feature = "zarr"))]
-    #[doc(hidden)]
-    _Phantom(std::marker::PhantomData<S>, std::convert::Infallible),
-}
-
-impl<S: ByteStore> NativeStacAsset<S> {
-    pub fn band_count(&self) -> u16 {
-        match self {
-            Self::Cog(cog) => {
-                crate::stac::StacRasterAsset::<Arc<S>>::Cog(Arc::clone(cog)).band_count()
-            }
-            #[cfg(feature = "zarr")]
-            Self::Zarr(_) => 1,
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn sample_type(&self) -> SampleType {
-        match self {
-            Self::Cog(cog) => cog.index.full_res().sample_type,
-            #[cfg(feature = "zarr")]
-            Self::Zarr(z) => z.dtype,
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
-        match self {
-            Self::Cog(c) => Some(c),
-            #[cfg(feature = "zarr")]
-            Self::Zarr(_) => None,
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn wgs84_bounds_with_ortho<T: CogBlockStore>(
-        &self,
-        ctx: &TilerContext<T>,
-        ortho: &OrthoOptions,
-    ) -> Result<[f64; 4], TilerError> {
-        match self {
-            Self::Cog(cog) => cog_wgs84_bounds_with_ortho(ctx, cog, ortho),
-            #[cfg(feature = "zarr")]
-            Self::Zarr(z) => Ok(z.wgs84_bounds),
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset<Arc<S>> {
-        match self {
-            Self::Cog(cog) => crate::stac::StacRasterAsset::Cog(Arc::clone(cog)),
-            #[cfg(feature = "zarr")]
-            Self::Zarr(z) => crate::stac::StacRasterAsset::Zarr(Arc::clone(z)),
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn crs_and_bounds_with_ortho<T: CogBlockStore>(
-        &self,
-        ctx: &TilerContext<T>,
-        ortho: &OrthoOptions,
-    ) -> Result<AssetCrsAndBounds, TilerError> {
-        match self {
-            Self::Cog(cog) => {
-                let crs = ctx.get_or_build_crs(cog)?;
-                let full = cog.index.full_res();
-                let wgs84 = cog_wgs84_bounds_with_ortho(ctx, cog, ortho)?;
-                let coarsest = cog.index.ifds.last().unwrap_or(full);
-                let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-                    .max(full.height as f64 / coarsest.height.max(1) as f64);
-                let (x0, y0) = full.pixel_to_crs.forward(0.0, 0.0);
-                let (x1, y1) = full.pixel_to_crs.forward(full.width as f64, full.height as f64);
-                let (x2, y2) = full.pixel_to_crs.forward(full.width as f64, 0.0);
-                let (x3, y3) = full.pixel_to_crs.forward(0.0, full.height as f64);
-                let nat_bbox = [
-                    x0.min(x1).min(x2).min(x3),
-                    y0.min(y1).min(y2).min(y3),
-                    x0.max(x1).max(x2).max(x3),
-                    y0.max(y1).max(y2).max(y3),
-                ];
-                let gk = &cog.index.geo_keys;
-                let nat_epsg = if let Some(epsg) = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767) {
-                    Some(epsg)
-                } else if gk.model_type == Some(1)
-                    || gk.projected_cs_type == Some(32767)
-                    || gk.proj_coord_trans.is_some()
-                {
-                    None
-                } else {
-                    Some(gk.geographic_type.filter(|&c| c > 0 && c != 32767).unwrap_or(4326))
-                };
-                Ok((crs, full.width, full.height, wgs84, ov_factor, nat_epsg, Some(nat_bbox)))
-            }
-            #[cfg(feature = "zarr")]
-            Self::Zarr(z) => {
-                let w = z.meta.shape[z.dims.x_axis] as u32;
-                let h = z.meta.shape[z.dims.y_axis] as u32;
-                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg, Some(z.geo.bounds)))
-            }
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-
-    pub fn zoom_range<T: CogBlockStore>(
-        &self,
-        ctx: &TilerContext<T>,
-        tms: &cogzilla_tms::TmsDef,
-        ortho: &OrthoOptions,
-    ) -> Result<(u8, u8), TilerError> {
-        match self {
-            Self::Cog(cog) => cog_tms_zoom_range_with_ortho(ctx, cog, tms.id, ortho),
-            #[cfg(feature = "zarr")]
-            Self::Zarr(z) => Ok(zarr_zoom_range(tms, z)),
-            #[cfg(not(feature = "zarr"))]
-            Self::_Phantom(_, never) => match *never {},
-        }
-    }
-}
+pub type NativeStacAsset<S = cogzilla_io::CogStore> = StacRasterAsset<Arc<S>>;
 
 /// Result of opening requested STAC assets: pure-COG preserves the zero-overhead fast path,
 /// while Zarr or mixed COG+Zarr items share the format-polymorphic plane/sampling pipeline.
-#[derive(Debug, Clone)]
-pub enum NativeResolvedAssets<S: ByteStore = cogzilla_io::CogStore> {
-    AllCog(Vec<Arc<OpenedCog>>),
-    Mixed(Vec<NativeStacAsset<S>>),
-}
-
-impl<S: ByteStore> NativeResolvedAssets<S> {
-    pub fn from_vec(vec: Vec<NativeStacAsset<S>>) -> Self {
-        if vec.iter().all(|a| matches!(a, NativeStacAsset::Cog(_))) {
-            Self::AllCog(
-                vec.into_iter()
-                    .filter_map(|a| match a {
-                        NativeStacAsset::Cog(c) => Some(c),
-                        #[cfg(feature = "zarr")]
-                        NativeStacAsset::Zarr(_) => None,
-                        #[cfg(not(feature = "zarr"))]
-                        NativeStacAsset::_Phantom(_, never) => match never {},
-                    })
-                    .collect(),
-            )
-        } else {
-            Self::Mixed(vec)
-        }
-    }
-
-    pub fn as_polymorphic(&self) -> Vec<NativeStacAsset<S>> {
-        match self {
-            Self::AllCog(v) => v.iter().cloned().map(NativeStacAsset::Cog).collect(),
-            Self::Mixed(v) => v.clone(),
-        }
-    }
-
-    pub fn into_raster_assets(self) -> Vec<NativeStacAsset<S>> {
-        match self {
-            Self::AllCog(v) => v.into_iter().map(NativeStacAsset::Cog).collect(),
-            Self::Mixed(v) => v,
-        }
-    }
-}
+pub type NativeResolvedAssets<S = cogzilla_io::CogStore> = ResolvedAssets<Arc<S>>;
 
 /// Load (or fetch from bounded LRU cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure,
 /// revalidating local files on `stat` change and remote items after the 60 s catalog TTL.
@@ -479,36 +307,6 @@ where
     .await
 }
 
-/// Finalized native multi-epoch assets, optional expanded slot bands, rewritten expression,
-/// and per-slot descriptions.
-pub type FinalizedNativeMultiEpochExpr =
-    (Vec<NativeStacAsset>, Option<Vec<u16>>, Option<String>, Vec<String>);
-
-/// Finalize a multi-epoch expression and expand [`NativeStacAsset`] slots when band expansion applies.
-pub fn finalize_multi_epoch_expr_native(
-    items: &[Arc<StacItem>],
-    plan: &crate::stac::MultiEpochPlan,
-    assets: Vec<NativeStacAsset>,
-    expr_raw: Option<&str>,
-    asset_as_band: bool,
-) -> Result<FinalizedNativeMultiEpochExpr, TilerError> {
-    if assets.len() != plan.selections.len() {
-        return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
-    }
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    let (_, slot_bands, rw, descs) = crate::stac::finalize_multi_epoch_expr(
-        items, plan, tiler_assets, expr_raw, asset_as_band,
-    )?;
-    if slot_bands.is_none() {
-        return Ok((assets, None, rw, descs));
-    }
-    let mut expanded = Vec::with_capacity(descs.len());
-    for (sel, asset) in plan.selections.iter().zip(assets) {
-        let count = selection_slot_count(sel, asset.band_count(), asset_as_band);
-        expanded.extend(std::iter::repeat_n(asset, count));
-    }
-    Ok((expanded, slot_bands, rw, descs))
-}
 
 #[cfg(test)]
 mod tests {

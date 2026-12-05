@@ -590,10 +590,9 @@ pub fn finalize_multi_epoch_render(
 ) -> Result<ResolvedStacExpanded, TilerError> {
     let selection_opts = raw.selection_opts();
     let pre_assets = raw.resolved.as_polymorphic();
-    let tiler_assets: Vec<_> = pre_assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&raw.plan, &tiler_assets, asset_as_band);
+    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&raw.plan, &pre_assets, asset_as_band);
     let (assets, slot_bands, rewritten_expr, slot_descriptions) =
-        crate::stac::native_assets::finalize_multi_epoch_expr_native(
+        crate::stac::finalize_multi_epoch_expr(
             &raw.items, &raw.plan, pre_assets, expr_orig, asset_as_band,
         )?;
     Ok(ResolvedStacExpanded {
