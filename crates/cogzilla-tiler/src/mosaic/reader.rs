@@ -6,7 +6,7 @@ use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
+use cogzilla_kernel::{ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
@@ -2222,77 +2222,30 @@ fn encode_mosaic_composited_buffer(
         ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {}
     }
 
-    let custom_lut = plan.custom_colormap.as_ref();
-    let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
-        && matches!(
-            plan.style,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::ExprVm { .. }
-                | RenderStyle::Spectral { .. }
-        ) {
-        plan.color_formula.as_ref().map(|cf| {
-            let mut t = [0u8; 256];
-            for i in 0..256 {
-                let mut px = [i as u8, i as u8, i as u8, 255];
-                cf.apply_buffer_in_place(&mut px, 4);
-                t[i] = px[0];
-            }
-            t
-        })
-    } else {
-        None
-    };
-
-    let map_color = |v: f32, rmin: f32, inv: f32, default_cmap: ColormapName| -> [u8; 4] {
-        if let Some(cmap) = custom_lut {
-            cmap.lookup(v, rmin, inv)
-        } else {
-            let mut idx = ((v - rmin) * inv).clamp(0.0, 255.0) as usize;
-            if let Some(ref cf_lut) = cf_single_lut {
-                idx = cf_lut[idx] as usize;
-            }
-            let [r, g, b] = default_cmap.lut().rgb[idx];
-            [r, g, b, 255]
-        }
-    };
-
     let mut rgba = vec![0u8; n * 4];
     let mut apply_rgba_color_formula = false;
     match &plan.style {
-        RenderStyle::SingleBand {
-            rescale: (rmin, rmax),
-            colormap,
-            ..
-        }
-        | RenderStyle::ExprVm {
-            rescale: (rmin, rmax),
-            colormap,
-            ..
-        } => {
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
-            for i in 0..n {
-                let v = planes[0][i];
+        RenderStyle::SingleBand { rescale, colormap, .. }
+        | RenderStyle::ExprVm { rescale, colormap, .. }
+        | RenderStyle::Spectral { rescale, colormap, .. } => {
+            let plane = if matches!(plan.style, RenderStyle::Spectral { .. }) {
+                raw_planes[0]
+            } else {
+                planes[0]
+            };
+            let colorizer = cogzilla_kernel::ScalarColorizer::new(
+                *rescale,
+                *colormap,
+                plan.custom_colormap.as_ref(),
+                plan.color_formula.as_ref(),
+            );
+            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
                 let a = alpha_at(i);
+                let v = plane[i];
                 if a != 0 && v.is_finite() {
-                    let mut px = map_color(v, *rmin, inv, *colormap);
+                    let mut px = colorizer.rgba(v);
                     px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
-                }
-            }
-        }
-        RenderStyle::Spectral {
-            rescale: (rmin, rmax),
-            colormap,
-            ..
-        } => {
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
-            for i in 0..n {
-                let v = raw_planes[0][i];
-                let a = alpha_at(i);
-                if a != 0 && v.is_finite() {
-                    let mut px = map_color(v, *rmin, inv, *colormap);
-                    px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+                    dst.copy_from_slice(&px);
                 }
             }
         }
@@ -2416,6 +2369,7 @@ mod tests {
     use super::*;
     use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneEntry};
     use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::ColormapName;
     use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 

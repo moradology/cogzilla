@@ -2,7 +2,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, OutputFormat, fast_db_from_power,
+    BandSource, ColorFormula, CustomColormap, OutputFormat, fast_db_from_power,
 };
 
 use crate::plan::RenderStyle;
@@ -92,21 +92,6 @@ fn inv_rgb(rescale_min: [f32; 3], rescale_max: [f32; 3]) -> [f32; 3] {
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
     ]
-}
-
-fn colorize_plane(
-    rgba: &mut [u8],
-    plane: &[f32],
-    rescale: (f32, f32),
-    colormap: ColormapName,
-    map_color: &impl Fn(f32, f32, f32, ColormapName) -> [u8; 4],
-) {
-    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-    for (i, &v) in plane.iter().enumerate() {
-        if !v.is_nan() {
-            rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(v, rescale.0, inv, colormap));
-        }
-    }
 }
 
 struct ThreePlaneWriter<'a> {
@@ -341,34 +326,12 @@ pub(super) fn render_cpu_rgba(
     let w = sampler.w;
     let h = sampler.h;
     let npix = w * h;
-    let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
-        && (matches!(
-            bands,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Complex { .. }
-                | RenderStyle::ComplexCoherence { .. }
-                | RenderStyle::ExprVm { .. }
-                | RenderStyle::Spectral { .. }
-                | RenderStyle::Speckle { .. }
-        ) || matches!(bands, RenderStyle::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
-    {
-        color_formula.map(crate::style::paint::formula_levels)
-    } else {
-        None
-    };
-    let map_color = |v: f32, rmin: f32, inv: f32, default_cmap: ColormapName| -> [u8; 4] {
-        if let Some(cmap) = custom_lut {
-            cmap.lookup(v, rmin, inv)
-        } else {
-            let mut idx = ((v - rmin) * inv).clamp(0.0, 255.0) as usize;
-            if let Some(ref cf_lut) = cf_single_lut {
-                idx = cf_lut[idx] as usize;
-            }
-            default_cmap.lut().rgba_u32[idx].to_le_bytes()
-        }
+    let colorizer_for = |rescale, colormap| {
+        cogzilla_kernel::ScalarColorizer::new(rescale, colormap, custom_lut, color_formula)
     };
 
     let mut rgba = vec![0u8; npix * 4];
+    let mut formula_applied = false;
     match bands {
         RenderStyle::SingleBand {
             band_1based,
@@ -377,18 +340,15 @@ pub(super) fn render_cpu_rgba(
         } => {
             let refs = sampler.band_refs(*band_1based);
             let src = sampler.make_src(&refs);
+            let colorizer = colorizer_for(*rescale, *colormap);
             if let Some(p) = sampler.plane_of(&src) {
-                colorize_plane(&mut rgba, &p[..npix], *rescale, *colormap, &map_color);
+                colorizer.colorize_into(&mut rgba, &p[..npix]);
             } else {
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 sampler.coord_map.for_each_uv(w, h, |i, u, v| {
-                    let val = sampler.sample(&src, u, v);
-                    if !val.is_nan() {
-                        rgba[i * 4..i * 4 + 4]
-                            .copy_from_slice(&map_color(val, rescale.0, inv, *colormap));
-                    }
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&colorizer.rgba(sampler.sample(&src, u, v)));
                 });
             }
+            formula_applied = true;
         }
         RenderStyle::Terrain {
             band_1based,
@@ -427,7 +387,8 @@ pub(super) fn render_cpu_rgba(
                 }
             } else {
                 let plane = sampler.eval_dem_scalar_plane(src, *algorithm);
-                colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
+                colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, &plane);
+                formula_applied = true;
             }
         }),
         RenderStyle::Rgb {
@@ -494,7 +455,8 @@ pub(super) fn render_cpu_rgba(
         }
         RenderStyle::ExprVm { prog, rescale, colormap } => {
             let plane = sampler.eval_expr_plane(prog);
-            colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, &plane);
+            formula_applied = true;
         }
         RenderStyle::ExprRgb {
             progs,
@@ -519,7 +481,8 @@ pub(super) fn render_cpu_rgba(
         }
         RenderStyle::Spectral { expr, bands_1based, rescale, colormap } => {
             let plane = sampler.eval_spectral_plane(*expr, bands_1based);
-            colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, &plane);
+            formula_applied = true;
         }
         RenderStyle::LuptonRgb {
             bands_1based,
@@ -572,13 +535,9 @@ pub(super) fn render_cpu_rgba(
         } => {
             let planes = sampler.eval_speckle_planes(bands_1based, *algorithm, *post);
             if planes.len() == 1 {
-                colorize_plane(
-                    &mut rgba,
-                    &planes[0][..npix],
-                    (rescale_min[0], rescale_max[0]),
-                    *colormap,
-                    &map_color,
-                );
+                colorizer_for((rescale_min[0], rescale_max[0]), *colormap)
+                    .colorize_into(&mut rgba, &planes[0][..npix]);
+                formula_applied = true;
             } else if planes.len() >= 3 {
                 let inv = inv_rgb(*rescale_min, *rescale_max);
                 for (i, dst) in rgba[..npix * 4].chunks_exact_mut(4).enumerate() {
@@ -599,7 +558,8 @@ pub(super) fn render_cpu_rgba(
             colormap,
         } => {
             let plane = sampler.eval_complex_plane(*band_1based, *mode);
-            colorize_plane(&mut rgba, &plane[..npix], *rescale, *colormap, &map_color);
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, &plane[..npix]);
+            formula_applied = true;
         }
         RenderStyle::ComplexCoherence {
             bands_1based,
@@ -608,11 +568,12 @@ pub(super) fn render_cpu_rgba(
             colormap,
         } => {
             let plane = sampler.eval_complex_coherence_plane(*bands_1based, *window);
-            colorize_plane(&mut rgba, &plane[..npix], *rescale, *colormap, &map_color);
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, &plane[..npix]);
+            formula_applied = true;
         }
     }
 
-    if cf_single_lut.is_none()
+    if !formula_applied
         && let Some(cf) = color_formula
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
@@ -778,27 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn inv_rgb_and_colorize_plane_handle_normal_degenerate_and_nan() {
+    fn inv_rgb_handles_normal_and_degenerate_ranges() {
         let inv = inv_rgb([0.0, 10.0, 5.0], [255.0, 20.0, 5.0]);
         assert!((inv[0] - 1.0).abs() < 1e-5);
         assert!((inv[1] - 25.5).abs() < 1e-4);
         assert!(inv[2].is_finite());
-
-        let plane = [0.0f32, f32::NAN, 100.0];
-        let mut rgba = vec![0u8; 12];
-        colorize_plane(
-            &mut rgba,
-            &plane,
-            (0.0, 100.0),
-            ColormapName::Grayscale,
-            &|v, rmin, inv_s, cmap| {
-                let idx = ((v - rmin) * inv_s).clamp(0.0, 255.0) as usize;
-                cmap.lut().rgba_u32[idx].to_le_bytes()
-            },
-        );
-        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
-        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
     }
 
     #[test]
