@@ -11,40 +11,10 @@
 //!   among bands that have is 0 (`rescale_image` and `ImageData._mask`).
 
 use cogzilla_kernel::{ColorFormula, ColormapName, LuptonParams};
+pub use cogzilla_kernel::{formula_levels, rescale_byte};
 
 use cogzilla_kernel::pixel_selection::Selected;
 use crate::plan::RenderStyle;
-
-/// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double
-/// precision: clip to the range, take the share of it, scale to 255, drop the fraction.
-/// Done in another order or in single precision, a value on a boundary lands a level off.
-///
-/// The cast is numpy's and the clamp besides: it drops the fraction, and takes what is
-/// under 0 (or not a number) as 0 and what is over 255 as 255.
-///
-/// An inverted range (`min > max`, e.g. `min = 255.0, max = 0.0`) is the one place this
-/// leaves rio-tiler, which has no such stretch: numpy's `clip` with its bounds crossed
-/// answers the upper one, so every pixel comes out 255. Here it is the ramp inverted, as
-/// the renderer draws it for a single scene.
-#[inline(always)]
-pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
-    let (v, min, max) = (f64::from(v), f64::from(min), f64::from(max));
-    let span = if (max - min).abs() < 1e-12 { 1e-12 } else { max - min };
-    // Either way, what is not a number lands on `min` and so on 0.
-    let within = if min <= max { v.max(min).min(max) } else { v.min(min).max(max) };
-    ((within - min) / span * 255.0) as u8
-}
-
-/// What a colour formula makes of each grey level.
-pub fn formula_levels(formula: &ColorFormula) -> [u8; 256] {
-    let mut levels = [0u8; 256];
-    for (level, out) in levels.iter_mut().enumerate() {
-        let mut px = [level as u8, level as u8, level as u8, 255];
-        formula.apply_buffer_in_place(&mut px, 4);
-        *out = px[0];
-    }
-    levels
-}
 
 /// How the values a pixel selection leaves become colours: a [`RenderStyle`]'s rescaling
 /// and colour map, applied as the renderer applies them to a single scene.
@@ -201,48 +171,6 @@ impl Paint {
     }
 }
 
-/// Colorize a single scalar `f32` plane into a packed `plane.len() * 4` RGBA buffer using
-/// `rescale`, `colormap` (or `custom` LUT), and optional `formula`.
-///
-/// Non-finite values (`NaN`, `±Inf`) map to transparent `[0, 0, 0, 0]`. When `custom` is `None`,
-/// `formula` is pre-composed via [`formula_levels`] (matching rio-tiler order with zero per-pixel
-/// formula evaluation); when `custom` is `Some`, `formula` is applied to the RGBA output.
-pub fn paint_scalar_rgba(
-    plane: &[f32],
-    rescale: (f32, f32),
-    colormap: ColormapName,
-    custom: Option<&cogzilla_kernel::CustomColormap>,
-    formula: Option<&ColorFormula>,
-) -> Vec<u8> {
-    let (rmin, rmax) = rescale;
-    let mut rgba = vec![0u8; plane.len() * 4];
-    if let Some(custom) = custom {
-        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
-            if val.is_finite() {
-                px.copy_from_slice(&custom.lookup(val, rmin, inv));
-            }
-        }
-        if let Some(cf) = formula {
-            cf.apply_buffer_in_place(&mut rgba, 4);
-        }
-        return rgba;
-    }
-    let lut = colormap.lut();
-    let cf_lut = formula.map(formula_levels);
-    for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
-        if val.is_finite() {
-            let mut idx = usize::from(rescale_byte(val, rmin, rmax));
-            if let Some(ref t) = cf_lut {
-                idx = usize::from(t[idx]);
-            }
-            let c = lut.rgb[idx];
-            px.copy_from_slice(&[c[0], c[1], c[2], 255]);
-        }
-    }
-    rgba
-}
-
 /// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
 /// per-band numeric rescales, colormap, custom LUT, and color formula.
 pub fn paint_selected(
@@ -283,7 +211,15 @@ pub fn paint_selected(
         return rgba;
     }
     if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
-        return paint_scalar_rgba(&selected.values[..pixels.min(selected.values.len())], (min, max), colormap, Some(custom), formula);
+        let mut rgba = cogzilla_kernel::colorize_f32_plane_rgba(
+            &selected.values[..pixels.min(selected.values.len())],
+            (min, max),
+            colormap,
+            Some(custom),
+            formula,
+        );
+        rgba.resize(pixels * 4, 0);
+        return rgba;
     }
     match formula {
         Some(f) => paint.rgba_through(&selected, pixels, &formula_levels(f)),

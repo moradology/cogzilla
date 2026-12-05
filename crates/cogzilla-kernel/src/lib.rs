@@ -161,7 +161,8 @@ pub use jpeg_fast::{
 pub use render::{
     ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
     OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
-    SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale,
+    ScalarColorizer, SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes,
+    colorize_f32_plane_rgba, coord_plan_scale, formula_levels, rescale_byte,
     encode_f32_array, eval_coherence_plane, exact_coord_scale, grid_coord_scale, project_complex,
     project_complex_f64, render_complex_coherence_tile, render_complex_tile, render_f32_array,
     render_f32_array_to_size, sample_complex_f64_general_scaled, sample_complex_general_scaled,

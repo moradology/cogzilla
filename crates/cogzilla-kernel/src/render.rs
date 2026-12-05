@@ -34,6 +34,7 @@ mod horizon;
 mod npy;
 mod pansharpen;
 mod rgb;
+mod scalar_color;
 mod single_band;
 mod speckle;
 mod widened;
@@ -81,6 +82,7 @@ use self::widened::{
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
+pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
 pub use self::single_band::render_single_band;
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,

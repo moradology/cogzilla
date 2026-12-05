@@ -7,8 +7,9 @@ use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemPlaneGrid, OutputFormat, ResampleMode,
-    apply_continuous_alpha_to_rgba, encode_terrain_plane_rgba, eval_dem_scalar_plane,
-    eval_shaded_relief_plane_rgba, sample_general, wrap_raw_f32_as_npy_with_mask,
+    apply_continuous_alpha_to_rgba, colorize_f32_plane_rgba, encode_terrain_plane_rgba,
+    eval_dem_scalar_plane, eval_shaded_relief_plane_rgba, sample_general,
+    wrap_raw_f32_as_npy_with_mask,
 };
 
 use crate::cog::BandRequest;
@@ -78,35 +79,6 @@ pub struct PmTilesRasterGrid<'a> {
     pub alpha_src: Option<&'a cogzilla_kernel::BandSource<'a>>,
     /// Whether the alpha channel has intermediate (non-binary) values.
     pub continuous_alpha: bool,
-}
-
-fn colorize_scalar_rounded(
-    plane: &[f32],
-    rescale: (f32, f32),
-    colormap: ColormapName,
-    custom_cmap: Option<&CustomColormap>,
-) -> Vec<u8> {
-    let mut rgba = vec![0u8; plane.len() * 4];
-    let (rmin, rmax) = rescale;
-    let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-    if let Some(custom) = custom_cmap {
-        let inv_range = 255.0 / denom;
-        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
-            if val.is_finite() {
-                px.copy_from_slice(&custom.lookup(val, rmin, inv_range));
-            }
-        }
-    } else {
-        let lut = colormap.lut();
-        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
-            if val.is_finite() {
-                let idx = (((val - rmin) / denom) * 255.0).round().clamp(0.0, 255.0) as usize;
-                let c = lut.rgb[idx];
-                px.copy_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-    }
-    rgba
 }
 
 fn sample_general_plane(
@@ -292,15 +264,24 @@ pub fn render_pmtiles_general_terrain(
         ));
     }
 
-    let mut rgba = if let Some(alg) = is_terrain_rgb_alg {
-        encode_terrain_plane_rgba(&out_plane, alg)
+    let (mut rgba, post_formula) = if let Some(alg) = is_terrain_rgb_alg {
+        (encode_terrain_plane_rgba(&out_plane, alg), color_formula)
     } else {
-        colorize_scalar_rounded(&out_plane, default_rescale, default_cmap, custom_cmap)
+        (
+            colorize_f32_plane_rgba(
+                &out_plane,
+                default_rescale,
+                default_cmap,
+                custom_cmap,
+                color_formula,
+            ),
+            None,
+        )
     };
     Ok(finalize_pmtiles_rgba(
         &mut rgba,
         None,
-        color_formula,
+        post_formula,
         w,
         format,
         opts.return_mask,
@@ -392,12 +373,18 @@ pub fn render_pmtiles_general_raster(
                     opts.return_mask,
                 ));
             }
-            let mut rgba = colorize_scalar_rounded(&p, *rescale, *colormap, custom_cmap);
+            let mut rgba = colorize_f32_plane_rgba(
+                &p,
+                *rescale,
+                *colormap,
+                custom_cmap,
+                color_formula,
+            );
             let alpha = sample_alpha_plane();
             Ok(finalize_pmtiles_rgba(
                 &mut rgba,
                 alpha.as_deref(),
-                color_formula,
+                None,
                 w,
                 format,
                 opts.return_mask,
@@ -587,7 +574,7 @@ mod tests {
             return_mask: true,
         };
 
-        // Built-in grayscale LUT: 0 -> 0, 50 -> 128, 100 -> 255, NaN -> transparent.
+        // Built-in grayscale LUT: 0 -> 0, 50 -> 127 (rio-tiler rescale_byte), 100 -> 255, NaN -> transparent.
         let rgba = render_pmtiles_general_terrain(
             &src,
             &bands,
@@ -603,7 +590,7 @@ mod tests {
         .expect("grayscale rgba");
         assert_eq!(rgba.len(), 16);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&rgba[4..8], &[128, 128, 128, 255]);
+        assert_eq!(&rgba[4..8], &[127, 127, 127, 255]);
         assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
         assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
 

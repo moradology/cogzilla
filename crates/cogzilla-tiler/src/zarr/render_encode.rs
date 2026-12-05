@@ -746,7 +746,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                 opts.colormap
             };
             let grey_npy = spec.custom_cmap.is_none() && cmap == ColormapName::Grayscale;
-            let rgba = crate::style::paint::paint_scalar_rgba(
+            let rgba = cogzilla_kernel::colorize_f32_plane_rgba(
                 final_plane,
                 opts.rescale.unwrap_or(default_rescale),
                 cmap,
