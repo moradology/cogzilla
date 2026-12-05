@@ -28,180 +28,28 @@ struct TiledU16Spec<'a> {
     nodata_str: Option<&'a str>,
 }
 
-/// Write a minimal valid uncompressed tiled BigTIFF/Classic GeoTIFF with optional 2x overview IFD,
-/// WGS84 EPSG:4326 tags covering `[0, 0, 1, 1]`, optional `GDAL_NODATA` / `GDAL_METADATA` scale.
+/// Write a minimal valid uncompressed tiled classic GeoTIFF with optional 2x overview IFD,
+/// WGS84 EPSG:4326 tags covering `[0, 0, 1, 1]`, and optional `GDAL_NODATA`.
 fn write_tiled_geotiff_u16(path: &Path, spec: &TiledU16Spec<'_>) {
-    let TiledU16Spec {
-        width,
-        height,
-        tile_w,
-        tile_h,
-        spp,
-        base_tiles,
-        ovr_tiles,
-        nodata_str,
-    } = *spec;
-    // Write a standard Little-Endian classic TIFF ("II", 42) with IFD0 (+ optional IFD1 overview).
-    let mut buf = Vec::<u8>::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes()); // IFD0 offset placeholder at byte 4
-
-    let write_ifd = |buf: &mut Vec<u8>,
-                     w: u32,
-                     h: u32,
-                     tw: u32,
-                     th: u32,
-                     spp: u16,
-                     tiles: &[Vec<u8>],
-                     is_ovr: bool,
-                     nodata: Option<&str>,
-                     next_ifd_ptr_pos: &mut Option<usize>|
-     -> u32 {
-        // 1. Write tile payloads first
-        let mut offsets = Vec::with_capacity(tiles.len());
-        let mut counts = Vec::with_capacity(tiles.len());
-        for t in tiles {
-            offsets.push(buf.len() as u32);
-            counts.push(t.len() as u32);
-            buf.extend_from_slice(t);
+    let mk_ifd = |w: u32, h: u32, tw: u32, th: u32, tiles: &[Vec<u8>]| {
+        let mut b = GeoTiffBuilder::new(w, h)
+            .bands(spec.spp)
+            .bps(16)
+            .sample_format(1)
+            .photometric(if spec.spp >= 3 { 2 } else { 1 })
+            .tiled(tw, th)
+            .geo_4326_bbox([0.0, 0.0, 1.0, 1.0])
+            .tiles_bytes(tiles.to_vec());
+        if let Some(nd) = spec.nodata_str {
+            b = b.nodata(nd);
         }
-
-        // Write external arrays
-        let write_u16_arr = |buf: &mut Vec<u8>, vals: &[u16]| -> u32 {
-            let off = buf.len() as u32;
-            for &v in vals {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            off
-        };
-        let write_u32_arr = |buf: &mut Vec<u8>, vals: &[u32]| -> u32 {
-            let off = buf.len() as u32;
-            for &v in vals {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            off
-        };
-        let write_f64_arr = |buf: &mut Vec<u8>, vals: &[f64]| -> u32 {
-            let off = buf.len() as u32;
-            for &v in vals {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            off
-        };
-
-        let bps_off = if spp > 1 {
-            Some(write_u16_arr(buf, &vec![16u16; spp as usize]))
-        } else {
-            None
-        };
-        let sf_off = if spp > 1 {
-            Some(write_u16_arr(buf, &vec![1u16; spp as usize]))
-        } else {
-            None
-        };
-        let off_arr = if offsets.len() > 1 {
-            Some(write_u32_arr(buf, &offsets))
-        } else {
-            None
-        };
-        let cnt_arr = if counts.len() > 1 {
-            Some(write_u32_arr(buf, &counts))
-        } else {
-            None
-        };
-        let sx = 1.0 / (w as f64);
-        let sy = 1.0 / (h as f64);
-        let scale_off = write_f64_arr(buf, &[sx, sy, 0.0]);
-        let tie_off = write_f64_arr(buf, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        // GeoKeyDirectoryTag: version 1, rev 1.0, 3 keys: GTModelTypeGeoKey(1024)=2, GTRasterTypeGeoKey(1025)=1, GeographicTypeGeoKey(2048)=4326
-        let gk_vals = [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
-        let gk_off = write_u16_arr(buf, &gk_vals);
-        let nodata_meta = nodata.map(|s| {
-            let mut bytes = s.as_bytes().to_vec();
-            bytes.push(0);
-            let off = buf.len() as u32;
-            buf.extend_from_slice(&bytes);
-            (off, bytes.len() as u32)
-        });
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = Vec::new();
-        if is_ovr {
-            entries.push((254, 4, 1, 1)); // NewSubfileType = ReducedImage
-        }
-        entries.push((256, 4, 1, w));
-        entries.push((257, 4, 1, h));
-        if let Some(off) = bps_off {
-            entries.push((258, 3, spp as u32, off));
-        } else {
-            entries.push((258, 3, 1, 16));
-        }
-        entries.push((259, 3, 1, 1)); // Compression = None
-        entries.push((262, 3, 1, if spp >= 3 { 2 } else { 1 })); // RGB or MinIsBlack
-        entries.push((277, 3, 1, spp as u32));
-        entries.push((284, 3, 1, 1)); // PlanarConfig = Chunky
-        entries.push((322, 4, 1, tw));
-        entries.push((323, 4, 1, th));
-        if let Some(off) = off_arr {
-            entries.push((324, 4, offsets.len() as u32, off));
-            entries.push((325, 4, counts.len() as u32, cnt_arr.unwrap()));
-        } else {
-            entries.push((324, 4, 1, offsets[0]));
-            entries.push((325, 4, 1, counts[0]));
-        }
-        if let Some(off) = sf_off {
-            entries.push((339, 3, spp as u32, off));
-        } else {
-            entries.push((339, 3, 1, 1));
-        }
-        entries.push((33550, 12, 3, scale_off));
-        entries.push((33922, 12, 6, tie_off));
-        entries.push((34735, 3, gk_vals.len() as u32, gk_off));
-        if let Some((off, len)) = nodata_meta {
-            entries.push((42113, 2, len, off)); // GDAL_NODATA
-        }
-        entries.sort_by_key(|e| e.0);
-
-        // Align IFD to 2 bytes
-        if buf.len() % 2 == 1 {
-            buf.push(0);
-        }
-        let ifd_offset = buf.len() as u32;
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        *next_ifd_ptr_pos = Some(buf.len());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        ifd_offset
+        b
     };
-
-    let mut next0 = None;
-    let ifd0_off = write_ifd(
-        &mut buf,
-        width,
-        height,
-        tile_w,
-        tile_h,
-        spp,
-        base_tiles,
-        false,
-        nodata_str,
-        &mut next0,
-    );
-    buf[4..8].copy_from_slice(&ifd0_off.to_le_bytes());
-
-    if let Some((ow, oh, otw, oth, otiles)) = ovr_tiles {
-        let mut next1 = None;
-        let ifd1_off = write_ifd(&mut buf, ow, oh, otw, oth, spp, otiles, true, nodata_str, &mut next1);
-        let p0 = next0.unwrap();
-        buf[p0..p0 + 4].copy_from_slice(&ifd1_off.to_le_bytes());
+    let mut b = mk_ifd(spec.width, spec.height, spec.tile_w, spec.tile_h, spec.base_tiles);
+    if let Some((ow, oh, otw, oth, otiles)) = spec.ovr_tiles {
+        b = b.overview(mk_ifd(ow, oh, otw, oth, otiles));
     }
-
-    std::fs::write(path, &buf).unwrap();
+    b.write(path);
 }
 
 fn u16_tile_bytes(tw: u32, th: u32, spp: u16, f: impl Fn(u32, u32, u16) -> u16) -> Vec<u8> {
