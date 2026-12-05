@@ -286,6 +286,7 @@ pub use cogzilla_proj::{Crs, CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LA
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    datetime,
 };
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{

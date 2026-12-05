@@ -237,7 +237,7 @@ fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
             "invalid date/time separator in timestamp {raw:?}"
         ));
     }
-    let parsed = cogzilla_raster::datetime::parse_rfc3339_parts(trimmed)
+    let parsed = cogzilla_tiler::datetime::parse_rfc3339_parts(trimmed)
         .filter(|p| !p.is_leap_second)
         .ok_or_else(|| format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"))?;
     Ok(ParsedIsoTimestamp {
