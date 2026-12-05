@@ -1679,184 +1679,15 @@ pub fn geojson_str_to_zone_features(
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_fgb_builder {
     use super::*;
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField as TableField};
 
-    // Standard bottom-up FlatBuffer table encoder (`data written right-to-left`).
     fn finish_fb_with_table<F>(build: F) -> Vec<u8>
     where
-        F: FnOnce(&mut RevFb) -> usize,
+        F: FnOnce(&mut FbBuilder) -> usize,
     {
-        let mut r = RevFb { buf: Vec::new() };
+        let mut r = FbBuilder::new();
         let root = build(&mut r);
         r.finish(root)
-    }
-
-    struct RevFb {
-        // Stores bytes in reverse order; `finish` reverses once or builds from back!
-        // Simpler: hold chunks or grow from end of a vec using a cursor! Even cleaner: just store `tail: Vec<u8>` reversed at the end!
-        buf: Vec<u8>,
-    }
-
-    impl RevFb {
-        fn cur_off(&self) -> usize {
-            self.buf.len()
-        }
-
-        fn align(&mut self, a: usize) {
-            while !self.buf.len().is_multiple_of(a) {
-                self.buf.push(0);
-            }
-        }
-
-        fn write_bytes_rev(&mut self, b: &[u8]) {
-            for &byte in b.iter().rev() {
-                self.buf.push(byte);
-            }
-        }
-
-        fn pad_to_align_after(&mut self, payload_len: usize, align: usize) {
-            let rem = (self.buf.len() + payload_len) % align;
-            if rem != 0 {
-                for _ in 0..(align - rem) {
-                    self.buf.push(0);
-                }
-            }
-        }
-
-        fn push_str(&mut self, s: &str) -> usize {
-            self.pad_to_align_after(s.len() + 1, 4);
-            self.buf.push(0); // null terminator
-            self.write_bytes_rev(s.as_bytes());
-            self.write_bytes_rev(&(s.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_bytes_vec(&mut self, b: &[u8]) -> usize {
-            self.pad_to_align_after(b.len(), 4);
-            self.write_bytes_rev(b);
-            self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            for v in vals.iter().rev() {
-                self.write_bytes_rev(&v.to_le_bytes());
-            }
-            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_f64_vec(&mut self, vals: &[f64]) -> usize {
-            self.align(8);
-            for v in vals.iter().rev() {
-                self.write_bytes_rev(&v.to_le_bytes());
-            }
-            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
-            // Each element at `pos` stores `pos_from_end - target` as u32
-            self.align(4);
-            for &t in targets.iter().rev() {
-                let elem_off = self.cur_off() + 4;
-                let rel = (elem_off - t) as u32;
-                self.write_bytes_rev(&rel.to_le_bytes());
-            }
-            self.write_bytes_rev(&(targets.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_table(&mut self, num_slots: usize, fields: &[(usize, TableField)]) -> usize {
-            // Write fields in reverse, recording vtable relative offsets from table start!
-            let mut slot_voffs = vec![0u16; num_slots];
-            let mut bytes_written_for_fields = Vec::<u8>::new();
-            let mut cur_rel = 4usize;
-            for &(slot, f) in fields {
-                slot_voffs[slot] = cur_rel as u16;
-                match f {
-                    TableField::U8(v) => {
-                        bytes_written_for_fields.push(v);
-                        cur_rel += 1;
-                    }
-                    TableField::U16(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 2;
-                    }
-                    TableField::I32(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                    TableField::U64(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 8;
-                    }
-                    TableField::Offset(_) => {
-                        // Placeholder 4 bytes; we patch relative offset after pushing vtable!
-                        bytes_written_for_fields.extend_from_slice(&0u32.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                }
-            }
-            // Push vtable FIRST (at higher offset in reverse -> lower offset in final file? No: wait!
-            // If table_pos - soffset = vtable_pos, then vtable MUST be at LOWER offset than table, i.e., pushed AFTER table in RevFb!)
-            // Wait: if we push vtable AFTER table in RevFb, then soffset is positive (`table_pos - vtable_pos`).
-            // Even simpler: compute vtable_len = 4 + num_slots * 2; write field bytes, patch offsets right now knowing exact cur_off!
-            self.align(4);
-            let tbl_end = self.cur_off();
-            let tbl_len = 4 + bytes_written_for_fields.len();
-            let tbl_start = tbl_end + tbl_len;
-            // Patch TableField::Offset slots inside `bytes_written_for_fields`!
-            let mut rel_cursor = 4usize;
-            for &(_, f) in fields {
-                match f {
-                    TableField::U8(_) => rel_cursor += 1,
-                    TableField::U16(_) => rel_cursor += 2,
-                    TableField::I32(_) => rel_cursor += 4,
-                    TableField::U64(_) => rel_cursor += 8,
-                    TableField::Offset(target) => {
-                        let field_off_in_rev = tbl_start - rel_cursor;
-                        let uoff = (field_off_in_rev - target) as u32;
-                        bytes_written_for_fields[rel_cursor - 4..rel_cursor]
-                            .copy_from_slice(&uoff.to_le_bytes());
-                        rel_cursor += 4;
-                    }
-                }
-            }
-            // Write fields in reverse so table_start..tbl_end matches forward order
-            self.write_bytes_rev(&bytes_written_for_fields);
-            let vtable_len = (4 + num_slots * 2) as u16;
-            // vtable will sit right before tbl_start in the final forward layout (pushed right after soffset -> soffset = 4 + vtable_len? No, soffset = +vtable_len!)
-            //Wait: in final forward layout, `vtable` is at index `vt_idx` and `table` is at `tbl_idx = vt_idx + vtable_len`, so `table - soffset = vtable` => `soffset = +(vtable_len as i32)`!
-            let soff = (vtable_len as i32).to_le_bytes();
-            self.write_bytes_rev(&soff);
-            let tbl_pos = self.cur_off();
-            // Now push vtable immediately after (which puts it immediately BEFORE tbl_pos in final reversed file!)
-            let mut vt = Vec::with_capacity(vtable_len as usize);
-            vt.extend_from_slice(&vtable_len.to_le_bytes());
-            vt.extend_from_slice(&(tbl_len as u16).to_le_bytes());
-            for s in slot_voffs {
-                vt.extend_from_slice(&s.to_le_bytes());
-            }
-            self.write_bytes_rev(&vt);
-            tbl_pos
-        }
-
-        fn finish(mut self, root: usize) -> Vec<u8> {
-            let root_uoff = (self.cur_off() + 4 - root) as u32;
-            self.write_bytes_rev(&root_uoff.to_le_bytes());
-            self.buf.reverse();
-            self.buf
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum TableField {
-        U8(u8),
-        U16(u16),
-        I32(i32),
-        U64(u64),
-        Offset(usize),
     }
 
     /// Input polygon feature tuple for [`build_polygon_fgb`]: `(bbox, rings, properties)`.
@@ -1922,7 +1753,7 @@ pub mod test_fgb_builder {
                 gfields.push((1, TableField::Offset(xy_off)));
                 gfields.push((6, TableField::U8(GeometryType::Polygon as u8)));
                 let geom_tbl = r.push_table(8, &gfields);
-                let prop_off = (!prop_bytes.is_empty()).then(|| r.push_bytes_vec(&prop_bytes));
+                let prop_off = (!prop_bytes.is_empty()).then(|| r.push_bytes(&prop_bytes));
                 let mut ffields = vec![(0, TableField::Offset(geom_tbl))];
                 if let Some(po) = prop_off {
                     ffields.push((1, TableField::Offset(po)));
@@ -2894,29 +2725,13 @@ mod zones_unit_tests {
     // ------------------------------------------------------------------------
 
     fn make_single_table_fb(slots: &[(usize, &[u8])]) -> Vec<u8> {
+        use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
         let num_slots = slots.iter().map(|(s, _)| *s + 1).max().unwrap_or(0);
-        let vtable_len = 4 + num_slots * 2;
-        let mut field_bytes = Vec::new();
-        let mut voffs = vec![0u16; num_slots];
-        let mut cur_rel = 4usize;
-        for &(slot, data) in slots {
-            voffs[slot] = cur_rel as u16;
-            field_bytes.extend_from_slice(data);
-            cur_rel += data.len();
-        }
-        let table_len = cur_rel;
-        let vtable_pos = 4usize;
-        let table_pos = vtable_pos + vtable_len;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(table_pos as u32).to_le_bytes());
-        buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
-        buf.extend_from_slice(&(table_len as u16).to_le_bytes());
-        for v in voffs {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
-        buf.extend_from_slice(&field_bytes);
-        buf
+        let fields: Vec<(usize, FbField<'_>)> =
+            slots.iter().map(|&(s, b)| (s, FbField::Inline(b))).collect();
+        let mut fb = FbBuilder::new();
+        let root = fb.push_table(num_slots, &fields);
+        fb.finish(root)
     }
 
     /// Forward-layout FlatBuffers builder for multi-table / vector payloads.
