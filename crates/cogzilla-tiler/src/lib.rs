@@ -253,7 +253,10 @@ pub use serde_json::Value as JsonValue;
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
-pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
+pub use cogzilla_catalog::{
+    GeoparquetCatalog, GeoparquetOptions, decoded_column_to_row_values_with_dt,
+    is_geoparquet_catalog_uri,
+};
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
