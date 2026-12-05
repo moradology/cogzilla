@@ -856,35 +856,32 @@ pub(crate) fn vector_sample_geobox(
 ) -> Result<GeoBox, TilerError> {
     let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
         .require_axis_aligned("vector extraction")?;
-    let use_corner_lattice = corner_lattice && mode != VectorExtractMode::Polygonize;
-    if use_corner_lattice {
-        let w = target_geobox.width;
-        let h = target_geobox.height;
+    let (w, h) = (target_geobox.width, target_geobox.height);
+    let (out_bbox, out_w, out_h) = if corner_lattice && mode != VectorExtractMode::Polygonize {
         let w_verts = w
             .checked_add(1)
             .ok_or_else(|| TilerError::BadRequest("corner_lattice width overflow".into()))?;
         let h_verts = h
             .checked_add(1)
             .ok_or_else(|| TilerError::BadRequest("corner_lattice height overflow".into()))?;
-        let dx = (bbox[2] - bbox[0]) / f64::from(w);
-        let dy = (bbox[3] - bbox[1]) / f64::from(h);
-        let exp_bbox = [
-            bbox[0] - 0.5 * dx,
-            bbox[1] - 0.5 * dy,
-            bbox[2] + 0.5 * dx,
-            bbox[3] + 0.5 * dy,
-        ];
-        GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), w_verts, h_verts)
-            .map_err(TilerError::from)
-    } else {
-        GeoBox::from_bbox(
-            bbox,
-            target_geobox.crs.clone(),
-            target_geobox.width,
-            target_geobox.height,
+        let (dx, dy) = (
+            (bbox[2] - bbox[0]) / f64::from(w),
+            (bbox[3] - bbox[1]) / f64::from(h),
+        );
+        (
+            [
+                bbox[0] - 0.5 * dx,
+                bbox[1] - 0.5 * dy,
+                bbox[2] + 0.5 * dx,
+                bbox[3] + 0.5 * dy,
+            ],
+            w_verts,
+            h_verts,
         )
-        .map_err(TilerError::from)
-    }
+    } else {
+        (bbox, w, h)
+    };
+    GeoBox::from_bbox(out_bbox, target_geobox.crs.clone(), out_w, out_h).map_err(TilerError::from)
 }
 
 /// Parameters for [`encode_vector_grid`].
@@ -989,8 +986,7 @@ pub(crate) fn encode_vector_grid(
         geojson_crs,
     } = *params;
     let grid_bbox = target_geobox.bounds();
-    let use_corner_lattice = corner_lattice && mode != VectorExtractMode::Polygonize;
-    let grid = if use_corner_lattice {
+    let grid = if corner_lattice && mode != VectorExtractMode::Polygonize {
         ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
     } else {
         ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)

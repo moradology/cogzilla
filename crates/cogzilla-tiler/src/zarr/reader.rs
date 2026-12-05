@@ -591,8 +591,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         } else {
             geobox.clone()
         };
-        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
-        let _ = grid.require_north_up("ZarrReader::render")?;
+        crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?
+            .require_north_up("ZarrReader::render")?;
         let RenderStyle::Vector {
             math,
             mode,
@@ -608,25 +608,23 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
         let sample_geobox =
             crate::cog_reader::vector_sample_geobox(&target_geobox, *mode, *corner_lattice)?;
-        let render_opts = ZarrRenderOpts {
-            unscale: plan.unscale,
-            nodata: plan.nodata_override,
-            resample: plan.resample,
-            return_mask: plan.return_mask,
-            ..ZarrRenderOpts::default()
-        };
-        let render_spec = ZarrRenderSpec {
-            expr: math.clone(),
-            ..ZarrRenderSpec::default()
-        };
         let (plane, render_spec, _) = self
             .render_scalar_plane(
                 &sample_geobox.crs,
                 sample_geobox.bounds(),
                 sample_geobox.width,
                 sample_geobox.height,
-                &render_opts,
-                render_spec,
+                &ZarrRenderOpts {
+                    unscale: plan.unscale,
+                    nodata: plan.nodata_override,
+                    resample: plan.resample,
+                    return_mask: plan.return_mask,
+                    ..ZarrRenderOpts::default()
+                },
+                ZarrRenderSpec {
+                    expr: math.clone(),
+                    ..ZarrRenderSpec::default()
+                },
                 None,
             )
             .await
@@ -1905,122 +1903,62 @@ mod tests {
         insert_speckle_10x5_store(&mem, "mem://vec_3857.zarr");
         let caches = Arc::new(ZarrCaches::new());
         let reader = ZarrReader::open(
-            &mem,
-            &caches,
-            None,
-            None,
-            "mem://vec_3857.zarr",
-            Some("amp"),
-            None,
+            &mem, &caches, None, None, "mem://vec_3857.zarr", Some("amp"), None,
             &ZarrOpenOpts::default(),
         )
         .await
-        .expect("open zarr");
+        .unwrap();
 
-        let (x_min, y_min) = CrsModel::Geographic
-            .transform_point(&CrsModel::Epsg3857, 1.0, 1.0)
-            .expect("project min");
-        let (x_mid, _) = CrsModel::Geographic
-            .transform_point(&CrsModel::Epsg3857, 5.0, 1.0)
-            .expect("project mid");
-        let (x_max, y_max) = CrsModel::Geographic
-            .transform_point(&CrsModel::Epsg3857, 9.0, 4.0)
-            .expect("project max");
-        let left_gb = GeoBox::from_bbox([x_min, y_min, x_mid, y_max], CrsModel::Epsg3857, 16, 16)
-            .expect("left geobox");
-        let right_gb = GeoBox::from_bbox([x_mid, y_min, x_max, y_max], CrsModel::Epsg3857, 16, 16)
-            .expect("right geobox");
+        let proj = |lon, lat| CrsModel::Geographic.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let ((x0, y0), (xm, _), (x1, y1)) = (proj(1.0, 1.0), proj(5.0, 1.0), proj(9.0, 4.0));
+        let left_gb = GeoBox::from_bbox([x0, y0, xm, y1], CrsModel::Epsg3857, 16, 16).unwrap();
+        let right_gb = GeoBox::from_bbox([xm, y0, x1, y1], CrsModel::Epsg3857, 16, 16).unwrap();
 
         let mut plan = RenderPlan::new(
             RenderStyle::Vector {
-                band_1based: 1,
-                math: None,
-                mode: VectorExtractMode::Contours,
-                spec: ContourExtractSpec {
-                    increment: 2.0,
-                    minz: Some(14.0),
-                    maxz: Some(22.0),
-                    max_levels: 128,
-                },
-                mvt_extent: 4096,
-                mvt_buffer: 64,
-                corner_lattice: true,
+                band_1based: 1, math: None, mode: VectorExtractMode::Contours,
+                spec: ContourExtractSpec { increment: 2.0, minz: Some(14.0), maxz: Some(22.0), max_levels: 128 },
+                mvt_extent: 4096, mvt_buffer: 64, corner_lattice: true,
             },
             TilerOutputFormat::GeoJson,
         );
         plan.resample = ResampleMode::Bilinear;
 
-        let left_out = reader.render(&left_gb, &plan).await.expect("left render");
-        let right_out = reader.render(&right_gb, &plan).await.expect("right render");
-        let left_json: Value = serde_json::from_slice(&left_out.bytes).expect("left geojson");
-        let right_json: Value = serde_json::from_slice(&right_out.bytes).expect("right geojson");
-
-        let collect_edge_crossings = |fc: &Value, lon_min: f64, lon_max: f64| -> BTreeMap<i64, Vec<f64>> {
-            let feats = fc["features"].as_array().expect("features array");
-            assert!(!feats.is_empty(), "expected non-empty GeoJSON contours");
-            let mut crossings: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-            for feat in feats {
-                let elev = feat["properties"]["elevation"]
-                    .as_f64()
-                    .or_else(|| feat["properties"]["level"].as_f64())
-                    .expect("contour elevation property");
-                let level_key = (elev * 1000.0).round() as i64;
-                let geom_type = feat["geometry"]["type"].as_str().expect("geometry type");
-                let coords = feat["geometry"]["coordinates"]
-                    .as_array()
-                    .expect("geometry coordinates");
-                let mut points: Vec<&Value> = Vec::new();
-                match geom_type {
-                    "LineString" => points.extend(coords.iter()),
-                    "MultiLineString" => {
-                        for line in coords {
-                            points.extend(line.as_array().expect("line coords").iter());
-                        }
-                    }
+        let edge_crossings = |bytes: &[u8], lon_lo: f64, lon_hi: f64| -> BTreeMap<i64, Vec<f64>> {
+            let fc: Value = serde_json::from_slice(bytes).unwrap();
+            let feats = fc["features"].as_array().unwrap();
+            assert!(!feats.is_empty());
+            let mut by_level: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+            for f in feats {
+                let elev = f["properties"]["elevation"].as_f64().or_else(|| f["properties"]["level"].as_f64()).unwrap();
+                let key = (elev * 1000.0).round() as i64;
+                let coords = f["geometry"]["coordinates"].as_array().unwrap();
+                let pts: Vec<&Value> = match f["geometry"]["type"].as_str().unwrap() {
+                    "LineString" => coords.iter().collect(),
+                    "MultiLineString" => coords.iter().flat_map(|l| l.as_array().unwrap()).collect(),
                     other => panic!("unexpected geometry type {other}"),
-                }
-                for pt in points {
-                    let lon = pt[0].as_f64().expect("lon");
-                    let lat = pt[1].as_f64().expect("lat");
-                    assert!(
-                        (lon_min - 1e-5..=lon_max + 1e-5).contains(&lon),
-                        "expected RFC 7946 geographic lon in [{lon_min}, {lon_max}], got {lon}"
-                    );
-                    assert!(
-                        (1.0 - 1e-5..=4.0 + 1e-5).contains(&lat),
-                        "expected RFC 7946 geographic lat in [1.0, 4.0], got {lat}"
-                    );
+                };
+                for pt in pts {
+                    let (lon, lat) = (pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap());
+                    assert!((lon_lo - 1e-5..=lon_hi + 1e-5).contains(&lon), "lon {lon} outside [{lon_lo}, {lon_hi}]");
+                    assert!((1.0 - 1e-5..=4.0 + 1e-5).contains(&lat), "lat {lat} outside [1.0, 4.0]");
                     if (lon - 5.0).abs() < 1e-5 {
-                        crossings.entry(level_key).or_default().push(lat);
+                        by_level.entry(key).or_default().push(lat);
                     }
                 }
             }
-            for v in crossings.values_mut() {
-                v.sort_by(|a, b| a.total_cmp(b));
-            }
-            crossings
+            by_level.values_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            by_level
         };
 
-        let left_edge = collect_edge_crossings(&left_json, 1.0, 5.0);
-        let right_edge = collect_edge_crossings(&right_json, 5.0, 9.0);
-        assert!(
-            !left_edge.is_empty(),
-            "corner_lattice=true must produce contour crossings on the shared tile edge lon=5.0"
-        );
-        assert_eq!(
-            left_edge.keys().collect::<Vec<_>>(),
-            right_edge.keys().collect::<Vec<_>>(),
-            "adjacent tiles must cross the same contour levels at the shared edge"
-        );
-        for (level, l_lats) in &left_edge {
-            let r_lats = &right_edge[level];
-            assert_eq!(l_lats.len(), r_lats.len(), "crossing count mismatch at level {level}");
-            for (ll, rl) in l_lats.iter().zip(r_lats.iter()) {
-                assert!(
-                    (ll - rl).abs() < 1e-5,
-                    "corner_lattice contour crossing mismatch at level {level}: left={ll} right={rl}"
-                );
-            }
+        let left = edge_crossings(&reader.render(&left_gb, &plan).await.unwrap().bytes, 1.0, 5.0);
+        let right = edge_crossings(&reader.render(&right_gb, &plan).await.unwrap().bytes, 5.0, 9.0);
+        assert!(!left.is_empty(), "expected crossings on shared edge lon=5.0");
+        assert_eq!(left.keys().collect::<Vec<_>>(), right.keys().collect::<Vec<_>>());
+        for (lvl, ls) in &left {
+            let rs = &right[lvl];
+            assert_eq!(ls.len(), rs.len());
+            assert!(ls.iter().zip(rs).all(|(a, b)| (a - b).abs() < 1e-5), "mismatch at {lvl}: {ls:?} vs {rs:?}");
         }
     }
 }

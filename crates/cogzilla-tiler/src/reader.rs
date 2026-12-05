@@ -135,11 +135,26 @@ pub(crate) fn resolve_band_selection(
     available_bands: u16,
     build_band_meta: impl Fn(&[u16]) -> Vec<BandMeta>,
 ) -> Result<(RenderStyle, usize, Vec<BandMeta>), TilerError> {
+    let f32_meta = |name: String| BandMeta {
+        name,
+        source_sample_type: SampleType::Float32,
+        ..BandMeta::default()
+    };
     match selection {
-        BandSelection::All => {
-            let indices: Vec<u16> = (1..=available_bands).collect();
+        BandSelection::All | BandSelection::Indices(_) => {
+            let indices: Vec<u16> = match selection {
+                BandSelection::All => (1..=available_bands).collect(),
+                BandSelection::Indices(v) if v.is_empty() => {
+                    return Err(TilerError::BadRequest(
+                        "band selection indices must be non-empty".into(),
+                    ));
+                }
+                BandSelection::Indices(v) => v.clone(),
+                _ => unreachable!(),
+            };
             let meta = build_band_meta(&indices);
-            let style = if indices.len() == 1 {
+            let n = indices.len();
+            let style = if n == 1 {
                 RenderStyle::SingleBand {
                     band_1based: indices[0],
                     rescale: (0.0, 1.0),
@@ -147,30 +162,10 @@ pub(crate) fn resolve_band_selection(
                 }
             } else {
                 RenderStyle::MultiBand {
-                    bands_1based: indices.clone(),
+                    bands_1based: indices,
                 }
             };
-            Ok((style, indices.len(), meta))
-        }
-        BandSelection::Indices(indices) => {
-            if indices.is_empty() {
-                return Err(TilerError::BadRequest(
-                    "band selection indices must be non-empty".into(),
-                ));
-            }
-            let meta = build_band_meta(indices);
-            let style = if indices.len() == 1 {
-                RenderStyle::SingleBand {
-                    band_1based: indices[0],
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                }
-            } else {
-                RenderStyle::MultiBand {
-                    bands_1based: indices.clone(),
-                }
-            };
-            Ok((style, indices.len(), meta))
+            Ok((style, n, meta))
         }
         BandSelection::Expr(prog) => Ok((
             RenderStyle::ExprVm {
@@ -179,21 +174,11 @@ pub(crate) fn resolve_band_selection(
                 colormap: ColormapName::Grayscale,
             },
             1,
-            vec![BandMeta {
-                name: "expr".into(),
-                source_sample_type: SampleType::Float32,
-                ..BandMeta::default()
-            }],
+            vec![f32_meta("expr".into())],
         )),
         BandSelection::ExprMulti(progs) => {
             let n = progs.len();
-            let meta = (0..n)
-                .map(|i| BandMeta {
-                    name: format!("expr_{}", i + 1),
-                    source_sample_type: SampleType::Float32,
-                    ..BandMeta::default()
-                })
-                .collect();
+            let meta = (1..=n).map(|i| f32_meta(format!("expr_{i}"))).collect();
             Ok((
                 RenderStyle::ExprMulti {
                     progs: progs.clone(),
@@ -223,11 +208,7 @@ pub(crate) fn resolve_band_selection(
                 colormap: ColormapName::Grayscale,
             },
             1,
-            vec![BandMeta {
-                name: "coherence".into(),
-                source_sample_type: SampleType::Float32,
-                ..BandMeta::default()
-            }],
+            vec![f32_meta("coherence".into())],
         )),
         BandSelection::Speckle {
             bands_1based,
@@ -243,13 +224,7 @@ pub(crate) fn resolve_band_selection(
                 colormap: ColormapName::Grayscale,
             };
             let n = style.output_bands();
-            let meta = (0..n)
-                .map(|i| BandMeta {
-                    name: format!("speckle_{}", i + 1),
-                    source_sample_type: SampleType::Float32,
-                    ..BandMeta::default()
-                })
-                .collect();
+            let meta = (1..=n).map(|i| f32_meta(format!("speckle_{i}"))).collect();
             Ok((style, n, meta))
         }
         BandSelection::Pansharpen {
