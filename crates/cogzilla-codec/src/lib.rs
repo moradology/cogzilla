@@ -4363,6 +4363,7 @@ mod tests {
             ycbcr: None,
         };
 
+        #[allow(unused_mut)] // Only the feature-gated pushes below need it.
         let mut strip_cases: Vec<(Compression, Vec<u8>)> = vec![
             (Compression::None, partial_raw.clone()),
             (Compression::PackBits, encode_packbits_literals(&partial_raw)),
