@@ -26,7 +26,7 @@ use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
 use crate::work::resize_lease;
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{
-    ZarrBandSelection, ZarrWindowReadParams, configure_band_source, read_zarr_window,
+    ZarrBandSelection, configure_band_source, read_zarr_window_rect,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -522,21 +522,11 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
-            let wb = read_zarr_window(&ZarrWindowReadParams {
-                store,
-                caches,
-                sel_var,
-                selection,
-                x0: zone.c0 as u32,
-                y0: zone.r0 as u32,
-                x1: (zone.c0 + zone.win_w) as u32,
-                y1: (zone.r0 + zone.win_h) as u32,
-                max_concurrency: 16,
-                caps: &caps,
-                nodata,
-                unscale,
-                gpu: temporal_gpu,
-            })
+            let wb = read_zarr_window_rect(
+                store, caches, sel_var, selection,
+                (zone.c0 as u32, zone.r0 as u32, (zone.c0 + zone.win_w) as u32, (zone.r0 + zone.win_h) as u32),
+                16, &caps, nodata, unscale, temporal_gpu,
+            )
             .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
@@ -630,21 +620,11 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     };
     resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
     for (label, selection) in bands {
-        let wb = read_zarr_window(&ZarrWindowReadParams {
-            store,
-            caches,
-            sel_var,
-            selection,
-            x0: zone.c0 as u32,
-            y0: zone.r0 as u32,
-            x1: (zone.c0 + zone.win_w) as u32,
-            y1: (zone.r0 + zone.win_h) as u32,
-            max_concurrency: 16,
-            caps: &caps,
-            nodata,
-            unscale,
-            gpu: if is_wide_f64 { None } else { temporal_gpu },
-        })
+        let wb = read_zarr_window_rect(
+            store, caches, sel_var, selection,
+            (zone.c0 as u32, zone.r0 as u32, (zone.c0 + zone.win_w) as u32, (zone.r0 + zone.win_h) as u32),
+            16, &caps, nodata, unscale, if is_wide_f64 { None } else { temporal_gpu },
+        )
         .await?;
 
         let refs = wb.block_refs();

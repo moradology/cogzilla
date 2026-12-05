@@ -177,7 +177,7 @@ pub use self::store_open::{
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::tile::{
-    ZarrPointQueryParams, ZarrTileFast256Params, ZarrTileRenderParams, ZarrWholeStatsParams,
+    ZarrPointQueryParams, ZarrTileRenderParams, ZarrWholeStatsParams,
     compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
     parse_dims_ext, split_bbox_ext,
 };
