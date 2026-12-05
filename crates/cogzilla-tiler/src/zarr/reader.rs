@@ -10,7 +10,9 @@ use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::ComplexMode;
 use cogzilla_tms::GeoBox;
-use cogzilla_zarr::{GroupView, ZarrCaps, ZarrError, ZarrHierarchy, select_variable};
+use cogzilla_zarr::{
+    GroupView, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, select_variable,
+};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
@@ -29,6 +31,7 @@ use crate::reader::{DatasetReader, json_to_band_stats};
 
 use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
 use super::cache::{ZarrCaches, ZarrGeoResolveParams};
+use super::ctx::{ZarrExecCtx, ZarrVarCtx};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
@@ -38,20 +41,17 @@ use super::metadata::{
 #[cfg(not(target_arch = "wasm32"))]
 use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
-    ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
-    ZarrRenderSpec, ZarrSelectionParams, configure_band_source, resolve_zarr_selection,
+    ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,
+    ZarrRenderSpec, ZarrSelectionParams, configure_band_source, render_zarr_coords_with_ctx,
+    render_zarr_rect_scalar_with_ctx, resolve_zarr_selection,
 };
-use super::selection::read_zarr_window_rect;
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
-    ZarrPointQueryParams, ZarrTileRenderParams, ZarrWholeStatsParams,
-    compute_zarr_whole_stats_bands_json, compute_zarr_whole_stats_json,
-    query_zarr_point_bands_result, query_zarr_point_result,
+    ZarrPointTarget, ZarrTileTarget, compute_zarr_whole_stats_bands_with_ctx,
+    query_zarr_point_bands_with_ctx, render_zarr_tile_with_ctx,
 };
-use super::zonal::{
-    ZarrMaskStatsParams, compute_zarr_mask_stats, compute_zarr_mask_stats_bands,
-};
+use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
     let alpha: Vec<u8> = vals
@@ -467,13 +467,19 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let wb = read_zarr_window_rect(
-            &self.asset.store, &self.asset.caches, &sel_var, &self.selection,
-            (built.wx0, built.wy0, built.wx1, built.wy1), 16, &self.asset.caps,
-            opts.nodata_override, opts.unscale, self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-        )
-        .await
-        .map_err(zarr_err_to_tiler_err)?;
+        let wb = self
+            .var_ctx(&sel_var)
+            .read_window(
+                &self.selection,
+                (built.wx0, built.wy0, built.wx1, built.wy1),
+                16,
+                &self.asset.caps,
+                opts.nodata_override,
+                opts.unscale,
+                self.gpu.as_deref().and_then(GpuBackend::temporal_cube_gpu),
+            )
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
         let refs = wb.block_refs();
         let src = configure_band_source(
             &wb,
@@ -817,6 +823,26 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .map_err(TilerError::Zarr)
     }
 
+    fn var_ctx<'a>(
+        &'a self,
+        sel_var: &'a SelectedVariable<'a>,
+    ) -> ZarrVarCtx<'a, ByteStoreZarrAdapter<S>> {
+        ZarrVarCtx::new(&self.asset.store, &self.asset.caches, sel_var)
+    }
+
+    fn exec_ctx<'a>(
+        &'a self,
+        sel_var: &'a SelectedVariable<'a>,
+    ) -> ZarrExecCtx<'a, ByteStoreZarrAdapter<S>> {
+        ZarrExecCtx::new(
+            self.var_ctx(sel_var),
+            self.gpu.as_deref(),
+            self.stats.as_deref(),
+            &self.asset.store_url,
+            &self.asset.validator,
+        )
+    }
+
     /// Render a raster tile using the 256×256 SIMD/GPU fast path when eligible and falling back
     /// to fused coordinate rendering otherwise, returning [`EncodedOutput`] with exact [`ZarrError`].
     #[allow(clippy::too_many_arguments)]
@@ -836,33 +862,26 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         content_type: &'static str,
     ) -> Result<EncodedOutput, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) =
-            crate::zarr::tile::render_zarr_tile_raster_bytes_with_path_and_caps(
-                &ZarrTileRenderParams {
-                    gpu: self.gpu.as_deref(),
-                    stats: self.stats.as_deref(),
-                    caches: &self.asset.caches,
-                    store_url: &self.asset.store_url,
-                    validator: &self.asset.validator,
-                    store: &self.asset.store,
-                    sel_var: &sel_var,
-                    geo: &self.asset.geo,
-                    selection: &self.selection,
-                    tms_id,
-                    tms_epsg,
-                    coord,
-                    dst_crs,
-                    tile_bounds,
-                    tile_size,
-                    out_dim,
-                    buffer,
-                    opts,
-                    spec,
-                    fmt,
-                },
-                &self.asset.caps,
-            )
-            .await?;
+        let (bytes, path) = render_zarr_tile_with_ctx(
+            self.exec_ctx(&sel_var),
+            &ZarrTileTarget {
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                tms_id,
+                tms_epsg,
+                coord,
+                dst_crs,
+                tile_bounds,
+                tile_size,
+                out_dim,
+                buffer,
+                opts,
+                spec,
+                fmt,
+            },
+            &self.asset.caps,
+        )
+        .await?;
         Ok(EncodedOutput {
             bytes,
             content_type,
@@ -887,15 +906,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         content_type: &'static str,
     ) -> Result<EncodedOutput, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
-            &ZarrCoordsRenderParams {
-                gpu: self.gpu.as_deref(),
-                stats: self.stats.as_deref(),
-                caches: &self.asset.caches,
-                store_url: &self.asset.store_url,
-                validator: &self.asset.validator,
-                store: &self.asset.store,
-                sel_var: &sel_var,
+        let (bytes, path) = render_zarr_coords_with_ctx(
+            self.exec_ctx(&sel_var),
+            &ZarrCoordsTarget {
                 geo: &self.asset.geo,
                 selection: &self.selection,
                 dst_crs,
@@ -976,11 +989,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         resample_override: Option<ResampleMode>,
     ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
         let sel_var = self.asset.selected_variable();
-        crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
-            ZarrRectScalarParams {
-                store: &self.asset.store,
-                caches: &self.asset.caches,
-                sel_var: &sel_var,
+        render_zarr_rect_scalar_with_ctx(
+            self.var_ctx(&sel_var),
+            ZarrRectScalarTarget {
                 geo: &self.asset.geo,
                 selection: &self.selection,
                 dst_crs,
@@ -990,7 +1001,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 opts,
                 spec,
                 mode_override: resample_override,
-                gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+                gpu: self.gpu.as_deref().and_then(GpuBackend::temporal_cube_gpu),
             },
             &self.asset.caps,
         )
@@ -1012,13 +1023,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         expression: Option<&str>,
     ) -> Result<PointResult, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        query_zarr_point_bands_result(
-            &ZarrPointQueryParams {
-                caches: &self.asset.caches,
-                store: &self.asset.store,
-                sel_var: &sel_var,
-                geo: &self.asset.geo,
-                selection: &self.selection,
+        query_zarr_point_bands_with_ctx(
+            self.var_ctx(&sel_var),
+            &self.asset.geo,
+            &ZarrPointTarget {
                 px,
                 py,
                 coord_crs,
@@ -1026,6 +1034,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 nodata,
                 complex_mode,
             },
+            &self.asset.caps,
             bands,
             expression,
         )
@@ -1043,20 +1052,12 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        compute_zarr_whole_stats_bands_json(
-            &ZarrWholeStatsParams {
-                gpu: self.gpu.as_deref(),
-                stats: self.stats.as_deref(),
-                caches: &self.asset.caches,
-                store_url: &self.asset.store_url,
-                validator: &self.asset.validator,
-                store: &self.asset.store,
-                sel_var: &sel_var,
-                selection: &self.selection,
-                unscale,
-                nodata,
-                opts,
-            },
+        compute_zarr_whole_stats_bands_with_ctx(
+            self.exec_ctx(&sel_var),
+            unscale,
+            nodata,
+            opts,
+            &self.asset.caps,
             bands,
             expression,
         )
@@ -1078,23 +1079,21 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        compute_zarr_mask_stats_bands(
-            &ZarrMaskStatsParams {
+        compute_zarr_mask_stats_bands_with_ctx(
+            self.var_ctx(&sel_var),
+            &ZarrMaskStatsRequest {
                 gpu_backend: self.gpu.as_deref(),
                 stats: self.stats.as_deref(),
-                caches: &self.asset.caches,
-                store: &self.asset.store,
-                sel_var: &sel_var,
                 geo: &self.asset.geo,
-                selection: &self.selection,
                 mask,
                 area_weighted,
                 unscale,
                 nodata,
                 opts,
                 empty_if_outside,
-                temporal_gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+                temporal_gpu: self.gpu.as_deref().and_then(GpuBackend::temporal_cube_gpu),
             },
+            &self.asset.caps,
             bands,
             expression,
         )
@@ -1112,21 +1111,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         nodata: Option<f64>,
         complex_mode: Option<ComplexMode>,
     ) -> Result<PointResult, ZarrError> {
-        let sel_var = self.asset.selected_variable();
-        query_zarr_point_result(&ZarrPointQueryParams {
-            caches: &self.asset.caches,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
-            px,
-            py,
-            coord_crs,
-            unscale,
-            nodata,
-            complex_mode,
-        })
-        .await
+        let single = [("b1".to_string(), self.selection.clone())];
+        self.point_zarr_bands(px, py, coord_crs, unscale, nodata, complex_mode, &single, None)
+            .await
     }
 
     /// Compute whole-array band statistics JSON (`{ "b1": ... }`) using the GPU reducer when
@@ -1137,21 +1124,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         nodata: Option<f64>,
         opts: &StatsOptions,
     ) -> Result<Value, ZarrError> {
-        let sel_var = self.asset.selected_variable();
-        compute_zarr_whole_stats_json(&ZarrWholeStatsParams {
-            gpu: self.gpu.as_deref(),
-            stats: self.stats.as_deref(),
-            caches: &self.asset.caches,
-            store_url: &self.asset.store_url,
-            validator: &self.asset.validator,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            selection: &self.selection,
-            unscale,
-            nodata,
-            opts,
-        })
-        .await
+        let single = [("b1".to_string(), self.selection.clone())];
+        self.whole_statistics_bands_json(unscale, nodata, opts, &single, None)
+            .await
     }
 
     /// Compute zonal statistics JSON (`{ "b1": ... }`) over a polygon mask using this reader's
@@ -1165,23 +1140,17 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         opts: &StatsOptions,
         empty_if_outside: bool,
     ) -> Result<Value, ZarrError> {
-        let sel_var = self.asset.selected_variable();
-        compute_zarr_mask_stats(&ZarrMaskStatsParams {
-            gpu_backend: self.gpu.as_deref(),
-            stats: self.stats.as_deref(),
-            caches: &self.asset.caches,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
+        let single = [("b1".to_string(), self.selection.clone())];
+        self.mask_statistics_bands_json(
             mask,
             area_weighted,
             unscale,
             nodata,
             opts,
             empty_if_outside,
-            temporal_gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-        })
+            &single,
+            None,
+        )
         .await
     }
 }

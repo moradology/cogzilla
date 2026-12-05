@@ -25,9 +25,8 @@ use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
 use crate::work::resize_lease;
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::render::{
-    ZarrBandSelection, configure_band_source, read_zarr_window_rect,
-};
+use crate::zarr::ctx::ZarrVarCtx;
+use crate::zarr::render::{ZarrBandSelection, configure_band_source};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
@@ -423,6 +422,19 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrMaskStatsParams<'_, Z> {
     }
 }
 
+pub(crate) struct ZarrMaskStatsRequest<'a> {
+    pub gpu_backend: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub geo: &'a ZarrGeo,
+    pub mask: &'a PolygonMask,
+    pub area_weighted: bool,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub opts: &'a StatsOptions,
+    pub empty_if_outside: bool,
+    pub temporal_gpu: Option<&'a dyn TemporalCubeGpu>,
+}
+
 /// Compute exact analytical coverage-weighted zonal statistics JSON for one or more Zarr
 /// band selections over `mask`, optionally applying a pointwise `expression`.
 pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
@@ -430,12 +442,40 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     bands: &[(String, ZarrBandSelection)],
     expression: Option<&str>,
 ) -> Result<Value, ZarrError> {
-    let ZarrMaskStatsParams {
+    let caps = ZarrCaps::from_env();
+    compute_zarr_mask_stats_bands_with_ctx(
+        ZarrVarCtx::new(params.store, params.caches, params.sel_var),
+        &ZarrMaskStatsRequest {
+            gpu_backend: params.gpu_backend,
+            stats: params.stats,
+            geo: params.geo,
+            mask: params.mask,
+            area_weighted: params.area_weighted,
+            unscale: params.unscale,
+            nodata: params.nodata,
+            opts: params.opts,
+            empty_if_outside: params.empty_if_outside,
+            temporal_gpu: params.temporal_gpu,
+        },
+        &caps,
+        bands,
+        expression,
+    )
+    .await
+}
+
+pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    req: &ZarrMaskStatsRequest<'_>,
+    caps: &ZarrCaps,
+    bands: &[(String, ZarrBandSelection)],
+    expression: Option<&str>,
+) -> Result<Value, ZarrError> {
+    let sel_var = ctx.sel_var;
+    let caches = ctx.caches;
+    let ZarrMaskStatsRequest {
         gpu_backend,
         stats,
-        caches,
-        store,
-        sel_var,
         geo,
         mask,
         area_weighted,
@@ -444,8 +484,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         opts,
         empty_if_outside,
         temporal_gpu,
-        ..
-    } = *params;
+    } = *req;
     let compiled_exprs = match expression {
         Some(raw) => Some(crate::zarr::ops::compile_zarr_pointwise_expressions(
             raw,
@@ -484,8 +523,13 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         return Ok(Value::Object(out));
     };
 
-    let caps = ZarrCaps::from_env();
     let win_len = zone.win_w * zone.win_h;
+    let win_rect = (
+        zone.c0 as u32,
+        zone.r0 as u32,
+        (zone.c0 + zone.win_w) as u32,
+        (zone.r0 + zone.win_h) as u32,
+    );
 
     if let Some(exprs) = compiled_exprs {
         let expr_base_bytes = cogzilla_raster::checked_working_bytes(&[
@@ -522,12 +566,9 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
-            let wb = read_zarr_window_rect(
-                store, caches, sel_var, selection,
-                (zone.c0 as u32, zone.r0 as u32, (zone.c0 + zone.win_w) as u32, (zone.r0 + zone.win_h) as u32),
-                16, &caps, nodata, unscale, temporal_gpu,
-            )
-            .await?;
+            let wb = ctx
+                .read_window(selection, win_rect, 16, caps, nodata, unscale, temporal_gpu)
+                .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
             let mut pixels = Vec::with_capacity(win_len);
@@ -620,12 +661,17 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     };
     resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
     for (label, selection) in bands {
-        let wb = read_zarr_window_rect(
-            store, caches, sel_var, selection,
-            (zone.c0 as u32, zone.r0 as u32, (zone.c0 + zone.win_w) as u32, (zone.r0 + zone.win_h) as u32),
-            16, &caps, nodata, unscale, if is_wide_f64 { None } else { temporal_gpu },
-        )
-        .await?;
+        let wb = ctx
+            .read_window(
+                selection,
+                win_rect,
+                16,
+                caps,
+                nodata,
+                unscale,
+                if is_wide_f64 { None } else { temporal_gpu },
+            )
+            .await?;
 
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
@@ -773,22 +819,26 @@ pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
         valid_max,
     };
     let selection = ZarrBandSelection::Single(pinned.to_vec());
-    compute_zarr_mask_stats(&ZarrMaskStatsParams {
-        gpu_backend,
-        stats,
-        caches,
-        store,
-        sel_var: &sel_var,
-        geo,
-        selection: &selection,
-        mask,
-        area_weighted,
-        unscale,
-        nodata,
-        opts,
-        empty_if_outside: false,
-        temporal_gpu: gpu_backend.and_then(|g| g.temporal_cube_gpu()),
-    })
+    let single = [("b1".to_string(), selection)];
+    let caps = ZarrCaps::from_env();
+    compute_zarr_mask_stats_bands_with_ctx(
+        ZarrVarCtx::new(store, caches, &sel_var),
+        &ZarrMaskStatsRequest {
+            gpu_backend,
+            stats,
+            geo,
+            mask,
+            area_weighted,
+            unscale,
+            nodata,
+            opts,
+            empty_if_outside: false,
+            temporal_gpu: gpu_backend.and_then(|g| g.temporal_cube_gpu()),
+        },
+        &caps,
+        &single,
+        None,
+    )
     .await
 }
 
