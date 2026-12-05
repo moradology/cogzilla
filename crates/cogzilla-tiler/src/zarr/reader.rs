@@ -427,11 +427,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
-            BandSelection::Speckle {
-                bands_1based,
-                algorithm,
-                post,
-            } => {
+            BandSelection::Speckle { bands_1based, algorithm, post } => {
                 validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
             BandSelection::All
@@ -592,8 +588,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
         let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-        let caller_grid = ValidatedGrid::try_new(geobox)?;
-        let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         let grid = ValidatedGrid::try_new(&target_geobox)?;
         let north_up = grid.require_north_up("ZarrReader::render")?;
         let dst_bounds = north_up.bbox();
@@ -613,15 +608,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let RenderStyle::Vector {
-                    math,
-                    mode,
-                    spec,
-                    mvt_buffer,
-                    ..
-                } = &plan.style
-                else {
-                    unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+                let RenderStyle::Vector { math, mode, spec, mvt_buffer, .. } = &plan.style else {
+                    unreachable!();
                 };
                 let render_opts = ZarrRenderOpts {
                     unscale: plan.unscale,
@@ -674,37 +662,28 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     spec.minz.map(f64::from),
                     spec.maxz.map(f64::from),
                 )?;
-                return match product {
-                    ValidatedProduct::VectorMvt => {
-                        let bytes = extract_vector_mvt(
-                            &grid,
-                            dst_bounds,
-                            vec_mode,
-                            &vec_spec,
-                            *mvt_buffer,
-                        )?;
-                        Ok(EncodedOutput {
-                            bytes: bytes::Bytes::from(bytes),
-                            content_type: "application/vnd.mapbox-vector-tile",
-                            path: crate::plan::RenderPath::FusedCpu,
-                        })
-                    }
-                    ValidatedProduct::VectorGeoJson => {
-                        let bytes = extract_vector_geojson(
+                let (bytes, content_type) = match product {
+                    ValidatedProduct::VectorMvt => (
+                        extract_vector_mvt(&grid, dst_bounds, vec_mode, &vec_spec, *mvt_buffer)?,
+                        "application/vnd.mapbox-vector-tile",
+                    ),
+                    ValidatedProduct::VectorGeoJson => (
+                        extract_vector_geojson(
                             &grid,
                             &target_geobox.crs,
                             &target_geobox.crs,
                             vec_mode,
                             &vec_spec,
-                        )?;
-                        Ok(EncodedOutput {
-                            bytes: bytes::Bytes::from(bytes),
-                            content_type: "application/geo+json",
-                            path: crate::plan::RenderPath::FusedCpu,
-                        })
-                    }
+                        )?,
+                        "application/geo+json",
+                    ),
                     _ => unreachable!("handled above"),
                 };
+                return Ok(EncodedOutput {
+                    bytes: bytes::Bytes::from(bytes),
+                    content_type,
+                    path: crate::plan::RenderPath::FusedCpu,
+                });
             }
         }
 
@@ -811,10 +790,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         }
 
+        let dst_epsg = if matches!(product, ValidatedProduct::GeoTiff(_)) {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)?
+        } else {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)
+                .unwrap_or_else(|_| if target_geobox.crs.is_geographic() { 4326 } else { 0 })
+        };
         if matches!(product, ValidatedProduct::Numeric(OutputFormat::RawF32)) {
-            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() { 4326 } else { 0 }
-            });
             let bytes = self
                 .render_raw_f32(&target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, spec)
                 .await
@@ -831,10 +813,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             });
         }
 
-        let (fmt, content_type, requires_geotiff_epsg) = match product {
+        let (fmt, content_type) = match product {
             ValidatedProduct::GeoTiff(topt) => {
                 opts.tiff_options = topt;
-                (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
+                (OutputFormat::RawF32, "image/tiff; application=geotiff")
             }
             ValidatedProduct::Numeric(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
                 return Err(TilerError::NotImplemented(format!(
@@ -842,23 +824,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 )));
             }
             ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => {
-                (f, raster_content_type(f), false)
+                (f, raster_content_type(f))
             }
-            ValidatedProduct::AutoVisual => (OutputFormat::Png, "image/png", false),
-            ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
-                unreachable!("handled above")
-            }
-        };
-        let dst_epsg = if requires_geotiff_epsg {
-            crate::reader::geobox_geotiff_epsg(&target_geobox)?
-        } else {
-            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() {
-                    4326
-                } else {
-                    0
-                }
-            })
+            ValidatedProduct::AutoVisual => (OutputFormat::Png, "image/png"),
+            ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => unreachable!(),
         };
 
         self.render_rect(
@@ -1328,11 +1297,7 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     }
 }
 
-/// Validate a single-band Zarr speckle request shared by [`ZarrReader::read_impl`] and
-/// [`ZarrReader::render_impl`] before any window reads.
-///
-/// Accepts `bands_1based == [1]` with `post: None`; returns `NotImplemented` for `post: Some(_)`
-/// (e.g. `SarRgb`) and `BadRequest` for any other band selection.
+/// Validate single-band Zarr speckle (`bands_1based == [1]`, `post: None`).
 fn validate_zarr_speckle(
     bands_1based: &[u16],
     algorithm: cogzilla_kernel::SpeckleAlgorithm,
@@ -1872,68 +1837,24 @@ mod tests {
         assert!((left_render[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
         assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
 
-        // Shared Speckle validation parity across read() and render():
-        // invalid band selections -> BadRequest; post: Some(SarRgb) -> NotImplemented.
-        for bad_bands in [vec![], vec![2], vec![1, 2]] {
-            let bad_read = ReadOpts {
-                bands: BandSelection::Speckle {
-                    bands_1based: bad_bands.clone(),
-                    algorithm: alg,
-                    post: None,
-                },
-                ..ReadOpts::default()
-            };
-            assert!(
-                matches!(reader.read(&left_gb, &bad_read).await, Err(TilerError::BadRequest(_))),
-                "expected BadRequest from read() for speckle bands {bad_bands:?}"
-            );
-            let bad_render = RenderPlan::new(
-                RenderStyle::Speckle {
-                    bands_1based: bad_bands.clone(),
-                    algorithm: alg,
-                    post: None,
-                    rescale_min: [0.0; 3],
-                    rescale_max: [500.0; 3],
-                    colormap: ColormapName::Viridis,
-                },
-                TilerOutputFormat::Raster(OutputFormat::RawF32),
-            );
-            assert!(
-                matches!(
-                    reader.render(&left_gb, &bad_render).await,
-                    Err(TilerError::BadRequest(_))
-                ),
-                "expected BadRequest from render() for speckle bands {bad_bands:?}"
-            );
-        }
-
-        let sar_read = ReadOpts {
-            bands: BandSelection::Speckle {
-                bands_1based: vec![1, 2],
-                algorithm: alg,
-                post: Some(cogzilla_kernel::SpectralExpr::SarRgb),
-            },
+        let speckle_read = |bands: &[u16], post| ReadOpts {
+            bands: BandSelection::Speckle { bands_1based: bands.to_vec(), algorithm: alg, post },
             ..ReadOpts::default()
         };
-        assert!(matches!(
-            reader.read(&left_gb, &sar_read).await,
-            Err(TilerError::NotImplemented(_))
-        ));
-        let sar_render = RenderPlan::new(
+        let speckle_render = |bands: &[u16], post, fmt| RenderPlan::new(
             RenderStyle::Speckle {
-                bands_1based: vec![1, 2],
-                algorithm: alg,
-                post: Some(cogzilla_kernel::SpectralExpr::SarRgb),
-                rescale_min: [0.0; 3],
-                rescale_max: [500.0; 3],
-                colormap: ColormapName::Viridis,
+                bands_1based: bands.to_vec(), algorithm: alg, post,
+                rescale_min: [0.0; 3], rescale_max: [500.0; 3], colormap: ColormapName::Viridis,
             },
-            TilerOutputFormat::Raster(OutputFormat::Png),
+            TilerOutputFormat::Raster(fmt),
         );
-        assert!(matches!(
-            reader.render(&left_gb, &sar_render).await,
-            Err(TilerError::NotImplemented(_))
-        ));
+        for bad in [&[][..], &[2], &[1, 2]] {
+            assert!(matches!(reader.read(&left_gb, &speckle_read(bad, None)).await, Err(TilerError::BadRequest(_))));
+            assert!(matches!(reader.render(&left_gb, &speckle_render(bad, None, OutputFormat::RawF32)).await, Err(TilerError::BadRequest(_))));
+        }
+        let sar = Some(cogzilla_kernel::SpectralExpr::SarRgb);
+        assert!(matches!(reader.read(&left_gb, &speckle_read(&[1, 2], sar)).await, Err(TilerError::NotImplemented(_))));
+        assert!(matches!(reader.render(&left_gb, &speckle_render(&[1, 2], sar, OutputFormat::Png)).await, Err(TilerError::NotImplemented(_))));
     }
 
     #[tokio::test]

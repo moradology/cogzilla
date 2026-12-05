@@ -139,9 +139,8 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
     let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-    let caller_grid = ValidatedGrid::try_new(geobox)?;
-    let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
-    let _ = ValidatedGrid::try_new(&target_geobox)?;
+    let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+    ValidatedGrid::try_new(&target_geobox)?;
     let bands = match &plan.style {
         RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
         RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
@@ -523,21 +522,18 @@ fn encode_raster_buffer_validated(
     plan: &RenderPlan,
     product: ValidatedProduct,
 ) -> Result<EncodedOutput, TilerError> {
+    let (w, h, n, c) = (buf.width(), buf.height(), buf.pixels(), buf.bands().max(1));
     match product {
         ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
-            Err(TilerError::NotImplemented(
+            return Err(TilerError::NotImplemented(
                 "vector tile rendering requires a specialized DatasetReader::render implementation"
                     .into(),
-            ))
+            ));
         }
         ValidatedProduct::GeoTiff(opts) => {
-            encode_geotiff_from_buffer(buf, opts, plan.return_mask)
+            return encode_geotiff_from_buffer(buf, opts, plan.return_mask);
         }
         ValidatedProduct::Numeric(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
-            let w = buf.width();
-            let h = buf.height();
-            let n = buf.pixels();
-            let c = buf.bands().max(1);
             let shape = crate::buffer::ChwShape::new(c, h, w);
             let total_samples = shape.samples().ok_or_else(|| {
                 TilerError::BadRequest("CHW raster sample count overflow".into())
@@ -555,20 +551,16 @@ fn encode_raster_buffer_validated(
                 }
                 vals.extend_from_slice(&p);
             }
-            match fmt {
-                OutputFormat::NpyF64 => Ok(EncodedOutput {
-                    bytes: cogzilla_kernel::encode_npy_typed_f64(
-                        &vals,
-                        c,
-                        h,
-                        w,
-                        cogzilla_raster::SampleType::Float64,
-                        None,
-                        plan.return_mask,
-                    ),
-                    content_type: raster_content_type(OutputFormat::NpyF64),
-                    path: RenderPath::Generic,
-                }),
+            let bytes = match fmt {
+                OutputFormat::NpyF64 => cogzilla_kernel::encode_npy_typed_f64(
+                    &vals,
+                    c,
+                    h,
+                    w,
+                    cogzilla_raster::SampleType::Float64,
+                    None,
+                    plan.return_mask,
+                ),
                 OutputFormat::RawF64 => {
                     let out_bytes = shape.byte_len(8).ok_or_else(|| {
                         TilerError::BadRequest("CHW f64 raster byte length overflow".into())
@@ -577,139 +569,121 @@ fn encode_raster_buffer_validated(
                     for &v in &vals {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(out),
-                        content_type: raster_content_type(OutputFormat::RawF64),
-                        path: RenderPath::Generic,
-                    })
+                    bytes::Bytes::from(out)
                 }
                 _ => unreachable!(),
-            }
+            };
+            return Ok(EncodedOutput {
+                bytes,
+                content_type: raster_content_type(fmt),
+                path: RenderPath::Generic,
+            });
         }
-        ValidatedProduct::Numeric(fmt) => {
-            let w = buf.width();
-            let h = buf.height();
-            let n = buf.pixels();
-            let c = buf.bands().max(1);
-            let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
-            for b in 0..c {
-                let p = buf
-                    .band_to_f32(b)
-                    .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-                planes.push(p);
-            }
-            let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-            match fmt {
-                OutputFormat::Npy => Ok(EncodedOutput {
-                    bytes: encode_npy_f32_planes(&plane_refs, w, h),
-                    content_type: raster_content_type(OutputFormat::Npy),
-                    path: RenderPath::Generic,
-                }),
-                OutputFormat::RawF32 => {
-                    let mut out = Vec::with_capacity(c * n * 4);
-                    for p in &plane_refs {
-                        for &v in *p {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(out),
-                        content_type: raster_content_type(OutputFormat::RawF32),
-                        path: RenderPath::Generic,
-                    })
-                }
-                _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
-            }
-        }
-        ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {
-            let w = buf.width();
-            let h = buf.height();
-            let n = buf.pixels();
-            let c = buf.bands().max(1);
-            let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
-            for b in 0..c {
-                let p = buf
-                    .band_to_f32(b)
-                    .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-                planes.push(p);
-            }
-            let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-            let alpha = buf.mask.to_alpha_vec(n);
-            let mut rgba = vec![0u8; n * 4];
-            match &plan.style {
-                RenderStyle::Rgb {
-                    rescale_min,
-                    rescale_max,
-                    ..
-                }
-                | RenderStyle::ExprRgb {
-                    rescale_min,
-                    rescale_max,
-                    ..
-                } if plane_refs.len() >= 3 => {
-                    for i in 0..n {
-                        for k in 0..3 {
-                            let v = plane_refs[k][i];
-                            let lo = rescale_min[k];
-                            let hi = rescale_max[k];
-                            let t = if (hi - lo).abs() > 1e-12 {
-                                ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            rgba[i * 4 + k] = (t * 255.0).round() as u8;
-                        }
-                        rgba[i * 4 + 3] = alpha[i];
+        ValidatedProduct::Numeric(_)
+        | ValidatedProduct::AutoVisual
+        | ValidatedProduct::Visual(_) => {}
+    }
+
+    let planes: Vec<Vec<f32>> = (0..c)
+        .map(|b| {
+            buf.band_to_f32(b)
+                .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+
+    if let ValidatedProduct::Numeric(fmt) = product {
+        let bytes = match fmt {
+            OutputFormat::Npy => encode_npy_f32_planes(&plane_refs, w, h),
+            OutputFormat::RawF32 => {
+                let mut out = Vec::with_capacity(c * n * 4);
+                for p in &plane_refs {
+                    for &v in *p {
+                        out.extend_from_slice(&v.to_le_bytes());
                     }
                 }
-                RenderStyle::SingleBand {
-                    rescale, colormap, ..
-                }
-                | RenderStyle::ExprVm {
-                    rescale, colormap, ..
-                } => {
-                    let lut = colormap.lut().rgb;
-                    let (lo, hi) = *rescale;
-                    let inv = if (hi - lo).abs() > 1e-12 {
-                        1.0 / (hi - lo)
+                bytes::Bytes::from(out)
+            }
+            _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
+        };
+        return Ok(EncodedOutput {
+            bytes,
+            content_type: raster_content_type(fmt),
+            path: RenderPath::Generic,
+        });
+    }
+
+    let alpha = buf.mask.to_alpha_vec(n);
+    let mut rgba = vec![0u8; n * 4];
+    match &plan.style {
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        }
+        | RenderStyle::ExprRgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } if plane_refs.len() >= 3 => {
+            for i in 0..n {
+                for k in 0..3 {
+                    let v = plane_refs[k][i];
+                    let lo = rescale_min[k];
+                    let hi = rescale_max[k];
+                    let t = if (hi - lo).abs() > 1e-12 {
+                        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    for i in 0..n {
-                        let idx = (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round()
-                            as usize;
-                        let rgb = lut[idx.min(255)];
-                        rgba[i * 4] = rgb[0];
-                        rgba[i * 4 + 1] = rgb[1];
-                        rgba[i * 4 + 2] = rgb[2];
-                        rgba[i * 4 + 3] = alpha[i];
-                    }
+                    rgba[i * 4 + k] = (t * 255.0).round() as u8;
                 }
-                other => {
-                    return Err(TilerError::NotImplemented(format!(
-                        "encode_raster_buffer does not support style {}",
-                        other.variant_name()
-                    )));
-                }
+                rgba[i * 4 + 3] = alpha[i];
             }
-            let fmt = match product {
-                ValidatedProduct::AutoVisual => {
-                    if plan.return_mask && alpha.iter().any(|&a| a < 255) {
-                        OutputFormat::Png
-                    } else {
-                        OutputFormat::Jpeg { quality: 85 }
-                    }
-                }
-                ValidatedProduct::Visual(f) => f,
-                _ => unreachable!("visual arm only handles AutoVisual and Visual"),
+        }
+        RenderStyle::SingleBand {
+            rescale, colormap, ..
+        }
+        | RenderStyle::ExprVm {
+            rescale, colormap, ..
+        } => {
+            let lut = colormap.lut().rgb;
+            let (lo, hi) = *rescale;
+            let inv = if (hi - lo).abs() > 1e-12 {
+                1.0 / (hi - lo)
+            } else {
+                0.0
             };
-            Ok(EncodedOutput {
-                bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
-                content_type: raster_content_type(fmt),
-                path: RenderPath::Generic,
-            })
+            for i in 0..n {
+                let idx =
+                    (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
+                let rgb = lut[idx.min(255)];
+                rgba[i * 4] = rgb[0];
+                rgba[i * 4 + 1] = rgb[1];
+                rgba[i * 4 + 2] = rgb[2];
+                rgba[i * 4 + 3] = alpha[i];
+            }
+        }
+        other => {
+            return Err(TilerError::NotImplemented(format!(
+                "encode_raster_buffer does not support style {}",
+                other.variant_name()
+            )));
         }
     }
+    let fmt = match product {
+        ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {
+            OutputFormat::Png
+        }
+        ValidatedProduct::AutoVisual => OutputFormat::Jpeg { quality: 85 },
+        ValidatedProduct::Visual(f) => f,
+        _ => unreachable!("visual arm only handles AutoVisual and Visual"),
+    };
+    Ok(EncodedOutput {
+        bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
+        content_type: raster_content_type(fmt),
+        path: RenderPath::Generic,
+    })
 }
 
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
@@ -1062,71 +1036,36 @@ mod tests {
             "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
         );
 
-        // MultiBand / ExprMulti are illegal for visual outputs regardless of band count,
-        // and must be rejected as BadRequest instead of silently rendering plane 0 grayscale.
-        let illegal_visual_plans = [
-            RenderPlan::new(
-                RenderStyle::MultiBand {
-                    bands_1based: vec![1],
-                },
-                TilerOutputFormat::Raster(OutputFormat::Png),
-            ),
-            RenderPlan::new(
-                RenderStyle::ExprMulti {
-                    progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()],
-                },
-                TilerOutputFormat::Auto,
-            ),
-        ];
-        for bad_plan in &illegal_visual_plans {
-            assert!(
-                matches!(
-                    render_via_read(&reader, &geobox, bad_plan).await,
-                    Err(TilerError::BadRequest(_))
-                ),
-                "expected BadRequest from render_via_read for {bad_plan:?}"
-            );
-            assert!(
-                matches!(
-                    encode_raster_buffer(&buf, bad_plan),
-                    Err(TilerError::BadRequest(_))
-                ),
-                "expected BadRequest from encode_raster_buffer for {bad_plan:?}"
-            );
+        for (style, fmt) in [
+            (RenderStyle::MultiBand { bands_1based: vec![1] }, TilerOutputFormat::Raster(OutputFormat::Png)),
+            (RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] }, TilerOutputFormat::Auto),
+        ] {
+            let bad = RenderPlan::new(style, fmt);
+            assert!(matches!(render_via_read(&reader, &geobox, &bad).await, Err(TilerError::BadRequest(_))));
+            assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));
         }
 
-        // Legal numeric MultiBand output preserves shape (2, h, w) and both distinguishable planes.
-        let p0 = vec![1.5_f32; 64];
-        let p1 = vec![42.25_f32; 64];
         let two_band_buf = RasterBuffer {
             geobox: geobox.clone(),
             storage: RasterStorage::ContiguousChw {
                 bands: 2,
-                data: RasterPlanes::from_f32_planes(&[&p0, &p1]),
+                data: RasterPlanes::from_f32_planes(&[&vec![1.5_f32; 64], &vec![42.25_f32; 64]]),
             },
             mask: RasterMask::AllValid,
-            band_meta: vec![BandMeta::default(), BandMeta::default()],
+            band_meta: vec![BandMeta::default(); 2],
         };
         let npy_plan = RenderPlan::new(
-            RenderStyle::MultiBand {
-                bands_1based: vec![1, 2],
-            },
+            RenderStyle::MultiBand { bands_1based: vec![1, 2] },
             TilerOutputFormat::Raster(OutputFormat::Npy),
         );
-        let npy_out = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
-        assert_eq!(npy_out.content_type, raster_content_type(OutputFormat::Npy));
-        assert!(npy_out.bytes.starts_with(b"\x93NUMPY"));
-        let hdr_len = u16::from_le_bytes([npy_out.bytes[8], npy_out.bytes[9]]) as usize;
-        let hdr = std::str::from_utf8(&npy_out.bytes[10..10 + hdr_len]).unwrap();
-        assert!(hdr.contains("(2, 8, 8)"), "expected (2, 8, 8) NPY shape, got: {hdr}");
-        let payload = &npy_out.bytes[10 + hdr_len..];
-        assert_eq!(payload.len(), 2 * 64 * 4);
-        let vals: Vec<f32> = payload
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        assert!(vals[..64].iter().all(|&v| v == 1.5));
-        assert!(vals[64..].iter().all(|&v| v == 42.25));
+        let npy = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
+        assert_eq!(npy.content_type, raster_content_type(OutputFormat::Npy));
+        assert!(npy.bytes.starts_with(b"\x93NUMPY"));
+        let hdr_len = u16::from_le_bytes([npy.bytes[8], npy.bytes[9]]) as usize;
+        assert!(std::str::from_utf8(&npy.bytes[10..10 + hdr_len]).unwrap().contains("(2, 8, 8)"));
+        let vals: Vec<f32> = npy.bytes[10 + hdr_len..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(vals.len(), 128);
+        assert!(vals[..64].iter().all(|&v| v == 1.5) && vals[64..].iter().all(|&v| v == 42.25));
     }
 
     #[test]

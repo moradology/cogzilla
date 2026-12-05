@@ -253,67 +253,30 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         "{label}: rendered PNG must start with PNG magic bytes"
     );
 
-    // 3b. render() invalid-input gate: ValidatedProduct + ValidatedGrid enforced uniformly
-    // across all 7 DatasetReader implementations before padding, routing, or I/O.
-    let mut zero_width_geobox = geobox.clone();
-    zero_width_geobox.width = 0;
-    let mut padded_plan = plan.clone();
-    padded_plan.buffer_px = 2;
-    let invalid_render_cases: [(&str, &GeoBox, RenderPlan); 5] = [
-        (
-            "MultiBand + PNG",
-            &geobox,
-            RenderPlan::new(
-                RenderStyle::MultiBand {
-                    bands_1based: vec![1],
-                },
-                TilerOutputFormat::Raster(OutputFormat::Png),
-            ),
-        ),
-        (
-            "ExprMulti + Auto",
-            &geobox,
-            RenderPlan::new(
-                RenderStyle::ExprMulti {
-                    progs: vec![ExprProgram::compile("b1").unwrap()],
-                },
-                TilerOutputFormat::Auto,
-            ),
-        ),
-        (
-            "raster style + MVT",
-            &geobox,
-            RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Viridis,
-                },
-                TilerOutputFormat::Mvt,
-            ),
-        ),
-        (
-            "constant DEM math",
-            &geobox,
-            RenderPlan::new(
-                RenderStyle::Dem {
-                    band_1based: 1,
-                    algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
-                    rescale: (0.0, 90.0),
-                    colormap: ColormapName::Terrain,
-                    math: Some(ExprProgram::compile("5").unwrap()),
-                },
-                TilerOutputFormat::Raster(OutputFormat::Png),
-            ),
-        ),
-        ("zero width + positive padding", &zero_width_geobox, padded_plan),
-    ];
-    for (case_name, case_gb, case_plan) in &invalid_render_cases {
-        let res = reader.render(case_gb, case_plan).await;
-        assert!(
-            matches!(res, Err(TilerError::BadRequest(_))),
-            "{label}: invalid render case '{case_name}' must return BadRequest, got {res:?}"
-        );
+    // 3b. render() invalid-input gate across all DatasetReader implementations.
+    let mut zero_w = geobox.clone();
+    zero_w.width = 0;
+    let mut padded = plan.clone();
+    padded.buffer_px = 2;
+    let dem_const = RenderStyle::Dem {
+        band_1based: 1,
+        algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
+        rescale: (0.0, 90.0),
+        colormap: ColormapName::Terrain,
+        math: Some(ExprProgram::compile("5").unwrap()),
+    };
+    let mb = RenderStyle::MultiBand { bands_1based: vec![1] };
+    let em = RenderStyle::ExprMulti { progs: vec![ExprProgram::compile("b1").unwrap()] };
+    let png = TilerOutputFormat::Raster(OutputFormat::Png);
+    for (name, gb, p) in [
+        ("MultiBand+PNG", &geobox, RenderPlan::new(mb, png.clone())),
+        ("ExprMulti+Auto", &geobox, RenderPlan::new(em, TilerOutputFormat::Auto)),
+        ("SingleBand+MVT", &geobox, RenderPlan::new(plan.style.clone(), TilerOutputFormat::Mvt)),
+        ("const DEM math", &geobox, RenderPlan::new(dem_const, png)),
+        ("zero width+pad", &zero_w, padded),
+    ] {
+        let res = reader.render(gb, &p).await;
+        assert!(matches!(res, Err(TilerError::BadRequest(_))), "{label}: {name} got {res:?}");
     }
 
     // 4. point(): in-bounds returns finite values matching band count; OOB returns None or Err

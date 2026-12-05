@@ -1424,8 +1424,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             use crate::output::product::ValidatedProduct;
 
             let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-            let caller_grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+            let target_geobox =
+                crate::plan::grid::ValidatedGrid::try_new(&geobox)?.padded_geobox(plan.buffer_px)?;
             let target_grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
 
             if matches!(
@@ -1433,24 +1433,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
             ) {
                 #[cfg(target_arch = "wasm32")]
-                {
-                    return Err(TilerError::NotImplemented(
-                        "vector tile extraction is not enabled on wasm32".into(),
-                    ));
-                }
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let RenderStyle::Vector {
-                        band_1based,
-                        ref math,
-                        mode,
-                        spec,
-                        mvt_buffer,
-                        corner_lattice,
-                        ..
+                        band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
                     } = plan.style
                     else {
-                        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+                        unreachable!();
                     };
                     let bands = match math {
                         Some(prog) => BandSelection::Expr(prog.clone()),
@@ -1494,9 +1486,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => Some(f),
                 ValidatedProduct::AutoVisual => Some(OutputFormat::Png),
                 ValidatedProduct::GeoTiff(_) => None,
-                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => {
-                    unreachable!("handled above")
-                }
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => unreachable!(),
             };
             if self.query.pixel_selection == Selection::First
                 && self.query.quality_expr.is_none()
@@ -2244,75 +2234,64 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        ValidatedProduct::Numeric(OutputFormat::Npy) => {
-            let mut vals = Vec::with_capacity(raw_planes.len() * n);
-            for p in &raw_planes {
-                vals.extend_from_slice(p);
-            }
-            return Ok(EncodedOutput {
-                bytes: crate::encode::encode_raw_f32_or_npy(
-                    &vals,
-                    raw_planes.len(),
-                    w as u32,
-                    h as u32,
-                    true,
-                    plan.return_mask,
-                ),
-                content_type: raster_content_type(OutputFormat::Npy),
-                path: RenderPath::Generic,
-            });
-        }
-        ValidatedProduct::Numeric(OutputFormat::NpyF64) => {
-            let mut vals = Vec::with_capacity(raw_planes.len() * n);
-            for p in &raw_planes {
-                vals.extend(p.iter().map(|&v| f64::from(v)));
-            }
-            return Ok(EncodedOutput {
-                bytes: cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    raw_planes.len(),
-                    h,
-                    w,
-                    SampleType::Float64,
-                    None,
-                    plan.return_mask,
-                ),
-                content_type: raster_content_type(OutputFormat::NpyF64),
-                path: RenderPath::Generic,
-            });
-        }
-        ValidatedProduct::Numeric(OutputFormat::RawF32) => {
-            let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
-            for p in &raw_planes {
-                for &v in *p {
-                    out.extend_from_slice(&v.to_le_bytes());
+        ValidatedProduct::Numeric(fmt) => {
+            let bytes = match fmt {
+                OutputFormat::Npy => {
+                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
+                    for p in &raw_planes {
+                        vals.extend_from_slice(p);
+                    }
+                    crate::encode::encode_raw_f32_or_npy(
+                        &vals,
+                        raw_planes.len(),
+                        w as u32,
+                        h as u32,
+                        true,
+                        plan.return_mask,
+                    )
                 }
-            }
-            return Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF32),
-                path: RenderPath::Generic,
-            });
-        }
-        ValidatedProduct::Numeric(OutputFormat::RawF64) => {
-            let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
-            for p in &raw_planes {
-                for &v in *p {
-                    out.extend_from_slice(&f64::from(v).to_le_bytes());
+                OutputFormat::NpyF64 => {
+                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
+                    for p in &raw_planes {
+                        vals.extend(p.iter().map(|&v| f64::from(v)));
+                    }
+                    cogzilla_kernel::encode_npy_typed_f64(
+                        &vals,
+                        raw_planes.len(),
+                        h,
+                        w,
+                        SampleType::Float64,
+                        None,
+                        plan.return_mask,
+                    )
                 }
-            }
+                OutputFormat::RawF32 => {
+                    let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
+                    for p in &raw_planes {
+                        for &v in *p {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    bytes::Bytes::from(out)
+                }
+                OutputFormat::RawF64 => {
+                    let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
+                    for p in &raw_planes {
+                        for &v in *p {
+                            out.extend_from_slice(&f64::from(v).to_le_bytes());
+                        }
+                    }
+                    bytes::Bytes::from(out)
+                }
+                _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
+            };
             return Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF64),
+                bytes,
+                content_type: raster_content_type(fmt),
                 path: RenderPath::Generic,
             });
         }
-        ValidatedProduct::Numeric(_) => {
-            unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64")
-        }
-        ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
-            unreachable!("ValidatedProduct::Vector* handled before compositing")
-        }
+        ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => unreachable!(),
         ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {}
     }
 

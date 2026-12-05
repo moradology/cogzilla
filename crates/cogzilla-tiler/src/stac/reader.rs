@@ -435,65 +435,63 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
             let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
             let target_grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
 
-            let out_fmt = match product {
-                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => {
-                    let RenderStyle::Vector {
-                        band_1based,
-                        ref math,
+            if matches!(
+                product,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+            ) {
+                let RenderStyle::Vector {
+                    band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
+                } = plan.style
+                else {
+                    unreachable!();
+                };
+                let bands = match math {
+                    Some(prog) => BandSelection::Expr(prog.clone()),
+                    None => BandSelection::Indices(vec![band_1based]),
+                };
+                let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
+                let read_opts = ReadOpts {
+                    bands,
+                    resample: plan.resample,
+                    unscale: plan.unscale,
+                    nodata_override: plan.nodata_override,
+                    return_mask: true,
+                    ortho: plan.ortho.clone(),
+                };
+                let buf = read_mixed_raster_geobox(
+                    &ctx,
+                    &poly,
+                    slot_bands.as_deref(),
+                    &asset_names,
+                    &sample_geobox,
+                    &read_opts,
+                )
+                .await?;
+                let plane = buf
+                    .band_to_f32(0)
+                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+                return encode_vector_grid(
+                    grid_vals,
+                    &crate::cog_reader::EncodeVectorGridParams {
+                        target_geobox: &target_geobox,
+                        clip_bbox: geobox.bounds(),
+                        grid_w: sample_geobox.width,
+                        grid_h: sample_geobox.height,
                         mode,
-                        spec,
+                        spec: &spec,
                         mvt_buffer,
                         corner_lattice,
-                        ..
-                    } = plan.style
-                    else {
-                        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
-                    };
-                    let bands = match math {
-                        Some(prog) => BandSelection::Expr(prog.clone()),
-                        None => BandSelection::Indices(vec![band_1based]),
-                    };
-                    let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
-                    let read_opts = ReadOpts {
-                        bands,
-                        resample: plan.resample,
-                        unscale: plan.unscale,
-                        nodata_override: plan.nodata_override,
-                        return_mask: true,
-                        ortho: plan.ortho.clone(),
-                    };
-                    let buf = read_mixed_raster_geobox(
-                        &ctx,
-                        &poly,
-                        slot_bands.as_deref(),
-                        &asset_names,
-                        &sample_geobox,
-                        &read_opts,
-                    )
-                    .await?;
-                    let plane = buf
-                        .band_to_f32(0)
-                        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                    return encode_vector_grid(
-                        grid_vals,
-                        &crate::cog_reader::EncodeVectorGridParams {
-                            target_geobox: &target_geobox,
-                            clip_bbox: geobox.bounds(),
-                            grid_w: sample_geobox.width,
-                            grid_h: sample_geobox.height,
-                            mode,
-                            spec: &spec,
-                            mvt_buffer,
-                            corner_lattice,
-                            format: &plan.format,
-                        },
-                    );
-                }
+                        format: &plan.format,
+                    },
+                );
+            }
+
+            // Envelope-only polymorphic multi-asset raster paths require a north-up GeoBox.
+            target_grid.require_north_up("StacReader multi-asset render")?;
+            let out_fmt = match product {
                 // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
                 ValidatedProduct::GeoTiff(gt_opts) => {
-                    // Envelope-only polymorphic multi-asset raster paths require a north-up GeoBox.
-                    target_grid.require_north_up("StacReader multi-asset render")?;
                     crate::reader::check_geotiff_render_dims(&target_geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
                     let all_cogs = poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
@@ -615,15 +613,9 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                         path: RenderPath::FusedCpu,
                     });
                 }
-                // 3. Fused polymorphic multi-asset renderer for mixed COG+Zarr or per-slot band remapping.
-                ValidatedProduct::AutoVisual => {
-                    target_grid.require_north_up("StacReader multi-asset render")?;
-                    cogzilla_kernel::OutputFormat::Png
-                }
-                ValidatedProduct::Visual(out_fmt) | ValidatedProduct::Numeric(out_fmt) => {
-                    target_grid.require_north_up("StacReader multi-asset render")?;
-                    out_fmt
-                }
+                ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
+                ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => unreachable!(),
             };
             let folded_style = (plan.unscale
                 && !plan.style.needs_source_unscale(out_fmt)

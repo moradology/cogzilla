@@ -1142,8 +1142,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             use crate::output::product::ValidatedProduct;
 
             let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-            let caller_grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+            let geobox =
+                crate::plan::grid::ValidatedGrid::try_new(&geobox)?.padded_geobox(plan.buffer_px)?;
             let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             if cogs.is_empty() {
                 return Err(TilerError::BadRequest(
@@ -1155,34 +1155,34 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .map(|c| ctx.store.with_nodata(c, plan.nodata_override))
                 .collect();
 
-            let (raster_fmt, nu_bbox) = match product {
-                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => {
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        return Err(TilerError::NotImplemented(
-                            "vector tile extraction is not enabled on wasm32".into(),
-                        ));
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let tile_bbox =
-                            grid.require_axis_aligned("MultiCogReader::render(Vector)")?;
-                        return crate::cog_reader::render_cog_vector(
-                            &ctx,
-                            &cogs,
-                            &geobox,
-                            tile_bbox,
-                            &plan,
-                            plan.nodata_override,
-                        )
-                        .await;
-                    }
+            if matches!(
+                product,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+            ) {
+                #[cfg(target_arch = "wasm32")]
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let tile_bbox = grid.require_axis_aligned("MultiCogReader::render(Vector)")?;
+                    return crate::cog_reader::render_cog_vector(
+                        &ctx,
+                        &cogs,
+                        &geobox,
+                        tile_bbox,
+                        &plan,
+                        plan.nodata_override,
+                    )
+                    .await;
                 }
+            }
+            let nu_bbox = grid.require_north_up("MultiCogReader::render")?.bbox();
+            let raster_fmt = match product {
                 ValidatedProduct::GeoTiff(gt_opts) => {
-                    let nu_bbox = grid.require_north_up("MultiCogReader::render")?.bbox();
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = (gt_opts, nu_bbox);
+                        let _ = gt_opts;
                         return Err(TilerError::NotImplemented(
                             "GeoTIFF output encoding is not enabled on wasm32".into(),
                         ));
@@ -1243,13 +1243,10 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                         });
                     }
                 }
-                ValidatedProduct::AutoVisual => {
-                    let nu_bbox = grid.require_north_up("MultiCogReader::render")?.bbox();
-                    (OutputFormat::Png, nu_bbox)
-                }
-                ValidatedProduct::Visual(fmt) | ValidatedProduct::Numeric(fmt) => {
-                    let nu_bbox = grid.require_north_up("MultiCogReader::render")?.bbox();
-                    (fmt, nu_bbox)
+                ValidatedProduct::AutoVisual => OutputFormat::Png,
+                ValidatedProduct::Visual(fmt) | ValidatedProduct::Numeric(fmt) => fmt,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => {
+                    unreachable!("handled above")
                 }
             };
             let fast_check = crate::plan::XyzFastPathCheck {
