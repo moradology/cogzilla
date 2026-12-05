@@ -125,7 +125,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                 }
             }
         }
-        if unique_bands.is_empty() || unique_bands.len() > 8 {
+        if !GpuBackend::supports_band_count(unique_bands.len()) {
             return None;
         }
         self.with_band_srcs(&unique_bands, |cache_key, srcs| {

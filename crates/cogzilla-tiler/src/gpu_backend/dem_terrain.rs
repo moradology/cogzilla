@@ -36,13 +36,6 @@ fn terrain_lut(alg: DemAlgorithm) -> [u32; 256] {
     }
 }
 
-fn terrain_policy_op(gpu_mode: GpuColormapMode) -> GpuOp {
-    match gpu_mode {
-        GpuColormapMode::Lanczos3 => GpuOp::ResampleLanczos3,
-        _ => GpuOp::DemTerrainRgbCubic,
-    }
-}
-
 impl GpuBackend {
     fn build_terrain_job(
         &self,
@@ -95,10 +88,14 @@ impl GpuBackend {
                 }
             }
             DemInput::Expr(expr) => {
-                if expr.srcs.is_empty() || expr.srcs.len() > 8 {
-                    return None;
+                let eligible = GpuEligibility {
+                    bands: Some(expr.srcs.len()),
+                    expr: Some(expr.prog),
+                    ..Default::default()
                 }
-                let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
+                .check()
+                .ok()?;
+                let instrs = eligible.instrs?;
                 let (slab, base_col, base_row) =
                     self.gate_and_resolve_multiband(expr.cache_key, expr.srcs, gate)?;
                 let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -130,7 +127,7 @@ impl GpuBackend {
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
         let style = out.styled.style;
-        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(style.resample, &coords).ok()?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
@@ -145,7 +142,7 @@ impl GpuBackend {
             out.styled.rgb_lut,
         )?;
         let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
-            Some(Self::translate_color_formula(out.color_formula)?)
+            Some(GpuEligibility::color_formula(out.color_formula).ok()?)
         } else {
             None
         };
@@ -156,7 +153,7 @@ impl GpuBackend {
         let (job, dst_w, dst_h) = self.build_terrain_job(
             input,
             coords,
-            dem_policy_op(gpu_alg, gpu_mode),
+            GpuOp::dem(gpu_alg, gpu_mode),
             bpp,
             active,
             TerrainJobSpec {
@@ -198,11 +195,8 @@ impl GpuBackend {
         if !matches!(dem.algorithm, DemAlgorithm::ShadedRelief { .. }) {
             return None;
         }
-        let gpu_mode = map_resample_on(style.resample, &coords)?;
-        let op = match gpu_mode {
-            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
-            _ => GpuOp::DemHornCubic,
-        };
+        let gpu_mode = GpuEligibility::resample_fixed(style.resample, &coords).ok()?;
+        let op = GpuOp::dem(dem.algorithm, gpu_mode);
         let (active, _guard) = self.enter_in_flight();
         let (job, _, _) = self.build_terrain_job(
             input,
@@ -232,14 +226,14 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = map_resample_on(terrain.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(terrain.resample, &coords).ok()?;
         if !terrain.algorithm.is_pointwise_terrain() || !is_rgba_format(terrain.format) {
             return None;
         }
         self.build_terrain_job(
             input,
             coords,
-            terrain_policy_op(gpu_mode),
+            GpuOp::dem(terrain.algorithm, gpu_mode),
             4,
             active,
             TerrainJobSpec {
@@ -276,7 +270,7 @@ impl GpuBackend {
         algorithm: DemAlgorithm,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
         if !algorithm.is_pointwise_terrain() {
             return None;
         }
@@ -284,7 +278,7 @@ impl GpuBackend {
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
-            terrain_policy_op(gpu_mode),
+            GpuOp::dem(algorithm, gpu_mode),
             12,
             active,
             TerrainJobSpec {
@@ -309,7 +303,7 @@ impl GpuBackend {
         dem: DemTileParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
@@ -321,7 +315,7 @@ impl GpuBackend {
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
-            dem_policy_op(gpu_alg, gpu_mode),
+            GpuOp::dem(gpu_alg, gpu_mode),
             4,
             active,
             TerrainJobSpec {

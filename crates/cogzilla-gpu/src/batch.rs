@@ -6,8 +6,7 @@ use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
 use crate::wgpu_util::{
-    IdleShrinkTracker, create_output_pair_checked, output_pair_descriptors, unpack_indexed_u8,
-    with_error_scopes,
+    IdleShrinkTracker, OutputPair, ShrinkableBuffer, unpack_indexed_u8, with_error_scopes,
 };
 
 const MAX_RETAINED_COORD_CAP: usize = 256 * 64;
@@ -64,13 +63,9 @@ pub struct GpuTileBatcher {
     indexed_pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
-    u_buf: wgpu::Buffer,
-    u_cap: usize,
-    v_buf: wgpu::Buffer,
-    v_cap: usize,
-    out_buf: wgpu::Buffer,
-    staging_buf: wgpu::Buffer,
-    out_words_cap: usize,
+    u_buf: ShrinkableBuffer<wgpu::Buffer>,
+    v_buf: ShrinkableBuffer<wgpu::Buffer>,
+    out: ShrinkableBuffer<OutputPair>,
     u_scratch: Vec<f32>,
     v_scratch: Vec<f32>,
     shrink_tracker: IdleShrinkTracker,
@@ -79,9 +74,9 @@ pub struct GpuTileBatcher {
 impl std::fmt::Debug for GpuTileBatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuTileBatcher")
-            .field("u_cap", &self.u_cap)
-            .field("v_cap", &self.v_cap)
-            .field("out_words_cap", &self.out_words_cap)
+            .field("u_cap", &self.u_buf.capacity())
+            .field("v_cap", &self.v_buf.capacity())
+            .field("out_words_cap", &self.out.capacity())
             .finish_non_exhaustive()
     }
 }
@@ -147,11 +142,20 @@ impl GpuTileBatcher {
         });
 
         let init_coord_cap = MAX_RETAINED_COORD_CAP;
-        let u_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-u", init_coord_cap);
-        let v_buf = Self::alloc_coord_buf(&device, "cogzilla-batch-v", init_coord_cap);
+        let u_buf = ShrinkableBuffer::new(
+            Self::alloc_coord_buf(&device, "cogzilla-batch-u", init_coord_cap),
+            init_coord_cap,
+        );
+        let v_buf = ShrinkableBuffer::new(
+            Self::alloc_coord_buf(&device, "cogzilla-batch-v", init_coord_cap),
+            init_coord_cap,
+        );
 
         let init_words = MAX_RETAINED_OUT_WORDS; // 64 tiles of 256x256 IndexedU8 = 4 MiB
-        let (out_buf, staging_buf) = Self::alloc_out_pair(&device, init_words);
+        let out = ShrinkableBuffer::new(
+            OutputPair::new_unchecked(&device, init_words, Self::OUT_LABELS),
+            init_words,
+        );
 
         Self {
             device,
@@ -164,12 +168,8 @@ impl GpuTileBatcher {
             params_buf,
             lut_buf,
             u_buf,
-            u_cap: init_coord_cap,
             v_buf,
-            v_cap: init_coord_cap,
-            out_buf,
-            staging_buf,
-            out_words_cap: init_words,
+            out,
             u_scratch: Vec::with_capacity(init_coord_cap),
             v_scratch: Vec::with_capacity(init_coord_cap),
             shrink_tracker: IdleShrinkTracker::new(),
@@ -187,42 +187,26 @@ impl GpuTileBatcher {
 
     const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-batch-out", "cogzilla-batch-staging");
 
-    fn alloc_out_pair(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
-        (
-            device.create_buffer(&out_desc),
-            device.create_buffer(&staging_desc),
-        )
-    }
-
     fn ensure_capacities(
         &mut self,
         u_elems: usize,
         v_elems: usize,
         out_words: usize,
     ) -> Result<(), GpuError> {
-        if u_elems > self.u_cap {
-            let next_cap = u_elems.next_power_of_two();
-            self.u_buf = with_error_scopes(&self.device, || {
-                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", next_cap)
+        let device = &self.device;
+        if u_elems > self.u_buf.capacity() {
+            self.u_buf.grow_to(u_elems.next_power_of_two(), |cap| {
+                with_error_scopes(device, || Self::alloc_coord_buf(device, "cogzilla-batch-u", cap))
             })?;
-            self.u_cap = next_cap;
         }
-        if v_elems > self.v_cap {
-            let next_cap = v_elems.next_power_of_two();
-            self.v_buf = with_error_scopes(&self.device, || {
-                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", next_cap)
+        if v_elems > self.v_buf.capacity() {
+            self.v_buf.grow_to(v_elems.next_power_of_two(), |cap| {
+                with_error_scopes(device, || Self::alloc_coord_buf(device, "cogzilla-batch-v", cap))
             })?;
-            self.v_cap = next_cap;
         }
-        if out_words > self.out_words_cap {
-            let (out_buf, staging_buf) =
-                create_output_pair_checked(&self.device, out_words, Self::OUT_LABELS)?;
-            self.out_buf = out_buf;
-            self.staging_buf = staging_buf;
-            self.out_words_cap = out_words;
-        }
-        Ok(())
+        self.out.grow_to(out_words, |cap| {
+            OutputPair::new_checked(device, cap, Self::OUT_LABELS)
+        })
     }
 
     /// Render a micro-batch of `tiles.len()` uniform-sized tiles from a GPU-resident `GpuSlab`
@@ -325,9 +309,9 @@ impl GpuTileBatcher {
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         self.queue
-            .write_buffer(&self.u_buf, 0, bytemuck::cast_slice(&self.u_scratch));
+            .write_buffer(self.u_buf.get(), 0, bytemuck::cast_slice(&self.u_scratch));
         self.queue
-            .write_buffer(&self.v_buf, 0, bytemuck::cast_slice(&self.v_scratch));
+            .write_buffer(self.v_buf.get(), 0, bytemuck::cast_slice(&self.v_scratch));
         if output == GpuPixelOutput::Rgba8 {
             self.queue
                 .write_buffer(&self.lut_buf, 0, bytemuck::cast_slice(lut_rgba_u32));
@@ -340,10 +324,10 @@ impl GpuTileBatcher {
             [
                 &self.params_buf,
                 &slab.buffer,
-                &self.u_buf,
-                &self.v_buf,
+                self.u_buf.get(),
+                self.v_buf.get(),
                 &self.lut_buf,
-                &self.out_buf,
+                &self.out.get().output,
             ],
         );
 
@@ -375,11 +359,17 @@ impl GpuTileBatcher {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, batch_size as u32);
         }
-        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.out.get().output,
+            0,
+            &self.out.get().staging,
+            0,
+            out_bytes,
+        );
         self.queue.submit(Some(encoder.finish()));
 
         let res = self.poller.readback_staging(
-            &mut self.staging_buf,
+            &mut self.out.get_mut().staging,
             out_bytes,
             |mapped| match output {
                 GpuPixelOutput::Rgba8 => mapped.to_vec(),
@@ -398,42 +388,25 @@ impl GpuTileBatcher {
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
-        let is_oversized = self.u_cap > MAX_RETAINED_COORD_CAP
-            || self.v_cap > MAX_RETAINED_COORD_CAP
-            || self.out_words_cap > MAX_RETAINED_OUT_WORDS;
+        let is_oversized = self.u_buf.capacity() > MAX_RETAINED_COORD_CAP
+            || self.v_buf.capacity() > MAX_RETAINED_COORD_CAP
+            || self.out.capacity() > MAX_RETAINED_OUT_WORDS;
         if !self
             .shrink_tracker
             .record_completion(is_oversized, used_oversized)
         {
             return;
         }
-        if self.u_cap > MAX_RETAINED_COORD_CAP
-            && let Ok(buf) = with_error_scopes(&self.device, || {
-                Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", MAX_RETAINED_COORD_CAP)
-            })
-        {
-            self.u_buf = buf;
-            self.u_cap = MAX_RETAINED_COORD_CAP;
-        }
-        if self.v_cap > MAX_RETAINED_COORD_CAP
-            && let Ok(buf) = with_error_scopes(&self.device, || {
-                Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", MAX_RETAINED_COORD_CAP)
-            })
-        {
-            self.v_buf = buf;
-            self.v_cap = MAX_RETAINED_COORD_CAP;
-        }
-        if self.out_words_cap > MAX_RETAINED_OUT_WORDS
-            && let Ok((o, s)) = create_output_pair_checked(
-                &self.device,
-                MAX_RETAINED_OUT_WORDS,
-                Self::OUT_LABELS,
-            )
-        {
-            self.out_buf = o;
-            self.staging_buf = s;
-            self.out_words_cap = MAX_RETAINED_OUT_WORDS;
-        }
+        let device = &self.device;
+        self.u_buf.shrink_to(MAX_RETAINED_COORD_CAP, |cap| {
+            with_error_scopes(device, || Self::alloc_coord_buf(device, "cogzilla-batch-u", cap))
+        });
+        self.v_buf.shrink_to(MAX_RETAINED_COORD_CAP, |cap| {
+            with_error_scopes(device, || Self::alloc_coord_buf(device, "cogzilla-batch-v", cap))
+        });
+        self.out.shrink_to(MAX_RETAINED_OUT_WORDS, |cap| {
+            OutputPair::new_checked(device, cap, Self::OUT_LABELS)
+        });
     }
 }
 

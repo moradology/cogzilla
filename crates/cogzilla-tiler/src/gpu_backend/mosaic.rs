@@ -88,7 +88,7 @@ impl GpuBackend {
         let Some((num_scenes, dst_pixels, upload_bytes, readback_bytes, batch_size, plan)) =
             (match (&req.input, &req.output) {
                 (MosaicCompositeInput::Single(planes), MosaicCompositeOutput::F32)
-                    if (2..=32).contains(&planes.len()) =>
+                    if GpuEligibility::mosaic_scenes(planes.len()).is_ok() =>
                 {
                     Some((
                         planes.len(),
@@ -101,7 +101,7 @@ impl GpuBackend {
                 }
                 (MosaicCompositeInput::Bands(band_planes), MosaicCompositeOutput::F32)
                     if !band_planes.is_empty()
-                        && (2..=32).contains(&band_planes[0].len())
+                        && GpuEligibility::mosaic_scenes(band_planes[0].len()).is_ok()
                         && band_planes.iter().all(|bp| bp.len() == band_planes[0].len()) =>
                 {
                     let (nb, ns) = (band_planes.len(), band_planes[0].len());
@@ -122,7 +122,7 @@ impl GpuBackend {
                         format,
                         return_mask,
                     },
-                ) if (2..=32).contains(&planes.len()) => {
+                ) if GpuEligibility::mosaic_scenes(planes.len()).is_ok() => {
                     let out_kind = match format {
                         OutputFormat::Png if *return_mask => Some(GpuPixelOutput::IndexedU8),
                         OutputFormat::Png
@@ -162,7 +162,7 @@ impl GpuBackend {
                         format,
                         return_mask,
                     },
-                ) if (2..=32).contains(&rgb_planes[0].len())
+                ) if GpuEligibility::mosaic_scenes(rgb_planes[0].len()).is_ok()
                     && rgb_planes[1].len() == rgb_planes[0].len()
                     && rgb_planes[2].len() == rgb_planes[0].len()
                     && matches!(

@@ -16,7 +16,7 @@ struct ExprParams {
     _pad1: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     saturation: f32,
     rgb_min: vec4<f32>,
     rgb_inv_255: vec4<f32>,

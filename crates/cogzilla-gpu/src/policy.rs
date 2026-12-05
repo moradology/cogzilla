@@ -1,6 +1,9 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use cogzilla_raster::DemAlgorithm;
+
+use crate::colormap::GpuColormapMode;
 use crate::context::GpuContext;
 
 /// Environment variable overriding [`PolicyOverride`].
@@ -59,7 +62,53 @@ impl PolicyOverride {
     }
 }
 
-/// Supported GPU-offloadable operation families for cost estimation.
+/// DEM / terrain algorithm identity for [`GpuOp::Dem`] cost modeling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuDemAlg {
+    Hillshade,
+    MultidirectionalHillshade,
+    ShadedRelief { horizon_lighting: bool },
+    Slope,
+    Aspect,
+    Curvature,
+    Tri,
+    Roughness,
+    Tpi { wide_radius: bool },
+    Svf,
+    Openness,
+    Shadows,
+    Contours,
+    Terrarium,
+    TerrainRgb,
+}
+
+impl From<DemAlgorithm> for GpuDemAlg {
+    fn from(alg: DemAlgorithm) -> Self {
+        match alg {
+            DemAlgorithm::Hillshade { .. } => Self::Hillshade,
+            DemAlgorithm::MultidirectionalHillshade { .. } => Self::MultidirectionalHillshade,
+            DemAlgorithm::ShadedRelief { .. } => Self::ShadedRelief {
+                horizon_lighting: alg.uses_horizon_lighting(),
+            },
+            DemAlgorithm::Slope { .. } => Self::Slope,
+            DemAlgorithm::Aspect => Self::Aspect,
+            DemAlgorithm::Curvature { .. } => Self::Curvature,
+            DemAlgorithm::Tri { .. } => Self::Tri,
+            DemAlgorithm::Roughness { .. } => Self::Roughness,
+            DemAlgorithm::Tpi { radius, .. } => Self::Tpi {
+                wide_radius: (2..=32).contains(&radius),
+            },
+            DemAlgorithm::Svf { .. } => Self::Svf,
+            DemAlgorithm::Openness { .. } => Self::Openness,
+            DemAlgorithm::Shadows { .. } => Self::Shadows,
+            DemAlgorithm::Contours { .. } => Self::Contours,
+            DemAlgorithm::Terrarium { .. } => Self::Terrarium,
+            DemAlgorithm::TerrainRgb { .. } => Self::TerrainRgb,
+        }
+    }
+}
+
+/// Supported GPU-offloadable operation families for cost estimation and deterministic gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuOp {
     ResampleBilinear,
@@ -68,16 +117,33 @@ pub enum GpuOp {
     FusedColormapBilinear,
     FusedColormapCubic,
     FusedColormapLanczos3,
-    DemHornCubic,
-    DemHornLanczos3,
-    DemTerrainRgbCubic,
-    TpiWindowed,
+    Expr(GpuColormapMode),
+    Rgb(GpuColormapMode),
+    SarRgb(GpuColormapMode),
+    Dem {
+        alg: GpuDemAlg,
+        mode: GpuColormapMode,
+    },
     SpeckleWindowed,
     Pansharpen,
     TemporalWelford,
     MosaicSimple,
     MosaicOrder,
     MosaicOrderHeavy,
+    Stats,
+    WeightedStats,
+    Jpeg,
+}
+
+impl GpuOp {
+    /// Construct a [`GpuOp::Dem`] from a resolved [`DemAlgorithm`] and sampling mode.
+    #[inline]
+    pub fn dem(alg: DemAlgorithm, mode: GpuColormapMode) -> Self {
+        Self::Dem {
+            alg: GpuDemAlg::from(alg),
+            mode,
+        }
+    }
 }
 
 /// Startup-calibrated hardware profile for a `GpuContext`.
@@ -196,12 +262,12 @@ impl GpuProfile {
         ctx.device.poll(wgpu::Maintain::Wait);
         let readback_gb_s = if matches!(rx.recv(), Ok(Ok(()))) {
             {
+                let _unmap = crate::wgpu_util::UnmapGuard(&staging_buf);
                 let mapped = slice.get_mapped_range();
                 // Touch first and last byte to ensure pages are faulted
                 std::hint::black_box(mapped[0]);
                 std::hint::black_box(mapped[mapped.len() - 1]);
             }
-            staging_buf.unmap();
             let dn_s = t_dn0.elapsed().as_secs_f64().max(1e-6);
             ((probe_bytes as f64 / 1e9) / dn_s).clamp(0.5, 200.0)
         } else {
@@ -254,6 +320,8 @@ pub enum DispatchReason {
     QueueBackpressure,
     GpuFasterByMargin,
     CpuFasterOrBelowMargin,
+    SizeThresholdMet,
+    BelowSizeThreshold,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -289,54 +357,100 @@ impl DispatchPolicy {
         Self::new(GpuProfile::calibrate(ctx))
     }
 
-    /// Estimated CPU time in microseconds per pixel (conservative single-core baseline).
-    /// Calibrated after separable SIMD + LUT Lanczos3/Cubic optimization (`~230 us` per 512² band,
-    /// `~690 us` per 512² 3-band RGB on Apple M5; non-separable DEM Horn stays high).
-    fn cpu_us_per_pixel(op: GpuOp) -> f64 {
+    /// Deterministic `Auto` minimum pixel cutoff for operations whose GPU vs CPU outputs differ
+    /// in representation (1024-bin GPU statistics approximation, GPU vs CPU JPEG bytes/ETags),
+    /// independent of startup calibration and transient queue load.
+    #[inline]
+    pub const fn deterministic_min_pixels(&self, op: GpuOp, batch_size: usize) -> Option<usize> {
         match op {
-            GpuOp::ResampleBilinear => 0.0012,
-            GpuOp::ResampleCubic => 0.0016,
-            GpuOp::ResampleLanczos3 => 0.0018,
-            GpuOp::FusedColormapBilinear => 0.0022,
-            GpuOp::FusedColormapCubic => 0.0024,
-            GpuOp::FusedColormapLanczos3 => 0.0028,
-            GpuOp::DemHornCubic => 0.0085,
-            GpuOp::DemHornLanczos3 => 0.0650,
-            GpuOp::DemTerrainRgbCubic => 0.0055,
-            GpuOp::TpiWindowed => 0.0120,
-            GpuOp::SpeckleWindowed => 0.0180,
-            GpuOp::Pansharpen => 0.0045,
-            GpuOp::TemporalWelford => 0.0150,
-            GpuOp::MosaicSimple => 0.0022,
-            GpuOp::MosaicOrder => 0.0085,
-            GpuOp::MosaicOrderHeavy => 0.0650,
+            GpuOp::Stats => Some(if self.profile.unified_memory {
+                512 * 1024
+            } else {
+                512 * 512
+            }),
+            GpuOp::WeightedStats => Some(if self.profile.unified_memory && batch_size < 2 {
+                512 * 512
+            } else {
+                256 * 256
+            }),
+            GpuOp::Jpeg => Some(if self.profile.unified_memory {
+                1024 * 1024
+            } else {
+                512 * 512
+            }),
+            _ => None,
         }
     }
 
-    /// Estimated GPU shader execution time in microseconds per pixel (excluding dispatch/transfer).
-    fn gpu_compute_us_per_pixel(op: GpuOp) -> f64 {
+    /// `(cpu_us_per_pixel, gpu_compute_us_per_pixel)` cost class for adaptive routing.
+    /// Calibrated after separable SIMD + LUT Lanczos3/Cubic optimization (`~230 us` per 512² band,
+    /// `~690 us` per 512² 3-band RGB on Apple M5; non-separable DEM Horn stays high).
+    fn cost_class(op: GpuOp) -> (f64, f64) {
         match op {
-            GpuOp::ResampleBilinear | GpuOp::FusedColormapBilinear | GpuOp::MosaicSimple => 0.00008,
-            GpuOp::ResampleCubic | GpuOp::FusedColormapCubic | GpuOp::DemTerrainRgbCubic => 0.00020,
-            GpuOp::DemHornCubic | GpuOp::Pansharpen | GpuOp::MosaicOrder => 0.00030,
-            GpuOp::ResampleLanczos3
-            | GpuOp::FusedColormapLanczos3
-            | GpuOp::DemHornLanczos3
-            | GpuOp::MosaicOrderHeavy => 0.00050,
-            GpuOp::TpiWindowed | GpuOp::TemporalWelford => 0.00070,
-            GpuOp::SpeckleWindowed => 0.00090,
+            GpuOp::ResampleBilinear => (0.0012, 0.00008),
+            GpuOp::ResampleCubic => (0.0016, 0.00020),
+            GpuOp::ResampleLanczos3 => (0.0018, 0.00050),
+            GpuOp::FusedColormapBilinear
+            | GpuOp::Expr(GpuColormapMode::Bilinear | GpuColormapMode::Nearest)
+            | GpuOp::Rgb(GpuColormapMode::Bilinear | GpuColormapMode::Nearest)
+            | GpuOp::SarRgb(GpuColormapMode::Bilinear | GpuColormapMode::Nearest)
+            | GpuOp::MosaicSimple => (0.0022, 0.00008),
+            GpuOp::FusedColormapCubic
+            | GpuOp::Expr(GpuColormapMode::Cubic)
+            | GpuOp::Rgb(GpuColormapMode::Cubic)
+            | GpuOp::SarRgb(GpuColormapMode::Cubic) => (0.0024, 0.00020),
+            GpuOp::FusedColormapLanczos3
+            | GpuOp::Expr(GpuColormapMode::Lanczos3)
+            | GpuOp::Rgb(GpuColormapMode::Lanczos3)
+            | GpuOp::SarRgb(GpuColormapMode::Lanczos3) => (0.0028, 0.00050),
+            GpuOp::Dem { alg, mode } => match alg {
+                GpuDemAlg::Tpi { wide_radius: true } => (0.0120, 0.00070),
+                GpuDemAlg::Terrarium | GpuDemAlg::TerrainRgb => match mode {
+                    GpuColormapMode::Lanczos3 => (0.0018, 0.00050),
+                    _ => (0.0055, 0.00020),
+                },
+                GpuDemAlg::Svf
+                | GpuDemAlg::Openness
+                | GpuDemAlg::Shadows
+                | GpuDemAlg::ShadedRelief {
+                    horizon_lighting: true,
+                } => (0.0650, 0.00050),
+                GpuDemAlg::Hillshade
+                | GpuDemAlg::MultidirectionalHillshade
+                | GpuDemAlg::ShadedRelief {
+                    horizon_lighting: false,
+                }
+                | GpuDemAlg::Slope
+                | GpuDemAlg::Aspect
+                | GpuDemAlg::Curvature
+                | GpuDemAlg::Tri
+                | GpuDemAlg::Roughness
+                | GpuDemAlg::Tpi { wide_radius: false }
+                | GpuDemAlg::Contours => match mode {
+                    GpuColormapMode::Lanczos3 => (0.0650, 0.00050),
+                    _ => (0.0085, 0.00030),
+                },
+            },
+            GpuOp::SpeckleWindowed => (0.0180, 0.00090),
+            GpuOp::Pansharpen => (0.0045, 0.00030),
+            GpuOp::TemporalWelford => (0.0150, 0.00070),
+            GpuOp::MosaicOrder => (0.0085, 0.00030),
+            GpuOp::MosaicOrderHeavy => (0.0650, 0.00050),
+            // Deterministic-cutoff ops bypass the adaptive cost comparison in `decide()`.
+            GpuOp::Stats | GpuOp::WeightedStats | GpuOp::Jpeg => (0.0022, 0.00008),
         }
     }
 
     pub fn decide(&self, req: &DispatchRequest) -> DispatchDecision {
         let pixels = req.dst_pixels as f64;
         let batch = req.batch_size.max(1) as f64;
+        let (cpu_us_px, gpu_us_px) = Self::cost_class(req.op);
 
-        let est_cpu_us = pixels * Self::cpu_us_per_pixel(req.op);
+        let est_cpu_us = pixels * cpu_us_px;
         let dispatch_us = self.profile.dispatch_floor_us / batch;
         let upload_us = (req.upload_bytes as f64 / 1e3) / self.profile.upload_gb_s;
         let readback_us = (req.readback_bytes as f64 / 1e3) / self.profile.readback_gb_s;
-        let compute_us = pixels * Self::gpu_compute_us_per_pixel(req.op);
+        let compute_us = pixels * gpu_us_px;
         let est_gpu_us = dispatch_us + upload_us + compute_us + readback_us;
 
         match self.override_mode {
@@ -357,6 +471,20 @@ impl DispatchPolicy {
                 };
             }
             PolicyOverride::Auto => {}
+        }
+
+        if let Some(min_pixels) = self.deterministic_min_pixels(req.op, req.batch_size) {
+            let use_gpu = req.dst_pixels >= min_pixels;
+            return DispatchDecision {
+                use_gpu,
+                est_cpu_us,
+                est_gpu_us,
+                reason: if use_gpu {
+                    DispatchReason::SizeThresholdMet
+                } else {
+                    DispatchReason::BelowSizeThreshold
+                },
+            };
         }
 
         if req.in_flight >= self.max_in_flight {
@@ -423,7 +551,10 @@ mod tests {
 
         // 256x256 warm DEM Horn Lanczos3 -> still routes to GPU (non-separable stencil)
         let d_small_dem = policy.decide(&DispatchRequest {
-            op: GpuOp::DemHornLanczos3,
+            op: GpuOp::Dem {
+                alg: GpuDemAlg::Hillshade,
+                mode: GpuColormapMode::Lanczos3,
+            },
             dst_pixels: 256 * 256,
             upload_bytes: 0,
             readback_bytes: 256 * 256,
@@ -507,7 +638,10 @@ mod tests {
             in_flight: 100,
         };
         let huge_dem_req = DispatchRequest {
-            op: GpuOp::DemHornLanczos3,
+            op: GpuOp::Dem {
+                alg: GpuDemAlg::Hillshade,
+                mode: GpuColormapMode::Lanczos3,
+            },
             dst_pixels: 2048 * 2048,
             upload_bytes: 0,
             readback_bytes: 2048 * 2048,
@@ -584,7 +718,10 @@ mod tests {
         policy.max_in_flight = 3;
 
         let base_req = DispatchRequest {
-            op: GpuOp::DemHornLanczos3,
+            op: GpuOp::Dem {
+                alg: GpuDemAlg::Hillshade,
+                mode: GpuColormapMode::Lanczos3,
+            },
             dst_pixels: 256 * 256,
             upload_bytes: 0,
             readback_bytes: 256 * 256,
@@ -626,16 +763,39 @@ mod tests {
             GpuOp::FusedColormapBilinear,
             GpuOp::FusedColormapCubic,
             GpuOp::FusedColormapLanczos3,
-            GpuOp::DemHornCubic,
-            GpuOp::DemHornLanczos3,
-            GpuOp::DemTerrainRgbCubic,
-            GpuOp::TpiWindowed,
+            GpuOp::Expr(GpuColormapMode::Bilinear),
+            GpuOp::Expr(GpuColormapMode::Cubic),
+            GpuOp::Expr(GpuColormapMode::Lanczos3),
+            GpuOp::Rgb(GpuColormapMode::Bilinear),
+            GpuOp::Rgb(GpuColormapMode::Cubic),
+            GpuOp::Rgb(GpuColormapMode::Lanczos3),
+            GpuOp::SarRgb(GpuColormapMode::Cubic),
+            GpuOp::Dem { alg: GpuDemAlg::Hillshade, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::MultidirectionalHillshade, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::ShadedRelief { horizon_lighting: false }, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::ShadedRelief { horizon_lighting: true }, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Slope, mode: GpuColormapMode::Lanczos3 },
+            GpuOp::Dem { alg: GpuDemAlg::Aspect, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Curvature, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Tri, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Roughness, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Tpi { wide_radius: false }, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Tpi { wide_radius: true }, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Svf, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Openness, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Shadows, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Contours, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::Terrarium, mode: GpuColormapMode::Cubic },
+            GpuOp::Dem { alg: GpuDemAlg::TerrainRgb, mode: GpuColormapMode::Lanczos3 },
             GpuOp::SpeckleWindowed,
             GpuOp::Pansharpen,
             GpuOp::TemporalWelford,
             GpuOp::MosaicSimple,
             GpuOp::MosaicOrder,
             GpuOp::MosaicOrderHeavy,
+            GpuOp::Stats,
+            GpuOp::WeightedStats,
+            GpuOp::Jpeg,
         ];
 
         for op in all_ops {
@@ -662,6 +822,55 @@ mod tests {
                 ((with_transfer.est_gpu_us - warm.est_gpu_us) - 200.0).abs() < 1e-6,
                 "unexpected transfer delta for {op:?}"
             );
+        }
+    }
+
+    #[test]
+    fn policy_deterministic_cutoffs_for_stats_weighted_stats_and_jpeg() {
+        for (unified, expected) in [
+            (
+                true,
+                [
+                    (GpuOp::Stats, 512 * 1024),
+                    (GpuOp::WeightedStats, 512 * 512),
+                    (GpuOp::Jpeg, 1024 * 1024),
+                ],
+            ),
+            (
+                false,
+                [
+                    (GpuOp::Stats, 512 * 512),
+                    (GpuOp::WeightedStats, 256 * 256),
+                    (GpuOp::Jpeg, 512 * 512),
+                ],
+            ),
+        ] {
+            let mut policy = DispatchPolicy::new(GpuProfile::synthetic(999_999.0, 0.5, 0.5, unified));
+            policy.override_mode = PolicyOverride::Auto;
+
+            for (op, min_px) in expected {
+                let below = policy.decide(&DispatchRequest {
+                    op,
+                    dst_pixels: min_px - 1,
+                    upload_bytes: 0,
+                    readback_bytes: 0,
+                    batch_size: 1,
+                    in_flight: 100, // busy queue must not change deterministic decision
+                });
+                assert!(!below.use_gpu, "{op:?} unified={unified}");
+                assert_eq!(below.reason, DispatchReason::BelowSizeThreshold);
+
+                let at = policy.decide(&DispatchRequest {
+                    op,
+                    dst_pixels: min_px,
+                    upload_bytes: 0,
+                    readback_bytes: 0,
+                    batch_size: 1,
+                    in_flight: 100, // busy queue must not block deterministic GPU offload
+                });
+                assert!(at.use_gpu, "{op:?} unified={unified}");
+                assert_eq!(at.reason, DispatchReason::SizeThresholdMet);
+            }
         }
     }
 

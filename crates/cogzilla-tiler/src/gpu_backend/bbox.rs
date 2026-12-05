@@ -18,7 +18,7 @@ impl GpuBackend {
         out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let gpu_mode = map_resample_on_widened(out.style.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_widened(out.style.resample, &coords).ok()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -750,7 +750,7 @@ impl GpuBackend {
         resample: ResampleMode,
         active: usize,
     ) -> Option<CoalescedJob> {
-        let gpu_mode = map_resample_on_widened(resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_widened(resample, &coords).ok()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -961,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn map_resample_on_widened_guards_modes_and_shrink_ratios() {
+    fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
         let u_1x: Vec<f32> = (0..16).map(|i| i as f32 + 0.5).collect();
         let u_2x: Vec<f32> = (0..16).map(|i| i as f32 * 2.0 + 0.5).collect();
         let u_5x: Vec<f32> = (0..16).map(|i| i as f32 * 5.0 + 0.5).collect();
@@ -974,32 +974,44 @@ mod tests {
         assert_eq!(coords_2x.scale(), (2.0, 2.0));
         assert_eq!(coords_5x.scale(), (5.0, 5.0));
 
-        // Supported modes at 1x and 2x (<= MAX_GPU_WIDEN_SCALE = 4.0) map cleanly.
+        // Supported modes at 1x and 2x (<= MAX_GPU_WIDEN_SCALE = 4.0) map cleanly on widened shaders.
         for (mode, expected) in [
             (ResampleMode::Nearest, GpuColormapMode::Nearest),
             (ResampleMode::Bilinear, GpuColormapMode::Bilinear),
             (ResampleMode::Cubic, GpuColormapMode::Cubic),
             (ResampleMode::Lanczos, GpuColormapMode::Lanczos3),
         ] {
-            assert_eq!(map_resample_on_widened(mode, &coords_1x), Some(expected));
-            assert_eq!(map_resample_on_widened(mode, &coords_2x), Some(expected));
+            assert_eq!(GpuEligibility::resample_widened(mode, &coords_1x), Ok(expected));
+            assert_eq!(GpuEligibility::resample_widened(mode, &coords_2x), Ok(expected));
         }
 
-        // At 5x shrink (> MAX_GPU_WIDEN_SCALE), convolution modes fall back to CPU (`None`),
+        // Fixed-tap shaders reject 2x widening for convolution modes while admitting Nearest.
+        assert_eq!(
+            GpuEligibility::resample_fixed(ResampleMode::Nearest, &coords_2x),
+            Ok(GpuColormapMode::Nearest)
+        );
+        assert!(matches!(
+            GpuEligibility::resample_fixed(ResampleMode::Cubic, &coords_2x),
+            Err(GpuEligibilityError::KernelWidensFixedTap { .. })
+        ));
+
+        // At 5x shrink (> MAX_GPU_WIDEN_SCALE), convolution modes fall back to CPU,
         // while Nearest still stays on GPU.
         assert_eq!(
-            map_resample_on_widened(ResampleMode::Nearest, &coords_5x),
-            Some(GpuColormapMode::Nearest)
+            GpuEligibility::resample_widened(ResampleMode::Nearest, &coords_5x),
+            Ok(GpuColormapMode::Nearest)
         );
         for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
-            assert_eq!(
-                map_resample_on_widened(mode, &coords_5x),
-                None,
-                "expected {mode:?} at 5x shrink to fall back to CPU"
+            assert!(
+                matches!(
+                    GpuEligibility::resample_widened(mode, &coords_5x),
+                    Err(GpuEligibilityError::ScaleExceedsCap { .. })
+                ),
+                "expected {mode:?} at 5x shrink to fail ScaleExceedsCap"
             );
         }
 
-        // Unsupported aggregation resampling modes always return None even at 1x scale.
+        // Unsupported aggregation resampling modes always fail even at 1x scale.
         for unsupported in [
             ResampleMode::Average,
             ResampleMode::Mode,
@@ -1012,11 +1024,52 @@ mod tests {
             ResampleMode::Rms,
         ] {
             assert_eq!(
-                map_resample_on_widened(unsupported, &coords_1x),
-                None,
+                GpuEligibility::resample_widened(unsupported, &coords_1x),
+                Err(GpuEligibilityError::UnsupportedResample(unsupported)),
                 "expected {unsupported:?} to be unsupported on GPU"
             );
         }
+
+        // Band count boundaries: 1..=8 admitted, 0 and 9 rejected.
+        assert_eq!(
+            GpuEligibility::bands(0),
+            Err(GpuEligibilityError::BandCountOutOfRange { count: 0, max: 8 })
+        );
+        assert_eq!(GpuEligibility::bands(1), Ok(()));
+        assert_eq!(GpuEligibility::bands(8), Ok(()));
+        assert_eq!(
+            GpuEligibility::bands(9),
+            Err(GpuEligibilityError::BandCountOutOfRange { count: 9, max: 8 })
+        );
+
+        // Mosaic scene count boundaries: 2..=32 admitted, 1 and 33 rejected.
+        assert_eq!(
+            GpuEligibility::mosaic_scenes(1),
+            Err(GpuEligibilityError::MosaicScenesOutOfRange {
+                count: 1,
+                min: 2,
+                max: 32,
+            })
+        );
+        assert_eq!(GpuEligibility::mosaic_scenes(2), Ok(()));
+        assert_eq!(GpuEligibility::mosaic_scenes(32), Ok(()));
+        assert_eq!(
+            GpuEligibility::mosaic_scenes(33),
+            Err(GpuEligibilityError::MosaicScenesOutOfRange {
+                count: 33,
+                min: 2,
+                max: 32,
+            })
+        );
+
+        // ColorFormula: Gamma + Saturation is GPU-compatible; Sigmoidal after Saturation is not.
+        let ok_cf = cogzilla_kernel::ColorFormula::parse("Gamma RGB 1.5 Saturation 1.2").unwrap();
+        assert!(GpuEligibility::color_formula(Some(&ok_cf)).is_ok());
+        let bad_cf = cogzilla_kernel::ColorFormula::parse("Saturation 1.2 Gamma RGB 1.5").unwrap();
+        assert_eq!(
+            GpuEligibility::color_formula(Some(&bad_cf)).err(),
+            Some(GpuEligibilityError::UnsupportedColorFormula)
+        );
     }
 
     #[test]
