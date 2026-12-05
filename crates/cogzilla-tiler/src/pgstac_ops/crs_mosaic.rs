@@ -101,6 +101,86 @@ fn band_request_is_full_identity(bands: &BandRequest, data_bands: u16) -> bool {
     }
 }
 
+fn decode_f64_or_f32_samples(
+    bytes: &[u8],
+    expected_samples: usize,
+    round: Option<SceneRounding>,
+) -> Option<Vec<f64>> {
+    if bytes.len() == expected_samples * 8 {
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| {
+                    let v = f64::from_le_bytes(*c);
+                    round.map_or(v, |r| r.apply(v))
+                })
+                .collect(),
+        )
+    } else if bytes.len() == expected_samples * 4 {
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| {
+                    let v = f32::from_le_bytes(*c);
+                    f64::from(round.map_or(v, |r| r.apply_to(v)))
+                })
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn push_f64_iter(
+    fold: &mut Fold<f64>,
+    iter: impl Iterator<Item = f64>,
+    score_vals: Option<&[f64]>,
+    reads_whole: bool,
+) -> bool {
+    match score_vals {
+        Some(s) => fold.add_with_score_planes(iter, s, reads_whole),
+        None => fold.add(iter, reads_whole),
+    }
+    fold.is_done()
+}
+
+fn feed_f64_fold(
+    fold: &mut Fold<f64>,
+    bytes: &[u8],
+    expected_samples: usize,
+    round: Option<SceneRounding>,
+    score_vals: Option<&[f64]>,
+    reads_whole: bool,
+) -> bool {
+    if bytes.len() == expected_samples * 8 {
+        push_f64_iter(
+            fold,
+            bytes.as_chunks::<8>().0.iter().map(|c| {
+                let v = f64::from_le_bytes(*c);
+                round.map_or(v, |r| r.apply(v))
+            }),
+            score_vals,
+            reads_whole,
+        )
+    } else if bytes.len() == expected_samples * 4 {
+        push_f64_iter(
+            fold,
+            bytes.as_chunks::<4>().0.iter().map(|c| {
+                let v = f32::from_le_bytes(*c);
+                f64::from(round.map_or(v, |r| r.apply_to(v)))
+            }),
+            score_vals,
+            reads_whole,
+        )
+    } else {
+        false
+    }
+}
+
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
 pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands, FUnscale, FPaint, FRawSt>(
     tiler: &TilerContext<S>,
@@ -197,6 +277,24 @@ where
             epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
         };
         let resample = if same_crs { p.resampling } else { p.reproject };
+        let default_ortho = OrthoOptions::default();
+        let make_req = |req_bands, format| crate::bbox::BboxBandRenderRequest {
+            bbox: p.bbox,
+            dst_crs: p.dst_crs,
+            native_preview: false,
+            width: width as u32,
+            height: height as u32,
+            poly_mask: p.mask,
+            bands: req_bands,
+            resample,
+            format,
+            nodata_override: None,
+            custom_lut: p.custom_lut,
+            color_formula: None,
+            return_mask: true,
+            unscale: p.unscale,
+            ortho: &default_ortho,
+        };
         let raw_values = if p.tiff_raw_values {
             ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
                 && !matches!(bands, BandRequest::Terrain { .. })
@@ -293,166 +391,39 @@ where
                     ));
                 }
             }
-            let default_ortho = OrthoOptions::default();
             let kind = scene_dtype_rule.resolve();
             let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
             // The score bands are the bands as read, which round whatever `bands` is.
             let score_whole = !p.unscale && scene_dtype_rule.is_all_integer();
             let score_round = kind.and_then(|k| SceneRounding::of(score_whole, k, resample));
-            let f64_of = |c: &[u8; 8], round: Option<SceneRounding>| {
-                let v = f64::from_le_bytes(*c);
-                round.map_or(v, |r| r.apply(v))
-            };
             let f32_of = |c: &[u8; 4], round: Option<SceneRounding>| {
                 let v = f32::from_le_bytes(*c);
                 round.map_or(v, |r| r.apply_to(v))
             };
             if let Some((fold, expected_count)) = &mut selecting_f64 {
-                let values = render_crs_bbox_with_ortho(
-                    tiler,
-                    &cogs,
-                    &crate::bbox::BboxBandRenderRequest {
-                        bbox: p.bbox,
-                        dst_crs: p.dst_crs,
-                        native_preview: false,
-                        width: width as u32,
-                        height: height as u32,
-                        poly_mask: p.mask,
-                        bands: &bands,
-                        resample,
-                        format: OutputFormat::RawF64,
-                        nodata_override: None,
-                        custom_lut: p.custom_lut,
-                        color_formula: None,
-                        return_mask: true,
-                        unscale: p.unscale,
-                        ortho: &default_ortho,
-                    },
-                )
-                .await?;
-                if needs_raw_score {
+                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF64)).await?;
+                let score_vals = if needs_raw_score {
                     if score_count != fold.score_bands() {
                         continue;
                     }
                     let raw_bands = BandRequest::MultiBand {
                         bands_1based: (1..=data_bands).collect(),
                     };
-                    let score_bytes = render_crs_bbox_with_ortho(
-                        tiler,
-                        &cogs,
-                        &crate::bbox::BboxBandRenderRequest {
-                            bbox: p.bbox,
-                            dst_crs: p.dst_crs,
-                            native_preview: false,
-                            width: width as u32,
-                            height: height as u32,
-                            poly_mask: p.mask,
-                            bands: &raw_bands,
-                            resample,
-                            format: OutputFormat::RawF64,
-                            nodata_override: None,
-                            custom_lut: p.custom_lut,
-                            color_formula: None,
-                            return_mask: true,
-                            unscale: p.unscale,
-                            ortho: &default_ortho,
-                        },
-                    )
-                    .await?;
-                    let score_vals: Option<Vec<f64>> =
-                        if score_bytes.len() == fold.score_bands() * width * height * 8 {
-                            Some(
-                                score_bytes
-                                    .as_chunks::<8>()
-                                    .0
-                                    .iter()
-                                    .map(|c| f64_of(c, score_round))
-                                    .collect(),
-                            )
-                        } else if score_bytes.len() == fold.score_bands() * width * height * 4 {
-                            Some(
-                                score_bytes
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|c| f64::from(f32_of(c, score_round)))
-                                    .collect(),
-                            )
-                        } else {
-                            None
-                        };
-                    if let Some(score_vals) = score_vals {
-                        if values.len() == *expected_count * width * height * 8 {
-                            fold.add_with_score_planes(
-                                values.as_chunks::<8>().0.iter().map(|c| f64_of(c, round)),
-                                &score_vals,
-                                reads_whole,
-                            );
-                            if fold.is_done() {
-                                break;
-                            }
-                        } else if values.len() == *expected_count * width * height * 4 {
-                            fold.add_with_score_planes(
-                                values
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|c| f64::from(f32_of(c, round))),
-                                &score_vals,
-                                reads_whole,
-                            );
-                            if fold.is_done() {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if values.len() == *expected_count * width * height * 8 {
-                    fold.add(
-                        values.as_chunks::<8>().0.iter().map(|c| f64_of(c, round)),
-                        reads_whole,
-                    );
-                    if fold.is_done() {
-                        break;
-                    }
-                } else if values.len() == *expected_count * width * height * 4 {
-                    fold.add(
-                        values
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| f64::from(f32_of(c, round))),
-                        reads_whole,
-                    );
-                    if fold.is_done() {
-                        break;
-                    }
+                    let score_bytes =
+                        render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF64)).await?;
+                    let Some(sv) = decode_f64_or_f32_samples(&score_bytes, fold.score_bands() * width * height, score_round) else {
+                        continue;
+                    };
+                    Some(sv)
+                } else {
+                    None
+                };
+                if feed_f64_fold(fold, &values, *expected_count * width * height, round, score_vals.as_deref(), reads_whole) {
+                    break;
                 }
                 continue;
             }
-            let values = render_crs_bbox_with_ortho(
-                tiler,
-                &cogs,
-                &crate::bbox::BboxBandRenderRequest {
-                    bbox: p.bbox,
-                    dst_crs: p.dst_crs,
-                    native_preview: false,
-                    width: width as u32,
-                    height: height as u32,
-                    poly_mask: p.mask,
-                    bands: &bands,
-                    resample,
-                    format: OutputFormat::RawF32,
-                    nodata_override: None,
-                    custom_lut: p.custom_lut,
-                    color_formula: None,
-                    return_mask: true,
-                    unscale: p.unscale,
-                    ortho: &default_ortho,
-                },
-            )
-            .await?;
+            let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
             if let Some((fold, _, _)) = &mut selecting
                 && values.len() == count * width * height * 4
             {
@@ -463,28 +434,8 @@ where
                     let raw_bands = BandRequest::MultiBand {
                         bands_1based: (1..=data_bands).collect(),
                     };
-                    let score_bytes = render_crs_bbox_with_ortho(
-                        tiler,
-                        &cogs,
-                        &crate::bbox::BboxBandRenderRequest {
-                            bbox: p.bbox,
-                            dst_crs: p.dst_crs,
-                            native_preview: false,
-                            width: width as u32,
-                            height: height as u32,
-                            poly_mask: p.mask,
-                            bands: &raw_bands,
-                            resample,
-                            format: OutputFormat::RawF32,
-                            nodata_override: None,
-                            custom_lut: p.custom_lut,
-                            color_formula: None,
-                            return_mask: true,
-                            unscale: p.unscale,
-                            ortho: &default_ortho,
-                        },
-                    )
-                    .await?;
+                    let score_bytes =
+                        render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF32)).await?;
                     if score_bytes.len() == fold.score_bands() * width * height * 4 {
                         let score_vals: Vec<f32> = score_bytes
                             .as_chunks::<4>()
@@ -521,29 +472,7 @@ where
         if p.unscale {
             (cb.apply_unscale)(&mut bands, &cogs);
         }
-        let default_ortho = OrthoOptions::default();
-        let rgba = render_crs_bbox_with_ortho(
-            tiler,
-            &cogs,
-            &crate::bbox::BboxBandRenderRequest {
-                bbox: p.bbox,
-                dst_crs: p.dst_crs,
-                native_preview: false,
-                width: width as u32,
-                height: height as u32,
-                poly_mask: p.mask,
-                bands: &bands,
-                resample,
-                format: OutputFormat::RawRgba,
-                nodata_override: None,
-                custom_lut: p.custom_lut,
-                color_formula: None,
-                return_mask: true,
-                unscale: p.unscale,
-                ortho: &default_ortho,
-            },
-        )
-        .await?;
+        let rgba = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
         if rgba.len() != canvas.len() {
             return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
         }
@@ -571,76 +500,53 @@ where
         .iter()
         .filter_map(|r| r.resolve())
         .collect();
+    let wrap_tiff = |made| {
+        if p.tiff_raw_values {
+            as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+        } else {
+            made
+        }
+    };
     if let Some((fold, count)) = selecting_f64 {
         let raw_st = (cb.resolve_raw_st)(&raw_reads);
-        if let Some(selected) = fold.finish() {
-            let npy = cogzilla_kernel::encode_npy_typed_f64(
-                &selected.values,
-                selected.bands,
-                height,
-                width,
-                raw_st,
-                None,
-                p.return_mask,
-            );
-            let made = (npy, "application/x-binary");
-            return Ok(if p.tiff_raw_values {
-                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
-            } else {
-                made
-            });
-        } else {
-            let empty = vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)];
-            let st = if p.tiff_raw_values { raw_st } else { SampleType::Float32 };
-            let npy = cogzilla_kernel::encode_npy_typed_f64(
-                &empty,
+        let (vals, bands, st) = match fold.finish() {
+            Some(selected) => (selected.values, selected.bands, raw_st),
+            None => (
+                vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
                 count,
-                height,
-                width,
-                st,
-                None,
-                p.return_mask,
-            );
-            let made = (npy, "application/x-binary");
-            return Ok(if p.tiff_raw_values {
-                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
-            } else {
-                made
-            });
-        }
+                if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
+            ),
+        };
+        let npy = cogzilla_kernel::encode_npy_typed_f64(&vals, bands, height, width, st, None, p.return_mask);
+        return Ok(wrap_tiff((npy, "application/x-binary")));
     }
     if let Some((fold, paint_bands, count)) = selecting {
         let raw_st = (cb.resolve_raw_st)(&raw_reads);
-        if let Some(selected) = fold.finish() {
-            if raw_output {
-                let npy = npy_array(&selected.values, selected.bands, width, height, raw_st, p.return_mask, None);
-                let made = (npy, "application/x-binary");
-                return Ok(if p.tiff_raw_values {
-                    as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
-                } else {
-                    made
-                });
-            }
-            if let Some(pb) = paint_bands
-                && let Some(painted) = (cb.paint_selected)(&pb, &selected, width * height)
-            {
-                canvas = painted;
-            }
-        } else if raw_output {
-            let empty = vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)];
-            let st = if p.tiff_raw_values { raw_st } else { SampleType::Float32 };
-            let made = (npy_array(&empty, count, width, height, st, p.return_mask, None), "application/x-binary");
-            return Ok(if p.tiff_raw_values {
-                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
-            } else {
-                made
-            });
+        let selected = fold.finish();
+        if raw_output {
+            let (vals, bands, st) = match selected {
+                Some(s) => (s.values, s.bands, raw_st),
+                None => (
+                    vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
+                    count,
+                    if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
+                ),
+            };
+            let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
+            return Ok(wrap_tiff((npy, "application/x-binary")));
+        }
+        if let Some(selected) = selected
+            && let Some(pb) = paint_bands
+            && let Some(painted) = (cb.paint_selected)(&pb, &selected, width * height)
+        {
+            canvas = painted;
         }
     }
+    let is_grey = |buf: &[u8]| one_grey && buf.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
     match (&map_after, formula) {
         (Some(map_after), _) => map_after.colour(&mut canvas),
         (None, Some(formula)) => {
-            let grey = one_grey && canvas.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+            let grey = is_grey(&canvas);
             formula.apply_buffer_in_place(&mut canvas, 4);
             if grey {
                 canvas.chunks_exact_mut(4).for_each(|px| (px[1], px[2]) = (px[0], px[0]));
@@ -648,7 +554,7 @@ where
         }
         (None, None) => {}
     }
-    let grey = one_grey && canvas.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+    let grey = is_grey(&canvas);
     if p.want_array {
         return Ok((rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask), "application/x-binary"));
     }
@@ -686,11 +592,7 @@ where
         );
         return Ok((body, made.1));
     }
-    Ok(if p.tiff_raw_values {
-        as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
-    } else {
-        made
-    })
+    Ok(wrap_tiff(made))
 }
 
 /// Open the COGs of the first scene with `nodata` applied, and report whether any has an alpha
