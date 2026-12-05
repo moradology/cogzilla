@@ -740,46 +740,19 @@ pub fn encode_zarr_plane_with_halo_typed(
             encode_zarr_raw_tif(&raw, out_w, out_h, dst_bounds, dst_epsg, opts, kind)
         }
         _ => {
-            let mut rgba = vec![0u8; final_plane.len() * 4];
-            let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-            let mut grey_npy = false;
-            if let Some(ref custom) = spec.custom_cmap {
-                for (i, &val) in final_plane.iter().enumerate() {
-                    if val.is_finite() {
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&custom.lookup(val, rmin, inv));
-                    }
-                }
-                if let Some(ref cf) = spec.color_formula {
-                    cf.apply_buffer_in_place(&mut rgba, 4);
-                }
+            let cmap = if !opts.colormap_explicit {
+                default_cmap.unwrap_or(opts.colormap)
             } else {
-                let cmap = if !opts.colormap_explicit {
-                    default_cmap.unwrap_or(opts.colormap)
-                } else {
-                    opts.colormap
-                };
-                grey_npy = cmap == ColormapName::Grayscale;
-                let lut = cmap.lut();
-                let cf_lut: Option<[u8; 256]> = spec.color_formula.as_ref().map(|cf| {
-                    let mut t = [0u8; 256];
-                    for (idx, slot) in t.iter_mut().enumerate() {
-                        let (r, _, _) = cf.apply_rgb(idx as u8, idx as u8, idx as u8);
-                        *slot = r;
-                    }
-                    t
-                });
-                for (i, &val) in final_plane.iter().enumerate() {
-                    if val.is_finite() {
-                        let mut idx = usize::from(crate::style::paint::rescale_byte(val, rmin, rmax));
-                        if let Some(ref t) = cf_lut {
-                            idx = t[idx] as usize;
-                        }
-                        let c = lut.rgb[idx];
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-                    }
-                }
-            }
+                opts.colormap
+            };
+            let grey_npy = spec.custom_cmap.is_none() && cmap == ColormapName::Grayscale;
+            let rgba = crate::style::paint::paint_scalar_rgba(
+                final_plane,
+                opts.rescale.unwrap_or(default_rescale),
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            );
             if fmt == OutputFormat::Npy && grey_npy {
                 let out_planes = 1 + usize::from(opts.return_mask);
                 let hdr = encode_npy_header("|u1", &[out_planes, h, w]);

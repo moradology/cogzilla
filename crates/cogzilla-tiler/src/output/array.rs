@@ -245,53 +245,22 @@ pub fn shown_array_bytes(
         }
         return Some(Bytes::from(out));
     }
-    let mut selected = Selected { bands, values };
+    let selected = Selected { bands, values };
     let grey = bands < 3 && spec.colormap == ColormapName::Grayscale && custom.is_none();
     let formula = match spec.color_formula {
         Some(s) => Some(ColorFormula::parse(s).ok()?),
         None => None,
     };
-    let three = selected.bands >= 3;
-    let paint = match (Paint::of(&request), &request) {
-        (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, RenderStyle::MultiBand { .. }) if three && spec.has_rescale => {
-            let a = r0.unwrap_or((0.0, 255.0));
-            let b = spec.rescale_ranges.get(1).copied().unwrap_or(a);
-            let c = spec.rescale_ranges.get(2).copied().unwrap_or(a);
-            Paint::Rgb { min: [a.0, b.0, c.0], max: [a.1, b.1, c.1] }
-        }
-        (_, RenderStyle::MultiBand { .. }) if !three && spec.has_rescale => {
-            let (min, max) = r0.unwrap_or((0.0, 255.0));
-            Paint::Gray { min, max, colormap: spec.colormap }
-        }
-        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
-        _ => Paint::Gray { min: 0.0, max: 255.0, colormap: spec.colormap },
-    };
-    let rgba = if three {
-        selected.bands = 3;
-        let mut rgba = paint.rgba(&selected, pixels);
-        if let Some(f) = &formula {
-            f.apply_buffer_in_place(&mut rgba, 4);
-        }
-        rgba
-    } else if let (Some(custom), Paint::Gray { min, max, .. }) = (custom.as_ref(), paint) {
-        let inv = 255.0 / safe_rescale_denom(min, max);
-        let mut rgba = vec![0u8; pixels * 4];
-        for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
-            if v.is_finite() {
-                px.copy_from_slice(&custom.lookup(*v, min, inv));
-            }
-        }
-        if let Some(f) = &formula {
-            f.apply_buffer_in_place(&mut rgba, 4);
-        }
-        rgba
-    } else {
-        match &formula {
-            Some(f) => paint.rgba_through(&selected, pixels, &paint::formula_levels(f)),
-            None => paint.rgba(&selected, pixels),
-        }
-    };
+    let rescales = if spec.has_rescale { spec.rescale_ranges.as_slice() } else { &[] };
+    let rgba = paint::paint_selected(
+        selected,
+        pixels,
+        &request,
+        rescales,
+        spec.colormap,
+        custom.as_ref(),
+        formula.as_ref(),
+    );
     Some(crate::encode::rgba_to_npy_u8(&rgba, width, height, grey, mask))
 }
 
