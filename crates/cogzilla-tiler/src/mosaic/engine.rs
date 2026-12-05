@@ -1,8 +1,6 @@
 //! Multi-scene mosaic & catalog tile rendering on [`TilerContext<S>`] with `MOSAIC_SCENES_AHEAD`
 //! read-ahead and early-exit pixel coverage.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,7 +8,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, empty_tile_bytes, encode_rgba_tile};
 use cogzilla_proj::CrsModel;
 use futures_util::future::try_join_all;
-use futures_util::stream::{FuturesOrdered, StreamExt};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{
@@ -19,7 +16,8 @@ use crate::cog::{
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::bbox::grid::validate_multi_cog_grid;
-use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
+use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker, ramp_mosaic_ahead};
+use crate::mosaic::loader::OrderedLoads;
 
 /// Maximum scenes read ahead in parallel during front-to-back mosaic compositing.
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
@@ -32,24 +30,6 @@ pub(crate) const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
 pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
     err.into()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type SceneRead<'a> = Pin<
-    Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + Send + 'a>,
->;
-#[cfg(target_arch = "wasm32")]
-type SceneRead<'a> =
-    Pin<Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + 'a>>;
-
-struct ScenesInOrder<'a, S: CogBlockStore> {
-    ctx: &'a TilerContext<S>,
-    scenes: &'a [Vec<String>],
-    base: TileDispatch<'a>,
-    unscale: bool,
-    next: usize,
-    window: usize,
-    reading: FuturesOrdered<SceneRead<'a>>,
 }
 
 enum SceneFailure {
@@ -243,22 +223,6 @@ impl SceneFailure {
     }
 }
 
-impl<'a, S: CogBlockStore> ScenesInOrder<'a, S> {
-    async fn next(&mut self) -> Option<Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> {
-        while self.reading.len() < self.window && self.next < self.scenes.len() {
-            let scene = &self.scenes[self.next];
-            self.reading.push_back(Box::pin(
-                self.ctx
-                    .render_mosaic_scene(scene, self.base, self.unscale),
-            ));
-            self.next += 1;
-        }
-        let scene = self.reading.next().await;
-        self.window = (self.window * 2).min(MOSAIC_SCENES_AHEAD);
-        scene
-    }
-}
-
 /// Whether rasters lie on one grid, pixel for pixel at every overview and in the same place.
 pub fn on_one_grid(cogs: &[Arc<OpenedCog>]) -> bool {
     let Some(first) = cogs.first() else {
@@ -433,24 +397,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         .map_err(SceneFailure::Unread)
     }
 
-    fn mosaic_scenes_in_order<'a>(
-        &'a self,
-        scenes: &'a [Vec<String>],
-        base: TileDispatch<'a>,
-        unscale: bool,
-        ahead: usize,
-    ) -> ScenesInOrder<'a, S> {
-        ScenesInOrder {
-            ctx: self,
-            scenes,
-            base,
-            unscale,
-            next: 0,
-            window: ahead.clamp(1, MOSAIC_SCENES_AHEAD),
-            reading: FuturesOrdered::new(),
-        }
-    }
-
     /// Read `f32` band planes of one raster over a WebMercator tile.
     pub async fn raster_planes(
         &self,
@@ -536,14 +482,15 @@ impl<S: CogBlockStore> TilerContext<S> {
             format: OutputFormat::RawF32,
             ..req
         };
-        let mut reading =
-            self.mosaic_scenes_in_order(scenes, scene_req, false, MOSAIC_SCENES_AHEAD);
+        let mut reading = OrderedLoads::new(
+            (0..scenes.len()).map(|i| self.render_mosaic_scene(&scenes[i], scene_req, false)),
+        );
         let nothing = |scene: &[u8]| {
             scene
                 .chunks_exact(4)
                 .all(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan())
         };
-        while let Some(scene) = reading.next().await {
+        while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
             let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
             if scene.len() == len && !nothing(&scene) {
                 each(&scene, kind.resolve());
@@ -615,17 +562,24 @@ impl<S: CogBlockStore> TilerContext<S> {
             skip_unopened,
         } = *p;
         let mut tracker = SceneErrorTracker::default();
-        let mut scene_i = 0usize;
         let scene_style = scene_req.style.for_mosaic_scene();
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
-        let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, unscale, ahead);
+        let mut window = ahead.clamp(1, MOSAIC_SCENES_AHEAD);
+        let mut reading = OrderedLoads::new((0..scenes.len()).map(|i| {
+            let scene = &scenes[i];
+            async move {
+                (
+                    scene.as_slice(),
+                    self.render_mosaic_scene(scene, scene_req, unscale).await,
+                )
+            }
+        }));
 
         while !acc.is_complete() {
-            let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
-            scene_i += 1;
-            let Some(src) = reading.next().await else {
+            let Some((scene_urls, src)) = reading.next(window).await else {
                 break;
             };
+            window = ramp_mosaic_ahead(window, MOSAIC_SCENES_AHEAD);
             let (src, st) = match src {
                 Ok((bytes, st)) => {
                     tracker.rendered_any = true;

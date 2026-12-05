@@ -19,6 +19,7 @@ use crate::array_type::{DtypeRule, default_rescale_for_dtype};
 use crate::mosaic::fold::{
     ClosedFold, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
 };
+use crate::mosaic::loader::OrderedLoads;
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 
 use super::encoding::{
@@ -486,7 +487,7 @@ impl PlanesTile {
 
     async fn mosaic_items<T, F, I>(
         &self,
-        mut items: I,
+        items: I,
         finish: impl FnOnce(Fold<T>) -> Option<Selected<T>>,
     ) -> Result<Option<(Selected<T>, SampleType, SampleType)>, TilerError>
     where
@@ -494,95 +495,86 @@ impl PlanesTile {
         F: Future<Output = Result<ItemBands<T>, TilerError>>,
         I: ExactSizeIterator<Item = F>,
     {
-        use futures_util::StreamExt;
         let pixels = self.window.pixels();
         let scene_count = items.len();
-        let mut reading: futures_util::stream::FuturesOrdered<F> =
-            futures_util::stream::FuturesOrdered::new();
         let mut open_fold: Option<OpenFold<T>> = None;
         let mut closed_fold: Option<ClosedFold<T>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
         let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
-        loop {
-            while reading.len() < ahead {
-                let Some(fut) = items.next() else {
-                    break;
+        {
+            let mut reading = OrderedLoads::new(items);
+            while let Some(item) = reading.next(ahead).await {
+                let item = item?;
+                let max_ahead = if small {
+                    MOSAIC_SCENES_AHEAD
+                } else {
+                    (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                        .clamp(1, MOSAIC_SCENES_AHEAD)
                 };
-                reading.push_back(fut);
-            }
-            let Some(item) = reading.next().await else {
-                break;
-            };
-            let item = item?;
-            let max_ahead = if small {
-                MOSAIC_SCENES_AHEAD
-            } else {
-                (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                    .clamp(1, MOSAIC_SCENES_AHEAD)
-            };
-            let open = match open_fold.take() {
-                Some(open) => open,
-                None => {
-                    let bands = item.bands.len();
-                    if bands == 0 || (self.selection.by_last_band() && bands < 2) {
-                        return Err(TilerError::BadRequest(
-                            "pixel_selection by the last band needs at least two bands".into(),
-                        ));
+                let open = match open_fold.take() {
+                    Some(open) => open,
+                    None => {
+                        let bands = item.bands.len();
+                        if bands == 0 || (self.selection.by_last_band() && bands < 2) {
+                            return Err(TilerError::BadRequest(
+                                "pixel_selection by the last band needs at least two bands".into(),
+                            ));
+                        }
+                        let score_bands = item.score_bands.as_ref().map_or(bands, Vec::len);
+                        let new = fold_within_limits_with_score_bands::<T>(
+                            self.selection,
+                            self.quality_expr.as_deref(),
+                            scene_count,
+                            bands,
+                            score_bands,
+                            pixels,
+                            true,
+                        )?;
+                        OpenFold::new(
+                            new.absent_as(T::from_f64(self.nodata.unwrap_or(0.0))),
+                            item.sample_type,
+                            item.dtype_rule,
+                        )
                     }
-                    let score_bands = item.score_bands.as_ref().map_or(bands, Vec::len);
-                    let new = fold_within_limits_with_score_bands::<T>(
-                        self.selection,
-                        self.quality_expr.as_deref(),
-                        scene_count,
-                        bands,
-                        score_bands,
-                        pixels,
-                        true,
-                    )?;
-                    OpenFold::new(
-                        new.absent_as(T::from_f64(self.nodata.unwrap_or(0.0))),
-                        item.sample_type,
+                };
+                if item.bands.len() != open.bands()
+                    || item
+                        .score_bands
+                        .as_ref()
+                        .is_some_and(|sb| sb.len() != open.score_bands())
+                {
+                    return Err(TilerError::BadRequest(
+                        "the items under the tile do not have the same number of bands".into(),
+                    ));
+                }
+                let left = match self.selection {
+                    Selection::Count => 1,
+                    method if method.by_last_band() => open.bands() - 1,
+                    _ => open.bands(),
+                };
+                let step = if let Some(ref sb) = item.score_bands {
+                    open.push_scene_with_score_slices(
+                        item.bands.iter().flatten().copied(),
+                        sb,
                         item.dtype_rule,
+                        item.integer,
                     )
-                }
-            };
-            if item.bands.len() != open.bands()
-                || item
-                    .score_bands
-                    .as_ref()
-                    .is_some_and(|sb| sb.len() != open.score_bands())
-            {
-                return Err(TilerError::BadRequest(
-                    "the items under the tile do not have the same number of bands".into(),
-                ));
-            }
-            let left = match self.selection {
-                Selection::Count => 1,
-                method if method.by_last_band() => open.bands() - 1,
-                _ => open.bands(),
-            };
-            let step = if let Some(ref sb) = item.score_bands {
-                open.push_scene_with_score_slices(
-                    item.bands.iter().flatten().copied(),
-                    sb,
-                    item.dtype_rule,
-                    item.integer,
-                )
-            } else {
-                open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule, item.integer)
-            };
-            match step {
-                FoldStep::Done(closed) => {
-                    closed_fold = Some(closed);
-                    break;
-                }
-                FoldStep::Continue(next_open) => {
-                    if left > 4 && !self.array {
-                        closed_fold = Some(next_open.close());
+                } else {
+                    open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule, item.integer)
+                };
+                match step {
+                    FoldStep::Done(closed) => {
+                        closed_fold = Some(closed);
                         break;
                     }
-                    open_fold = Some(next_open);
-                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                    FoldStep::Continue(next_open) => {
+                        if left > 4 && !self.array {
+                            closed_fold = Some(next_open.close());
+                            break;
+                        }
+                        open_fold = Some(next_open);
+                        ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                    }
                 }
             }
         }
@@ -600,7 +592,7 @@ impl PlanesTile {
     ) -> Result<Option<(Selected, SampleType, SampleType)>, TilerError> {
         let (w, h) = self.window.dims();
         self.mosaic_items(
-            scenes.iter().map(|scene| self.item(tiler, scene)),
+            (0..scenes.len()).map(|i| self.item(tiler, &scenes[i])),
             |fold| fold.try_gpu_composite(tiler, w, h).or_else(|| fold.finish()),
         )
         .await
@@ -612,7 +604,7 @@ impl PlanesTile {
         scenes: &[Vec<String>],
     ) -> Result<Option<(Selected<f64>, SampleType, SampleType)>, TilerError> {
         self.mosaic_items(
-            scenes.iter().map(|scene| self.item_typed::<f64, S>(tiler, scene)),
+            (0..scenes.len()).map(|i| self.item_typed::<f64, S>(tiler, &scenes[i])),
             Fold::finish,
         )
         .await
@@ -1713,5 +1705,182 @@ mod tests {
             "4-band non-array Highest mosaic must fold scene 2 (20), got {:?}",
             &out.values[..4]
         );
+    }
+
+    #[tokio::test]
+    async fn issue_1983_pgstac_delayed_head_order_and_cancellation() {
+        use cogzilla_io::{ByteStore, IoError, RangeResponse};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        struct InFlightGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone)]
+        struct GatedStore {
+            inner: MemoryByteStore,
+            opened: Arc<Mutex<Vec<String>>>,
+            active: Arc<AtomicUsize>,
+            gate_prefix: String,
+            signal_uri: Option<String>,
+            released: Arc<AtomicBool>,
+            gate: Arc<tokio::sync::Notify>,
+            entered: Arc<tokio::sync::Notify>,
+            signaled: Arc<tokio::sync::Notify>,
+        }
+
+        impl GatedStore {
+            async fn maybe_gate(&self, uri: &str) -> InFlightGuard {
+                self.opened.lock().unwrap().push(uri.to_string());
+                self.active.fetch_add(1, Ordering::SeqCst);
+                let guard = InFlightGuard(Arc::clone(&self.active));
+                if uri.starts_with(&self.gate_prefix) && !self.released.load(Ordering::SeqCst) {
+                    let notified = self.gate.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !self.released.load(Ordering::SeqCst) {
+                        self.entered.notify_one();
+                        notified.await;
+                    }
+                }
+                guard
+            }
+
+            fn maybe_signal(&self, uri: &str) {
+                if self.signal_uri.as_deref() == Some(uri) {
+                    self.signaled.notify_one();
+                }
+            }
+        }
+
+        impl ByteStore for GatedStore {
+            async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+                let _g = self.maybe_gate(uri).await;
+                let res = self.inner.get_range(uri, offset, len).await;
+                self.maybe_signal(uri);
+                res
+            }
+            async fn get_suffix(&self, uri: &str, len: u64) -> Result<Option<RangeResponse>, IoError> {
+                let _g = self.maybe_gate(uri).await;
+                let res = self.inner.get_suffix(uri, len).await;
+                self.maybe_signal(uri);
+                res
+            }
+            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+                let _g = self.maybe_gate(uri).await;
+                let res = self.inner.get_size(uri).await;
+                self.maybe_signal(uri);
+                res
+            }
+            async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<bytes::Bytes, IoError> {
+                let _g = self.maybe_gate(uri).await;
+                let res = self.inner.get_bytes_capped(uri, max_bytes).await;
+                self.maybe_signal(uri);
+                res
+            }
+        }
+        impl CogBlockStore for GatedStore {}
+
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+        let bbox = [minx, miny, maxx, maxy];
+        let mem = MemoryByteStore::new();
+        for (name, val) in [("s0", 11.0), ("s1", 22.0), ("s2", 33.0)] {
+            mem.insert(
+                format!("mem://1983_pg/{name}.tif"),
+                make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, None, |_, _, _| val),
+            );
+        }
+        let scenes = vec![
+            vec!["mem://1983_pg/s0.tif".to_string()],
+            vec!["mem://1983_pg/s1.tif".to_string()],
+            vec!["mem://1983_pg/s2.tif".to_string()],
+        ];
+        let pt = make_planes_tile(
+            vec![AssetSpec { name: "data".into(), indexes: Some(vec![1]), expression: None }],
+            Window::Tile(make_tile_request(tile.z, tile.x, tile.y, 8, false)),
+        );
+
+        // 1. Small tile First opens two ahead: s1 completes before s0 is released, yet s0 wins
+        //    and s2 is untouched.
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let released = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let signaled = Arc::new(tokio::sync::Notify::new());
+        let tiler = TilerContext::new(
+            GatedStore {
+                inner: mem.clone(),
+                opened: Arc::clone(&opened),
+                active: Arc::new(AtomicUsize::new(0)),
+                gate_prefix: "mem://1983_pg/s0".to_string(),
+                signal_uri: Some("mem://1983_pg/s1.tif".to_string()),
+                released: Arc::clone(&released),
+                gate: Arc::clone(&gate),
+                entered: Arc::clone(&entered),
+                signaled: Arc::clone(&signaled),
+            },
+            0,
+        );
+        let release = tokio::spawn({
+            let released = Arc::clone(&released);
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let signaled = Arc::clone(&signaled);
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    entered.notified().await;
+                    signaled.notified().await;
+                })
+                .await
+                .expect("s1 must make progress while s0 is gated under ahead=2");
+                released.store(true, Ordering::SeqCst);
+                gate.notify_waiters();
+            }
+        });
+        let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+        release.await.unwrap();
+        assert!(sel.values.iter().all(|&v| v == 11.0));
+        assert!(opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
+
+        // 2. Cancelling while both two-ahead reads are in flight drops both and opens no s2.
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let tiler = TilerContext::new(
+            GatedStore {
+                inner: mem,
+                opened: Arc::clone(&opened),
+                active: Arc::clone(&active),
+                gate_prefix: "mem://1983_pg/".to_string(),
+                signal_uri: None,
+                released: Arc::new(AtomicBool::new(false)),
+                gate: Arc::clone(&gate),
+                entered: Arc::clone(&entered),
+                signaled: Arc::new(tokio::sync::Notify::new()),
+            },
+            0,
+        );
+        {
+            let fut = pt.mosaic(&tiler, &scenes);
+            tokio::pin!(fut);
+            let wait_both = async {
+                while active.load(Ordering::SeqCst) < 2 {
+                    entered.notified().await;
+                }
+            };
+            tokio::select! {
+                _ = &mut fut => panic!("gated mosaic should not finish before release"),
+                _ = tokio::time::timeout(std::time::Duration::from_secs(5), wait_both) => {}
+            }
+            assert_eq!(active.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
     }
 }
