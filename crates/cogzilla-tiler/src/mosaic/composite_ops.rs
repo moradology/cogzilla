@@ -2675,66 +2675,61 @@ mod tests {
     #[tokio::test]
     async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset_absent_1902() {
         use cogzilla_tiff::fixture::GeoTiffBuilder;
-        use cogzilla_kernel::ExprProgram;
+
+        async fn run_bbox_4x4(
+            tiler: &TilerContext<MemoryByteStore>,
+            scenes: &[Vec<String>],
+            bbox: [f64; 4],
+            opts: &MosaicBboxCompositeOpts<'_>,
+            fmt: OutputFormat,
+            style: RenderStyle,
+        ) -> bytes::Bytes {
+            let ct = if matches!(fmt, OutputFormat::NpyF64) { "application/x-npy" } else { "application/octet-stream" };
+            render_mosaic_scenes_bbox_composite(
+                tiler, scenes, bbox, &CrsModel::Geographic, 4, 4, None, opts, fmt, ct,
+                |_, _| Ok(style.clone()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
+                |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            )
+            .await
+            .unwrap()
+            .0
+        }
 
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 1.0, 1.0];
         let oob_bbox = [20.0, 20.0, 21.0, 21.0];
+        let put_const = |uri: &str, b: [f64; 4], st: SampleType, nd: Option<f64>, v: f64| {
+            store.insert(
+                uri.to_string(),
+                GeoTiffBuilder::new(4, 4).bounds(b).nodata(nd).build_typed_f64_fn(st, 1, |_, _, _| v),
+            );
+        };
+        let tiler = TilerContext::new(store.clone(), 0);
 
         // 1. Raw quality_expr + expression parity (narrowing b1/b2 + equal-band-count 100-b1 + plain bidx).
-        store.insert(
-            "mem://q_a.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_f32_const(&[20.0, 90.0]),
-        );
-        store.insert(
-            "mem://q_b.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_f32_const(&[80.0, 10.0]),
-        );
+        store.insert("mem://q_a.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[20.0, 90.0]));
+        store.insert("mem://q_b.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[80.0, 10.0]));
         let q_scenes = vec![vec!["mem://q_a.tif".to_string()], vec!["mem://q_b.tif".to_string()]];
-        let tiler = TilerContext::new(store.clone(), 0);
-        let expr_inv = ExprProgram::compile("100 - b1").unwrap();
+        let expr_style = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("100 - b1").unwrap(),
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let b2_style = RenderStyle::SingleBand {
+            band_1based: 2,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
 
         for (label, has_expr, style, qexpr, want) in [
             ("narrowing", true, single_band_style(), "b2", 20.0f32),
-            (
-                "equal-count",
-                true,
-                RenderStyle::ExprVm {
-                    prog: expr_inv.clone(),
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                "b1",
-                20.0f32,
-            ),
-            (
-                "plain-bidx",
-                false,
-                RenderStyle::SingleBand {
-                    band_1based: 2,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                "b1",
-                90.0f32,
-            ),
+            ("equal-count", true, expr_style.clone(), "b1", 20.0f32),
+            ("plain-bidx", false, b2_style, "b1", 90.0f32),
         ] {
             let mut opts = default_bbox_opts(Selection::QualityHigh);
             opts.has_expr = has_expr;
             opts.quality_expr = Some(qexpr);
-            let (out, _, _) = render_mosaic_scenes_bbox_composite(
-                &tiler, &q_scenes, bbox, &CrsModel::Geographic, 4, 4, None, &opts,
-                OutputFormat::RawF32, "application/octet-stream",
-                |_, _| Ok(style.clone()), |_, _, _| OutputFormat::RawF32,
-                |_, _| {}, |_, _| Ok(None), |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
-            )
-            .await
-            .unwrap();
-            let vals = decode_f32_le(&out);
+            let vals = decode_f32_le(&run_bbox_4x4(&tiler, &q_scenes, bbox, &opts, OutputFormat::RawF32, style).await);
             assert!(vals.iter().all(|&v| (v - want).abs() < 1e-4), "bbox {label}: got {:?}", &vals[..4]);
         }
 
@@ -2743,17 +2738,7 @@ mod tests {
         let mask = rect_polygon_mask(bbox);
         for (label, expr_raw, style, qexpr, want) in [
             ("stats-narrowing", "b1", single_band_style(), "b2", 20.0f64),
-            (
-                "stats-equal-count",
-                "100 - b1",
-                RenderStyle::ExprVm {
-                    prog: expr_inv,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                "b1",
-                20.0f64,
-            ),
+            ("stats-equal-count", "100 - b1", expr_style, "b1", 20.0f64),
         ] {
             let mut sopts = default_stats_opts(Selection::QualityHigh);
             sopts.expr_raw = Some(expr_raw);
@@ -2770,105 +2755,41 @@ mod tests {
         }
 
         // 2. Mixed-dtype [Uint16, Float32] same-scene Mean preserves fractional mean (2.5),
-        //    and an OOB Float32 scene does not pollute accepted-scene Uint16 NPY dtype.
-        store.insert(
-            "mem://m_u16.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_typed_f64_fn(SampleType::Uint16, 1, |_, _, _| 1.0),
-        );
-        store.insert(
-            "mem://m_f32.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 2.5),
-        );
+        //    and an OOB Float64 scene does not pollute accepted-scene Uint32 NPY dtype.
+        put_const("mem://m_u16.tif", bbox, SampleType::Uint16, None, 1.0);
+        put_const("mem://m_f32.tif", bbox, SampleType::Float32, None, 2.5);
         let mixed_scenes = vec![
             vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
             vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
         ];
-        let (mixed_out, _, _) = render_mosaic_scenes_bbox_composite(
-            &tiler, &mixed_scenes, bbox, &CrsModel::Geographic, 4, 4, None,
-            &default_bbox_opts(Selection::Mean), OutputFormat::RawF32, "application/octet-stream",
-            |_, _| Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
-            |_, _, _| OutputFormat::RawF32, |_, _| {}, |_, _| Ok(None),
-            |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
-        )
-        .await
-        .unwrap();
-        let mvals = decode_f32_le(&mixed_out);
+        let mb12 = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+        let mvals = decode_f32_le(
+            &run_bbox_4x4(&tiler, &mixed_scenes, bbox, &default_bbox_opts(Selection::Mean), OutputFormat::RawF32, mb12.clone()).await,
+        );
         assert!(mvals[16..].iter().all(|&v| (v - 2.5).abs() < 1e-4), "mixed f32 band: {:?}", &mvals[16..20]);
 
-        store.insert(
-            "mem://m_u32.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_typed_f64_fn(SampleType::Uint32, 1, |_, _, _| 7.0),
-        );
-        store.insert(
-            "mem://oob_f64.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(oob_bbox)
-                .build_typed_f64_fn(SampleType::Float64, 1, |_, _, _| 9.5),
-        );
-        let oob_scenes = vec![
-            vec!["mem://oob_f64.tif".to_string()],
-            vec!["mem://m_u32.tif".to_string()],
-        ];
-        let (npy_out, _, _) = render_mosaic_scenes_bbox_composite(
-            &tiler, &oob_scenes, bbox, &CrsModel::Geographic, 4, 4, None,
-            &default_bbox_opts(Selection::Highest), OutputFormat::NpyF64, "application/x-npy",
-            |_, _| Ok(single_band_style()), |_, _, _| OutputFormat::NpyF64,
-            |_, _| {}, |_, _| Ok(None), |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+        put_const("mem://m_u32.tif", bbox, SampleType::Uint32, None, 7.0);
+        put_const("mem://oob_f64.tif", oob_bbox, SampleType::Float64, None, 9.5);
+        let oob_scenes = vec![vec!["mem://oob_f64.tif".to_string()], vec!["mem://m_u32.tif".to_string()]];
+        let npy_out = run_bbox_4x4(
+            &tiler, &oob_scenes, bbox, &default_bbox_opts(Selection::Highest), OutputFormat::NpyF64, single_band_style(),
         )
-        .await
-        .unwrap();
+        .await;
         let hdr = std::str::from_utf8(&npy_out[10..80]).unwrap_or("");
         assert!(hdr.contains("<u4"), "OOB Float64 must not promote Uint32 NPY dtype: {hdr}");
 
         // 3. Last-asset absent_as: data nodata=0, quality nodata=-9999; missing quality loses to -5.
-        store.insert(
-            "mem://a_data.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(0.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 100.0),
-        );
-        store.insert(
-            "mem://a_qual_missing.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(-9999.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| -9999.0),
-        );
-        store.insert(
-            "mem://b_data.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(0.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 42.0),
-        );
-        store.insert(
-            "mem://b_qual_neg.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(-9999.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| -5.0),
-        );
+        put_const("mem://a_data.tif", bbox, SampleType::Float32, Some(0.0), 100.0);
+        put_const("mem://a_qual_missing.tif", bbox, SampleType::Float32, Some(-9999.0), -9999.0);
+        put_const("mem://b_data.tif", bbox, SampleType::Float32, Some(0.0), 42.0);
+        put_const("mem://b_qual_neg.tif", bbox, SampleType::Float32, Some(-9999.0), -5.0);
         let abs_scenes = vec![
             vec!["mem://a_data.tif".to_string(), "mem://a_qual_missing.tif".to_string()],
             vec!["mem://b_data.tif".to_string(), "mem://b_qual_neg.tif".to_string()],
         ];
-        let (abs_out, _, _) = render_mosaic_scenes_bbox_composite(
-            &tiler, &abs_scenes, bbox, &CrsModel::Geographic, 4, 4, None,
-            &default_bbox_opts(Selection::LastBandHigh), OutputFormat::RawF32, "application/octet-stream",
-            |_, _| Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
-            |_, _, _| OutputFormat::RawF32, |_, _| {}, |_, _| Ok(None),
-            |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
-        )
-        .await
-        .unwrap();
-        let avals = decode_f32_le(&abs_out);
+        let avals = decode_f32_le(
+            &run_bbox_4x4(&tiler, &abs_scenes, bbox, &default_bbox_opts(Selection::LastBandHigh), OutputFormat::RawF32, mb12).await,
+        );
         assert!(avals.iter().all(|&v| (v - 42.0).abs() < 1e-4), "last-asset absent_as: {:?}", &avals[..4]);
     }
 }

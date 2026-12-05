@@ -1506,8 +1506,12 @@ mod tests {
     #[tokio::test]
     async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_axis_aligned() {
         use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
 
         let bounds = [0.0, 0.0, 4.0, 4.0];
+        let geobox = |a, b, c, d, e, f, w, h| {
+            GeoBox::new(CrsModel::Geographic, Affine2D { a, b, c, d, e, f }, w, h).unwrap()
+        };
         let store = MemoryByteStore::new();
         store.insert("mem://nu1.tif", make_const_cog_bytes(4, 4, bounds, &[10.0]));
         store.insert("mem://nu2.tif", make_const_cog_bytes(4, 4, bounds, &[20.0]));
@@ -1517,27 +1521,9 @@ mod tests {
             StacRasterAsset::Cog(ctx.open_cog("mem://nu2.tif").await.unwrap()),
         ];
 
-        let south_up = GeoBox::new(
-            CrsModel::Geographic,
-            Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
-            4,
-            4,
-        )
-        .unwrap();
-        let x_flipped = GeoBox::new(
-            CrsModel::Geographic,
-            Affine2D { a: -1.0, b: 0.0, c: 4.0, d: 0.0, e: -1.0, f: 4.0 },
-            4,
-            4,
-        )
-        .unwrap();
-        let rotated = GeoBox::new(
-            CrsModel::Geographic,
-            Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
-            4,
-            4,
-        )
-        .unwrap();
+        let south_up = geobox(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4, 4);
+        let x_flipped = geobox(-1.0, 0.0, 4.0, 0.0, -1.0, 4.0, 4, 4);
+        let rotated = geobox(0.0, 1.0, 0.0, -1.0, 0.0, 4.0, 4, 4);
 
         let opts = ReadOpts::default();
         let names = vec!["b1".to_string(), "b2".to_string()];
@@ -1573,12 +1559,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let mixed: Vec<StacRasterAsset<MemoryByteStore>> =
-                vec![assets[0].clone(), StacRasterAsset::Zarr(zarr)];
+            let mixed = vec![assets[0].clone(), StacRasterAsset::Zarr(zarr)];
             for (label, gb) in [("south_up", &south_up), ("rotated", &rotated)] {
-                let err = read_mixed_raster_geobox(&ctx, &mixed, None, &names, gb, &opts)
-                    .await
-                    .unwrap_err();
+                let err = read_mixed_raster_geobox(&ctx, &mixed, None, &names, gb, &opts).await.unwrap_err();
                 assert!(
                     matches!(err, TilerError::NotImplemented(_)),
                     "mixed COG+Zarr {label}: expected NotImplemented, got {err:?}"
@@ -1587,57 +1570,43 @@ mod tests {
         }
 
         // Halo + footprint parity on a rotated GeoBox over heterogeneous COGs, plus padded >4096 guard.
-        let mut ramp_raw = Vec::with_capacity(16 * 4);
-        for r in 0..4u32 {
-            for c in 0..4u32 {
-                ramp_raw.extend_from_slice(&((r * 10 + c) as f32).to_le_bytes());
-            }
-        }
-        let ramp_tif = write_geotiff_typed_f32_chw_with_options(
-            &ramp_raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: 4,
-                height: 4,
-                bbox: bounds,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
-        let left_half_tif = make_const_cog_bytes(2, 4, [0.0, 0.0, 2.0, 4.0], &[5.0]);
         let hstore = MemoryByteStore::new();
-        hstore.insert("mem://hramp.tif", ramp_tif);
-        hstore.insert("mem://hleft.tif", left_half_tif);
+        hstore.insert(
+            "mem://hramp.tif",
+            GeoTiffBuilder::new(4, 4)
+                .bounds(bounds)
+                .build_typed_f64_fn(SampleType::Float32, 1, |_, c, r| (r * 10 + c) as f64),
+        );
+        hstore.insert("mem://hleft.tif", make_const_cog_bytes(2, 4, [0.0, 0.0, 2.0, 4.0], &[5.0]));
         let hctx = TilerContext::new(hstore, 4 * 1024 * 1024);
         let hassets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
             StacRasterAsset::Cog(hctx.open_cog("mem://hramp.tif").await.unwrap()),
             StacRasterAsset::Cog(hctx.open_cog("mem://hleft.tif").await.unwrap()),
         ];
+        let nearest_bands = |bands: BandSelection| ReadOpts {
+            bands,
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let assert_top_half_const_7 = |vals: &[f32], label: &str| {
+            for r in 0..4 {
+                for c in 0..4 {
+                    let v = vals[r * 4 + c];
+                    if r < 2 {
+                        assert!((v - 7.0).abs() < 1e-4, "{label} ({c},{r}) expected 7, got {v}");
+                    } else {
+                        assert!(v.is_nan(), "{label} ({c},{r}) expected NaN, got {v}");
+                    }
+                }
+            }
+        };
+
         // Focal mean(b1, 3) on rotated 2x2 center matches interior of rotated 4x4 grid.
-        let rot_center = GeoBox::new(
-            CrsModel::Geographic,
-            Affine2D { a: 0.0, b: 1.0, c: 1.0, d: -1.0, e: 0.0, f: 3.0 },
-            2,
-            2,
-        )
-        .unwrap();
+        let rot_center = geobox(0.0, 1.0, 1.0, -1.0, 0.0, 3.0, 2, 2);
         let focal_prog = ExprProgram::compile("focal_mean(b1, 1)").unwrap();
         let focal_buf = read_mixed_raster_geobox(
-            &hctx,
-            &hassets,
-            None,
-            &names,
-            &rot_center,
-            &ReadOpts {
-                bands: BandSelection::Expr(focal_prog.clone()),
-                resample: ResampleMode::Nearest,
-                ..ReadOpts::default()
-            },
+            &hctx, &hassets, None, &names, &rot_center,
+            &nearest_bands(BandSelection::Expr(focal_prog.clone())),
         )
         .await
         .unwrap();
@@ -1649,16 +1618,17 @@ mod tests {
         }
 
         // Footprint mask for constant expr on partial-coverage rotated slot: only x in [0,2] -> rows 0..2 valid.
-        let ortho = crate::ortho::OrthoOptions::default();
+        let const_prog = ExprProgram::compile("7").unwrap();
+        let ortho = OrthoOptions::default();
         let const_style = RenderStyle::ExprVm {
-            prog: ExprProgram::compile("7").unwrap(),
+            prog: const_prog.clone(),
             rescale: (0.0, 10.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            colormap: ColormapName::Grayscale,
         };
         let raw_const = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
             &hctx,
-            &[hassets[1].clone()],
-            &crate::bbox::BboxRenderRequest {
+            &hassets[1..2],
+            &BboxRenderRequest {
                 bbox: rotated.bounds(),
                 dst_crs: &rotated.crs,
                 native_preview: false,
@@ -1667,7 +1637,7 @@ mod tests {
                 poly_mask: None,
                 style: &const_style,
                 resample: ResampleMode::Nearest,
-                format: cogzilla_kernel::OutputFormat::RawF32,
+                format: OutputFormat::RawF32,
                 nodata_override: None,
                 custom_lut: None,
                 color_formula: None,
@@ -1680,34 +1650,16 @@ mod tests {
         )
         .await
         .unwrap();
-        let const_vals = le_bytes_to_f32_vec(&raw_const, 16);
-        for r in 0..4 {
-            for c in 0..4 {
-                let v = const_vals[r * 4 + c];
-                if r < 2 {
-                    assert!((v - 7.0).abs() < 1e-4, "rotated const ({c},{r}) expected 7, got {v}");
-                } else {
-                    assert!(v.is_nan(), "rotated const ({c},{r}) expected NaN, got {v}");
-                }
-            }
-        }
+        assert_top_half_const_7(&le_bytes_to_f32_vec(&raw_const, 16), "rotated const");
 
         // Mixed-halo ExprMulti (`focal_mean(b1, 1)` + `focal_mean(b1, 2)`) must crop the radius-1
         // input instead of panicking on mismatched halo dimensions.
         let mixed_halo_buf = read_mixed_raster_geobox(
-            &hctx,
-            &hassets,
-            None,
-            &names,
-            &rot_center,
-            &ReadOpts {
-                bands: BandSelection::ExprMulti(vec![
-                    focal_prog.clone(),
-                    ExprProgram::compile("focal_mean(b1, 2)").unwrap(),
-                ]),
-                resample: ResampleMode::Nearest,
-                ..ReadOpts::default()
-            },
+            &hctx, &hassets, None, &names, &rot_center,
+            &nearest_bands(BandSelection::ExprMulti(vec![
+                focal_prog.clone(),
+                ExprProgram::compile("focal_mean(b1, 2)").unwrap(),
+            ])),
         )
         .await
         .unwrap();
@@ -1715,49 +1667,17 @@ mod tests {
 
         // read_mixed_raster_geobox constant expr on partial-coverage rotated slot matches render footprint
         // (and 2x upsample verifies [-0.5, size - 0.5) center-indexed bounds don't drop left/top edges).
+        let const_opts = nearest_bands(BandSelection::Expr(const_prog));
         let read_const = read_mixed_raster_geobox(
-            &hctx,
-            &[hassets[1].clone()],
-            None,
-            &["b1".into()],
-            &rotated,
-            &ReadOpts {
-                bands: BandSelection::Expr(ExprProgram::compile("7").unwrap()),
-                resample: ResampleMode::Nearest,
-                ..ReadOpts::default()
-            },
+            &hctx, &hassets[1..2], None, &["b1".into()], &rotated, &const_opts,
         )
         .await
         .unwrap();
-        let read_const_vals = read_const.band_f32_slice(0).unwrap();
-        for r in 0..4 {
-            for c in 0..4 {
-                let v = read_const_vals[r * 4 + c];
-                if r < 2 {
-                    assert!((v - 7.0).abs() < 1e-4, "read rotated const ({c},{r}) expected 7, got {v}");
-                } else {
-                    assert!(v.is_nan(), "read rotated const ({c},{r}) expected NaN, got {v}");
-                }
-            }
-        }
-        let rot_2x = GeoBox::new(
-            CrsModel::Geographic,
-            Affine2D { a: 0.0, b: 0.5, c: 0.0, d: -0.5, e: 0.0, f: 4.0 },
-            8,
-            4,
-        )
-        .unwrap();
+        assert_top_half_const_7(read_const.band_f32_slice(0).unwrap(), "read rotated const");
+
+        let rot_2x = geobox(0.0, 0.5, 0.0, -0.5, 0.0, 4.0, 8, 4);
         let up_const = read_mixed_raster_geobox(
-            &hctx,
-            &[hassets[1].clone()],
-            None,
-            &["b1".into()],
-            &rot_2x,
-            &ReadOpts {
-                bands: BandSelection::Expr(ExprProgram::compile("7").unwrap()),
-                resample: ResampleMode::Nearest,
-                ..ReadOpts::default()
-            },
+            &hctx, &hassets[1..2], None, &["b1".into()], &rot_2x, &const_opts,
         )
         .await
         .unwrap();
@@ -1769,15 +1689,8 @@ mod tests {
         // 4096x1 target + halo=1 -> padded 4098 > 4096 must fail fast with BadRequest.
         let edge_4096 = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4096, 1).unwrap();
         let err_halo = read_mixed_raster_geobox(
-            &hctx,
-            &hassets,
-            None,
-            &names,
-            &edge_4096,
-            &ReadOpts {
-                bands: BandSelection::Expr(focal_prog),
-                ..ReadOpts::default()
-            },
+            &hctx, &hassets, None, &names, &edge_4096,
+            &ReadOpts { bands: BandSelection::Expr(focal_prog), ..ReadOpts::default() },
         )
         .await
         .unwrap_err();
@@ -1785,29 +1698,18 @@ mod tests {
 
         // Vector sampling allows axis-aligned grids (producing canonical north-up sample GeoBoxes)
         // and rejects rotated/sheared grids.
+        use crate::plan::VectorExtractMode::{Contours, Polygonize};
         for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
             for corner_lattice in [false, true] {
-                let sampled = crate::cog_reader::vector_sample_geobox(
-                    gb,
-                    crate::plan::VectorExtractMode::Contours,
-                    corner_lattice,
-                )
-                .unwrap();
+                let sampled = crate::cog_reader::vector_sample_geobox(gb, Contours, corner_lattice).unwrap();
                 assert!(
-                    crate::plan::grid::ValidatedGrid::try_new(&sampled)
-                        .unwrap()
-                        .is_north_up(),
+                    crate::plan::grid::ValidatedGrid::try_new(&sampled).unwrap().is_north_up(),
                     "{label} (corner_lattice={corner_lattice}): expected north-up sample GeoBox"
                 );
             }
         }
         for corner_lattice in [false, true] {
-            let verr = crate::cog_reader::vector_sample_geobox(
-                &rotated,
-                crate::plan::VectorExtractMode::Contours,
-                corner_lattice,
-            )
-            .unwrap_err();
+            let verr = crate::cog_reader::vector_sample_geobox(&rotated, Contours, corner_lattice).unwrap_err();
             assert!(
                 matches!(verr, TilerError::NotImplemented(_)),
                 "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
@@ -1817,7 +1719,6 @@ mod tests {
         // A rectangular 8x4 grid over [0, 0, 4, 2] has 0.5-unit pixels on both axes. The corner
         // lattice is (W + 1) x (H + 1), with sample centers on the exact pixel corners; Polygonize
         // keeps pixel-center sampling even when corner_lattice is set.
-        use crate::plan::VectorExtractMode::{Contours, Polygonize};
         let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 8, 4).unwrap();
         let lattice = crate::cog_reader::vector_sample_geobox(&rect, Contours, true).unwrap();
         assert_eq!((lattice.width, lattice.height), (9, 5));

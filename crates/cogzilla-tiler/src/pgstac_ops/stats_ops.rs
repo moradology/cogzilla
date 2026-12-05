@@ -967,40 +967,18 @@ mod tests {
 
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 1.0, 1.0];
-        store.insert(
-            "mem://s_front.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 11.0),
-        );
-        store.insert(
-            "mem://sa_data.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(0.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 100.0),
-        );
-        store.insert(
-            "mem://sa_qual.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(-9999.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| -9999.0),
-        );
-        store.insert(
-            "mem://sb_data.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(0.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| 42.0),
-        );
-        store.insert(
-            "mem://sb_qual.tif".to_string(),
-            GeoTiffBuilder::new(4, 4)
-                .bounds(bbox)
-                .nodata(Some(-9999.0))
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| -5.0),
-        );
+        for (uri, nd, val) in [
+            ("mem://s_front.tif", None, 11.0),
+            ("mem://sa_data.tif", Some(0.0), 100.0),
+            ("mem://sa_qual.tif", Some(-9999.0), -9999.0),
+            ("mem://sb_data.tif", Some(0.0), 42.0),
+            ("mem://sb_qual.tif", Some(-9999.0), -5.0),
+        ] {
+            store.insert(
+                uri.to_string(),
+                GeoTiffBuilder::new(4, 4).bounds(bbox).nodata(nd).build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| val),
+            );
+        }
         let tiler = TilerContext::new(store, 0);
         let (poly, _) = PolygonMask::from_geojson(&json!({
             "type": "Polygon",
@@ -1008,6 +986,23 @@ mod tests {
         }))
         .unwrap();
         let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
+        let make_params = |assets, selection| StatsPlanesParams {
+            assets,
+            asset_as_band: false,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            selection: Some(selection),
+            quality_expr: None,
+            size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+            bbox,
+            mercator: false,
+            expression: None,
+            single: false,
+            algorithm: None,
+            unscale: false,
+            nodata: None,
+            cover_scale: 1,
+        };
 
         // 1. Explicit Selection::First breaks before opening missing rear scene.
         let one_asset = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
@@ -1018,23 +1013,7 @@ mod tests {
                 ("s1".into(), vec!["mem://never_opened_rear.tif".into()]),
             ],
             &poly,
-            &StatsPlanesParams {
-                assets: &one_asset,
-                asset_as_band: false,
-                resampling: ResampleMode::Nearest,
-                reproject: ResampleMode::Nearest,
-                selection: Some(Selection::First),
-                quality_expr: None,
-                size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
-                bbox,
-                mercator: false,
-                expression: None,
-                single: false,
-                algorithm: None,
-                unscale: false,
-                nodata: None,
-                cover_scale: 1,
-            },
+            &make_params(&one_asset, Selection::First),
             dummy_burn,
         )
         .await
@@ -1055,23 +1034,7 @@ mod tests {
                 ("b".into(), vec!["mem://sb_data.tif".into(), "mem://sb_qual.tif".into()]),
             ],
             &poly,
-            &StatsPlanesParams {
-                assets: &two_assets,
-                asset_as_band: false,
-                resampling: ResampleMode::Nearest,
-                reproject: ResampleMode::Nearest,
-                selection: Some(Selection::LastBandHigh),
-                quality_expr: None,
-                size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
-                bbox,
-                mercator: false,
-                expression: None,
-                single: false,
-                algorithm: None,
-                unscale: false,
-                nodata: None,
-                cover_scale: 1,
-            },
+            &make_params(&two_assets, Selection::LastBandHigh),
             dummy_burn,
         )
         .await

@@ -1776,24 +1776,6 @@ mod tests {
         let tile = TileCoord { z: 4, x: 5, y: 6 };
         let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
         let bbox = [minx, miny, maxx, maxy];
-        let mem = MemoryByteStore::new();
-        mem.insert(
-            "mem://p_a_data.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 100.0),
-        );
-        mem.insert(
-            "mem://p_a_qual.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(-9999.0), |_, _, _| f64::NAN),
-        );
-        mem.insert(
-            "mem://p_b_data.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 42.0),
-        );
-        mem.insert(
-            "mem://p_b_qual.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(-9999.0), |_, _, _| -5.0),
-        );
-        let tiler = TilerContext::new(mem, 0);
         let scenes = vec![
             vec!["mem://p_a_data.tif".to_string(), "mem://p_a_qual.tif".to_string()],
             vec!["mem://p_b_data.tif".to_string(), "mem://p_b_qual.tif".to_string()],
@@ -1806,30 +1788,25 @@ mod tests {
             Window::Tile(make_tile_request(tile.z, tile.x, tile.y, 8, false)),
         );
         pt.selection = Selection::LastBandHigh;
-        let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
-        assert!(sel.values.iter().all(|&v| (v - 42.0).abs() < 1e-4), "got {:?}", &sel.values[..4]);
 
-        // Explicit nodata override (-1.0 > -5.0) flips the winner back to scene A (100.0).
-        let mem_ovr = MemoryByteStore::new();
-        mem_ovr.insert(
-            "mem://p_a_data.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 100.0),
-        );
-        mem_ovr.insert(
-            "mem://p_a_qual.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, None, |_, _, _| f64::NAN),
-        );
-        mem_ovr.insert(
-            "mem://p_b_data.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 42.0),
-        );
-        mem_ovr.insert(
-            "mem://p_b_qual.tif".to_string(),
-            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, None, |_, _, _| -5.0),
-        );
-        let tiler_ovr = TilerContext::new(mem_ovr, 0);
-        pt.nodata = Some(-1.0);
-        let (sel_ovr, _, _) = pt.mosaic(&tiler_ovr, &scenes).await.unwrap().unwrap();
-        assert!(sel_ovr.values.iter().all(|&v| (v - 100.0).abs() < 1e-4), "got {:?}", &sel_ovr.values[..4]);
+        // Source nodata=-9999 (< -5) selects scene B (42.0); explicit nodata override (-1.0 > -5.0) flips to scene A (100.0).
+        for (qual_nodata, nodata_override, expected) in [
+            (Some(-9999.0), None, 42.0f32),
+            (None, Some(-1.0), 100.0f32),
+        ] {
+            let mem = MemoryByteStore::new();
+            for (uri, nd, val) in [
+                ("mem://p_a_data.tif", Some(0.0), 100.0),
+                ("mem://p_a_qual.tif", qual_nodata, f64::NAN),
+                ("mem://p_b_data.tif", Some(0.0), 42.0),
+                ("mem://p_b_qual.tif", qual_nodata, -5.0),
+            ] {
+                mem.insert(uri.to_string(), make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, nd, |_, _, _| val));
+            }
+            let tiler = TilerContext::new(mem, 0);
+            pt.nodata = nodata_override;
+            let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+            assert!(sel.values.iter().all(|&v| (v - expected).abs() < 1e-4), "got {:?}", &sel.values[..4]);
+        }
     }
 }
