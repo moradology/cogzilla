@@ -12,10 +12,8 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-    write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 use cogzilla_tiler::cog::BandRequest;
 use cogzilla_tiler::pgstac_ops::{
     AssetSpec, CrsMosaicCallbacks, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
@@ -33,20 +31,9 @@ const BBOX: [f64; 4] = [0.0, 0.0, 9.6, 6.4];
 
 fn write_wgs84_cog<T>(path: &Path, sample: GeoTiffSample, values: &[T], encode: impl Fn(&T, &mut BytesMut)) {
     assert_eq!(values.len(), (W * H) as usize);
-    let spec = GeoTiffSpec {
-        width: W,
-        height: H,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None,
-        bbox: BBOX,
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
+    let bytes = GeoTiffBuilder::new(W, H)
+        .bounds(BBOX)
+        .build_raw(1, sample, GeoTiffLayout::Planar, |buf| {
         for v in values {
             encode(v, buf);
         }

@@ -9,9 +9,8 @@ use crate::common;
 use std::fs;
 use std::path::Path;
 
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use common::{
     TempDir, get, npy_elem_bytes as sample_elem_bytes, parse_npy,
     read_npy_elem_as_f64 as read_elem_as_f64, test_engine,
@@ -30,36 +29,19 @@ fn is_valid_mask_sample(descr: &str, chunk: &[u8]) -> bool {
     }
 }
 
-fn write_two_band_geotiff(
-    path: &Path,
-    sample: GeoTiffSample,
-    b1_le: &[u8],
-    b2_le: &[u8],
-) {
-    let w = 16u32;
-    let h = 16u32;
+fn write_two_band_geotiff(path: &Path, sample: GeoTiffSample, b1_le: &[u8], b2_le: &[u8]) {
+    let (w, h) = (16u32, 16u32);
     let n = (w * h) as usize;
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 2,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        bbox: [-20.0, -20.0, 20.0, 20.0],
-        epsg: 4326,
-        nodata: None,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for _ in 0..n {
-            buf.extend_from_slice(b1_le);
-        }
-        for _ in 0..n {
-            buf.extend_from_slice(b2_le);
-        }
-    });
+    let bytes = GeoTiffBuilder::new(w, h)
+        .bounds([-20.0, -20.0, 20.0, 20.0])
+        .build_raw(2, sample, GeoTiffLayout::Planar, |buf| {
+            for _ in 0..n {
+                buf.extend_from_slice(b1_le);
+            }
+            for _ in 0..n {
+                buf.extend_from_slice(b2_le);
+            }
+        });
     fs::write(path, bytes).unwrap();
 }
 

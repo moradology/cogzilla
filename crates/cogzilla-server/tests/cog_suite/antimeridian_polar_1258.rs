@@ -9,9 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::lookup_tms;
 use common::{TempDir, decode_npy_f32_2band as parse_f32_npy, get, test_engine};
 use hyper::StatusCode;
@@ -19,32 +18,19 @@ use hyper::StatusCode;
 /// Write a global `1440 × 1440` Float32 `EPSG:4326` COG (`0.25° × 0.125°`) whose
 /// pixels encode `3 * lon + 100 * lat` at each pixel center.
 fn write_global_position_cog(path: &Path) {
-    let w = 1440u32;
-    let h = 1440u32;
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 1,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [-180.0, -90.0, 180.0, 90.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        buf.reserve((w * h * 4) as usize);
-        for row in 0..h {
-            let lat = 90.0 - (row as f64 + 0.5) * (180.0 / h as f64);
-            for col in 0..w {
-                let lon = -180.0 + (col as f64 + 0.5) * (360.0 / w as f64);
-                let val = (3.0 * lon + 100.0 * lat) as f32;
-                buf.extend_from_slice(&val.to_le_bytes());
+    let (w, h) = (1440u32, 1440u32);
+    let bytes = GeoTiffBuilder::new(w, h)
+        .bounds([-180.0, -90.0, 180.0, 90.0])
+        .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            buf.reserve((w * h * 4) as usize);
+            for row in 0..h {
+                let lat = 90.0 - (row as f64 + 0.5) * (180.0 / h as f64);
+                for col in 0..w {
+                    let lon = -180.0 + (col as f64 + 0.5) * (360.0 / w as f64);
+                    buf.extend_from_slice(&((3.0 * lon + 100.0 * lat) as f32).to_le_bytes());
+                }
             }
-        }
-    });
+        });
     fs::write(path, bytes).expect("write global position COG");
 }
 
