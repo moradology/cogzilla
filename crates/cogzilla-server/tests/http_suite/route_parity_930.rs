@@ -37,6 +37,9 @@ struct MultibandGeoTiffSpec {
 /// Write a multi-band uncompressed single-strip Classic GeoTIFF (uint8, EPSG:3857)
 /// with optional `ExtraSamples` tag (`extra_samples = Some(2)` for unassociated alpha).
 fn write_multiband_u8_geotiff(path: &Path, spec: &MultibandGeoTiffSpec, pixels: &[u8]) {
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+    };
     let MultibandGeoTiffSpec {
         width,
         height,
@@ -46,94 +49,25 @@ fn write_multiband_u8_geotiff(path: &Path, spec: &MultibandGeoTiffSpec, pixels: 
         extra_samples,
     } = *spec;
     assert_eq!(pixels.len(), (width as usize) * (height as usize) * (samples_per_pixel as usize));
-    let push_tag = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&cnt.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    };
-
-    let mut buf = Vec::with_capacity(512 + pixels.len());
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-
-    let n_entries: u16 = if extra_samples.is_some() { 15 } else { 14 };
-    let ifd_end = 8u32 + 2 + u32::from(n_entries) * 12 + 4;
-    let bps_inline = samples_per_pixel <= 2;
-    let bps_off = ifd_end;
-    let bps_bytes = if bps_inline { 0u32 } else { u32::from(samples_per_pixel) * 2 };
-    let sf_off = bps_off + bps_bytes;
-    let sf_bytes = if bps_inline { 0u32 } else { u32::from(samples_per_pixel) * 2 };
-    let scale_off = sf_off + sf_bytes;
-    let tie_off = scale_off + 24;
-    let geokey_off = tie_off + 48;
-    let data_off = geokey_off + 32;
-
-    let pack_u16_inline = |v: u16| -> u32 {
-        if samples_per_pixel == 1 {
-            u32::from(v)
+    let extra = extra_samples.map(|v| [v]);
+    let tif_spec = GeoTiffSpec {
+        width,
+        height,
+        bands: samples_per_pixel,
+        sample: GeoTiffSample::U8,
+        sample_format_tag: true,
+        layout: GeoTiffLayout::Chunky,
+        photometric: if photometric == 2 {
+            GeoTiffPhotometric::Rgb
         } else {
-            u32::from(v) | (u32::from(v) << 16)
-        }
+            GeoTiffPhotometric::MinIsBlack
+        },
+        extra_samples: extra.as_ref().map_or(&[][..], |a| &a[..]),
+        nodata: None,
+        bbox,
+        epsg: 3857,
     };
-
-    buf.extend_from_slice(&n_entries.to_le_bytes());
-    push_tag(&mut buf, 256, 4, 1, width);
-    push_tag(&mut buf, 257, 4, 1, height);
-    push_tag(
-        &mut buf,
-        258,
-        3,
-        u32::from(samples_per_pixel),
-        if bps_inline { pack_u16_inline(8) } else { bps_off },
-    );
-    push_tag(&mut buf, 259, 3, 1, 1); // Uncompressed
-    push_tag(&mut buf, 262, 3, 1, u32::from(photometric));
-    push_tag(&mut buf, 273, 4, 1, data_off);
-    push_tag(&mut buf, 277, 3, 1, u32::from(samples_per_pixel));
-    push_tag(&mut buf, 278, 4, 1, height);
-    push_tag(&mut buf, 279, 4, 1, pixels.len() as u32);
-    push_tag(&mut buf, 284, 3, 1, 1); // Chunky
-    if let Some(es) = extra_samples {
-        push_tag(&mut buf, 338, 3, 1, u32::from(es)); // ExtraSamples
-    }
-    push_tag(
-        &mut buf,
-        339,
-        3,
-        u32::from(samples_per_pixel),
-        if bps_inline { pack_u16_inline(1) } else { sf_off },
-    );
-    push_tag(&mut buf, 33550, 12, 3, scale_off);
-    push_tag(&mut buf, 33922, 12, 6, tie_off);
-    push_tag(&mut buf, 34735, 3, 16, geokey_off);
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    if !bps_inline {
-        for _ in 0..samples_per_pixel {
-            buf.extend_from_slice(&8u16.to_le_bytes());
-        }
-        for _ in 0..samples_per_pixel {
-            buf.extend_from_slice(&1u16.to_le_bytes());
-        }
-    }
-
-    let sx = (bbox[2] - bbox[0]) / f64::from(width);
-    let sy = (bbox[3] - bbox[1]) / f64::from(height);
-    for v in [sx, sy, 0.0f64] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [0.0f64, 0.0, 0.0, bbox[0], bbox[3], 0.0] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    // EPSG:3857 GeoKeyDirectory
-    let geokeys: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857];
-    for g in geokeys {
-        buf.extend_from_slice(&g.to_le_bytes());
-    }
-    buf.extend_from_slice(pixels);
-    fs::write(path, buf).unwrap();
+    fs::write(path, write_geotiff(&tif_spec, |buf| buf.extend_from_slice(pixels))).unwrap();
 }
 
 /// Write a single-scene MosaicJSON covering `tile` pointing to `cog_path`.

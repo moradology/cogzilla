@@ -147,6 +147,45 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
         GpuBackend::compile_ops_to_gpu(&[]).err(),
         Some(GpuExprFallback::EmptyProgram)
     );
+
+    // Metadata-vs-eligibility agreement: 8 distinct bands & high-numbered single slot succeed;
+    // 9 bands fails with `GPU_MAX_BANDS`; 256 ops succeeds, 257 fails with `GPU_MAX_OPS`.
+    use cogzilla_kernel::expr_vm::{ExprCapabilities, GPU_MAX_BANDS, GPU_MAX_OPS, OpBudget};
+    assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(GPU_MAX_BANDS));
+    assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
+
+    let p_8 = ExprProgram::compile("b1+b2+b3+b4+b5+b6+b7+b8").unwrap();
+    assert!(GpuBackend::compile_expr_to_gpu(&p_8).is_ok());
+    let p_high = ExprProgram::compile("b100 + 1").unwrap();
+    assert!(GpuBackend::compile_expr_to_gpu(&p_high).is_ok());
+
+    // Build exact 256-op and 257-op programs: `b1 + 1 + 1 ...` has 1 + 2*k ops,
+    // prepend `-` for even count: `-b1 + 1 + ...` has 2 + 2*k ops.
+    let expr_256 = format!("-b1{}", "+1".repeat(127));
+    let p_256 = ExprProgram::compile(&expr_256).unwrap();
+    assert_eq!(p_256.ops.len(), GPU_MAX_OPS);
+    assert!(GpuBackend::compile_expr_to_gpu(&p_256).is_ok());
+
+    let expr_257 = format!("b1{}", "+1".repeat(128));
+    let p_257 = ExprProgram::compile_with_limit(&expr_257, 300).unwrap();
+    assert_eq!(p_257.ops.len(), GPU_MAX_OPS + 1);
+    assert_eq!(
+        GpuBackend::compile_expr_to_gpu(&p_257).err(),
+        Some(GpuExprFallback::TooManyOps {
+            count: GPU_MAX_OPS + 1,
+            max: GPU_MAX_OPS,
+        })
+    );
+
+    // Packed RGB: total 256 accepted, total 257 rejected, single channel of 256 rejected (`u8`).
+    let p_1 = ExprProgram::compile("b1").unwrap();
+    let p_254 = ExprProgram::compile(&format!("-b1{}", "+1".repeat(126))).unwrap();
+    assert_eq!(p_254.ops.len(), 254);
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_254.clone(), p_1.clone(), p_1.clone()], &[1]).is_some());
+    let p_255 = ExprProgram::compile(&format!("b1{}", "+1".repeat(127))).unwrap();
+    assert_eq!(p_255.ops.len(), 255);
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_255, p_1.clone(), p_1.clone()], &[1]).is_none());
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_256, p_1.clone(), p_1], &[1]).is_none());
 }
 
 #[test]
@@ -1253,6 +1292,9 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
             .await
             .unwrap();
         let caches = crate::zarr::ZarrCaches::new();
+        let caps = cogzilla_zarr::ZarrCaps::from_env();
+        let store_url = format!("mem://{dtype}");
+        let var_ctx = crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sel_var);
 
         for return_mask in [true, false] {
             let opts = crate::zarr::ZarrRenderOpts {
@@ -1260,56 +1302,34 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
                 return_mask,
                 ..crate::zarr::ZarrRenderOpts::default()
             };
-            let (cpu_tif, cpu_path) =
-                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-                    &crate::zarr::ZarrCoordsRenderParams {
-                        gpu: None,
-                        stats: None,
-                        caches: &caches,
-                        store_url: &format!("mem://{dtype}"),
-                        validator: "v1",
-                        store: &store,
-                        sel_var: &sel_var,
-                        geo: &geo,
-                        selection: &selection,
-                        dst_crs: &dst_crs,
-                        dst_bounds,
-                        dst_epsg: 4326,
-                        out_w: 2,
-                        out_h: 2,
-                        poly_mask: None,
-                        opts: &opts,
-                        spec: &spec,
-                        fmt: OutputFormat::RawF32,
-                    },
-                )
-                .await
-                .unwrap();
-            let (gpu_tif, gpu_path) =
-                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-                    &crate::zarr::ZarrCoordsRenderParams {
-                        gpu: Some(&gpu),
-                        stats: None,
-                        caches: &caches,
-                        store_url: &format!("mem://{dtype}"),
-                        validator: "v1",
-                        store: &store,
-                        sel_var: &sel_var,
-                        geo: &geo,
-                        selection: &selection,
-                        dst_crs: &dst_crs,
-                        dst_bounds,
-                        dst_epsg: 4326,
-                        out_w: 2,
-                        out_h: 2,
-                        poly_mask: None,
-                        opts: &opts,
-                        spec: &spec,
-                        fmt: OutputFormat::RawF32,
-                    },
-                )
-                .await
-                .unwrap();
+            let target = crate::zarr::render::ZarrCoordsTarget {
+                geo: &geo,
+                selection: &selection,
+                dst_crs: &dst_crs,
+                dst_bounds,
+                dst_epsg: 4326,
+                out_w: 2,
+                out_h: 2,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt: OutputFormat::RawF32,
+            };
+            let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+            let (cpu_tif, cpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, None, None, &store_url, &test_rev),
+                &target,
+                &caps,
+            )
+            .await
+            .unwrap();
+            let (gpu_tif, gpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, Some(&gpu), None, &store_url, &test_rev),
+                &target,
+                &caps,
+            )
+            .await
+            .unwrap();
 
             assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
             assert_eq!(gpu_path, crate::plan::RenderPath::Gpu);
@@ -1438,31 +1458,34 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
         ..crate::zarr::ZarrRenderOpts::default()
     };
 
+    let caps = cogzilla_zarr::ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = crate::zarr::ctx::ZarrExecCtx::new(
+        crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sel_var),
+        Some(&gpu),
+        None,
+        "mem://device-lost-1183",
+        &test_rev,
+    );
+    let target = crate::zarr::render::ZarrCoordsTarget {
+        geo: &geo,
+        selection: &selection,
+        dst_crs: &dst_crs,
+        dst_bounds,
+        dst_epsg: 4326,
+        out_w: 2,
+        out_h: 2,
+        poly_mask: None,
+        opts: &opts,
+        spec: &spec,
+        fmt: OutputFormat::RawF32,
+    };
+
     // 1. Healthy GPU path succeeds on GPU.
-    let (gpu_bytes, healthy_path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-        &crate::zarr::ZarrCoordsRenderParams {
-            gpu: Some(&gpu),
-            stats: None,
-            caches: &caches,
-            store_url: "mem://device-lost-1183",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt: OutputFormat::RawF32,
-        },
-    )
-    .await
-    .unwrap();
+    let (gpu_bytes, healthy_path) =
+        crate::zarr::render::render_zarr_coords_with_ctx(ctx, &target, &caps)
+            .await
+            .unwrap();
     assert_eq!(healthy_path, crate::plan::RenderPath::Gpu);
     assert!(gpu.is_healthy());
 
@@ -1476,30 +1499,9 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
 
     // 3. Subsequent render with the dead GpuBackend must fall back to CPU cleanly and match.
     let (fallback_bytes, fallback_path) =
-        crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-            &crate::zarr::ZarrCoordsRenderParams {
-                gpu: Some(&gpu),
-                stats: None,
-                caches: &caches,
-                store_url: "mem://device-lost-1183",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
-                geo: &geo,
-                selection: &selection,
-                dst_crs: &dst_crs,
-                dst_bounds,
-                dst_epsg: 4326,
-                out_w: 2,
-                out_h: 2,
-                poly_mask: None,
-                opts: &opts,
-                spec: &spec,
-                fmt: OutputFormat::RawF32,
-            },
-        )
-        .await
-        .unwrap();
+        crate::zarr::render::render_zarr_coords_with_ctx(ctx, &target, &caps)
+            .await
+            .unwrap();
     assert_eq!(
         fallback_path,
         crate::plan::RenderPath::FusedCpu,
@@ -1536,6 +1538,14 @@ fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
     );
     assert_eq!(
         GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::GpuFasterByMargin),
+        None
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::SizeThresholdMet),
+        None
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::BelowSizeThreshold),
         None
     );
 
@@ -1589,9 +1599,8 @@ fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
 async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiband() {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_proj::CrsModel;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 
     use crate::bbox::{BboxRenderRequest, render_crs_bbox_style_with_ortho_and_path};
     use crate::context::TilerContext;
@@ -1608,27 +1617,19 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
     let w = 16u32;
     let h = 16u32;
     let bbox = [0.0, 0.0, 16.0, 16.0];
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 4,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: false,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[2], // unassociated alpha
-        nodata: None,
-        bbox,
-        epsg: 4326,
-    };
-    let tif_bytes = write_geotiff(&spec, |buf| {
-        for _y in 0..h {
-            for x in 0..w {
-                let alpha = if x < w / 2 { 255u8 } else { 0u8 };
-                buf.extend_from_slice(&[42u8, 77u8, 111u8, alpha]);
-            }
-        }
-    });
+    let tif_bytes = bytes::Bytes::from(
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .extra_samples(&[2]) // unassociated alpha
+            .build_raw(4, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                for _y in 0..h {
+                    for x in 0..w {
+                        let alpha = if x < w / 2 { 255u8 } else { 0u8 };
+                        buf.extend_from_slice(&[42u8, 77u8, 111u8, alpha]);
+                    }
+                }
+            }),
+    );
 
     let gpu_store = MemoryByteStore::new();
     gpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
@@ -1840,7 +1841,7 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
         v: &v_wide,
     };
     assert!(
-        map_resample_on_widened(ResampleMode::Cubic, &coords).is_none(),
+        GpuEligibility::resample_widened(ResampleMode::Cubic, &coords).is_err(),
         "5.0x widened scale must be rejected by MAX_GPU_WIDEN_SCALE"
     );
 }

@@ -3,7 +3,7 @@ use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
-use crate::http::query::{ZarrParams, apply_zarr_param, push_sel_spec};
+use crate::http::query::{PmTilesParams, QueryDialect, ZarrParams, apply_pmtiles_param, apply_zarr_param, push_sel_spec};
 use crate::http::query::parse_ext::parse_extended_param;
 use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
@@ -176,29 +176,92 @@ fn apply_algorithm_params_obj(
     pq.algorithm_params = Some(obj);
 }
 
+#[derive(Default)]
+pub(super) struct ParseOpts<'a> {
+    pub(super) dialect: QueryDialect,
+    pub(super) zarr: Option<&'a mut ZarrParams>,
+    pub(super) pmtiles: Option<&'a mut PmTilesParams>,
+    #[cfg(feature = "pgstac")]
+    pub(super) pairs_out: Option<&'a mut Vec<(String, String)>>,
+    #[cfg(feature = "pgstac")]
+    pub(super) normalize_numbers: bool,
+    #[cfg(feature = "pgstac")]
+    pub(super) normalized_query_out: Option<&'a mut Option<String>>,
+}
+
 pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
-    parse_query_inner(q, None)
+    parse_query_with_opts(q, ParseOpts::default())
 }
 
-pub(super) fn parse_query_with_zarr(q: Option<&str>, zarr: &mut ZarrParams) -> ParsedQuery {
-    parse_query_inner(q, Some(zarr))
+#[cfg(test)]
+pub(super) fn parse_query_with_dialect(q: Option<&str>, dialect: QueryDialect) -> ParsedQuery {
+    parse_query_with_opts(q, ParseOpts { dialect, ..ParseOpts::default() })
 }
 
-fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> ParsedQuery {
+pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
     let mut pq_errors: Vec<QueryParseError> = Vec::new();
+    #[cfg(feature = "pgstac")]
+    if opts.normalize_numbers {
+        let mut changed = false;
+        let mut kept: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+        for raw_part in q.split('&') {
+            match super::dialect::normalize_pgstac_part(raw_part) {
+                None => {
+                    changed = true;
+                }
+                Some(effective) => {
+                    if matches!(effective, std::borrow::Cow::Owned(_)) {
+                        changed = true;
+                    }
+                    if !effective.is_empty() {
+                        parse_single_part(effective.as_ref(), &mut pq, &mut pq_errors, &mut opts);
+                    }
+                    kept.push(effective);
+                }
+            }
+        }
+        if changed && let Some(out) = opts.normalized_query_out.as_deref_mut() {
+            *out = Some(kept.join("&"));
+        }
+    } else {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts);
+        }
+    }
+    #[cfg(not(feature = "pgstac"))]
     for pair in q.split('&').filter(|s| !s.is_empty()) {
+        parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts);
+    }
+    finalize_parsed_query(&mut pq, pq_errors);
+    pq
+}
+
+fn parse_single_part(
+    pair: &str,
+    pq: &mut ParsedQuery,
+    pq_errors: &mut Vec<QueryParseError>,
+    opts: &mut ParseOpts<'_>,
+) {
         let kv = pair.split_once('=');
-        let (k, v) = kv.unwrap_or((pair, ""));
-        let k = query_key(k);
+        let (raw_k, v) = kv.unwrap_or((pair, ""));
+        #[cfg(feature = "pgstac")]
+        if let Some(pairs) = opts.pairs_out.as_deref_mut() {
+            pairs.push((percent_decode(raw_k), percent_decode(v)));
+        }
+        let k = query_key(raw_k);
         let k = k.as_ref();
-        if let Some(zp) = zarr.as_deref_mut() {
+        if let Some(zp) = opts.zarr.as_deref_mut() {
             apply_zarr_param(zp, k, v);
         }
-        if kv.is_none() {
-            continue;
+        if let Some(pp) = opts.pmtiles.as_deref_mut() {
+            apply_pmtiles_param(pp, k, v);
         }
+        if kv.is_none() {
+            return;
+        }
+        let dialect = opts.dialect;
         pq.keys.push(k.to_string());
         let mut bad = |what: &str| {
             pq_errors.push(QueryParseError::invalid_value(
@@ -311,7 +374,7 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
             "algorithm_params" => {
                 let dec = percent_decode(v);
                 match serde_json::from_str::<serde_json::Value>(&dec) {
-                    Ok(serde_json::Value::Object(obj)) => apply_algorithm_params_obj(&mut pq, obj, &mut bad),
+                    Ok(serde_json::Value::Object(obj)) => apply_algorithm_params_obj(pq, obj, &mut bad),
                     Ok(_) => pq.algorithm_error = Some("algorithm_params should be a JSON object".into()),
                     Err(_) => pq.algorithm_params_unread = Some(dec),
                 }
@@ -401,20 +464,22 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
                         Some(0) => bad("band indices are 1-based (>= 1)"),
                         Some(b) => {
                             pq.bidx.push(b);
-                            if let Some(zp) = zarr.as_deref_mut() {
+                            if let Some(zp) = opts.zarr.as_deref_mut() {
                                 zp.bidx.push(u64::from(b));
                             }
                         }
-                        None => match (zarr.as_deref_mut(), wide) {
+                        None => match (opts.zarr.as_deref_mut(), wide) {
                             (Some(zp), Some(b)) if b >= 1 => zp.bidx.push(b),
                             _ => bad("expected band numbers"),
                         },
                     }
                 }
             }
-            _ => parse_extended_param(k, v, &mut pq, &mut pq_errors),
+            _ => parse_extended_param(k, v, dialect, pq, pq_errors),
         }
-    }
+}
+
+fn finalize_parsed_query(pq: &mut ParsedQuery, pq_errors: Vec<QueryParseError>) {
     if pq.colormap_name_set {
         pq.custom_colormap_json = None;
     }
@@ -445,7 +510,6 @@ fn parse_query_inner(q: Option<&str>, mut zarr: Option<&mut ZarrParams>) -> Pars
         ));
     }
     pq.errors = pq_errors;
-    pq
 }
 
 #[cfg(test)]

@@ -12,10 +12,9 @@ use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_poi
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, cache_control_header, tagged_binary_response};
+use crate::http::responses::{attach_tile_geo_headers, cache_control_header, cached_binary_response};
 use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
 use hyper::{Method, StatusCode};
-use hyper::header::HeaderValue;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -281,6 +280,7 @@ async fn handle_wmts(
             tile_query: &tile_query,
             capabilities_query: raw_query,
             use_epsg: pq.use_epsg,
+            layer_identifier: None,
         },
     );
     Ok(plain_resp(StatusCode::OK, Bytes::from(xml), "application/xml"))
@@ -392,23 +392,14 @@ fn finish_cached_tile(
     match rendered {
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-            let etag = crate::tile_cache::compute_tile_etag(Some(meta.validator), &cached.bytes);
-            let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag, meta.if_none_match);
+            let mut resp = cached_binary_response(
+                cached.bytes, cached.content_type, None, Some(meta.validator), cache_control_header().clone(), meta.if_none_match,
+            ).map(super::super::RespBody::Full);
             attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
             Ok(resp)
         }
         Err(e) => Err(e),
     }
-}
-
-fn cached_resp_with_etag(
-    bytes: Bytes,
-    content_type: &'static str,
-    etag_hv: HeaderValue,
-    if_none_match: Option<&str>,
-) -> super::super::Resp {
-    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
-        .map(super::super::RespBody::Full)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -627,42 +618,23 @@ async fn handle_tile(
 mod tests {
     use super::*;
     use crate::http::query::parse_query;
-    use crate::http::router::handle_request;
+    
     use crate::tile_cache::CachedTile;
     use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
     use cogzilla_tiler::encode::encode_rgba_output;
-    use http_body_util::{BodyExt, Full};
-    use hyper::Request;
+    use http_body_util::BodyExt;
+    
     use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG};
     use hyper::header::ALLOW;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    
+    use std::sync::atomic::Ordering;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    use crate::http::test_support::TempTestFile;
 
-    struct TempPmTiles {
-        path: PathBuf,
-    }
-
+    struct TempPmTiles;
     impl TempPmTiles {
-        fn write(tag: &str, bytes: &[u8]) -> Self {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_pmtiles_routes_{tag}_{}_{seq}.pmtiles",
-                std::process::id()
-            ));
-            std::fs::write(&path, bytes).expect("write temp pmtiles");
-            Self { path }
-        }
-
-        fn url(&self) -> &str {
-            self.path.to_str().expect("utf-8 temp path")
-        }
-    }
-
-    impl Drop for TempPmTiles {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        fn write(tag: &str, bytes: &[u8]) -> TempTestFile {
+            TempTestFile::write_bytes(tag, "pmtiles", bytes)
         }
     }
 
@@ -680,23 +652,8 @@ mod tests {
         uri: &str,
         if_none_match: Option<&str>,
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(inm) = if_none_match {
-            builder = builder.header("if-none-match", inm);
-        }
-        let req = builder.body(Full::new(Bytes::new())).expect("build request");
-        let resp = handle_request(Arc::clone(engine), req)
-            .await
-            .expect("handle_request");
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        (status, headers, body)
+        let hdrs: Vec<(&str, &str)> = if_none_match.into_iter().map(|v| ("if-none-match", v)).collect();
+        crate::http::test_support::send_req(engine, method, uri, &hdrs, Bytes::new()).await
     }
 
     #[test]
@@ -773,10 +730,10 @@ mod tests {
         let mvt_file = TempPmTiles::write("passthrough_mvt", &mvt_builder.build().unwrap());
 
         let engine = TileEngine::new(0);
-        let png_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, png_file.url())
+        let png_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, &png_file.url())
             .await
             .unwrap();
-        let mvt_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, mvt_file.url())
+        let mvt_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, &mvt_file.url())
             .await
             .unwrap();
 
@@ -1074,7 +1031,7 @@ mod tests {
             let err_buf = handle_tile(
                 &engine,
                 &PmTileRoute {
-                    url,
+                    url: &url,
                     path: "/pmtiles/tiles/1/0/0.png",
                     tms_id: "WebMercatorQuad",
                     zs: "1",

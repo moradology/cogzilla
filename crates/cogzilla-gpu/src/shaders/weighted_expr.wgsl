@@ -33,10 +33,10 @@ fn weighted_expr_eval(
             continue;
         }
 
-        var bvals: array<f32, 8>;
+        var bvals: array<f32, EXPR_VM_MAX_BANDS>;
         var all_valid = true;
         let mask = params.band_mask;
-        for (var b: u32 = 0u; b < 8u; b = b + 1u) {
+        for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
             if ((mask & (1u << b)) != 0u) {
                 let v = raw_bands[b * params.len + i];
                 if (!is_finite_f32(v)) {
@@ -45,6 +45,8 @@ fn weighted_expr_eval(
                     break;
                 }
                 bvals[b] = v;
+            } else {
+                bvals[b] = nan_f32();
             }
         }
         if (!all_valid) {

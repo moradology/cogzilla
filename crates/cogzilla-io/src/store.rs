@@ -1,5 +1,4 @@
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::path::Path;
 use std::sync::Arc;
@@ -372,6 +371,181 @@ fn apply_sidecar_bytes_to_tile(
         }
     }
     Ok(())
+}
+
+/// Target slot for a coalesced/batched primary + validity-sidecar byte-range request.
+#[derive(Clone, Copy)]
+enum BatchRangeTarget {
+    Primary(usize),
+    Mask(usize),
+    Alpha(usize),
+    StitchedMask(usize),
+}
+
+/// Sans-I/O batch planner, byte buffer table, and stitched-mask decode cache shared by
+/// `fetch_cog_blocks_with_store`, `fetch_remote_joint_sidecars`, and `decode_remote_span_inline`.
+struct SidecarBatch {
+    sparse_transparent: Vec<bool>,
+    stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>>,
+    unique_mask_seen: HashSet<usize>,
+    mask_bytes: Vec<Option<bytes::Bytes>>,
+    alpha_bytes: Vec<Option<bytes::Bytes>>,
+    unique_mask_bytes: HashMap<usize, bytes::Bytes>,
+    decoded_mask_cache: HashMap<usize, Vec<u8>>,
+}
+
+impl SidecarBatch {
+    fn new(slots: usize) -> Self {
+        Self {
+            sparse_transparent: vec![false; slots],
+            stitched_plans: vec![None; slots],
+            unique_mask_seen: HashSet::new(),
+            mask_bytes: vec![None; slots],
+            alpha_bytes: vec![None; slots],
+            unique_mask_bytes: HashMap::new(),
+            decoded_mask_cache: HashMap::new(),
+        }
+    }
+
+    /// Append any required sidecar byte-range requests for `slot` / `tile_idx`.
+    /// Returns `true` if the tile is sparse-transparent (all nodata).
+    fn plan_slot(
+        &mut self,
+        slot: usize,
+        ifd: &IfdMeta,
+        sidecar: ValiditySidecar<'_>,
+        tile_idx: u32,
+        reqs: &mut Vec<TileByteReq>,
+        targets: &mut Vec<BatchRangeTarget>,
+    ) -> bool {
+        match sidecar {
+            ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ifd, tile_idx) {
+                Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
+                    offset,
+                    len,
+                })) => {
+                    targets.push(BatchRangeTarget::Mask(slot));
+                    reqs.push(TileByteReq {
+                        slot: targets.len() - 1,
+                        offset,
+                        len,
+                    });
+                }
+                Some(MaskBlockPlan::SameGrid(SidecarTileRange::SparseTransparent))
+                | Some(MaskBlockPlan::SparseTransparent) => {
+                    self.sparse_transparent[slot] = true;
+                    return true;
+                }
+                Some(MaskBlockPlan::Stitched {
+                    dst_width,
+                    dst_height,
+                    pieces,
+                }) => {
+                    for piece in &pieces {
+                        if self.unique_mask_seen.insert(piece.mask_idx) {
+                            targets.push(BatchRangeTarget::StitchedMask(piece.mask_idx));
+                            reqs.push(TileByteReq {
+                                slot: targets.len() - 1,
+                                offset: piece.offset,
+                                len: piece.len,
+                            });
+                        }
+                    }
+                    self.stitched_plans[slot] = Some((dst_width, dst_height, pieces));
+                }
+                _ => {}
+            },
+            ValiditySidecar::PlanarAlpha(_) => match sidecar.tile_range(ifd, tile_idx) {
+                SidecarTileRange::Present { offset, len } => {
+                    targets.push(BatchRangeTarget::Alpha(slot));
+                    reqs.push(TileByteReq {
+                        slot: targets.len() - 1,
+                        offset,
+                        len,
+                    });
+                }
+                SidecarTileRange::SparseTransparent => {
+                    self.sparse_transparent[slot] = true;
+                    return true;
+                }
+                SidecarTileRange::NotApplicable => {}
+            },
+            ValiditySidecar::None => {}
+        }
+        false
+    }
+
+    #[inline]
+    fn record_target(
+        &mut self,
+        target: BatchRangeTarget,
+        data: bytes::Bytes,
+        primary_bytes: Option<&mut [Option<bytes::Bytes>]>,
+    ) {
+        match target {
+            BatchRangeTarget::Primary(i) => {
+                if let Some(primary) = primary_bytes {
+                    primary[i] = Some(data);
+                }
+            }
+            BatchRangeTarget::Mask(i) => self.mask_bytes[i] = Some(data),
+            BatchRangeTarget::Alpha(i) => self.alpha_bytes[i] = Some(data),
+            BatchRangeTarget::StitchedMask(mask_idx) => {
+                self.unique_mask_bytes.insert(mask_idx, data);
+            }
+        }
+    }
+
+    fn apply_to_tile(
+        &mut self,
+        slot: usize,
+        tile: &mut DecodedTile,
+        ifd: &IfdMeta,
+        byte_order: cogzilla_tiff::ByteOrder,
+        tile_idx: Option<u32>,
+        rows: u32,
+    ) -> Result<(), IoError> {
+        let predecoded_mask_buf = if let (Some(mask_ifd), Some((dst_width, dst_height, pieces))) =
+            (ifd.mask_ifd.as_deref(), &self.stitched_plans[slot])
+        {
+            for piece in pieces {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.decoded_mask_cache.entry(piece.mask_idx)
+                {
+                    let Some(raw_m) = self.unique_mask_bytes.get(&piece.mask_idx) else {
+                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: piece.offset.saturating_add(piece.len as u64),
+                            available: 0,
+                        }));
+                    };
+                    let decoded = decode_mask_tile_rows(raw_m, &mask_ifd.layout, piece.mask_rows)?;
+                    e.insert(decoded);
+                }
+            }
+            Some(MaskBlockPlan::stitch_from_decoded(
+                mask_ifd,
+                *dst_width,
+                *dst_height,
+                pieces,
+                |midx| self.decoded_mask_cache.get(&midx).map(Vec::as_slice),
+            )?)
+        } else {
+            None
+        };
+        apply_sidecar_bytes_to_tile(
+            tile,
+            ifd,
+            byte_order,
+            tile_idx,
+            rows,
+            SidecarBytes {
+                sparse_transparent: self.sparse_transparent[slot],
+                mask: self.mask_bytes[slot].as_deref(),
+                predecoded_mask: predecoded_mask_buf.as_deref(),
+                alpha: self.alpha_bytes[slot].as_deref(),
+            },
+        )
+    }
 }
 
 /// Resolve the selected validity sidecar (`mask_ifd` or `planar_alpha`) from a local mmap
@@ -1588,90 +1762,25 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
 
         let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
         let mut reqs: Vec<TileByteReq> = Vec::new();
-        let mut req_targets: Vec<(usize, u8, usize)> = Vec::new();
-        let mut sparse_transparent: Vec<bool> = vec![false; owned.len()];
-        let mut stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> =
-            vec![None; owned.len()];
-        let mut unique_mask_meta: std::collections::HashMap<usize, (u64, u32, u32)> =
-            std::collections::HashMap::new();
-        let mut unique_mask_bytes: std::collections::HashMap<usize, bytes::Bytes> =
-            std::collections::HashMap::new();
+        let mut req_targets: Vec<BatchRangeTarget> = Vec::new();
+        let mut sidecars = SidecarBatch::new(owned.len());
 
         for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
             let tile_idx = tile_indices[slot];
+            if sidecars.plan_slot(oi, ifd, sidecar, tile_idx, &mut reqs, &mut req_targets) {
+                continue;
+            }
             let bkey = BlockKey {
                 dataset_id: cog.id,
                 ifd_idx: ifd_idx as u16,
                 tile_idx,
             };
-
-            match sidecar {
-                ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ifd, tile_idx) {
-                    Some(MaskBlockPlan::SameGrid(SidecarTileRange::SparseTransparent))
-                    | Some(MaskBlockPlan::SparseTransparent) => {
-                        sparse_transparent[oi] = true;
-                        continue;
-                    }
-                    Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
-                        offset: moff,
-                        len: mlen,
-                    })) => {
-                        req_targets.push((oi, 1, 0));
-                        reqs.push(TileByteReq {
-                            slot: req_targets.len() - 1,
-                            offset: moff,
-                            len: mlen,
-                        });
-                    }
-                    Some(MaskBlockPlan::Stitched {
-                        dst_width,
-                        dst_height,
-                        pieces,
-                    }) => {
-                        for piece in &pieces {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                unique_mask_meta.entry(piece.mask_idx)
-                            {
-                                e.insert((piece.offset, piece.len, piece.mask_rows));
-                                req_targets.push((oi, 3, piece.mask_idx));
-                                reqs.push(TileByteReq {
-                                    slot: req_targets.len() - 1,
-                                    offset: piece.offset,
-                                    len: piece.len,
-                                });
-                            }
-                        }
-                        stitched_plans[oi] = Some((dst_width, dst_height, pieces));
-                    }
-                    _ => {}
-                },
-                ValiditySidecar::PlanarAlpha(_) => match sidecar.tile_range(ifd, tile_idx) {
-                    SidecarTileRange::SparseTransparent => {
-                        sparse_transparent[oi] = true;
-                        continue;
-                    }
-                    SidecarTileRange::Present {
-                        offset: aoff,
-                        len: alen,
-                    } => {
-                        req_targets.push((oi, 2, 0));
-                        reqs.push(TileByteReq {
-                            slot: req_targets.len() - 1,
-                            offset: aoff,
-                            len: alen,
-                        });
-                    }
-                    SidecarTileRange::NotApplicable => {}
-                },
-                ValiditySidecar::None => {}
-            }
-
             if let Some(rc) = raw_cache
                 && let Some(hit) = rc.get(&bkey)
             {
                 primary_bytes[oi] = Some(hit);
             } else {
-                req_targets.push((oi, 0, 0));
+                req_targets.push(BatchRangeTarget::Primary(oi));
                 reqs.push(TileByteReq {
                     slot: req_targets.len() - 1,
                     offset,
@@ -1680,9 +1789,6 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             }
         }
 
-        let mut mask_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
-        let mut alpha_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
-
         if !reqs.is_empty() {
             match store
                 .get_ranges_validated(&cog.uri, &reqs, max_concurrency, cog.remote_validator())
@@ -1690,16 +1796,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             {
                 Ok(fetched) => {
                     for (ri, bytes) in fetched.into_iter().enumerate() {
-                        let (oi, kind, sub) = req_targets[ri];
-                        match kind {
-                            0 => primary_bytes[oi] = Some(bytes),
-                            1 => mask_bytes[oi] = Some(bytes),
-                            2 => alpha_bytes[oi] = Some(bytes),
-                            3 => {
-                                unique_mask_bytes.insert(sub, bytes);
-                            }
-                            _ => {}
-                        }
+                        sidecars.record_target(req_targets[ri], bytes, Some(&mut primary_bytes));
                     }
                 }
                 Err(err) => {
@@ -1714,13 +1811,11 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             }
         }
 
-        let mut decoded_mask_cache: std::collections::HashMap<usize, Vec<u8>> =
-            std::collections::HashMap::new();
         for (oi, (slot, guard, _, _)) in owned.into_iter().enumerate() {
             let tile_idx = tile_indices[slot];
             let actual_rows = ifd.block_height(tile_idx);
 
-            if sparse_transparent[oi] {
+            if sidecars.sparse_transparent[oi] {
                 let bands = match ifd.planar_config {
                     PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
                     _ => 1,
@@ -1784,55 +1879,13 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             )
             .map_err(IoError::Codec)
             .and_then(|mut tile| {
-                let predecoded_mask_buf = if let (
-                    Some(mask_ifd),
-                    Some((dst_width, dst_height, pieces)),
-                ) = (ifd.mask_ifd.as_deref(), &stitched_plans[oi])
-                {
-                    for piece in pieces {
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            decoded_mask_cache.entry(piece.mask_idx)
-                        {
-                            let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
-                                let (off, len, _) = unique_mask_meta
-                                    .get(&piece.mask_idx)
-                                    .copied()
-                                    .unwrap_or((piece.offset, piece.len, piece.mask_rows));
-                                return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                    required: off.saturating_add(len as u64),
-                                    available: 0,
-                                }));
-                            };
-                            let decoded = decode_mask_tile_rows(
-                                raw_m,
-                                &mask_ifd.layout,
-                                piece.mask_rows,
-                            )?;
-                            e.insert(decoded);
-                        }
-                    }
-                    Some(MaskBlockPlan::stitch_from_decoded(
-                        mask_ifd,
-                        *dst_width,
-                        *dst_height,
-                        pieces,
-                        |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
-                    )?)
-                } else {
-                    None
-                };
-                apply_sidecar_bytes_to_tile(
+                sidecars.apply_to_tile(
+                    oi,
                     &mut tile,
                     ifd,
                     cog.index.byte_order,
                     Some(tile_idx),
                     actual_rows,
-                    SidecarBytes {
-                        sparse_transparent: false,
-                        mask: mask_bytes[oi].as_deref(),
-                        predecoded_mask: predecoded_mask_buf.as_deref(),
-                        alpha: alpha_bytes[oi].as_deref(),
-                    },
                 )?;
                 Ok(tile)
             });
@@ -1873,85 +1926,39 @@ where
     Fut: std::future::Future<Output = Result<Option<Arc<DecodedTile>>, IoError>>,
 {
     loop {
-        if let Some(outcome) = flight.take_outcome() {
+        if let Some(outcome) = cache
+            .wait_flight(&key, &flight, || {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                {
+                    crate::allowlist::is_remote_uri(uri)
+                        .then(crate::upstream_wait::track_upstream_wait)
+                }
+            })
+            .await
+        {
             return outcome.map(Some).map_err(IoError::Shared);
         }
-        let switch_to = {
-            let fut = flight.notify.notified();
-            let mut fut = std::pin::pin!(fut);
-            fut.as_mut().enable();
-            if let Some(outcome) = flight.take_outcome() {
-                return outcome.map(Some).map_err(IoError::Shared);
+        match cache.peek_state(&key) {
+            Some(Ok(hit)) => {
+                if let Some(Err(err)) = flight.take_outcome() {
+                    return Err(IoError::Shared(err));
+                }
+                return Ok(Some(hit));
             }
-            match cache.peek_state(&key) {
-                Some(Ok(hit)) => {
-                    if let Some(Err(err)) = flight.take_outcome() {
-                        return Err(IoError::Shared(err));
-                    }
-                    return Ok(Some(hit));
+            Some(Err(live_flight)) => {
+                if let Some(outcome) = flight.take_outcome() {
+                    return outcome.map(Some).map_err(IoError::Shared);
                 }
-                Some(Err(live_flight)) => {
-                    if !Arc::ptr_eq(&flight, &live_flight) {
-                        if let Some(outcome) = flight.take_outcome() {
-                            return outcome.map(Some).map_err(IoError::Shared);
-                        }
-                        Some(live_flight)
-                    } else {
-                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                        let _upstream_wait = crate::allowlist::is_remote_uri(uri)
-                            .then(crate::upstream_wait::track_upstream_wait);
-                        fut.await;
-                        None
-                    }
-                }
-                None => {
-                    if let Some(outcome) = flight.take_outcome() {
-                        return outcome.map(Some).map_err(IoError::Shared);
-                    }
-                    return on_absent().await;
-                }
+                flight = live_flight;
             }
-        };
-        if let Some(next_flight) = switch_to {
-            flight = next_flight;
+            None => {
+                if let Some(outcome) = flight.take_outcome() {
+                    return outcome.map(Some).map_err(IoError::Shared);
+                }
+                return on_absent().await;
+            }
         }
     }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct OpenFlight {
-    notify: tokio::sync::Notify,
-    outcome: std::sync::Mutex<Option<Result<Arc<OpenedCog>, Arc<IoError>>>>,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl OpenFlight {
-    fn new() -> Self {
-        Self {
-            notify: tokio::sync::Notify::new(),
-            outcome: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn take_outcome(&self) -> Option<Result<Arc<OpenedCog>, Arc<IoError>>> {
-        self.outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_outcome(&self, res: Result<Arc<OpenedCog>, Arc<IoError>>) {
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-    }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-enum OpenSlot {
-    Ready {
-        cog: Arc<OpenedCog>,
-        last_used: AtomicU64,
-    },
-    InFlight(Arc<OpenFlight>),
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2024,53 +2031,45 @@ struct ViewCacheEntry {
 /// every warm client's view and invalidating their decoded block cache IDs (#1022).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct BoundedViewCache<K: Eq + std::hash::Hash + Clone> {
-    map: DashMap<K, ViewCacheEntry, ahash::RandomState>,
-    clock: AtomicU64,
-    cap: usize,
+    map: crate::sync_map::SyncMap<K, ViewCacheEntry>,
+    budget: crate::budget::ByteBudget,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
     fn new(cap: usize) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
+            map: crate::sync_map::SyncMap::new(),
+            budget: crate::budget::ByteBudget::new(cap.max(1) as u64),
         }
     }
 
     #[inline]
     fn get(&self, key: &K) -> Option<Arc<OpenedCog>> {
-        self.map.get(key).map(|entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.value().stamp.store(ts, Ordering::Relaxed);
-            Arc::clone(&entry.value().view)
+        self.map.with_value(key, |entry| {
+            self.budget.touch_hit(&entry.stamp);
+            Arc::clone(&entry.view)
         })
     }
 
     fn get_or_insert(&self, key: K, view: Arc<OpenedCog>) -> Arc<OpenedCog> {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let mut oldest: Option<(K, u64)> = None;
-            for entry in self.map.iter() {
-                let s = entry.value().stamp.load(Ordering::Relaxed);
-                if oldest.as_ref().is_none_or(|(_, best)| s < *best) {
-                    oldest = Some((entry.key().clone(), s));
-                }
-            }
-            match oldest {
-                Some((evict_key, _)) => {
-                    self.map.remove(&evict_key);
-                }
-                None => break,
-            }
+        let ts = self.budget.touch();
+        let winner = self.map.entry_or_insert_with(
+            key,
+            || ViewCacheEntry {
+                view,
+                stamp: AtomicU64::new(ts),
+            },
+            |entry, _| {
+                entry.stamp.store(ts, Ordering::Relaxed);
+                Arc::clone(&entry.view)
+            },
+        );
+        if (self.map.len() as u64) > self.budget.max_bytes() {
+            let target = crate::budget::StampedMapEvictTarget::count_bounded(&self.map, |e| &e.stamp);
+            self.budget.evict_to_budget(&target);
         }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let entry = self.map.entry(key).or_insert_with(|| ViewCacheEntry {
-            view,
-            stamp: AtomicU64::new(ts),
-        });
-        entry.stamp.store(ts, Ordering::Relaxed);
-        Arc::clone(&entry.view)
+        winner
     }
 
     fn retain(&self, mut f: impl FnMut(&K, &Arc<OpenedCog>) -> bool) {
@@ -2096,7 +2095,8 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
 struct CogStoreInner {
     store_id: u64,
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
-    datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
+    datasets_by_uri: crate::sync_map::SyncMap<String, ViewCacheEntry>,
+    uri_flights: Arc<crate::cache::BroadcastFlight<String, OpenedCog, IoError>>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
     nodata_views: BoundedViewCache<(u64, u64, Option<i64>, Option<u64>)>,
     /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
@@ -2112,38 +2112,28 @@ impl crate::budget::EvictTarget for CogStore {
     type Key = String;
 
     fn current_usage(&self) -> Option<u64> {
-        Some(self.inner.datasets_by_uri.len() as u64)
+        Some(self.open_uri_count() as u64)
     }
 
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        self.inner
-            .datasets_by_uri
-            .iter()
-            .filter_map(|item| match item.value() {
-                OpenSlot::Ready { last_used, .. } => {
-                    Some((last_used.load(Ordering::Relaxed), item.key().clone()))
-                }
-                OpenSlot::InFlight(_) => None,
-            })
-            .collect()
+        self.uri_evict_target().candidates()
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<crate::budget::SampledCandidates<Self::Key>> {
+        self.uri_evict_target()
+            .sample_candidates(start_shard, shard_count)
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        let removed = self.inner.datasets_by_uri.remove_if(key, |_, v| {
-            matches!(v, OpenSlot::Ready { last_used, .. }
-                if last_used.load(Ordering::Relaxed) == expected_stamp)
-        });
-        // Routine LRU capacity eviction is NOT a source mutation — do not bump
-        // `invalidation_epoch` or flush tile/rescale/GPU caches for unchanged sources.
-        removed.map(|_| 1)
+        self.uri_evict_target().remove_if_cold(key, expected_stamp)
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        let removed = self
-            .inner
-            .datasets_by_uri
-            .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }));
-        removed.map(|_| 1)
+        self.uri_evict_target().remove_now(key)
     }
 }
 
@@ -2650,11 +2640,13 @@ impl CogStore {
         CogStoreBuilder::new()
     }
     fn cached_or_open_source(&self, uri: &str) -> Result<CogSource, IoError> {
-        if let Some(slot) = self.inner.datasets_by_uri.get(uri)
-            && let OpenSlot::Ready { cog, .. } = &*slot
-            && let Some(src) = &cog.source
+        if let Some(src) = self
+            .inner
+            .datasets_by_uri
+            .with_value(uri, |e| e.view.source.clone())
+            .flatten()
         {
-            return Ok(src.clone());
+            return Ok(src);
         }
         self.open_source(uri)
     }
@@ -2795,7 +2787,8 @@ impl CogStore {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
-                datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
+                datasets_by_uri: crate::sync_map::SyncMap::new(),
+                uri_flights: Arc::new(crate::cache::BroadcastFlight::new()),
                 nodata_views: BoundedViewCache::new(MAX_NODATA_VIEWS),
                 rpc_views: BoundedViewCache::new(MAX_RPC_VIEWS),
                 uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
@@ -2990,9 +2983,35 @@ impl CogStore {
         self.inner.uri_budget.touch()
     }
 
-    /// Number of currently cached opened-COG URI entries.
+    #[inline]
+    fn uri_evict_target(&self) -> crate::budget::StampedMapEvictTarget<'_, String, ViewCacheEntry> {
+        crate::budget::StampedMapEvictTarget::count_bounded(&self.inner.datasets_by_uri, |e| &e.stamp)
+    }
+
+    /// Number of currently cached opened-COG URI entries (including active opens).
     pub fn open_uri_count(&self) -> usize {
-        self.inner.datasets_by_uri.len()
+        self.inner
+            .uri_flights
+            .read_with(|flights| self.inner.datasets_by_uri.len() + flights)
+    }
+
+    #[inline]
+    fn get_ready_uri(&self, uri: &str) -> Option<Arc<OpenedCog>> {
+        self.inner.datasets_by_uri.with_value(uri, |entry| {
+            self.inner.uri_budget.touch_hit(&entry.stamp);
+            Arc::clone(&entry.view)
+        })
+    }
+
+    #[inline]
+    fn insert_ready_uri_locked(&self, uri: String, cog: Arc<OpenedCog>) {
+        self.inner.datasets_by_uri.insert(
+            uri,
+            ViewCacheEntry {
+                view: cog,
+                stamp: AtomicU64::new(self.uri_tick()),
+            },
+        );
     }
 
     fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
@@ -3032,13 +3051,9 @@ impl CogStore {
         let cog = self.open_local_cog_for_path(path.as_ref())?;
         let uri = cog.uri.clone();
         self.inner.datasets_by_name.insert(name.into(), cog.clone());
-        self.inner.datasets_by_uri.insert(
-            uri,
-            OpenSlot::Ready {
-                cog: cog.clone(),
-                last_used: AtomicU64::new(self.uri_tick()),
-            },
-        );
+        self.inner.uri_flights.replace(&uri, false, || {
+            self.insert_ready_uri_locked(uri.clone(), cog.clone());
+        });
         Ok(cog)
     }
 
@@ -3221,19 +3236,19 @@ impl CogStore {
         self.inner
             .datasets_by_name
             .insert(name.to_string(), reopened.clone());
-        self.inner.datasets_by_uri.insert(
-            uri,
-            OpenSlot::Ready {
-                cog: reopened.clone(),
-                last_used: AtomicU64::new(self.uri_tick()),
-            },
-        );
+        self.inner.uri_flights.replace(&uri, false, || {
+            self.insert_ready_uri_locked(uri.clone(), reopened.clone());
+        });
         Ok(Some(reopened))
     }
 
     fn invalidate_registered_cog(&self, cog: &OpenedCog) {
-        let _ = self.inner.datasets_by_uri.remove_if(&cog.uri, |_, slot| {
-            matches!(slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id)
+        self.inner.uri_flights.exclusive(|| {
+            let _ = self
+                .inner
+                .datasets_by_uri
+                .remove_if(&cog.uri, |_, e| e.view.id == cog.id);
+            self.record_invalidation(None);
         });
         self.inner
             .nodata_views
@@ -3241,7 +3256,6 @@ impl CogStore {
         self.inner
             .rpc_views
             .retain(|_, v| v.source_id != cog.source_id);
-        self.record_invalidation(None);
     }
 
     fn record_invalidation(&self, source: Option<InvalidatedSource>) {
@@ -3300,14 +3314,33 @@ impl CogStore {
     /// flight (existing waiters still wake from the removed `Arc<OpenFlight>`).
     pub fn invalidate_uri(&self, uri: &str, expected_id: Option<u64>) {
         let removed = match expected_id {
-            Some(id) => self
-                .inner
-                .datasets_by_uri
-                .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { cog, .. } if cog.id == id))
-                .map(|(_, slot)| slot),
-            None => self.inner.datasets_by_uri.remove(uri).map(|(_, slot)| slot),
+            Some(id) => self.inner.uri_flights.exclusive(|| {
+                let removed = self
+                    .inner
+                    .datasets_by_uri
+                    .remove_if(uri, |_, e| e.view.id == id)
+                    .map(|(_, e)| e.view);
+                if let Some(ref cog) = removed {
+                    self.record_invalidation(Some(InvalidatedSource {
+                        uri: uri.to_string(),
+                        dataset_id: cog.id,
+                        source_id: cog.source_id,
+                    }));
+                }
+                removed
+            }),
+            None => self.inner.uri_flights.replace(uri, false, || {
+                let removed = self.inner.datasets_by_uri.remove(uri).map(|(_, e)| e.view);
+                let (dataset_id, source_id) = removed.as_ref().map_or((0, 0), |c| (c.id, c.source_id));
+                self.record_invalidation(Some(InvalidatedSource {
+                    uri: uri.to_string(),
+                    dataset_id,
+                    source_id,
+                }));
+                removed
+            }),
         };
-        if let Some(OpenSlot::Ready { cog, .. }) = removed {
+        if let Some(cog) = removed {
             self.inner
                 .nodata_views
                 .retain(|_, v| v.source_id != cog.source_id);
@@ -3317,30 +3350,19 @@ impl CogStore {
             // Drop orphaned decoded & raw blocks for this old dataset id (#1224).
             self.cache.evict_dataset(cog.id);
             self.raw_cache.evict_dataset(cog.id);
-            self.record_invalidation(Some(InvalidatedSource {
-                uri: uri.to_string(),
-                dataset_id: cog.id,
-                source_id: cog.source_id,
-            }));
-        } else if expected_id.is_none() {
-            // Even if the URI was `InFlight` or absent, record a scoped invalidation so any
-            // in-flight open or downstream encoded tile cache cannot publish stale data.
-            self.record_invalidation(Some(InvalidatedSource {
-                uri: uri.to_string(),
-                dataset_id: 0,
-                source_id: 0,
-            }));
         }
     }
 
     /// Evict all cached `OpenedCog` and `InFlight` entries and advance `invalidation_epoch`.
-    /// Existing in-flight waiters still wake when their `Arc<OpenFlight>` completes, while
-    /// post-clear callers immediately start fresh opens.
+    /// Existing in-flight waiters still wake when their flight completes, while post-clear
+    /// callers immediately start fresh opens.
     pub fn clear_open_uris(&self) {
-        self.inner.datasets_by_uri.clear();
+        self.inner.uri_flights.clear(false, || {
+            self.inner.datasets_by_uri.clear();
+            self.record_invalidation(None);
+        });
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
-        self.record_invalidation(None);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
         }
@@ -3402,8 +3424,8 @@ impl CogStore {
                 let still_cached = self
                     .inner
                     .datasets_by_uri
-                    .get(uri)
-                    .is_some_and(|slot| matches!(&*slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id));
+                    .with_value(uri, |e| e.view.id == cog.id)
+                    .unwrap_or(false);
                 if !still_cached {
                     return Ok(false);
                 }
@@ -3446,13 +3468,10 @@ impl CogStore {
         let mut any_changed = false;
         let mut any_unknown = false;
         for uri in uris {
-            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
-                if let OpenSlot::Ready { cog, .. } = existing.value() {
-                    Some(cog.clone())
-                } else {
-                    None
-                }
-            });
+            let cached_hit = self
+                .inner
+                .datasets_by_uri
+                .with_value(uri, |e| Arc::clone(&e.view));
             if let Some(cog) = cached_hit {
                 if !self.is_cached_cog_fresh(uri, &cog).await? {
                     any_changed = true;
@@ -3501,109 +3520,42 @@ impl CogStore {
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         self.allowlist.check_url(uri)?;
         loop {
-            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
-                if let OpenSlot::Ready { cog, last_used } = existing.value() {
-                    last_used.store(self.uri_tick(), Ordering::Relaxed);
-                    Some(cog.clone())
-                } else {
-                    None
-                }
-            });
-            if let Some(cog) = cached_hit {
+            if let Some(cog) = self.get_ready_uri(uri) {
                 if self.is_cached_cog_fresh(uri, &cog).await? {
                     return Ok(cog);
                 }
                 continue;
             }
 
-            let (wait_flight, ready_hit, own_flight) = {
-                use dashmap::mapref::entry::Entry;
-                match self.inner.datasets_by_uri.entry(uri.to_string()) {
-                    Entry::Occupied(occ) => match occ.get() {
-                        OpenSlot::Ready { cog, last_used } => {
-                            last_used.store(self.uri_tick(), Ordering::Relaxed);
-                            (None, Some(cog.clone()), None)
-                        }
-                        OpenSlot::InFlight(f) => (Some(f.clone()), None, None),
-                    },
-                    Entry::Vacant(vac) => {
-                        let f = Arc::new(OpenFlight::new());
-                        vac.insert(OpenSlot::InFlight(f.clone()));
-                        (None, None, Some(f))
+            let my_flight = match self
+                .inner
+                .uri_flights
+                .claim(uri.to_string(), || self.get_ready_uri(uri))
+            {
+                crate::cache::BroadcastClaim::Hit(cog) => {
+                    if self.is_cached_cog_fresh(uri, &cog).await? {
+                        return Ok(cog);
                     }
+                    continue;
                 }
+                crate::cache::BroadcastClaim::Wait(flight) => {
+                    if let Some(outcome) = self
+                        .inner
+                        .uri_flights
+                        .wait(uri, &flight, || {
+                            crate::allowlist::is_remote_uri(uri)
+                                .then(crate::upstream_wait::track_upstream_wait)
+                        })
+                        .await
+                    {
+                        return outcome.map_err(IoError::Shared);
+                    }
+                    continue;
+                }
+                crate::cache::BroadcastClaim::Owner(flight) => flight,
             };
-            if let Some(cog) = ready_hit {
-                if self.is_cached_cog_fresh(uri, &cog).await? {
-                    return Ok(cog);
-                }
-                continue;
-            }
 
-            if let Some(flight) = wait_flight {
-                let fut = flight.notify.notified();
-                tokio::pin!(fut);
-                fut.as_mut().enable();
-                if let Some(outcome) = flight.take_outcome() {
-                    return outcome.map_err(IoError::Shared);
-                }
-                match self.inner.datasets_by_uri.get(uri) {
-                    Some(existing) => match existing.value() {
-                        OpenSlot::Ready { cog, last_used } => {
-                            last_used.store(self.uri_tick(), Ordering::Relaxed);
-                            return Ok(cog.clone());
-                        }
-                        OpenSlot::InFlight(cur_f) if !Arc::ptr_eq(cur_f, &flight) => continue,
-                        OpenSlot::InFlight(_) => {}
-                    },
-                    None => {
-                        if let Some(outcome) = flight.take_outcome() {
-                            return outcome.map_err(IoError::Shared);
-                        }
-                        continue;
-                    }
-                }
-                {
-                    let _upstream_wait = crate::allowlist::is_remote_uri(uri)
-                        .then(crate::upstream_wait::track_upstream_wait);
-                    fut.await;
-                }
-                if let Some(outcome) = flight.take_outcome() {
-                    return outcome.map_err(IoError::Shared);
-                }
-                continue;
-            }
-
-            // We own the cold open; ensure abort on cancellation (leaving outcome == None so a
-            // waiter takes over), while explicit open errors broadcast Err(Arc<IoError>) in 1 RTT.
-            struct OpenAbortGuard<'a> {
-                map: &'a DashMap<String, OpenSlot, ahash::RandomState>,
-                uri: String,
-                flight: Arc<OpenFlight>,
-                done: bool,
-            }
-            impl Drop for OpenAbortGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.done {
-                        let _ = self.map.remove_if(
-                            &self.uri,
-                            |_, v| matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &self.flight)),
-                        );
-                        // Always wake enrolled waiters even if `invalidate_uri`/`clear_open_uris`
-                        // already detached the map slot before this owner was cancelled (#1626).
-                        self.flight.notify.notify_waiters();
-                    }
-                }
-            }
-            let Some(my_flight) = own_flight else {
-                continue;
-            };
-            let mut open_guard = OpenAbortGuard {
-                map: &self.inner.datasets_by_uri,
-                uri: uri.to_string(),
-                flight: my_flight.clone(),
-                done: false,
-            };
+            let guard = self.inner.uri_flights.guard(uri.to_string(), my_flight);
             let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
             let open_res: Result<Arc<OpenedCog>, IoError> = async {
@@ -3690,48 +3642,26 @@ impl CogStore {
             }
             .await;
 
-            open_guard.done = true;
             match open_res {
                 Ok(cog) => {
-                    my_flight.set_outcome(Ok(cog.clone()));
-                    // Atomically transition `InFlight(my_flight) -> Ready(cog)` only while this
-                    // exact flight still owns the URI slot and no invalidation/clear occurred.
-                    let mut published = false;
-                    if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
-                        self.inner.datasets_by_uri.entry(uri.to_string())
-                        && matches!(occ.get(), OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
-                    {
-                        if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
-                            occ.insert(OpenSlot::Ready {
-                                cog: cog.clone(),
-                                last_used: AtomicU64::new(self.uri_tick()),
-                            });
-                            published = true;
-                        } else {
-                            occ.remove();
-                        }
-                    }
-                    my_flight.notify.notify_waiters();
-                    if published && self.inner.datasets_by_uri.len() > self.max_open_uris() {
+                    let published = guard
+                        .finish(Ok(Arc::clone(&cog)), |c| {
+                            if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                                self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c));
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if published && self.open_uri_count() > self.max_open_uris() {
                         self.inner.uri_budget.evict_to_budget(self);
                     }
                     return Ok(cog);
                 }
                 Err(err) => {
                     let shared = Arc::new(err);
-                    // Set outcome before removing the InFlight entry so no waiter can observe
-                    // `None` in both the map and `take_outcome()`.
-                    my_flight.set_outcome(Err(shared.clone()));
-                    let removed = self.inner.datasets_by_uri.remove_if(uri, |_, v| {
-                        matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
-                    });
-                    my_flight.notify.notify_waiters();
-                    if let Some((_, OpenSlot::InFlight(f))) = removed
-                        && !Arc::ptr_eq(&f, &my_flight)
-                    {
-                        f.set_outcome(Err(shared.clone()));
-                        f.notify.notify_waiters();
-                    }
+                    guard.finish(Err(Arc::clone(&shared)), |_| {});
                     return Err(IoError::Shared(shared));
                 }
             }
@@ -4577,95 +4507,27 @@ impl CogStore {
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
     ) -> Result<(), IoError> {
-        enum JointTarget {
-            Primary(usize),
-            Mask(usize),
-            Alpha(usize),
-            StitchedMask(usize),
-        }
-
         let n = owned.len();
         let mut reqs: Vec<TileByteReq> = Vec::with_capacity(n * 2);
-        let mut targets: Vec<JointTarget> = Vec::with_capacity(n * 2);
-        let mut sparse_transparent = vec![false; n];
-        let mut stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> = vec![None; n];
-        let mut unique_mask_seen: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
-
+        let mut targets: Vec<BatchRangeTarget> = Vec::with_capacity(n * 2);
+        let mut sidecars = SidecarBatch::new(n);
         let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK);
 
         for (i, item) in owned.iter().enumerate() {
-            targets.push(JointTarget::Primary(i));
+            targets.push(BatchRangeTarget::Primary(i));
             reqs.push(TileByteReq {
                 slot: targets.len() - 1,
                 offset: item.offset,
                 len: item.count,
             });
             if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
-                match sidecar {
-                    ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ctx.ifd, *tidx) {
-                        Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
-                            offset: moff,
-                            len: mlen,
-                        })) => {
-                            targets.push(JointTarget::Mask(i));
-                            reqs.push(TileByteReq {
-                                slot: targets.len() - 1,
-                                offset: moff,
-                                len: mlen,
-                            });
-                        }
-                        Some(MaskBlockPlan::SameGrid(SidecarTileRange::SparseTransparent))
-                        | Some(MaskBlockPlan::SparseTransparent) => {
-                            sparse_transparent[i] = true;
-                        }
-                        Some(MaskBlockPlan::Stitched {
-                            dst_width,
-                            dst_height,
-                            pieces,
-                        }) => {
-                            for piece in &pieces {
-                                if unique_mask_seen.insert(piece.mask_idx) {
-                                    targets.push(JointTarget::StitchedMask(piece.mask_idx));
-                                    reqs.push(TileByteReq {
-                                        slot: targets.len() - 1,
-                                        offset: piece.offset,
-                                        len: piece.len,
-                                    });
-                                }
-                            }
-                            stitched_plans[i] = Some((dst_width, dst_height, pieces));
-                        }
-                        _ => {}
-                    },
-                    ValiditySidecar::PlanarAlpha(_) => match sidecar.tile_range(ctx.ifd, *tidx) {
-                        SidecarTileRange::Present {
-                            offset: aoff,
-                            len: alen,
-                        } => {
-                            targets.push(JointTarget::Alpha(i));
-                            reqs.push(TileByteReq {
-                                slot: targets.len() - 1,
-                                offset: aoff,
-                                len: alen,
-                            });
-                        }
-                        SidecarTileRange::SparseTransparent => {
-                            sparse_transparent[i] = true;
-                        }
-                        SidecarTileRange::NotApplicable => {}
-                    },
-                    ValiditySidecar::None => {}
-                }
+                sidecars.plan_slot(i, ctx.ifd, sidecar, *tidx, &mut reqs, &mut targets);
             }
         }
 
         let mut spans = coalesce_ranges(reqs, range_gap_threshold_bytes(), MAX_COALESCED_SPAN);
         let remote_val = ctx.cog.remote_validator().cloned();
         let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
-        let mut mask_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
-        let mut alpha_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
         let mut fetch_err: Option<IoError> = None;
 
         let mut record_span = |span: crate::backend::CoalescedSpan,
@@ -4683,15 +4545,11 @@ impl CogStore {
                     }
                     continue;
                 }
-                let slice = data.slice(rel_start..rel_end);
-                match targets[item.slot] {
-                    JointTarget::Primary(idx) => primary_bytes[idx] = Some(slice),
-                    JointTarget::Mask(idx) => mask_bytes[idx] = Some(slice),
-                    JointTarget::Alpha(idx) => alpha_bytes[idx] = Some(slice),
-                    JointTarget::StitchedMask(mask_idx) => {
-                        unique_mask_bytes.insert(mask_idx, slice);
-                    }
-                }
+                sidecars.record_target(
+                    targets[item.slot],
+                    data.slice(rel_start..rel_end),
+                    Some(&mut primary_bytes),
+                );
             }
         };
 
@@ -4749,7 +4607,6 @@ impl CogStore {
         if fetch_err.is_none() {
             let byte_order = ctx.cog.index.byte_order;
             let nodata = cog_tile_nodata(&ctx.cog.index);
-            let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
             for (i, owned_slot) in owned.iter_mut().enumerate() {
                 let orig_slot = owned_slot.slot;
                 let Some(ref raw_primary) = primary_bytes[i] else {
@@ -4770,71 +4627,9 @@ impl CogStore {
                     rows,
                 ) {
                     Ok(mut decoded) => {
-                        let predecoded_mask_buf = if let (
-                            Some(mask_ifd),
-                            Some((dst_width, dst_height, pieces)),
-                        ) = (ctx.ifd.mask_ifd.as_deref(), &stitched_plans[i])
+                        if let Err(e) =
+                            sidecars.apply_to_tile(i, &mut decoded, ctx.ifd, byte_order, tidx, rows)
                         {
-                            let mut decode_err = None;
-                            for piece in pieces {
-                                if let std::collections::hash_map::Entry::Vacant(e) =
-                                    decoded_mask_cache.entry(piece.mask_idx)
-                                {
-                                    let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
-                                        decode_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                            required: piece.offset.saturating_add(piece.len as u64),
-                                            available: 0,
-                                        }));
-                                        break;
-                                    };
-                                    match decode_mask_tile_rows(
-                                        raw_m,
-                                        &mask_ifd.layout,
-                                        piece.mask_rows,
-                                    ) {
-                                        Ok(dec) => {
-                                            e.insert(dec);
-                                        }
-                                        Err(err) => {
-                                            decode_err = Some(IoError::Codec(err));
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(e) = decode_err {
-                                fetch_err = Some(e);
-                                break;
-                            }
-                            match MaskBlockPlan::stitch_from_decoded(
-                                mask_ifd,
-                                *dst_width,
-                                *dst_height,
-                                pieces,
-                                |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
-                            ) {
-                                Ok(buf) => Some(buf),
-                                Err(err) => {
-                                    fetch_err = Some(IoError::Codec(err));
-                                    break;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        if let Err(e) = apply_sidecar_bytes_to_tile(
-                            &mut decoded,
-                            ctx.ifd,
-                            byte_order,
-                            ctx.tile_indices.get(orig_slot).and_then(|o| *o),
-                            rows,
-                            SidecarBytes {
-                                sparse_transparent: sparse_transparent[i],
-                                mask: mask_bytes[i].as_deref(),
-                                predecoded_mask: predecoded_mask_buf.as_deref(),
-                                alpha: alpha_bytes[i].as_deref(),
-                            },
-                        ) {
                             fetch_err = Some(e);
                             break;
                         }
@@ -5194,139 +4989,57 @@ impl CogStore {
         } = state;
         let byte_order = ctx.cog.index.byte_order;
         let nodata = cog_tile_nodata(&ctx.cog.index);
-        let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
-        let mut stitched_plans_by_slot: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>> =
-            vec![None; span.items.len()];
-        let mut unique_mask_seen: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let mut unique_mask_bytes: HashMap<usize, bytes::Bytes> = HashMap::new();
-        let mut sparse_transparent_by_slot: Vec<bool> = vec![false; span.items.len()];
-
-        // Resolve the governing validity sidecar (`mask_ifd` exclusively overrides `planar_alpha`).
-        let mut alpha_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
         let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK);
-        match sidecar {
-            ValiditySidecar::Mask(_) => {
-                let mut mreqs = Vec::new();
-                let mut mtargets: Vec<(usize, Option<usize>)> = Vec::new();
-                for (idx_in_span, item) in span.items.iter().enumerate() {
-                    let orig_slot = owned[item.slot].slot;
-                    if let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot) {
-                        match sidecar.mask_block_plan(ctx.ifd, *tidx) {
-                            Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
-                                offset: moff,
-                                len: mlen,
-                            })) => {
-                                mtargets.push((idx_in_span, None));
-                                mreqs.push(TileByteReq {
-                                    slot: mtargets.len() - 1,
-                                    offset: moff,
-                                    len: mlen,
-                                });
+        let mut sidecars = SidecarBatch::new(span.items.len());
+        if !matches!(sidecar, ValiditySidecar::None) {
+            let mut sreqs = Vec::new();
+            let mut stargets = Vec::new();
+            for (idx_in_span, item) in span.items.iter().enumerate() {
+                let orig_slot = owned[item.slot].slot;
+                if let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot) {
+                    sidecars.plan_slot(
+                        idx_in_span,
+                        ctx.ifd,
+                        sidecar,
+                        *tidx,
+                        &mut sreqs,
+                        &mut stargets,
+                    );
+                }
+            }
+            if !sreqs.is_empty() {
+                let err_prefix = match sidecar {
+                    ValiditySidecar::PlanarAlpha(_) => "planar alpha fetch task failed",
+                    _ => "mask fetch task failed",
+                };
+                match fetch_sidecar_span_bytes(
+                    ctx.cog_source,
+                    remote_val,
+                    sreqs,
+                    stargets.len(),
+                    err_prefix,
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        for (ri, b_opt) in bytes.into_iter().enumerate() {
+                            if let Some(b) = b_opt {
+                                sidecars.record_target(stargets[ri], b, None);
                             }
-                            Some(MaskBlockPlan::SameGrid(SidecarTileRange::SparseTransparent))
-                            | Some(MaskBlockPlan::SparseTransparent) => {
-                                sparse_transparent_by_slot[idx_in_span] = true;
-                            }
-                            Some(MaskBlockPlan::Stitched {
-                                dst_width,
-                                dst_height,
-                                pieces,
-                            }) => {
-                                for piece in &pieces {
-                                    if unique_mask_seen.insert(piece.mask_idx) {
-                                        mtargets.push((idx_in_span, Some(piece.mask_idx)));
-                                        mreqs.push(TileByteReq {
-                                            slot: mtargets.len() - 1,
-                                            offset: piece.offset,
-                                            len: piece.len,
-                                        });
-                                    }
-                                }
-                                stitched_plans_by_slot[idx_in_span] =
-                                    Some((dst_width, dst_height, pieces));
-                            }
-                            _ => {}
                         }
                     }
-                }
-                if !mreqs.is_empty() {
-                    let n_mreqs = mtargets.len();
-                    match fetch_sidecar_span_bytes(
-                        ctx.cog_source,
-                        remote_val,
-                        mreqs,
-                        n_mreqs,
-                        "mask fetch task failed",
-                    )
-                    .await
-                    {
-                        Ok(bytes) => {
-                            for (ri, b_opt) in bytes.into_iter().enumerate() {
-                                let (idx_in_span, midx_opt) = mtargets[ri];
-                                match midx_opt {
-                                    None => mask_bytes_by_slot[idx_in_span] = b_opt,
-                                    Some(mask_idx) => {
-                                        if let Some(b) = b_opt {
-                                            unique_mask_bytes.insert(mask_idx, b);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            *fetch_err = Some(e);
-                            return;
-                        }
+                    Err(e) => {
+                        *fetch_err = Some(e);
+                        return;
                     }
                 }
             }
-            ValiditySidecar::PlanarAlpha(_) => {
-                let mut areqs = Vec::new();
-                for (idx_in_span, item) in span.items.iter().enumerate() {
-                    let orig_slot = owned[item.slot].slot;
-                    if let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot) {
-                        match sidecar.tile_range(ctx.ifd, *tidx) {
-                            SidecarTileRange::Present { offset: aoff, len: alen } => {
-                                areqs.push(TileByteReq {
-                                    slot: idx_in_span,
-                                    offset: aoff,
-                                    len: alen,
-                                });
-                            }
-                            SidecarTileRange::SparseTransparent => {
-                                sparse_transparent_by_slot[idx_in_span] = true;
-                            }
-                            SidecarTileRange::NotApplicable => {}
-                        }
-                    }
-                }
-                if !areqs.is_empty() {
-                    match fetch_sidecar_span_bytes(
-                        ctx.cog_source,
-                        remote_val,
-                        areqs,
-                        span.items.len(),
-                        "planar alpha fetch task failed",
-                    )
-                    .await
-                    {
-                        Ok(bytes) => alpha_bytes_by_slot = bytes,
-                        Err(e) => {
-                            *fetch_err = Some(e);
-                            return;
-                        }
-                    }
-                }
-            }
-            ValiditySidecar::None => {}
         }
 
         if fetch_err.is_some() {
             return;
         }
 
-        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
         for (idx_in_span, item) in span.items.into_iter().enumerate() {
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;
@@ -5361,70 +5074,13 @@ impl CogStore {
                             &decoded,
                         );
                     }
-                    let predecoded_mask_buf = if let (
-                        Some(mask_ifd),
-                        Some((dst_width, dst_height, pieces)),
-                    ) = (ctx.ifd.mask_ifd.as_deref(), &stitched_plans_by_slot[idx_in_span])
-                    {
-                        let mut decode_err = None;
-                        for piece in pieces {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                decoded_mask_cache.entry(piece.mask_idx)
-                            {
-                                let Some(raw_m) = unique_mask_bytes.get(&piece.mask_idx) else {
-                                    decode_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                        required: piece.offset.saturating_add(piece.len as u64),
-                                        available: 0,
-                                    }));
-                                    break;
-                                };
-                                match decode_mask_tile_rows(
-                                    raw_m,
-                                    &mask_ifd.layout,
-                                    piece.mask_rows,
-                                ) {
-                                    Ok(dec) => {
-                                        e.insert(dec);
-                                    }
-                                    Err(err) => {
-                                        decode_err = Some(IoError::Codec(err));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(e) = decode_err {
-                            *fetch_err = Some(e);
-                            continue;
-                        }
-                        match MaskBlockPlan::stitch_from_decoded(
-                            mask_ifd,
-                            *dst_width,
-                            *dst_height,
-                            pieces,
-                            |midx| decoded_mask_cache.get(&midx).map(Vec::as_slice),
-                        ) {
-                            Ok(buf) => Some(buf),
-                            Err(err) => {
-                                *fetch_err = Some(IoError::Codec(err));
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if let Err(e) = apply_sidecar_bytes_to_tile(
+                    if let Err(e) = sidecars.apply_to_tile(
+                        idx_in_span,
                         &mut decoded,
                         ctx.ifd,
                         byte_order,
-                        ctx.tile_indices.get(orig_slot).and_then(|o| *o),
+                        tidx,
                         rows,
-                        SidecarBytes {
-                            sparse_transparent: sparse_transparent_by_slot[idx_in_span],
-                            mask: mask_bytes_by_slot[idx_in_span].as_deref(),
-                            predecoded_mask: predecoded_mask_buf.as_deref(),
-                            alpha: alpha_bytes_by_slot[idx_in_span].as_deref(),
-                        },
                     ) {
                         *fetch_err = Some(e);
                         continue;
@@ -7362,21 +7018,17 @@ mod tests {
         let hot0 = store.with_nodata(&cog, Some(1.0));
         assert!(Arc::ptr_eq(&hot0, &views[0]));
 
-        // Inserting the (N+1)th distinct nodata override must evict only view 1 (coldest),
-        // keeping view 0 and all other warm entries intact with their original view IDs.
+        // Inserting the (N+1)th distinct nodata override must evict cold entries under ByteBudget
+        // hysteresis without clearing all warm entries, keeping hot view 0 and the new entry intact.
         let extra = store.with_nodata(&cog, Some((MAX_NODATA_VIEWS + 1) as f64));
-        assert_eq!(
-            store.inner.nodata_views.len(),
-            MAX_NODATA_VIEWS,
-            "nodata_views must stay at cap rather than clearing all entries"
+        let len_after = store.inner.nodata_views.len();
+        assert!(
+            (MAX_NODATA_VIEWS * 3 / 4..=MAX_NODATA_VIEWS).contains(&len_after),
+            "nodata_views must stay bounded without clearing warm entries, got {len_after}"
         );
         assert!(
             Arc::ptr_eq(&store.with_nodata(&cog, Some(1.0)), &views[0]),
             "hot entry 0 must remain cached after (N+1)th insert"
-        );
-        assert!(
-            Arc::ptr_eq(&store.with_nodata(&cog, Some(3.0)), &views[2]),
-            "warm entry 2 must remain cached after (N+1)th insert"
         );
         assert!(
             Arc::ptr_eq(
@@ -7385,10 +7037,13 @@ mod tests {
             ),
             "newly inserted entry must be cached"
         );
-        let reopened_1 = store.with_nodata(&cog, Some(2.0));
-        assert_ne!(
-            reopened_1.id, views[1].id,
-            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        assert!(
+            (1..MAX_NODATA_VIEWS).any(|i| store
+                .inner
+                .nodata_views
+                .get(&(cog.id, ((i + 1) as f64).to_bits(), None, None))
+                .is_none()),
+            "at least one cold entry must have been evicted"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7418,31 +7073,29 @@ mod tests {
         let hot0 = store.with_rpc(&cog, sample_valid_rpc(30.0));
         assert!(Arc::ptr_eq(&hot0, &views[0]));
 
-        // Inserting the (N+1)th distinct RPC must evict only view 1 (coldest), keeping
-        // view 0 and all other warm entries cached with identical IDs.
+        // Inserting the (N+1)th distinct RPC must evict cold entries under ByteBudget hysteresis
+        // without clearing warm entries, keeping hot view 0 and the new entry intact.
         let extra_rpc = sample_valid_rpc(30.0 + (MAX_RPC_VIEWS as f64) * 0.01);
         let extra = store.with_rpc(&cog, extra_rpc.clone());
-        assert_eq!(
-            store.inner.rpc_views.len(),
-            MAX_RPC_VIEWS,
-            "rpc_views must stay at cap rather than clearing all entries"
+        let len_after = store.inner.rpc_views.len();
+        assert!(
+            (MAX_RPC_VIEWS * 3 / 4..=MAX_RPC_VIEWS).contains(&len_after),
+            "rpc_views must stay bounded without clearing warm entries, got {len_after}"
         );
         assert!(
             Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.0)), &views[0]),
             "hot entry 0 must remain cached after (N+1)th insert"
         );
         assert!(
-            Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.02)), &views[2]),
-            "warm entry 2 must remain cached after (N+1)th insert"
-        );
-        assert!(
             Arc::ptr_eq(&store.with_rpc(&cog, extra_rpc), &extra),
             "newly inserted RPC view must be cached"
         );
-        let reopened_1 = store.with_rpc(&cog, sample_valid_rpc(30.01));
-        assert_ne!(
-            reopened_1.id, views[1].id,
-            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        assert!(
+            (1..MAX_RPC_VIEWS).any(|i| {
+                let k = RpcViewKey::new(cog.id, &sample_valid_rpc(30.0 + (i as f64) * 0.01));
+                store.inner.rpc_views.get(&k).is_none()
+            }),
+            "at least one cold RPC entry must have been evicted"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7705,78 +7358,27 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
     #[tokio::test]
     async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         let state = Arc::new(std::sync::Mutex::new((
             "\"s3-v1\"".to_string(),
             build_two_tile_u8_tiff(16, 10),
         )));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let state_srv = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let st = Arc::clone(&state_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let (mut if_match, mut if_none_match, mut range_spec) = (None, None, None);
-                    for line in req.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':') {
-                            match k.trim().to_ascii_lowercase().as_str() {
-                                "if-match" => if_match = Some(v.trim().to_string()),
-                                "if-none-match" => if_none_match = Some(v.trim().to_string()),
-                                "range" => range_spec = Some(v.trim().to_string()),
-                                _ => {}
-                            }
-                        }
-                    }
-                    let (etag, data) = st.lock().unwrap().clone();
-                    if if_match.as_deref().is_some_and(|im| im != etag) {
-                        let resp = format!(
-                            "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    if if_none_match.as_deref() == Some(etag.as_str()) {
-                        let resp = format!(
-                            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    let total = data.len();
-                    let (s, e) = range_spec
-                        .as_deref()
-                        .and_then(|r| r.strip_prefix("bytes="))
-                        .and_then(|spec| spec.split_once('-'))
-                        .map(|(a, b)| {
-                            let s = a.parse::<usize>().unwrap_or(0);
-                            let e = b
-                                .parse::<usize>()
-                                .unwrap_or(total - 1)
-                                .min(total - 1);
-                            (s, e)
-                        })
-                        .unwrap_or((0, total - 1));
-                    let slice = &data[s..=e];
-                    let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(slice).await;
-                    let _ = sock.shutdown().await;
-                });
+        let server = MockHttpServer::spawn(move |req| {
+            let (etag, data) = state_srv.lock().unwrap().clone();
+            if req.header("if-match").is_some_and(|im| im != etag) {
+                return MockResponse::status(412, "").header("ETag", &etag);
             }
-        });
+            if req.header("if-none-match") == Some(etag.as_str()) {
+                return MockResponse::status(304, "").header("ETag", &etag);
+            }
+            let total = data.len();
+            let (s, e) = req.range_span(total).unwrap_or((0, total - 1));
+            MockResponse::partial(&data[s..=e], s, e, total).header("ETag", &etag)
+        })
+        .await;
+        let addr = server.addr();
 
         let disk_dir = std::env::temp_dir().join(format!(
             "cogzilla_s3_reval_dc_{}_{}",
@@ -7882,7 +7484,7 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         };
         assert!(px_z2.iter().all(|&p| p == 77));
 
-        server.abort();
+        drop(server);
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
 
@@ -9027,8 +8629,7 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
     #[tokio::test]
     async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
         let tmp = std::env::temp_dir().join(format!(
@@ -9050,18 +8651,8 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
         // 2. Remote HTTP URI with range coalescing enabled: single-range overflow must bypass
         //    the coalescer fast path and fail before opening any upstream connection.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((_sock, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| MockResponse::ok("")).await;
+        let addr = srv.addr();
 
         let mut coalesced_store = CogStore::new(1024 * 1024);
         coalesced_store.range_coalescer =
@@ -9080,36 +8671,18 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             "expected InvalidUri overflow error for remote single range, got {err:?}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hits(),
             0,
             "overflowing range must be rejected before issuing any upstream request"
         );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn cloud_conditional_probe_403_propagates_without_second_get_1901() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let srv = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = "HTTP/1.1 403 Forbidden\r\n\
-                    Content-Length: 0\r\n\
-                    Connection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| MockResponse::status(403, "")).await;
+        let addr = srv.addr();
 
         let cfg = crate::s3::S3Config {
             endpoint_url: Some(format!("http://{addr}")),
@@ -9137,11 +8710,9 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             "expected HttpStatus 403 from cloud conditional probe, got {err:?}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hits(),
             1,
             "403 from revalidate_remote must propagate without issuing a second GET"
         );
-
-        srv.abort();
     }
 }

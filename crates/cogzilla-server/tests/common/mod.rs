@@ -244,25 +244,155 @@ pub fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
     (width as u32, height as u32, rgba)
 }
 
-/// Decode a float32 NumPy `.npy` (v1 or v2) payload into a flat `Vec<f32>`.
-pub fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
+/// Parsed NumPy `.npy` (v1 or v2) payload.
+pub struct ParsedNpy<'a> {
+    pub header: &'a str,
+    pub descr: String,
+    pub shape: Vec<usize>,
+    pub body: &'a [u8],
+}
+
+impl ParsedNpy<'_> {
+    pub fn as_f32(&self) -> Vec<f32> {
+        assert!(
+            self.descr == "<f4" || self.descr == "float32",
+            "expected float32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    pub fn as_f64(&self) -> Vec<f64> {
+        assert!(
+            self.descr == "<f8" || self.descr == "float64",
+            "expected float64 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    pub fn as_i32(&self) -> Vec<i32> {
+        assert_eq!(
+            self.descr, "<i4",
+            "expected int32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    pub fn as_u32(&self) -> Vec<u32> {
+        assert_eq!(
+            self.descr, "<u4",
+            "expected uint32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+}
+
+/// Parse a NumPy `.npy` (v1 or v2) payload into its header, dtype descriptor, shape, and raw body.
+pub fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
+    assert!(
+        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
+        "response must start with \\x93NUMPY header (len={}, first16={:?})",
+        bytes.len(),
+        &bytes[..bytes.len().min(16)]
+    );
     let (hdr_len, start) = if bytes[6] == 1 {
-        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let n = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         (n, 10 + n)
     } else {
         let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         (n, 12 + n)
     };
-    let hdr = std::str::from_utf8(&bytes[start - hdr_len..start]).unwrap();
-    assert!(
-        hdr.contains("'<f4'") || hdr.contains("'float32'"),
-        "expected float32 NPY header, got {hdr}"
+    let header = std::str::from_utf8(&bytes[start - hdr_len..start]).expect("utf8 npy header");
+
+    let descr_key = "'descr': '";
+    let d_start = header.find(descr_key).expect("descr in npy header") + descr_key.len();
+    let d_end = d_start + header[d_start..].find('\'').expect("closing quote for descr");
+    let descr = header[d_start..d_end].to_string();
+
+    let shape_key = "'shape': (";
+    let s_start = header.find(shape_key).expect("shape in npy header") + shape_key.len();
+    let s_end = s_start + header[s_start..].find(')').expect("closing paren for shape");
+    let shape: Vec<usize> = header[s_start..s_end]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().expect("shape dim"))
+        .collect();
+
+    ParsedNpy {
+        header,
+        descr,
+        shape,
+        body: &bytes[start..],
+    }
+}
+
+/// Decode a float32 NumPy `.npy` (v1 or v2) payload into a flat `Vec<f32>`.
+pub fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
+    parse_npy(bytes).as_f32()
+}
+
+/// Decode a `(2, H, W)` `<f4` `.npy` payload into `(band0, mask)`.
+pub fn decode_npy_f32_2band(bytes: &[u8], expected_h: usize, expected_w: usize) -> (Vec<f32>, Vec<f32>) {
+    let npy = parse_npy(bytes);
+    assert_eq!(
+        npy.shape,
+        [2, expected_h, expected_w],
+        "unexpected NPY shape in header: {}",
+        npy.header
     );
-    bytes[start..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    let plane_len = expected_h * expected_w;
+    assert_eq!(npy.body.len(), 2 * plane_len * size_of::<f32>());
+    let vals = npy.as_f32();
+    (vals[..plane_len].to_vec(), vals[plane_len..].to_vec())
+}
+
+/// Decode band 0 of a 2-plane `|u1` `.npy` payload (`shape = (2, H, W)`).
+pub fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
+    let parsed = parse_npy(npy);
+    assert_eq!(
+        parsed.descr, "|u1",
+        "expected |u1 .npy response, got header: {}",
+        parsed.header
+    );
+    assert_eq!(parsed.body.len() % 2, 0, "expected (2, H, W) band+mask body");
+    parsed.body[..parsed.body.len() / 2].to_vec()
+}
+
+/// Element byte width for common `.npy` dtype descriptors.
+pub fn npy_elem_bytes(descr: &str) -> usize {
+    match descr {
+        "<i4" | "<u4" | "<f4" => 4,
+        "<i8" | "<u8" | "<f8" => 8,
+        other => panic!("unexpected npy descr: {other}"),
+    }
+}
+
+/// Decode a single little-endian `.npy` element as `f64`.
+pub fn read_npy_elem_as_f64(descr: &str, chunk: &[u8]) -> f64 {
+    match descr {
+        "<i4" => f64::from(i32::from_le_bytes(chunk.try_into().unwrap())),
+        "<u4" => f64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
+        "<f8" => f64::from_le_bytes(chunk.try_into().unwrap()),
+        "<i8" => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+        "<u8" => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+        other => panic!("unexpected npy descr: {other}"),
+    }
 }
 
 /// Write a Zarr v3 group `zarr.json`.
@@ -361,49 +491,38 @@ pub fn write_zarr_v3_f32_4326(
         px_h,
     } = grid;
     let (chunk_w, chunk_h) = chunk_size;
-    write_zarr_v3_group(dir, json!({}));
-    let arr_dir = dir.join(var);
-    fs::create_dir_all(&arr_dir).unwrap();
-    let arr_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [height, width],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_h, chunk_w] } },
-        "chunk_key_encoding": { "name": "default" },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "attributes": {
-            "_ARRAY_DIMENSIONS": ["y", "x"],
-            "crs": "EPSG:4326",
-            "transform": [px_w, 0.0, origin_lon, 0.0, -px_h, origin_lat]
-        }
-    });
-    fs::write(arr_dir.join("zarr.json"), serde_json::to_vec(&arr_meta).unwrap()).unwrap();
-
     let xs: Vec<f64> = (0..width).map(|i| origin_lon + (i as f64 + 0.5) * px_w).collect();
     let ys: Vec<f64> = (0..height).map(|i| origin_lat - (i as f64 + 0.5) * px_h).collect();
-    write_zarr_v3_coord_f64(dir, "x", "x", &xs, Some("degrees_east"));
-    write_zarr_v3_coord_f64(dir, "y", "y", &ys, Some("degrees_north"));
-
-    let ntx = width.div_ceil(chunk_w);
-    let nty = height.div_ceil(chunk_h);
-    for ty in 0..nty {
-        for tx in 0..ntx {
-            let chunk_path = arr_dir.join("c").join(ty.to_string()).join(tx.to_string());
-            fs::create_dir_all(chunk_path.parent().unwrap()).unwrap();
+    let mut b = cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+        .coord_f64("x", &xs, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .coord_f64("y", &ys, json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .array_meta(
+            var,
+            &[u64::from(height), u64::from(width)],
+            &[u64::from(chunk_h), u64::from(chunk_w)],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({
+                "_ARRAY_DIMENSIONS": ["y", "x"],
+                "crs": "EPSG:4326",
+                "transform": [px_w, 0.0, origin_lon, 0.0, -px_h, origin_lat]
+            }),
+        );
+    for ty in 0..height.div_ceil(chunk_h) {
+        for tx in 0..width.div_ceil(chunk_w) {
             let mut raw = Vec::with_capacity((chunk_w * chunk_h * 4) as usize);
             for py in 0..chunk_h {
                 for px in 0..chunk_w {
-                    let gx = tx * chunk_w + px;
-                    let gy = ty * chunk_h + py;
+                    let (gx, gy) = (tx * chunk_w + px, ty * chunk_h + py);
                     let v = if gx < width && gy < height { val_at(gx, gy) } else { f32::NAN };
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            fs::write(chunk_path, raw).unwrap();
+            b = b.chunk(var, &[ty as usize, tx as usize], raw);
         }
     }
+    b.write_to_dir(dir);
 }
 
 /// Write a minimal valid STAC Item JSON file referencing local GeoTIFF assets.

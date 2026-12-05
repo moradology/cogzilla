@@ -467,17 +467,6 @@ pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
     }
 }
 
-#[cfg(feature = "pgstac")]
-pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
-    let of_the_warp = parameter == "reproject";
-    match method {
-        "gauss" if of_the_warp => None,
-        "max" | "min" | "med" | "q1" | "q3" | "sum" if !of_the_warp => None,
-        "cubicspline" => None,
-        _ => parse_resample_mode(method),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,9 +832,9 @@ mod tests {
         assert_eq!(parse_resample_mode(""), None);
     }
 
-    #[cfg(feature = "pgstac")]
     #[test]
     fn parse_resample_mode_strict_enforces_parameter_specific_allowlists() {
+        use super::super::dialect::parse_resample_mode_strict;
         // cubicspline alias is rejected for both parameters, while cubic_spline is accepted
         assert_eq!(parse_resample_mode_strict("resampling", "cubicspline"), None);
         assert_eq!(parse_resample_mode_strict("reproject", "cubicspline"), None);

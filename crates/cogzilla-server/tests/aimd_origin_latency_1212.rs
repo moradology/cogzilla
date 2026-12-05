@@ -6,8 +6,6 @@
 
 mod common;
 
-use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,102 +13,37 @@ use std::time::Duration;
 use bytes::Bytes;
 use cogzilla_api::{AimdLimiter, TileEngine, handle_bytes_request};
 use cogzilla_io::CogStore;
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use common::GeoTiffBuilder;
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpListener;
+use hyper::{Request, StatusCode};
 
 struct DelayedOrigin {
-    addr: SocketAddr,
+    server: MockHttpServer,
     requests: Arc<AtomicUsize>,
-    _task: tokio::task::JoinHandle<()>,
 }
 
 impl DelayedOrigin {
     async fn start(payload: Bytes, delay: Duration) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind delayed origin");
-        let addr = listener.local_addr().expect("origin local_addr");
         let requests = Arc::new(AtomicUsize::new(0));
         let reqs_bg = Arc::clone(&requests);
-
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let payload = payload.clone();
-                let reqs_conn = Arc::clone(&reqs_bg);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let payload = payload.clone();
-                        let reqs_req = Arc::clone(&reqs_conn);
-                        async move {
-                            reqs_req.fetch_add(1, Ordering::Relaxed);
-                            tokio::time::sleep(delay).await;
-                            let total = payload.len();
-                            if let Some(range_hdr) =
-                                req.headers().get(RANGE).and_then(|v| v.to_str().ok())
-                                && let Some(spec) = range_hdr.strip_prefix("bytes=")
-                                && let Some((s, e)) = spec.split_once('-')
-                                && let Ok(start) = s.parse::<usize>()
-                            {
-                                let end = e
-                                    .parse::<usize>()
-                                    .unwrap_or(total.saturating_sub(1))
-                                    .min(total.saturating_sub(1));
-                                let slice = if start <= end && start < total {
-                                    payload.slice(start..=end)
-                                } else {
-                                    Bytes::new()
-                                };
-                                let mut resp = Response::new(Full::new(slice.clone()));
-                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                let h = resp.headers_mut();
-                                h.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-                                h.insert(
-                                    CONTENT_RANGE,
-                                    format!("bytes {start}-{end}/{total}").parse().unwrap(),
-                                );
-                                h.insert(CONTENT_LENGTH, slice.len().to_string().parse().unwrap());
-                                h.insert(CONTENT_TYPE, "image/tiff".parse().unwrap());
-                                h.insert(ETAG, "\"delay-origin-v1\"".parse().unwrap());
-                                return Ok::<_, Infallible>(resp);
-                            }
-
-                            let mut resp = Response::new(Full::new(payload.clone()));
-                            *resp.status_mut() = StatusCode::OK;
-                            let h = resp.headers_mut();
-                            h.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-                            h.insert(CONTENT_LENGTH, total.to_string().parse().unwrap());
-                            h.insert(CONTENT_TYPE, "image/tiff".parse().unwrap());
-                            h.insert(ETAG, "\"delay-origin-v1\"".parse().unwrap());
-                            Ok::<_, Infallible>(resp)
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, svc)
-                        .await;
-                });
+        let server = MockHttpServer::spawn_async(move |req| {
+            let payload = payload.clone();
+            let reqs_req = Arc::clone(&reqs_bg);
+            async move {
+                reqs_req.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(delay).await;
+                MockResponse::range_bytes(&req, &payload)
+                    .header("Content-Type", "image/tiff")
+                    .header("ETag", "\"delay-origin-v1\"")
             }
-        });
-
-        Self {
-            addr,
-            requests,
-            _task: task,
-        }
+        })
+        .await;
+        Self { server, requests }
     }
 
     fn url(&self) -> String {
-        format!("http://{}/scene.tif", self.addr)
+        format!("{}/scene.tif", self.server.url())
     }
 }
 

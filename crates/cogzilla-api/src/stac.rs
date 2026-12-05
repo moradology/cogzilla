@@ -9,8 +9,9 @@ use cogzilla_tiler::stac::native_assets::{
 
 pub(crate) use cogzilla_tiler::stac::native_assets::{
     NativeResolvedAssets as ResolvedAssets, NativeStacAsset as StacRasterAsset,
-    finalize_multi_epoch_expr_native as finalize_multi_epoch_expr,
+    NativeZarrOpenOpts as StacZarrOpenOpts,
 };
+pub(crate) use cogzilla_tiler::stac::{finalize_multi_epoch_expr, multi_epoch_slot_epochs};
 pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
 pub use crate::api::list_colormaps_json;
 pub use cogzilla_tiler::stac::{
@@ -58,31 +59,6 @@ pub use cogzilla_tiler::stac::{
     get_colormap_image, get_colormap_json, get_colormap_png, select_stac_asset_names,
 };
 pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
-#[cfg(feature = "pgstac")]
-pub(crate) use cogzilla_tiler::stac::inspect_temporal_window_expr;
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StacZarrOpenOpts<'a> {
-    pub(crate) top_variable: Option<&'a str>,
-    pub(crate) top_group: Option<&'a str>,
-    pub(crate) top_sel: &'a [String],
-    pub(crate) decode_times: bool,
-    pub(crate) nodata: Option<f64>,
-    pub(crate) require_pinned: bool,
-}
-
-impl Default for StacZarrOpenOpts<'_> {
-    fn default() -> Self {
-        Self {
-            top_variable: None,
-            top_group: None,
-            top_sel: &[],
-            decode_times: true,
-            nodata: None,
-            require_pinned: false,
-        }
-    }
-}
 
 pub(crate) async fn resolve_stac_assets_poly(
     engine: &TileEngine,
@@ -92,34 +68,17 @@ pub(crate) async fn resolve_stac_assets_poly(
     expr_raw: Option<&str>,
     opts: &StacZarrOpenOpts<'_>,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
+    let caches = crate::http::zarr::zarr_caches_for_store(&engine.store);
     resolve_stac_assets_with_zarr(
         &engine.store,
+        &caches,
         item,
         requested_assets,
         slot_zarr_opts,
-        opts.top_variable,
-        opts.top_group,
-        opts.top_sel,
-        opts.decode_times,
         expr_raw,
-        opts.nodata,
-        opts.require_pinned,
-        |store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>, sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool| async move {
-            crate::http::zarr::open_zarr_asset(
-                &store,
-                &href,
-                &crate::http::zarr::ZarrOpenOpts {
-                    variable_hint: v.as_deref(),
-                    group_hint: g.as_deref(),
-                    sel: &sel,
-                    bidx_0based: bidx,
-                    decode_times,
-                    cube_vars_hint: cube_hint.as_deref(),
-                    require_pinned,
-                },
-            ).await
-        },
-    ).await
+        opts,
+    )
+    .await
 }
 
 pub async fn resolve_stac_assets(
@@ -151,37 +110,8 @@ pub(crate) async fn open_multi_epoch_assets(
     plan: &MultiEpochPlan,
     opts: &StacZarrOpenOpts<'_>,
 ) -> Result<ResolvedAssets, EngineError> {
-    open_multi_epoch_assets_with_zarr(
-        &engine.store,
-        items,
-        plan,
-        opts.top_variable,
-        opts.top_group,
-        opts.top_sel,
-        opts.decode_times,
-        opts.nodata,
-        opts.require_pinned,
-        |store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>, sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool| async move {
-            crate::http::zarr::open_zarr_asset(
-                &store,
-                &href,
-                &crate::http::zarr::ZarrOpenOpts {
-                    variable_hint: v.as_deref(),
-                    group_hint: g.as_deref(),
-                    sel: &sel,
-                    bidx_0based: bidx,
-                    decode_times,
-                    cube_vars_hint: cube_hint.as_deref(),
-                    require_pinned,
-                },
-            ).await
-        },
-    ).await
-}
-
-pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_assets: &[StacRasterAsset], asset_as_band: bool) -> Vec<usize> {
-    let tiler_assets: Vec<_> = pre_expansion_assets.iter().map(StacRasterAsset::to_tiler_asset).collect();
-    cogzilla_tiler::stac::multi_epoch_slot_epochs(plan, &tiler_assets, asset_as_band)
+    let caches = crate::http::zarr::zarr_caches_for_store(&engine.store);
+    open_multi_epoch_assets_with_zarr(&engine.store, &caches, items, plan, opts).await
 }
 
 pub fn list_tms_json(host: &str) -> serde_json::Value { crate::api::list_all_tms_json(host) }

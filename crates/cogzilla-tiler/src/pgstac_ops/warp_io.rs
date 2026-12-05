@@ -187,17 +187,91 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     }))
 }
 
-/// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
-/// read the way GDAL's nearest-neighbour warp reads it.
-pub async fn warp_nearest<S: CogBlockStore>(
+pub(crate) trait PlaneFloat: Copy + Send + Sync + 'static {
+    const NAN: Self;
+    const RAW_FORMAT: OutputFormat;
+    const USE_RASTER_PLANES_FAST_PATH: bool;
+    fn is_nan(self) -> bool;
+    fn to_f64(self) -> f64;
+    fn from_f64(v: f64) -> Self;
+    fn own_nodata(cog: &OpenedCog, own_f64: Option<f64>) -> Option<Self>;
+    fn sample_checked(src: &cogzilla_kernel::BandSource<'_>, col: i32, row: i32) -> Self;
+    fn decode_raw_plane(raw: &[u8], pixels: usize) -> Result<Vec<Self>, TilerError>;
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>>;
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>>;
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError>;
+}
+
+impl PlaneFloat for f32 {
+    const NAN: Self = f32::NAN;
+    const RAW_FORMAT: OutputFormat = OutputFormat::RawF32;
+    const USE_RASTER_PLANES_FAST_PATH: bool = true;
+    #[inline] fn is_nan(self) -> bool { f32::is_nan(self) }
+    #[inline] fn to_f64(self) -> f64 { f64::from(self) }
+    #[inline] fn from_f64(v: f64) -> Self { v as f32 }
+    #[inline] fn own_nodata(cog: &OpenedCog, _own_f64: Option<f64>) -> Option<Self> {
+        cog.index.nodata.filter(|n| !n.is_nan())
+    }
+    #[inline] fn sample_checked(src: &cogzilla_kernel::BandSource<'_>, col: i32, row: i32) -> Self {
+        src.sample_checked(col, row)
+    }
+    fn decode_raw_plane(raw: &[u8], pixels: usize) -> Result<Vec<Self>, TilerError> {
+        if raw.len() != pixels * 4 {
+            return Err(TilerError::BadRequest("unexpected array size from the renderer".into()));
+        }
+        Ok(f32s(raw))
+    }
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>> { planes }
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>> {
+        super::warp_math::in_raster_type(planes, sample_type, unscale)
+    }
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError> {
+        super::warp_math::band_math(expr, planes)
+    }
+}
+
+impl PlaneFloat for f64 {
+    const NAN: Self = f64::NAN;
+    const RAW_FORMAT: OutputFormat = OutputFormat::RawF64;
+    const USE_RASTER_PLANES_FAST_PATH: bool = false;
+    #[inline] fn is_nan(self) -> bool { f64::is_nan(self) }
+    #[inline] fn to_f64(self) -> f64 { self }
+    #[inline] fn from_f64(v: f64) -> Self { v }
+    #[inline] fn own_nodata(_cog: &OpenedCog, own_f64: Option<f64>) -> Option<Self> {
+        own_f64.filter(|n| !n.is_nan())
+    }
+    #[inline] fn sample_checked(src: &cogzilla_kernel::BandSource<'_>, col: i32, row: i32) -> Self {
+        src.sample_f64_checked(col, row)
+    }
+    fn decode_raw_plane(raw: &[u8], pixels: usize) -> Result<Vec<Self>, TilerError> {
+        if raw.len() == pixels * 8 {
+            Ok(f64s(raw))
+        } else if raw.len() == pixels * 4 {
+            Ok(f32s(raw).into_iter().map(f64::from).collect())
+        } else {
+            Err(TilerError::BadRequest("unexpected array size from the renderer".into()))
+        }
+    }
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>> {
+        planes.into_iter().map(|p| p.into_iter().map(f64::from).collect()).collect()
+    }
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>> {
+        super::warp_math::in_raster_type_f64(planes, sample_type, unscale)
+    }
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError> {
+        super::warp_math::band_math_f64(expr, planes)
+    }
+}
+
+pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &WarpNearestParams<'_>,
-) -> Result<Vec<Vec<f32>>, TilerError> {
+) -> Result<Vec<Vec<T>>, TilerError> {
     let (width, height) = p.size;
     let Some(prep) = prepare_warp_nearest(tiler, p).await? else {
         let bands = p.cog.index.full_res().samples_per_pixel as usize;
         let read = |band: usize| p.only.is_empty() || p.only.contains(&(band as u16 + 1));
-        return Ok((0..bands).map(|b| if read(b) { vec![f32::NAN; width * height] } else { Vec::new() }).collect());
+        return Ok((0..bands).map(|b| if read(b) { vec![T::NAN; width * height] } else { Vec::new() }).collect());
     };
     let (cog_for_planes, unscale, nodata, pool) = (p.cog.clone(), p.unscale, p.nodata, p.pool);
     let work = move || {
@@ -224,33 +298,24 @@ pub async fn warp_nearest<S: CogBlockStore>(
                 tx0, ty0, grid_w, grid_h, &blocks,
             );
             if unscale && post_nodata.is_none() {
-                let scale = cog.index.band_scale_f64(band);
-                let offset = cog.index.band_offset_f64(band);
-                source = source.with_scale_offset_f64(scale, offset);
+                source = source.with_scale_offset_f64(cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
             }
-            planes.push(cells.iter().map(|&(col, row)| source.sample_checked(col, row)).collect::<Vec<f32>>());
+            planes.push(cells.iter().map(|&(col, row)| T::sample_checked(&source, col, row)).collect());
         }
         if let Some(named) = post_nodata {
-            let own = cog.index.nodata.filter(|n| !n.is_nan());
+            let own = T::own_nodata(&cog, own_f64);
             for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
                 for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
-                    if col < 0 {
-                        continue;
-                    }
-                    if let (true, Some(own)) = (v.is_nan(), own) {
-                        *v = own;
-                    }
-                    if f64::from(*v) == named {
-                        *v = f32::NAN;
-                    }
+                    if col < 0 { continue; }
+                    if let (true, Some(own)) = (v.is_nan(), own) { *v = own; }
+                    if v.to_f64() == named { *v = T::NAN; }
                 }
             }
             if unscale {
                 for (band, plane) in planes.iter_mut().enumerate() {
-                    let scale = cog.index.band_scale_f64(band);
-                    let offset = cog.index.band_offset_f64(band);
+                    let (scale, offset) = (cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
                     if scale != 1.0 || offset != 0.0 {
-                        plane.iter_mut().for_each(|v| *v = (f64::from(*v) * scale + offset) as f32);
+                        plane.iter_mut().for_each(|v| *v = T::from_f64(v.to_f64() * scale + offset));
                     }
                 }
             }
@@ -260,77 +325,22 @@ pub async fn warp_nearest<S: CogBlockStore>(
     Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
 }
 
+/// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
+/// read the way GDAL's nearest-neighbour warp reads it.
+pub async fn warp_nearest<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    p: &WarpNearestParams<'_>,
+) -> Result<Vec<Vec<f32>>, TilerError> {
+    warp_nearest_typed::<f32, S>(tiler, p).await
+}
+
 /// `f64` twin of [`warp_nearest`], preserving full precision for wide integer (`int32`, `uint32`,
 /// `int64`, `uint64`) and `float64` rasters.
 pub async fn warp_nearest_f64<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &WarpNearestParams<'_>,
 ) -> Result<Vec<Vec<f64>>, TilerError> {
-    let (width, height) = p.size;
-    let Some(prep) = prepare_warp_nearest(tiler, p).await? else {
-        let bands = p.cog.index.full_res().samples_per_pixel as usize;
-        let read = |band: usize| p.only.is_empty() || p.only.contains(&(band as u16 + 1));
-        return Ok((0..bands).map(|b| if read(b) { vec![f64::NAN; width * height] } else { Vec::new() }).collect());
-    };
-    let (cog_for_planes, unscale, nodata, pool) = (p.cog.clone(), p.unscale, p.nodata, p.pool);
-    let work = move || {
-        let WarpNearestPrepared { level, bands, planar, tx0, ty0, grid_w, grid_h, cells, tiles, skip } = prep;
-        let cog = cog_for_planes;
-        let ifd = &cog.index.ifds[level];
-        let own_f64 = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
-        let post_nodata = nodata.filter(|&named| {
-            !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
-        });
-        let mut planes = Vec::with_capacity(bands);
-        for band in 0..bands {
-            if !skip.is_empty() && skip[band] {
-                planes.push(Vec::new());
-                continue;
-            }
-            let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = if planar {
-                tiles[band].iter().map(|t| t.as_ref().and_then(|t| t.bands.first())).collect()
-            } else {
-                tiles[0].iter().map(|t| t.as_ref().and_then(|t| t.bands.get(band))).collect()
-            };
-            let mut source = cogzilla_kernel::BandSource::new(
-                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                tx0, ty0, grid_w, grid_h, &blocks,
-            );
-            if unscale && post_nodata.is_none() {
-                let scale = cog.index.band_scale_f64(band);
-                let offset = cog.index.band_offset_f64(band);
-                source = source.with_scale_offset_f64(scale, offset);
-            }
-            planes.push(cells.iter().map(|&(col, row)| source.sample_f64_checked(col, row)).collect::<Vec<f64>>());
-        }
-        if let Some(named) = post_nodata {
-            let own = own_f64.filter(|n| !n.is_nan());
-            for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
-                for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
-                    if col < 0 {
-                        continue;
-                    }
-                    if let (true, Some(own)) = (v.is_nan(), own) {
-                        *v = own;
-                    }
-                    if *v == named {
-                        *v = f64::NAN;
-                    }
-                }
-            }
-            if unscale {
-                for (band, plane) in planes.iter_mut().enumerate() {
-                    let scale = cog.index.band_scale_f64(band);
-                    let offset = cog.index.band_offset_f64(band);
-                    if scale != 1.0 || offset != 0.0 {
-                        plane.iter_mut().for_each(|v| *v = *v * scale + offset);
-                    }
-                }
-            }
-        }
-        planes
-    };
-    Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
+    warp_nearest_typed::<f64, S>(tiler, p).await
 }
 
 /// Parameters for [`resampled_planes`].
@@ -347,21 +357,12 @@ pub struct ResampledPlanesParams<'a> {
     pub nodata: Option<f64>,
 }
 
-/// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.
-pub async fn resampled_planes<S: CogBlockStore>(
+pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &ResampledPlanesParams<'_>,
-) -> Result<Vec<Vec<f32>>, TilerError> {
+) -> Result<Vec<Vec<T>>, TilerError> {
     let ResampledPlanesParams {
-        cog,
-        bounds,
-        mercator,
-        size: (width, height),
-        bands,
-        shape,
-        resample,
-        unscale,
-        nodata,
+        cog, bounds, mercator, size: (width, height), bands, shape, resample, unscale, nodata,
     } = *p;
     let mut planes = Vec::with_capacity(bands.len());
     let cogs = std::slice::from_ref(cog);
@@ -386,7 +387,7 @@ pub async fn resampled_planes<S: CogBlockStore>(
                     poly_mask: None,
                     bands: &one,
                     resample,
-                    format: OutputFormat::RawF32,
+                    format: T::RAW_FORMAT,
                     nodata_override: nodata,
                     custom_lut: None,
                     color_formula: None,
@@ -397,14 +398,23 @@ pub async fn resampled_planes<S: CogBlockStore>(
             )
             .await?
         } else {
-            render_wgs84_bbox_with_ortho(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale, &ortho).await?
+            render_wgs84_bbox_with_ortho(
+                tiler, cogs, bounds, w, h, shape, &one, resample, T::RAW_FORMAT,
+                nodata, None, None, shape.is_some(), unscale, &ortho,
+            )
+            .await?
         };
-        if raw.len() != width * height * 4 {
-            return Err(TilerError::BadRequest("unexpected array size from the renderer".into()));
-        }
-        planes.push(f32s(&raw));
+        planes.push(T::decode_raw_plane(&raw, width * height)?);
     }
     Ok(planes)
+}
+
+/// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.
+pub async fn resampled_planes<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    p: &ResampledPlanesParams<'_>,
+) -> Result<Vec<Vec<f32>>, TilerError> {
+    resampled_planes_typed::<f32, S>(tiler, p).await
 }
 
 /// `f64` twin of [`resampled_planes`], requesting `OutputFormat::RawF64` from the shared renderer
@@ -413,62 +423,7 @@ pub async fn resampled_planes_f64<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &ResampledPlanesParams<'_>,
 ) -> Result<Vec<Vec<f64>>, TilerError> {
-    let ResampledPlanesParams {
-        cog,
-        bounds,
-        mercator,
-        size: (width, height),
-        bands,
-        shape,
-        resample,
-        unscale,
-        nodata,
-    } = *p;
-    let mut planes = Vec::with_capacity(bands.len());
-    let cogs = std::slice::from_ref(cog);
-    let (w, h) = (width as u32, height as u32);
-    for band in bands {
-        let one = BandRequest::Single {
-            band_1based: *band,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        };
-        let ortho = OrthoOptions::default();
-        let raw = if mercator {
-            render_mercator_bbox_with_ortho(
-                tiler,
-                cogs,
-                &crate::bbox::BboxBandRenderRequest {
-                    bbox: bounds,
-                    dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
-                    native_preview: false,
-                    width: w,
-                    height: h,
-                    poly_mask: None,
-                    bands: &one,
-                    resample,
-                    format: OutputFormat::RawF64,
-                    nodata_override: nodata,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask: false,
-                    unscale,
-                    ortho: &ortho,
-                },
-            )
-            .await?
-        } else {
-            render_wgs84_bbox_with_ortho(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF64, nodata, None, None, shape.is_some(), unscale, &ortho).await?
-        };
-        if raw.len() == width * height * 8 {
-            planes.push(f64s(&raw));
-        } else if raw.len() == width * height * 4 {
-            planes.push(f32s(&raw).into_iter().map(f64::from).collect());
-        } else {
-            return Err(TilerError::BadRequest("unexpected array size from the renderer".into()));
-        }
-    }
-    Ok(planes)
+    resampled_planes_typed::<f64, S>(tiler, p).await
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -928,91 +883,16 @@ mod tests {
         tile_offsets: Vec<u64>,
         tile_byte_counts: Vec<u32>,
     ) -> Arc<OpenedCog> {
-        use cogzilla_tiff::{
-            Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta,
-            PlanarConfig, Predictor,
-        };
-        let res_x = (bbox[2] - bbox[0]) / f64::from(width);
-        let res_y = (bbox[3] - bbox[1]) / f64::from(height);
-        let pixel_to_crs = Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: bbox[0],
-            d: 0.0,
-            e: -res_y,
-            f: bbox[3],
-        };
-        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
-        let tiles_across = width.div_ceil(tile_width);
-        let tiles_down = height.div_ceil(tile_height);
-        let ifd = IfdMeta {
-            width,
-            height,
-            tile_width,
-            tile_height,
-            tiles_across,
-            tiles_down,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: bands,
-            planar_config: PlanarConfig::Planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: if bands >= 3 { 2 } else { 1 },
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width,
-                tile_height,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: bands,
-                planar_config: PlanarConfig::Planar,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: if bands >= 3 { 2 } else { 1 },
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: tile_offsets.into_boxed_slice(),
-            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
-        };
-        let n_bands = usize::from(bands);
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys: GeoKeys {
-                model_type: Some(2),
-                geographic_type: Some(4326),
-                ..GeoKeys::default()
-            },
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; n_bands],
-            offsets: vec![0.0; n_bands],
-            scales_f64: vec![1.0; n_bands],
-            offsets_f64: vec![0.0; n_bands],
-            band_metadata: vec![Vec::new(); n_bands],
-            band_descriptions: vec![String::new(); n_bands],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        use cogzilla_tiff::PlanarConfig;
+        use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+        let ifd = IfdMetaBuilder::new(width, height)
+            .tile_size(tile_width, tile_height)
+            .bands(bands)
+            .planar(PlanarConfig::Planar)
+            .bbox(bbox)
+            .offsets_and_counts(tile_offsets, tile_byte_counts)
+            .build();
+        let index = CogIndexBuilder::from_ifd(ifd).epsg(4326).build();
         Arc::new(OpenedCog::from_index(id, uri, index))
     }
 

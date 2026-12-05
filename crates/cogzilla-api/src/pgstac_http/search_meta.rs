@@ -311,20 +311,14 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
 }
 
 /// Rows and columns of Web Mercator tiles that touch `bounds` at zoom `z`,
-/// handling antimeridian-crossing bounds via `cogzilla-tms`.
+/// handling antimeridian-crossing bounds via `cogzilla-tms` (with a zoom 25–30 fallback).
 pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
+    use crate::api::ogc_docs::{tile_matrix_limit_json, tile_matrix_limits_json};
     if let Ok(zu8) = u8::try_from(z)
         && let Some(tms) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
         && let Some(m) = tms.matrix(zu8)
     {
-        let (min_col, max_col, min_row, max_row) = tms.tile_limits_for_wgs84_bounds(m, bounds);
-        return json!({
-            "tileMatrix": m.id,
-            "minTileRow": min_row,
-            "maxTileRow": max_row,
-            "minTileCol": min_col,
-            "maxTileCol": max_col,
-        });
+        return tile_matrix_limits_json(tms, m, bounds);
     }
     const EPS: f64 = 1e-11;
     const MAX_LAT: f64 = cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT;
@@ -342,21 +336,31 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
     } else {
         (col(bounds[0]), col(bounds[2] - EPS))
     };
-    json!({
-        "tileMatrix": z.to_string(),
-        "minTileRow": row(bounds[3]),
-        "maxTileRow": row(bounds[1] + EPS),
-        "minTileCol": min_col,
-        "maxTileCol": max_col,
-    })
+    tile_matrix_limit_json(&z.to_string(), (min_col, max_col, row(bounds[3]), row(bounds[1] + EPS)))
 }
 
-pub fn bounding_box(bounds: [f64; 4]) -> Value {
-    json!({
-        "lowerLeft": [bounds[0], bounds[1]],
-        "upperRight": [bounds[2], bounds[3]],
-        "crs": "http://www.opengis.net/def/crs/EPSG/0/4326"
-    })
+/// Compute `tileMatrixSetLimits` JSON entries for a pgSTAC tileset over `minzoom..=maxzoom`.
+pub fn pgstac_tile_matrix_set_limits(
+    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    minzoom: i64,
+    maxzoom: i64,
+    bounds: [f64; 4],
+) -> Vec<Value> {
+    let lo = minzoom.clamp(0, 30);
+    let hi = maxzoom.clamp(0, 30);
+    if tms_def.id == "WebMercatorQuad" {
+        return (lo..=hi).map(|z| tile_limits(z, bounds)).collect();
+    }
+    tms_def
+        .matrices
+        .iter()
+        .filter_map(|m| {
+            let z = m.id.parse::<i64>().ok()?;
+            (lo..=hi)
+                .contains(&z)
+                .then(|| crate::api::ogc_docs::tile_matrix_limits_json(tms_def, m, bounds))
+        })
+        .collect()
 }
 
 /// Parameters for [`render_wmts_xml`].
@@ -818,10 +822,20 @@ mod tests {
         assert_eq!(high["tileMatrix"], "26");
         assert!(high["minTileCol"].as_u64().unwrap() <= high["maxTileCol"].as_u64().unwrap());
 
-        let bb = bounding_box([-10.0, 20.0, 30.0, 40.0]);
-        assert_eq!(bb["lowerLeft"], json!([-10.0, 20.0]));
-        assert_eq!(bb["upperRight"], json!([30.0, 40.0]));
-        assert_eq!(bb["crs"], "http://www.opengis.net/def/crs/EPSG/0/4326");
+        // Transition across registry max (24) into fallback (25..=26), clamp >30, and non-WebMercator TMS
+        let wmq = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
+        let trans = pgstac_tile_matrix_set_limits(wmq, 24, 26, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(trans.len(), 3);
+        assert_eq!((&trans[0]["tileMatrix"], &trans[2]["tileMatrix"]), (&json!("24"), &json!("26")));
+        let clamped = pgstac_tile_matrix_set_limits(wmq, 30, 35, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped[0]["tileMatrix"], "30");
+        assert!(pgstac_tile_matrix_set_limits(wmq, 10, 5, [0.0, 0.0, 1.0, 1.0]).is_empty());
+
+        let crs84 = cogzilla_tiler::deps::tms::lookup_tms("WorldCRS84Quad").unwrap();
+        let non_wm = pgstac_tile_matrix_set_limits(crs84, 0, 1, [-10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(non_wm.len(), 2);
+        assert_eq!(non_wm[0]["tileMatrix"], "0");
     }
 
     #[test]

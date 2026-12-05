@@ -559,7 +559,30 @@ pub(crate) struct XyzFastPathCheck<'a> {
     pub(crate) mosaic_mode: bool,
 }
 
-impl XyzFastPathCheck<'_> {
+impl<'a> XyzFastPathCheck<'a> {
+    /// Build a fast-path eligibility check directly from a `RenderPlan`.
+    pub(crate) fn from_plan(
+        plan: &'a RenderPlan,
+        format: OutputFormat,
+        tile_size: u32,
+        has_nodata_override: bool,
+        mosaic_mode: bool,
+    ) -> Self {
+        Self {
+            style: &plan.style,
+            format,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            tile_size,
+            has_buffer: plan.buffer_px != 0,
+            has_nodata_override,
+            has_custom_colormap: plan.custom_colormap.is_some(),
+            has_color_formula: plan.color_formula.is_some(),
+            return_mask: plan.return_mask,
+            mosaic_mode,
+        }
+    }
+
     /// Returns `true` when the fused WebMercator XYZ tile fast path can render this
     /// request with bit-for-bit parity against the general CRS bbox path.
     pub(crate) fn can_use_fast_path(&self) -> bool {
@@ -946,7 +969,7 @@ mod tests {
     use crate::profile::{DEFAULT_PROFILE_SAMPLES, ProfileParams, ProfileSampling};
     #[cfg(feature = "stac")]
     use crate::stac::{AssetFormat, EpochFootprintMode};
-    use crate::vector::{VectorExtractMode as VecExtractMode, VectorTileFormat};
+    use crate::vector::VectorTileFormat;
     #[cfg(feature = "zarr")]
     use crate::zarr::{ZarrCaches, ZarrOpenOpts};
     use crate::zonal_grid::Bins;
@@ -1006,15 +1029,6 @@ mod tests {
             assert_eq!(mode.to_string().parse::<VectorExtractMode>().unwrap(), mode);
         }
         assert!("bogus".parse::<VectorExtractMode>().unwrap_err().to_string().contains("contours"));
-
-        for mode in [
-            VecExtractMode::Contours,
-            VecExtractMode::Isobands,
-            VecExtractMode::Polygonize,
-        ] {
-            assert_eq!(mode.to_string().parse::<VecExtractMode>().unwrap(), mode);
-        }
-        assert!("bogus".parse::<VecExtractMode>().unwrap_err().to_string().contains("contours"));
 
         for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
             assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);

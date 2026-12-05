@@ -892,70 +892,41 @@ pub fn validate_dynamic_mosaic_tile_urls(z: u8, urls: &[String]) -> Result<(), T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{PARQUET_MAGIC, PhysicalType, Repetition};
+    use cogzilla_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
+    use cogzilla_parquet::{PhysicalType, Repetition};
 
     fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
-        let mut pfile = Vec::from(*PARQUET_MAGIC);
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0;
-        fmd.write_i32_field(&mut fl, 1, 2);
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 11);
-        let write_group = |w: &mut CompactWriter, name: &str, rep: Repetition, kids: i32| {
-            let mut l = 0;
-            w.write_i32_field(&mut l, 3, rep as i32);
-            w.write_str_field(&mut l, 4, name);
-            w.write_i32_field(&mut l, 5, kids);
-            w.write_stop();
-        };
-        let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType, rep: Repetition| {
-            let mut l = 0;
-            w.write_i32_field(&mut l, 1, pt as i32);
-            w.write_i32_field(&mut l, 3, rep as i32);
-            w.write_str_field(&mut l, 4, name);
-            w.write_stop();
-        };
-        write_group(&mut fmd, "schema", Repetition::Required, 2);
-        write_group(&mut fmd, "bbox", Repetition::Required, 4);
-        write_leaf(&mut fmd, "xmin", PhysicalType::Double, Repetition::Required);
-        write_leaf(&mut fmd, "ymin", PhysicalType::Double, Repetition::Required);
-        write_leaf(&mut fmd, "xmax", PhysicalType::Double, Repetition::Required);
-        write_leaf(&mut fmd, "ymax", PhysicalType::Double, Repetition::Required);
-        write_group(&mut fmd, "assets", Repetition::Optional, 1);
-        write_group(&mut fmd, "key_value", Repetition::Repeated, 2);
-        write_leaf(&mut fmd, "key", PhysicalType::ByteArray, Repetition::Required);
-        write_group(&mut fmd, "value", Repetition::Optional, 1);
-        write_leaf(&mut fmd, "href", PhysicalType::ByteArray, Repetition::Required);
-
-        fmd.write_i64_field(&mut fl, 3, 0);
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 0);
-
-        let geo_json = json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                    "bbox": bbox
+        let mut fb = ParquetFixtureBuilder::new();
+        fb.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 2),
+            FixtureSchema::group("bbox", Repetition::Required, 4),
+            FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::group("assets", Repetition::Optional, 1),
+            FixtureSchema::group("key_value", Repetition::Repeated, 2),
+            FixtureSchema::leaf("key", PhysicalType::ByteArray, Repetition::Required),
+            FixtureSchema::group("value", Repetition::Optional, 1),
+            FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        ]);
+        fb.add_kv(
+            "geo",
+            json!({
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": "WKB",
+                        "geometry_types": ["Polygon"],
+                        "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                        "bbox": bbox
+                    }
                 }
-            }
-        });
-        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut kl = 0;
-        fmd.write_str_field(&mut kl, 1, "geo");
-        fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
-        fmd.write_stop();
-        fmd.write_stop();
-
-        pfile.extend_from_slice(&fmd.buf);
-        pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-        pfile.extend_from_slice(PARQUET_MAGIC);
-        pfile
+            })
+            .to_string(),
+        );
+        fb.finish().0
     }
 
     #[tokio::test]

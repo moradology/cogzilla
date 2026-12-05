@@ -1,7 +1,9 @@
 use std::cell::RefCell;
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, GRID_DIM};
+pub use cogzilla_raster::coord_scale::{exact_coord_scale, grid_coord_scale, separable_coord_scale};
 
 use crate::colormap::{ColormapLut, ColormapName};
 use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
@@ -34,6 +36,7 @@ mod horizon;
 mod npy;
 mod pansharpen;
 mod rgb;
+mod scalar_color;
 mod single_band;
 mod speckle;
 mod widened;
@@ -55,6 +58,7 @@ pub use self::dem::{
     eval_shaded_relief_pixel, eval_shaded_relief_plane, eval_shaded_relief_plane_rgba,
     eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm, empty_terrain_tile_bytes,
     render_terrain_tile, safe_rescale_denom, terrain_missing_planes, terrain_missing_rgba,
+    terrain_sample_f32, terrain_sample_rgba, write_terrain_plane_rgba,
 };
 pub use self::horizon::{
     HorizonModulateParams, HorizonPlaneGrid, eval_horizon_plane, eval_horizon_plane_with_clean,
@@ -80,6 +84,7 @@ use self::widened::{
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
+pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
 pub use self::single_band::render_single_band;
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
@@ -1153,10 +1158,172 @@ pub fn sample_general_unwidened(
     scale_y: f32,
     mode: ResampleMode,
 ) -> f32 {
-    if !u.is_finite() || !v.is_finite() {
-        return f32::NAN;
+    sample_general_unwidened_impl::<f32>(src, u, v, scale_x as f64, scale_y as f64, mode)
+}
+
+#[inline(always)]
+fn sample_general_unwidened_impl<T: ResampleFloat>(
+    src: &BandSource<'_>,
+    u: T,
+    v: T,
+    scale_x: f64,
+    scale_y: f64,
+    mode: ResampleMode,
+) -> T {
+    if !u.to_f64().is_finite() || !v.to_f64().is_finite() {
+        return T::NAN;
     }
-    if matches!(
+    if is_footprint_mode(mode) {
+        return sample_footprint_exact_impl::<T>(src, u.to_f64(), v.to_f64(), scale_x, scale_y, mode);
+    }
+    if !T::contains_sample(src, u, v) {
+        return T::NAN;
+    }
+    let half = T::from_f64(0.5);
+    match mode {
+        ResampleMode::Nearest => T::sample_nearest_point(src, u, v),
+        ResampleMode::Bilinear => T::sample_bilinear_point(src, u, v),
+        ResampleMode::Cubic => T::sample_cubic_point(src, u, v),
+        ResampleMode::CubicSpline => {
+            let (x0, fx) = u.floor_and_frac();
+            let (y0, fy) = v.floor_and_frac();
+            let wx = T::cubic_spline_weights(fx);
+            let wy = T::cubic_spline_weights(fy);
+            let w_lim = src.ifd_w();
+            let h_lim = src.ifd_h();
+            let mut sum = T::ZERO;
+            let mut wsum = T::ZERO;
+            let mut wtot = T::ZERO;
+            for j in 0..4 {
+                let ry = y0 + (j as i32) - 1;
+                let wyj = wy[j];
+                if T::IN_RASTER_WTOT && (ry < 0 || ry >= h_lim) {
+                    continue;
+                }
+                for i in 0..4 {
+                    let rx = x0 + (i as i32) - 1;
+                    if T::IN_RASTER_WTOT && (rx < 0 || rx >= w_lim) {
+                        continue;
+                    }
+                    let w = wx[i] * wyj;
+                    if T::IN_RASTER_WTOT {
+                        wtot += w;
+                    }
+                    let s = T::sample_checked(src, rx, ry);
+                    if !s.is_nan() {
+                        sum += s * w;
+                        wsum += w;
+                    }
+                }
+            }
+            if T::IN_RASTER_WTOT {
+                if wsum >= half * wtot && wsum > T::POINT_WEIGHT_EPS {
+                    sum / wsum
+                } else {
+                    T::NAN
+                }
+            } else if wsum >= half {
+                sum / wsum
+            } else {
+                T::NAN
+            }
+        }
+        ResampleMode::Lanczos => {
+            let (x0, fx) = u.floor_and_frac();
+            let (y0, fy) = v.floor_and_frac();
+            let (one, two, three) = (T::from_f64(1.0), T::from_f64(2.0), T::from_f64(3.0));
+            let wx = [
+                T::lanczos3_weight(-two - fx),
+                T::lanczos3_weight(-one - fx),
+                T::lanczos3_weight(-fx),
+                T::lanczos3_weight(one - fx),
+                T::lanczos3_weight(two - fx),
+                T::lanczos3_weight(three - fx),
+            ];
+            let wy = [
+                T::lanczos3_weight(-two - fy),
+                T::lanczos3_weight(-one - fy),
+                T::lanczos3_weight(-fy),
+                T::lanczos3_weight(one - fy),
+                T::lanczos3_weight(two - fy),
+                T::lanczos3_weight(three - fy),
+            ];
+            if let Some(fast) = T::lanczos_fast_block(src, x0, y0, &wx, &wy) {
+                return fast;
+            }
+            let mut sum = T::ZERO;
+            let mut wsum = T::ZERO;
+            for j in 0..6 {
+                let ry = y0 + (j as i32) - 2;
+                let wyj = wy[j];
+                for i in 0..6 {
+                    let w = wx[i] * wyj;
+                    if T::SKIP_ZERO_LANCZOS_WEIGHT && w == T::ZERO {
+                        continue;
+                    }
+                    let s = T::sample_checked(src, x0 + (i as i32) - 2, ry);
+                    if !s.is_nan() {
+                        sum += s * w;
+                        wsum += w;
+                    }
+                }
+            }
+            if wsum >= half {
+                sum / wsum
+            } else {
+                T::sample_bilinear_point(src, u, v)
+            }
+        }
+        ResampleMode::Gauss => {
+            let w_lim = src.ifd_w();
+            let h_lim = src.ifd_h();
+            let cx = u.to_f64().round() as i32;
+            let cy = v.to_f64().round() as i32;
+            let mut sum = T::ZERO;
+            let mut wsum = T::ZERO;
+            let mut wtot = T::ZERO;
+            for dy in -1..=1 {
+                let ry = cy + dy;
+                if T::IN_RASTER_WTOT && (ry < 0 || ry >= h_lim) {
+                    continue;
+                }
+                let ydiff = T::from_f64(ry as f64) - v;
+                for dx in -1..=1 {
+                    let rx = cx + dx;
+                    if T::IN_RASTER_WTOT && (rx < 0 || rx >= w_lim) {
+                        continue;
+                    }
+                    let xdiff = T::from_f64(rx as f64) - u;
+                    let w = (T::GAUSS_NEG_COEFF * (xdiff * xdiff + ydiff * ydiff)).exp();
+                    wtot += w;
+                    let s = T::sample_checked(src, rx, ry);
+                    if !s.is_nan() {
+                        sum += s * w;
+                        wsum += w;
+                    }
+                }
+            }
+            if wsum >= half * wtot && wsum > T::POINT_WEIGHT_EPS {
+                sum / wsum
+            } else {
+                T::NAN
+            }
+        }
+        ResampleMode::Average
+        | ResampleMode::Mode
+        | ResampleMode::Rms
+        | ResampleMode::Min
+        | ResampleMode::Max
+        | ResampleMode::Med
+        | ResampleMode::Q1
+        | ResampleMode::Q3
+        | ResampleMode::Sum => unreachable!("handled by footprint branch above"),
+    }
+}
+
+#[inline(always)]
+fn is_footprint_mode(mode: ResampleMode) -> bool {
+    matches!(
         mode,
         ResampleMode::Average
             | ResampleMode::Mode
@@ -1167,132 +1334,228 @@ pub fn sample_general_unwidened(
             | ResampleMode::Q1
             | ResampleMode::Q3
             | ResampleMode::Sum
-    ) {
-        return sample_footprint_exact(src, u, v, scale_x, scale_y, mode);
-    }
-    if !src.contains_sample(u, v) {
-        return f32::NAN;
-    }
-    match mode {
-        ResampleMode::Nearest => sample_nearest::<false>(src, u, v),
-        ResampleMode::Bilinear => sample_bilinear::<false>(src, u, v),
-        ResampleMode::Cubic => sample_cubic(src, u, v),
-        ResampleMode::CubicSpline => {
-            let (x0, fx) = fast_floor_i32(u);
-            let (y0, fy) = fast_floor_i32(v);
-            let wx = cubic_spline_weights(fx);
-            let wy = cubic_spline_weights(fy);
-            let mut sum = 0.0f32;
-            let mut wsum = 0.0f32;
-            for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
-                let wyj = wy[j];
-                for i in 0..4 {
-                    let s = src.sample_checked(x0 + (i as i32) - 1, ry);
-                    if !s.is_nan() {
-                        let w = wx[i] * wyj;
-                        sum += s * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 { sum / wsum } else { f32::NAN }
-        }
-        ResampleMode::Lanczos => {
-            let (x0, fx) = fast_floor_i32(u);
-            let (y0, fy) = fast_floor_i32(v);
-            let wx = [
-                lanczos3_weight(-2.0 - fx),
-                lanczos3_weight(-1.0 - fx),
-                lanczos3_weight(-fx),
-                lanczos3_weight(1.0 - fx),
-                lanczos3_weight(2.0 - fx),
-                lanczos3_weight(3.0 - fx),
-            ];
-            let wy = [
-                lanczos3_weight(-2.0 - fy),
-                lanczos3_weight(-1.0 - fy),
-                lanczos3_weight(-fy),
-                lanczos3_weight(1.0 - fy),
-                lanczos3_weight(2.0 - fy),
-                lanczos3_weight(3.0 - fy),
-            ];
-            if src.no_nodata()
-                && let Some((band, base, stride)) = src.rect_in_block(x0 - 2, y0 - 2, 6, 6)
-                && let Some(sl) = band.data.as_f32_slice()
-            {
-                let mut col = [0.0f32; 6];
-                for j in 0..6 {
-                    let off = base + j * stride;
-                    let row = &sl[off..off + 6];
-                    let wyj = wy[j];
-                    for i in 0..6 {
-                        col[i] += row[i] * wyj;
-                    }
-                }
-                let mut sum = 0.0f32;
-                let mut wxs = 0.0f32;
-                for i in 0..6 {
-                    sum += col[i] * wx[i];
-                    wxs += wx[i];
-                }
-                let wys: f32 = wy[0] + wy[1] + wy[2] + wy[3] + wy[4] + wy[5];
-                return sum / (wxs * wys);
-            }
-            let mut sum = 0.0f32;
-            let mut wsum = 0.0f32;
+    )
+}
+
+mod sealed {
+    pub(super) trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// Sealed float trait (`f32` / `f64`) for monomorphized point, footprint, and widened resampling.
+trait ResampleFloat:
+    sealed::Sealed
+    + Copy
+    + PartialOrd
+    + Add<Output = Self>
+    + AddAssign
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    type Bits: Copy + Eq;
+    const ZERO: Self;
+    const ZERO_BITS: Self::Bits;
+    const NAN: Self;
+    const INFINITY: Self;
+    const NEG_INFINITY: Self;
+    const GAUSS_NEG_COEFF: Self;
+    const POINT_WEIGHT_EPS: Self;
+    const IN_RASTER_WTOT: bool;
+    const SKIP_ZERO_LANCZOS_WEIGHT: bool;
+
+    fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
+    fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool;
+    fn is_nan(self) -> bool;
+    fn abs(self) -> Self;
+    fn exp(self) -> Self;
+    fn to_f64(self) -> f64;
+    fn from_f64(v: f64) -> Self;
+    fn floor_and_frac(self) -> (i32, Self);
+    fn normalize_zero_bits(self) -> (Self::Bits, Self);
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering;
+    fn lerp(lo: Self, hi: Self, frac: f64) -> Self;
+
+    fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
+    fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
+    fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
+    fn cubic_spline_weights(t: Self) -> [Self; 4];
+    fn lanczos3_weight(x: Self) -> Self;
+    fn lanczos_fast_block(
+        src: &BandSource<'_>,
+        x0: i32,
+        y0: i32,
+        wx: &[Self; 6],
+        wy: &[Self; 6],
+    ) -> Option<Self>;
+}
+
+impl ResampleFloat for f32 {
+    type Bits = u32;
+    const ZERO: Self = 0.0;
+    const ZERO_BITS: Self::Bits = 0;
+    const NAN: Self = f32::NAN;
+    const INFINITY: Self = f32::INFINITY;
+    const NEG_INFINITY: Self = f32::NEG_INFINITY;
+    const GAUSS_NEG_COEFF: Self = -0.888_888_9;
+    const POINT_WEIGHT_EPS: Self = 1e-6;
+    const IN_RASTER_WTOT: bool = false;
+    const SKIP_ZERO_LANCZOS_WEIGHT: bool = false;
+
+    #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_checked(ix, iy) }
+    #[inline(always)] fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool { src.contains_sample(u, v) }
+    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+    #[inline(always)] fn abs(self) -> Self { self.abs() }
+    #[inline(always)] fn exp(self) -> Self { self.exp() }
+    #[inline(always)] fn to_f64(self) -> f64 { self as f64 }
+    #[inline(always)] fn from_f64(v: f64) -> Self { v as f32 }
+    #[inline(always)] fn floor_and_frac(self) -> (i32, Self) { fast_floor_i32(self) }
+    #[inline(always)] fn normalize_zero_bits(self) -> (u32, Self) { let n = if self == 0.0 { 0.0f32 } else { self }; (n.to_bits(), n) }
+    #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f32::total_cmp(self, other) }
+    #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { let f = frac as f32; lo * (1.0 - f) + hi * f }
+    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_nearest::<false>(src, u, v) }
+    #[inline(always)] fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_bilinear::<false>(src, u, v) }
+    #[inline(always)] fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_cubic(src, u, v) }
+    #[inline(always)] fn cubic_spline_weights(t: Self) -> [Self; 4] { cubic_spline_weights(t) }
+    #[inline(always)] fn lanczos3_weight(x: Self) -> Self { lanczos3_weight(x) }
+    #[inline(always)]
+    fn lanczos_fast_block(
+        src: &BandSource<'_>,
+        x0: i32,
+        y0: i32,
+        wx: &[Self; 6],
+        wy: &[Self; 6],
+    ) -> Option<Self> {
+        if src.no_nodata()
+            && let Some((band, base, stride)) = src.rect_in_block(x0 - 2, y0 - 2, 6, 6)
+            && let Some(sl) = band.data.as_f32_slice()
+        {
+            let mut col = [0.0f32; 6];
             for j in 0..6 {
-                let ry = y0 + (j as i32) - 2;
+                let off = base + j * stride;
+                let row = &sl[off..off + 6];
                 let wyj = wy[j];
                 for i in 0..6 {
-                    let s = src.sample_checked(x0 + (i as i32) - 2, ry);
-                    if !s.is_nan() {
-                        let w = wx[i] * wyj;
-                        sum += s * w;
-                        wsum += w;
-                    }
+                    col[i] += row[i] * wyj;
                 }
             }
-            if wsum >= 0.5 {
-                sum / wsum
-            } else {
-                sample_bilinear::<false>(src, u, v)
-            }
-        }
-        ResampleMode::Gauss => {
-            let cx = u.round() as i32;
-            let cy = v.round() as i32;
             let mut sum = 0.0f32;
-            let mut wsum = 0.0f32;
-            let mut wtot = 0.0f32;
-            for dy in -1..=1 {
-                let ry = cy + dy;
-                let ydiff = ry as f32 - v;
-                for dx in -1..=1 {
-                    let rx = cx + dx;
-                    let xdiff = rx as f32 - u;
-                    let w = (-0.888_888_9 * (xdiff * xdiff + ydiff * ydiff)).exp();
-                    wtot += w;
-                    let s = src.sample_checked(rx, ry);
-                    if !s.is_nan() {
-                        sum += s * w;
-                        wsum += w;
-                    }
+            let mut wxs = 0.0f32;
+            for i in 0..6 {
+                sum += col[i] * wx[i];
+                wxs += wx[i];
+            }
+            let wys: f32 = wy[0] + wy[1] + wy[2] + wy[3] + wy[4] + wy[5];
+            return Some(sum / (wxs * wys));
+        }
+        None
+    }
+}
+
+impl ResampleFloat for f64 {
+    type Bits = u64;
+    const ZERO: Self = 0.0;
+    const ZERO_BITS: Self::Bits = 0;
+    const NAN: Self = f64::NAN;
+    const INFINITY: Self = f64::INFINITY;
+    const NEG_INFINITY: Self = f64::NEG_INFINITY;
+    const GAUSS_NEG_COEFF: Self = -(8.0 / 9.0);
+    const POINT_WEIGHT_EPS: Self = 1e-12;
+    const IN_RASTER_WTOT: bool = true;
+    const SKIP_ZERO_LANCZOS_WEIGHT: bool = true;
+
+    #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_f64_checked(ix, iy) }
+    #[inline(always)] fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool { src.contains_sample_f64(u, v) }
+    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+    #[inline(always)] fn abs(self) -> Self { self.abs() }
+    #[inline(always)] fn exp(self) -> Self { self.exp() }
+    #[inline(always)] fn to_f64(self) -> f64 { self }
+    #[inline(always)] fn from_f64(v: f64) -> Self { v }
+    #[inline(always)] fn floor_and_frac(self) -> (i32, Self) { let i = self.floor() as i32; (i, self - i as f64) }
+    #[inline(always)] fn normalize_zero_bits(self) -> (u64, Self) { let n = if self == 0.0 { 0.0f64 } else { self }; (n.to_bits(), n) }
+    #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f64::total_cmp(self, other) }
+    #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { lo * (1.0 - frac) + hi * frac }
+    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked((u + 0.5).floor() as i32, (v + 0.5).floor() as i32) }
+    #[inline(always)]
+    fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        let (x0, fx) = u.floor_and_frac();
+        let (y0, fy) = v.floor_and_frac();
+        let (w_lim, h_lim) = (src.ifd_w(), src.ifd_h());
+        let (mut sum, mut wsum, mut wtot) = (0.0f64, 0.0f64, 0.0f64);
+        for (sx, sy, w) in [
+            (x0, y0, (1.0 - fx) * (1.0 - fy)),
+            (x0 + 1, y0, fx * (1.0 - fy)),
+            (x0, y0 + 1, (1.0 - fx) * fy),
+            (x0 + 1, y0 + 1, fx * fy),
+        ] {
+            if sx >= 0 && sy >= 0 && sx < w_lim && sy < h_lim {
+                wtot += w;
+                let s = src.sample_f64_checked(sx, sy);
+                if !s.is_nan() {
+                    sum += s * w;
+                    wsum += w;
                 }
             }
-            if wsum >= 0.5 * wtot && wsum > 1e-6 { sum / wsum } else { f32::NAN }
         }
-        ResampleMode::Average
-        | ResampleMode::Mode
-        | ResampleMode::Rms
-        | ResampleMode::Min
-        | ResampleMode::Max
-        | ResampleMode::Med
-        | ResampleMode::Q1
-        | ResampleMode::Q3
-        | ResampleMode::Sum => {
-            sample_footprint_exact(src, u, v, scale_x, scale_y, mode)
+        if wsum >= 0.5 * wtot && wsum > 1e-12 { sum / wsum } else { f64::NAN }
+    }
+    #[inline(always)]
+    fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        let (x0, fx) = u.floor_and_frac();
+        let (y0, fy) = v.floor_and_frac();
+        let cubic_w = |t: f64| {
+            let (t2, t3) = (t * t, t * t * t);
+            [
+                (-0.5 * t3) + t2 - (0.5 * t),
+                (1.5 * t3) - (2.5 * t2) + 1.0,
+                (-1.5 * t3) + (2.0 * t2) + (0.5 * t),
+                (0.5 * t3) - (0.5 * t2),
+            ]
+        };
+        let (wx, wy) = (cubic_w(fx), cubic_w(fy));
+        let mut sum = 0.0f64;
+        for (j, &wyj) in wy.iter().enumerate() {
+            if wyj == 0.0 { continue; }
+            let ry = y0 + (j as i32) - 1;
+            for (i, &wxi) in wx.iter().enumerate() {
+                if wxi == 0.0 { continue; }
+                let s = src.sample_f64_checked(x0 + (i as i32) - 1, ry);
+                if s.is_nan() {
+                    return Self::sample_bilinear_point(src, u, v);
+                }
+                sum += s * (wxi * wyj);
+            }
         }
+        sum
+    }
+    #[inline(always)]
+    fn cubic_spline_weights(t: Self) -> [Self; 4] {
+        let (t2, t3, omt) = (t * t, t * t * t, 1.0 - t);
+        [
+            (omt * omt * omt) / 6.0,
+            (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+            (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+            t3 / 6.0,
+        ]
+    }
+    #[inline(always)]
+    fn lanczos3_weight(x: Self) -> Self {
+        let ax = x.abs();
+        if ax < 1e-12 {
+            1.0
+        } else if ax >= 3.0 || (ax - ax.round()).abs() < 1e-12 {
+            0.0
+        } else {
+            let px = std::f64::consts::PI * ax;
+            let px3 = px / 3.0;
+            (px.sin() / px) * (px3.sin() / px3)
+        }
+    }
+    #[inline(always)]
+    fn lanczos_fast_block(_: &BandSource<'_>, _: i32, _: i32, _: &[Self; 6], _: &[Self; 6]) -> Option<Self> {
+        None
     }
 }
 
@@ -1301,25 +1564,25 @@ pub fn sample_general_unwidened(
 /// Maps destination pixel center `(u, v)` and footprint width/height `(scale_x, scale_y)` to
 /// source corner box `[x0, x1] x [y0, y1]` (where source pixel `(ix, iy)` spans `[ix, ix+1] x
 /// [iy, iy+1]`) and weights every overlapped valid source pixel by its exact overlap area.
-#[inline]
-fn sample_footprint_exact(
+#[inline(always)]
+fn sample_footprint_exact_impl<T: ResampleFloat>(
     src: &BandSource<'_>,
-    u: f32,
-    v: f32,
-    scale_x: f32,
-    scale_y: f32,
+    u: f64,
+    v: f64,
+    scale_x: f64,
+    scale_y: f64,
     mode: ResampleMode,
-) -> f32 {
-    let sx = (scale_x as f64).abs().max(1e-6);
-    let sy = (scale_y as f64).abs().max(1e-6);
-    let cx = u as f64 + 0.5;
-    let cy = v as f64 + 0.5;
+) -> T {
+    let sx = scale_x.abs().max(1e-6);
+    let sy = scale_y.abs().max(1e-6);
+    let cx = u + 0.5;
+    let cy = v + 0.5;
     let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
     let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
     let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
     let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-        return f32::NAN;
+        return T::NAN;
     }
 
     let ix0 = x0.floor() as i32;
@@ -1329,9 +1592,9 @@ fn sample_footprint_exact(
 
     // Fast 1-pixel path: exact 1:1 overview read or upsampling strictly inside one source pixel.
     if ix0 == ix1 && iy0 == iy1 {
-        let s = src.sample_checked(ix0, iy0);
+        let s = T::sample_checked(src, ix0, iy0);
         return if matches!(mode, ResampleMode::Sum) && !s.is_nan() {
-            ((s as f64) * (x1 - x0) * (y1 - y0)) as f32
+            T::from_f64(s.to_f64() * (x1 - x0) * (y1 - y0))
         } else if matches!(mode, ResampleMode::Rms) {
             s.abs()
         } else {
@@ -1352,7 +1615,11 @@ fn sample_footprint_exact(
     }
 
     #[inline(always)]
-    fn visit_footprint<F: FnMut(f32, f64)>(src: &BandSource<'_>, fp: FootprintBounds, mut cb: F) {
+    fn visit_footprint<T: ResampleFloat, F: FnMut(T, f64)>(
+        src: &BandSource<'_>,
+        fp: FootprintBounds,
+        mut cb: F,
+    ) {
         let FootprintBounds {
             x0,
             x1,
@@ -1377,7 +1644,7 @@ fn sample_footprint_exact(
                     if wx <= 1e-9 {
                         continue;
                     }
-                    let s = src.sample_checked(ix, iy);
+                    let s = T::sample_checked(src, ix, iy);
                     if !s.is_nan() {
                         cb(s, wx * wy);
                     }
@@ -1393,7 +1660,7 @@ fn sample_footprint_exact(
                 let iy = (y0 + (gy as f64 + 0.5) * dy).floor() as i32;
                 for gx in 0..steps_x {
                     let ix = (x0 + (gx as f64 + 0.5) * dx).floor() as i32;
-                    let s = src.sample_checked(ix, iy);
+                    let s = T::sample_checked(src, ix, iy);
                     if !s.is_nan() {
                         cb(s, cell_w);
                     }
@@ -1417,71 +1684,77 @@ fn sample_footprint_exact(
         ResampleMode::Average => {
             let mut sum = 0.0f64;
             let mut wsum = 0.0f64;
-            visit_footprint(src, fp, |s, w| {
-                sum += (s as f64) * w;
+            let mut count = 0usize;
+            let mut first = T::NAN;
+            visit_footprint::<T, _>(src, fp, |s, w| {
+                if count == 0 {
+                    first = s;
+                }
+                count += 1;
+                sum += s.to_f64() * w;
                 wsum += w;
             });
-            if wsum > 0.0 {
-                (sum / wsum) as f32
+            if count == 1 {
+                first
+            } else if wsum > 0.0 {
+                T::from_f64(sum / wsum)
             } else {
-                f32::NAN
+                T::NAN
             }
         }
         ResampleMode::Sum => {
             let mut sum = 0.0f64;
             let mut any = false;
-            visit_footprint(src, fp, |s, w| {
-                sum += (s as f64) * w;
+            visit_footprint::<T, _>(src, fp, |s, w| {
+                sum += s.to_f64() * w;
                 any = true;
             });
-            if any { sum as f32 } else { f32::NAN }
+            if any { T::from_f64(sum) } else { T::NAN }
         }
         ResampleMode::Rms => {
             let mut sq = 0.0f64;
             let mut wsum = 0.0f64;
-            visit_footprint(src, fp, |s, w| {
-                let sf = s as f64;
+            visit_footprint::<T, _>(src, fp, |s, w| {
+                let sf = s.to_f64();
                 sq += sf * sf * w;
                 wsum += w;
             });
             if wsum > 0.0 {
-                (sq / wsum).sqrt() as f32
+                T::from_f64((sq / wsum).sqrt())
             } else {
-                f32::NAN
+                T::NAN
             }
         }
         ResampleMode::Min => {
-            let mut best = f32::INFINITY;
+            let mut best = T::INFINITY;
             let mut any = false;
-            visit_footprint(src, fp, |s, _| {
+            visit_footprint::<T, _>(src, fp, |s, _| {
                 if s < best {
                     best = s;
                 }
                 any = true;
             });
-            if any { best } else { f32::NAN }
+            if any { best } else { T::NAN }
         }
         ResampleMode::Max => {
-            let mut best = f32::NEG_INFINITY;
+            let mut best = T::NEG_INFINITY;
             let mut any = false;
-            visit_footprint(src, fp, |s, _| {
+            visit_footprint::<T, _>(src, fp, |s, _| {
                 if s > best {
                     best = s;
                 }
                 any = true;
             });
-            if any { best } else { f32::NAN }
+            if any { best } else { T::NAN }
         }
         ResampleMode::Mode => {
             // Stack-allocated fast path for <= 64 distinct values (covers up to 8x8 exact blocks
             // with zero heap allocation); falls back to Vec only for larger footprints.
-            let mut stack_bins = [(0u32, 0.0f32, 0.0f64); 64];
+            let mut stack_bins = [(T::ZERO_BITS, T::ZERO, 0.0f64); 64];
             let mut stack_len = 0usize;
-            let mut heap_bins: Option<Vec<(u32, f32, f64)>> = None;
-            visit_footprint(src, fp, |s, w| {
-                // Normalize -0.0 to +0.0 so they bin together.
-                let norm = if s == 0.0 { 0.0f32 } else { s };
-                let bits = norm.to_bits();
+            let mut heap_bins: Option<Vec<(T::Bits, T, f64)>> = None;
+            visit_footprint::<T, _>(src, fp, |s, w| {
+                let (bits, norm) = s.normalize_zero_bits();
                 if let Some(ref mut bins) = heap_bins {
                     for b in bins.iter_mut() {
                         if b.0 == bits {
@@ -1508,12 +1781,12 @@ fn sample_footprint_exact(
                     }
                 }
             });
-            let bins: &[(u32, f32, f64)] = match heap_bins {
+            let bins: &[(T::Bits, T, f64)] = match heap_bins {
                 Some(ref v) => v.as_slice(),
                 None => &stack_bins[..stack_len],
             };
             if bins.is_empty() {
-                return f32::NAN;
+                return T::NAN;
             }
             let mut best_val = bins[0].1;
             let mut best_w = bins[0].2;
@@ -1526,10 +1799,10 @@ fn sample_footprint_exact(
             best_val
         }
         ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
-            let mut stack_vals = [0.0f32; 64];
+            let mut stack_vals = [T::ZERO; 64];
             let mut stack_len = 0usize;
-            let mut heap_vals: Option<Vec<f32>> = None;
-            visit_footprint(src, fp, |s, _| {
+            let mut heap_vals: Option<Vec<T>> = None;
+            visit_footprint::<T, _>(src, fp, |s, _| {
                 if let Some(ref mut v) = heap_vals {
                     v.push(s);
                 } else if stack_len < stack_vals.len() {
@@ -1542,28 +1815,28 @@ fn sample_footprint_exact(
                     heap_vals = Some(v);
                 }
             });
-            let slice: &mut [f32] = match heap_vals {
+            let slice: &mut [T] = match heap_vals {
                 Some(ref mut v) => v.as_mut_slice(),
                 None => &mut stack_vals[..stack_len],
             };
             if slice.is_empty() {
-                return f32::NAN;
+                return T::NAN;
             }
-            slice.sort_unstable_by(f32::total_cmp);
+            slice.sort_unstable_by(T::total_cmp);
             let q = match mode {
-                ResampleMode::Q1 => 0.25f32,
-                ResampleMode::Med => 0.50f32,
-                ResampleMode::Q3 => 0.75f32,
-                _ => 0.50f32,
+                ResampleMode::Q1 => 0.25f64,
+                ResampleMode::Med => 0.50f64,
+                ResampleMode::Q3 => 0.75f64,
+                _ => 0.50f64,
             };
-            let pos = q * ((slice.len() - 1) as f32);
+            let pos = q * ((slice.len() - 1) as f64);
             let lo = pos.floor() as usize;
             let hi = (lo + 1).min(slice.len() - 1);
-            let frac = pos - lo as f32;
+            let frac = pos - lo as f64;
             if frac == 0.0 || lo == hi || slice[lo] == slice[hi] {
                 slice[lo]
             } else {
-                slice[lo] * (1.0 - frac) + slice[hi] * frac
+                T::lerp(slice[lo], slice[hi], frac)
             }
         }
         _ => unreachable!(),
@@ -1578,74 +1851,6 @@ pub fn coord_plan_scale<const N: usize>(plan: &CoordPlan<N>) -> (f32, f32) {
         CoordPlan::Grid2D { grid_u, grid_v, .. } => grid_coord_scale(grid_u, grid_v, N, N),
         CoordPlan::Exact2D { u, v, .. } => exact_coord_scale(&u[..], &v[..], N, N),
     }
-}
-
-#[inline(always)]
-fn usable_scale(s: f32) -> f32 {
-    if s.is_finite() && s > 1e-4 { s } else { 1.0 }
-}
-
-/// [`coord_plan_scale`] of separable axes `u` (columns) x `v` (rows).
-#[inline]
-pub fn separable_coord_scale(u: &[f32], v: &[f32]) -> (f32, f32) {
-    let span = |c: &[f32]| match (c.first(), c.last()) {
-        (Some(a), Some(b)) => (b - a).abs() / (c.len().saturating_sub(1)).max(1) as f32,
-        _ => 1.0,
-    };
-    (usable_scale(span(u)), usable_scale(span(v)))
-}
-
-/// [`coord_plan_scale`] of a `GRID_DIM` x `GRID_DIM` warp grid over a `dst_w` x `dst_h` output.
-#[inline]
-pub fn grid_coord_scale(grid_u: &[f32], grid_v: &[f32], dst_w: usize, dst_h: usize) -> (f32, f32) {
-    let mid = (GRID_DIM - 1) / 2;
-    let i00 = mid * GRID_DIM + mid;
-    let i10 = i00 + 1;
-    let i01 = (mid + 1) * GRID_DIM + mid;
-    let cell_x = (dst_w / (GRID_DIM - 1)).max(1) as f32;
-    let cell_y = (dst_h / (GRID_DIM - 1)).max(1) as f32;
-    let sx = (grid_u[i10] - grid_u[i00]).hypot(grid_v[i10] - grid_v[i00]) / cell_x;
-    let sy = (grid_u[i01] - grid_u[i00]).hypot(grid_v[i01] - grid_v[i00]) / cell_y;
-    (usable_scale(sx), usable_scale(sy))
-}
-
-/// [`coord_plan_scale`] of dense row-major `w` x `h` coordinate maps: the first pixel step found
-/// with finite, non-degenerate neighbours (centre first, then a coarse and a full scan).
-pub fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32) {
-    if w <= 1 || h <= 1 || u.len() < w * h || v.len() < w * h {
-        return (1.0, 1.0);
-    }
-    let probe = |py: usize, px: usize| -> Option<(f32, f32)> {
-        let i00 = py * w + px;
-        let i10 = i00 + 1;
-        let i01 = (py + 1) * w + px;
-        let sx = (u[i10] - u[i00]).hypot(v[i10] - v[i00]);
-        let sy = (u[i01] - u[i00]).hypot(v[i01] - v[i00]);
-        if sx.is_finite() && sx > 1e-4 && sy.is_finite() && sy > 1e-4 {
-            Some((sx, sy))
-        } else {
-            None
-        }
-    };
-    if let Some(s) = probe((h / 2).min(h - 2), (w / 2).min(w - 2)) {
-        return s;
-    }
-    let (step_y, step_x) = ((h / 16).max(1), (w / 16).max(1));
-    for py in (0..h - 1).step_by(step_y) {
-        for px in (0..w - 1).step_by(step_x) {
-            if let Some(s) = probe(py, px) {
-                return s;
-            }
-        }
-    }
-    for py in 0..h - 1 {
-        for px in 0..w - 1 {
-            if let Some(s) = probe(py, px) {
-                return s;
-            }
-        }
-    }
-    (1.0, 1.0)
 }
 
 #[inline(always)]
@@ -1711,292 +1916,6 @@ fn for_each_pixel_in_row<const N: usize, F: FnMut(usize, f32, f32)>(
     }
 }
 
-/// Area-exact `f64` footprint sampler for `Average`, `Mode`, `Rms`, `Min`, `Max`, `Med`, `Q1`,
-/// `Q3`, and `Sum` on wide dtypes (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`).
-///
-/// Mirrors [`sample_footprint_exact`] while keeping every sample read, mode bin key (`f64::to_bits`),
-/// and reduction in full `f64` precision so native-grid values and adjacent wide-integer categories
-/// (e.g. `16777217` vs `16777218` / `16777219`) are never quantized through `f32`.
-#[inline]
-fn sample_f64_footprint_exact(
-    src: &BandSource<'_>,
-    u: f64,
-    v: f64,
-    scale_x: f64,
-    scale_y: f64,
-    mode: ResampleMode,
-) -> f64 {
-    let sx = scale_x.abs().max(1e-6);
-    let sy = scale_y.abs().max(1e-6);
-    let cx = u + 0.5;
-    let cy = v + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
-    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
-    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
-    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
-    if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-        return f64::NAN;
-    }
-
-    let ix0 = x0.floor() as i32;
-    let ix1 = x1.next_down().floor() as i32;
-    let iy0 = y0.floor() as i32;
-    let iy1 = y1.next_down().floor() as i32;
-
-    // Fast 1-pixel path: exact 1:1 native-grid read or upsampling strictly inside one source pixel.
-    if ix0 == ix1 && iy0 == iy1 {
-        let s = src.sample_f64_checked(ix0, iy0);
-        return if matches!(mode, ResampleMode::Sum) && !s.is_nan() {
-            s * (x1 - x0) * (y1 - y0)
-        } else if matches!(mode, ResampleMode::Rms) {
-            s.abs()
-        } else {
-            s
-        };
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct FootprintBoundsF64 {
-        x0: f64,
-        x1: f64,
-        y0: f64,
-        y1: f64,
-        ix0: i32,
-        ix1: i32,
-        iy0: i32,
-        iy1: i32,
-    }
-
-    #[inline(always)]
-    fn visit_footprint_f64<F: FnMut(f64, f64)>(
-        src: &BandSource<'_>,
-        fp: FootprintBoundsF64,
-        mut cb: F,
-    ) {
-        let FootprintBoundsF64 {
-            x0,
-            x1,
-            y0,
-            y1,
-            ix0,
-            ix1,
-            iy0,
-            iy1,
-        } = fp;
-        const MAX_EXACT_SPAN: i32 = 64;
-        let nx = ix1 - ix0 + 1;
-        let ny = iy1 - iy0 + 1;
-        if nx <= MAX_EXACT_SPAN && ny <= MAX_EXACT_SPAN {
-            for iy in iy0..=iy1 {
-                let wy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
-                if wy <= 1e-9 {
-                    continue;
-                }
-                for ix in ix0..=ix1 {
-                    let wx = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
-                    if wx <= 1e-9 {
-                        continue;
-                    }
-                    let s = src.sample_f64_checked(ix, iy);
-                    if !s.is_nan() {
-                        cb(s, wx * wy);
-                    }
-                }
-            }
-        } else {
-            let steps_x = nx.min(MAX_EXACT_SPAN) as usize;
-            let steps_y = ny.min(MAX_EXACT_SPAN) as usize;
-            let dx = (x1 - x0) / (steps_x as f64);
-            let dy = (y1 - y0) / (steps_y as f64);
-            let cell_w = dx * dy;
-            for gy in 0..steps_y {
-                let iy = (y0 + (gy as f64 + 0.5) * dy).floor() as i32;
-                for gx in 0..steps_x {
-                    let ix = (x0 + (gx as f64 + 0.5) * dx).floor() as i32;
-                    let s = src.sample_f64_checked(ix, iy);
-                    if !s.is_nan() {
-                        cb(s, cell_w);
-                    }
-                }
-            }
-        }
-    }
-
-    let fp = FootprintBoundsF64 {
-        x0,
-        x1,
-        y0,
-        y1,
-        ix0,
-        ix1,
-        iy0,
-        iy1,
-    };
-
-    match mode {
-        ResampleMode::Average => {
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            let mut count = 0usize;
-            let mut first = f64::NAN;
-            visit_footprint_f64(src, fp, |s, w| {
-                if count == 0 {
-                    first = s;
-                }
-                count += 1;
-                sum += s * w;
-                wsum += w;
-            });
-            if count == 1 {
-                first
-            } else if wsum > 0.0 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
-        ResampleMode::Sum => {
-            let mut sum = 0.0f64;
-            let mut any = false;
-            visit_footprint_f64(src, fp, |s, w| {
-                sum += s * w;
-                any = true;
-            });
-            if any { sum } else { f64::NAN }
-        }
-        ResampleMode::Rms => {
-            let mut sq = 0.0f64;
-            let mut wsum = 0.0f64;
-            visit_footprint_f64(src, fp, |s, w| {
-                sq += s * s * w;
-                wsum += w;
-            });
-            if wsum > 0.0 {
-                (sq / wsum).sqrt()
-            } else {
-                f64::NAN
-            }
-        }
-        ResampleMode::Min => {
-            let mut best = f64::INFINITY;
-            let mut any = false;
-            visit_footprint_f64(src, fp, |s, _| {
-                if s < best {
-                    best = s;
-                }
-                any = true;
-            });
-            if any { best } else { f64::NAN }
-        }
-        ResampleMode::Max => {
-            let mut best = f64::NEG_INFINITY;
-            let mut any = false;
-            visit_footprint_f64(src, fp, |s, _| {
-                if s > best {
-                    best = s;
-                }
-                any = true;
-            });
-            if any { best } else { f64::NAN }
-        }
-        ResampleMode::Mode => {
-            // Stack-allocated fast path for <= 64 distinct values (covers up to 8x8 exact blocks
-            // with zero heap allocation); falls back to Vec only for larger footprints.
-            let mut stack_bins = [(0u64, 0.0f64, 0.0f64); 64];
-            let mut stack_len = 0usize;
-            let mut heap_bins: Option<Vec<(u64, f64, f64)>> = None;
-            visit_footprint_f64(src, fp, |s, w| {
-                // Normalize -0.0 to +0.0 so they bin together.
-                let norm = if s == 0.0 { 0.0f64 } else { s };
-                let bits = norm.to_bits();
-                if let Some(ref mut bins) = heap_bins {
-                    for b in bins.iter_mut() {
-                        if b.0 == bits {
-                            b.2 += w;
-                            return;
-                        }
-                    }
-                    bins.push((bits, norm, w));
-                } else {
-                    for b in &mut stack_bins[..stack_len] {
-                        if b.0 == bits {
-                            b.2 += w;
-                            return;
-                        }
-                    }
-                    if stack_len < stack_bins.len() {
-                        stack_bins[stack_len] = (bits, norm, w);
-                        stack_len += 1;
-                    } else {
-                        let mut v = Vec::with_capacity(128);
-                        v.extend_from_slice(&stack_bins);
-                        v.push((bits, norm, w));
-                        heap_bins = Some(v);
-                    }
-                }
-            });
-            let bins: &[(u64, f64, f64)] = match heap_bins {
-                Some(ref v) => v.as_slice(),
-                None => &stack_bins[..stack_len],
-            };
-            if bins.is_empty() {
-                return f64::NAN;
-            }
-            let mut best_val = bins[0].1;
-            let mut best_w = bins[0].2;
-            for &(_, val, wt) in &bins[1..] {
-                if wt > best_w {
-                    best_w = wt;
-                    best_val = val;
-                }
-            }
-            best_val
-        }
-        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
-            let mut stack_vals = [0.0f64; 64];
-            let mut stack_len = 0usize;
-            let mut heap_vals: Option<Vec<f64>> = None;
-            visit_footprint_f64(src, fp, |s, _| {
-                if let Some(ref mut v) = heap_vals {
-                    v.push(s);
-                } else if stack_len < stack_vals.len() {
-                    stack_vals[stack_len] = s;
-                    stack_len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(128);
-                    v.extend_from_slice(&stack_vals);
-                    v.push(s);
-                    heap_vals = Some(v);
-                }
-            });
-            let slice: &mut [f64] = match heap_vals {
-                Some(ref mut v) => v.as_mut_slice(),
-                None => &mut stack_vals[..stack_len],
-            };
-            if slice.is_empty() {
-                return f64::NAN;
-            }
-            slice.sort_unstable_by(f64::total_cmp);
-            let q = match mode {
-                ResampleMode::Q1 => 0.25f64,
-                ResampleMode::Med => 0.50f64,
-                ResampleMode::Q3 => 0.75f64,
-                _ => 0.50f64,
-            };
-            let pos = q * ((slice.len() - 1) as f64);
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(slice.len() - 1);
-            let frac = pos - lo as f64;
-            if frac == 0.0 || lo == hi || slice[lo] == slice[hi] {
-                slice[lo]
-            } else {
-                slice[lo] * (1.0 - frac) + slice[hi] * frac
-            }
-        }
-        _ => unreachable!(),
-    }
-}
-
 /// Full-precision `f64` sampler supporting footprint scaling `(scale_x, scale_y)` for wide dtypes
 /// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`) on numeric data-array outputs (`.npy` / raw `f64`).
 #[inline]
@@ -2011,25 +1930,11 @@ pub fn sample_f64_scaled(
     if !u.is_finite() || !v.is_finite() {
         return f64::NAN;
     }
-    if matches!(
-        mode,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    ) {
-        return sample_f64_footprint_exact(src, u, v, scale_x, scale_y, mode);
-    }
     let (sx32, sy32) = (scale_x as f32, scale_y as f32);
     if kernel_widens(mode, sx32, sy32) {
         return sample_f64_kernel_widened(src, u, v, sx32, sy32, mode);
     }
-    sample_f64_general(src, u, v, mode)
+    sample_general_unwidened_impl::<f64>(src, u, v, scale_x, scale_y, mode)
 }
 
 /// Full-precision `f64` point/resampling sampler for wide dtypes (`Uint32`, `Int32`, `Uint64`,
@@ -2041,261 +1946,7 @@ pub fn sample_f64_general(
     v: f64,
     mode: ResampleMode,
 ) -> f64 {
-    if !u.is_finite() || !v.is_finite() {
-        return f64::NAN;
-    }
-    if matches!(
-        mode,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    ) {
-        return sample_f64_footprint_exact(src, u, v, 1.0, 1.0, mode);
-    }
-    if !src.contains_sample_f64(u, v) {
-        return f64::NAN;
-    }
-    match mode {
-        ResampleMode::Nearest => {
-            let ix = (u + 0.5).floor() as i32;
-            let iy = (v + 0.5).floor() as i32;
-            src.sample_f64_checked(ix, iy)
-        }
-        ResampleMode::Bilinear => {
-            let x0 = u.floor() as i32;
-            let y0 = v.floor() as i32;
-            let fx = u - x0 as f64;
-            let fy = v - y0 as f64;
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w10 = fx * (1.0 - fy);
-            let w01 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            let mut wtot = 0.0f64;
-            let w_lim = src.ifd_w();
-            let h_lim = src.ifd_h();
-            for (sx, sy, w) in [
-                (x0, y0, w00),
-                (x0 + 1, y0, w10),
-                (x0, y0 + 1, w01),
-                (x0 + 1, y0 + 1, w11),
-            ] {
-                if sx >= 0 && sy >= 0 && sx < w_lim && sy < h_lim {
-                    wtot += w;
-                    let s = src.sample_f64_checked(sx, sy);
-                    if !s.is_nan() {
-                        sum += s * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 * wtot && wsum > 1e-12 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
-        ResampleMode::Cubic => {
-            let x0 = u.floor() as i32;
-            let y0 = v.floor() as i32;
-            let fx = u - x0 as f64;
-            let fy = v - y0 as f64;
-            let cubic_w = |t: f64| -> [f64; 4] {
-                let t2 = t * t;
-                let t3 = t2 * t;
-                [
-                    (-0.5 * t3) + t2 - (0.5 * t),
-                    (1.5 * t3) - (2.5 * t2) + 1.0,
-                    (-1.5 * t3) + (2.0 * t2) + (0.5 * t),
-                    (0.5 * t3) - (0.5 * t2),
-                ]
-            };
-            let wx = cubic_w(fx);
-            let wy = cubic_w(fy);
-            let mut sum = 0.0f64;
-            let mut any_nan = false;
-            'outer_cubic: for j in 0..4 {
-                let wyj = wy[j];
-                if wyj == 0.0 {
-                    continue;
-                }
-                let ry = y0 + (j as i32) - 1;
-                for i in 0..4 {
-                    let wxi = wx[i];
-                    if wxi == 0.0 {
-                        continue;
-                    }
-                    let s = src.sample_f64_checked(x0 + (i as i32) - 1, ry);
-                    if s.is_nan() {
-                        any_nan = true;
-                        break 'outer_cubic;
-                    }
-                    sum += s * (wxi * wyj);
-                }
-            }
-            if !any_nan {
-                sum
-            } else {
-                sample_f64_general(src, u, v, ResampleMode::Bilinear)
-            }
-        }
-        ResampleMode::CubicSpline => {
-            let x0 = u.floor() as i32;
-            let y0 = v.floor() as i32;
-            let fx = u - x0 as f64;
-            let fy = v - y0 as f64;
-            let cspline_w = |t: f64| -> [f64; 4] {
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let omt = 1.0 - t;
-                [
-                    (omt * omt * omt) / 6.0,
-                    (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
-                    (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
-                    t3 / 6.0,
-                ]
-            };
-            let wx = cspline_w(fx);
-            let wy = cspline_w(fy);
-            let w_lim = src.ifd_w();
-            let h_lim = src.ifd_h();
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            let mut wtot = 0.0f64;
-            for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
-                let wyj = wy[j];
-                if ry < 0 || ry >= h_lim {
-                    continue;
-                }
-                for i in 0..4 {
-                    let rx = x0 + (i as i32) - 1;
-                    if rx < 0 || rx >= w_lim {
-                        continue;
-                    }
-                    let w = wx[i] * wyj;
-                    wtot += w;
-                    let s = src.sample_f64_checked(rx, ry);
-                    if !s.is_nan() {
-                        sum += s * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 * wtot && wsum > 1e-12 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
-        ResampleMode::Lanczos => {
-            let x0 = u.floor() as i32;
-            let y0 = v.floor() as i32;
-            let fx = u - x0 as f64;
-            let fy = v - y0 as f64;
-            let lanczos3_w = |x: f64| -> f64 {
-                let ax = x.abs();
-                if ax < 1e-12 {
-                    1.0
-                } else if ax >= 3.0 || (ax - ax.round()).abs() < 1e-12 {
-                    0.0
-                } else {
-                    let px = std::f64::consts::PI * ax;
-                    let px3 = px / 3.0;
-                    (px.sin() / px) * (px3.sin() / px3)
-                }
-            };
-            let wx = [
-                lanczos3_w(-2.0 - fx),
-                lanczos3_w(-1.0 - fx),
-                lanczos3_w(-fx),
-                lanczos3_w(1.0 - fx),
-                lanczos3_w(2.0 - fx),
-                lanczos3_w(3.0 - fx),
-            ];
-            let wy = [
-                lanczos3_w(-2.0 - fy),
-                lanczos3_w(-1.0 - fy),
-                lanczos3_w(-fy),
-                lanczos3_w(1.0 - fy),
-                lanczos3_w(2.0 - fy),
-                lanczos3_w(3.0 - fy),
-            ];
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            for j in 0..6 {
-                let ry = y0 + (j as i32) - 2;
-                let wyj = wy[j];
-                for i in 0..6 {
-                    let w = wx[i] * wyj;
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let s = src.sample_f64_checked(x0 + (i as i32) - 2, ry);
-                    if !s.is_nan() {
-                        sum += s * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 {
-                sum / wsum
-            } else {
-                sample_f64_general(src, u, v, ResampleMode::Bilinear)
-            }
-        }
-        ResampleMode::Gauss => {
-            let w_lim = src.ifd_w();
-            let h_lim = src.ifd_h();
-            let cx = u.round() as i32;
-            let cy = v.round() as i32;
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            let mut wtot = 0.0f64;
-            for dy in -1..=1 {
-                let ry = cy + dy;
-                if ry < 0 || ry >= h_lim {
-                    continue;
-                }
-                let ydiff = ry as f64 - v;
-                for dx in -1..=1 {
-                    let rx = cx + dx;
-                    if rx < 0 || rx >= w_lim {
-                        continue;
-                    }
-                    let xdiff = rx as f64 - u;
-                    let w = (-(8.0 / 9.0) * (xdiff * xdiff + ydiff * ydiff)).exp();
-                    wtot += w;
-                    let s = src.sample_f64_checked(rx, ry);
-                    if !s.is_nan() {
-                        sum += s * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 * wtot && wsum > 1e-12 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
-        ResampleMode::Average
-        | ResampleMode::Mode
-        | ResampleMode::Rms
-        | ResampleMode::Min
-        | ResampleMode::Max
-        | ResampleMode::Med
-        | ResampleMode::Q1
-        | ResampleMode::Q3
-        | ResampleMode::Sum => unreachable!("handled by footprint branch above"),
-    }
+    sample_general_unwidened_impl::<f64>(src, u, v, 1.0, 1.0, mode)
 }
 
 pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) -> Bytes {
@@ -2368,7 +2019,34 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) tile buffer for the
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) `width x height` buffer
+/// for the `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
+#[inline]
+pub(super) fn encode_rgba_or_rgb_tail_wh(
+    width: u32,
+    height: u32,
+    buf: &[u8],
+    is_rgb: bool,
+    format: OutputFormat,
+) -> Bytes {
+    if is_rgb {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(width, height, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgb(width, height, buf, quality),
+            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
+            _ => unreachable!(),
+        }
+    } else {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(width, height, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgba(width, height, buf, quality),
+            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) square tile buffer for the
 /// `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
 #[inline]
 pub(super) fn encode_rgba_or_rgb_tail(
@@ -2377,21 +2055,7 @@ pub(super) fn encode_rgba_or_rgb_tail(
     is_rgb: bool,
     format: OutputFormat,
 ) -> Bytes {
-    if is_rgb {
-        match format {
-            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(size, size, buf, quality),
-            OutputFormat::Webp { quality } => encode_webp_rgb(size, size, buf, quality),
-            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
-            _ => unreachable!(),
-        }
-    } else {
-        match format {
-            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, buf, quality),
-            OutputFormat::Webp { quality } => encode_webp_rgba(size, size, buf, quality),
-            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-            _ => unreachable!(),
-        }
-    }
+    encode_rgba_or_rgb_tail_wh(size, size, buf, is_rgb, format)
 }
 
 /// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.

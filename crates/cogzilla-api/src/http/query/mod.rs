@@ -5,7 +5,7 @@
 use cogzilla_tiler::deps::kernel::ColormapName;
 use cogzilla_tiler::deps::kernel::ResampleMode;
 
-use super::{parse_coord_crs_with_epsg, query_key};
+use super::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_u8_like, percent_decode};
 
 pub(super) type RequestParams = ParsedQuery;
@@ -111,6 +111,32 @@ impl PmTilesParams {
     }
 }
 
+pub(super) fn apply_pmtiles_param(pp: &mut PmTilesParams, k: &str, v: &str) {
+    match k {
+        "terrain_encoding" | "encoding" => {
+            let dec = percent_decode(v);
+            if let Some(enc) = cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec) {
+                pp.terrain_encoding = Some(enc);
+                pp.encoding_error = None;
+            } else {
+                pp.encoding_error = Some(format!(
+                    "unsupported {k} '{dec}' (expected 'terrarium' or 'terrainrgb')"
+                ));
+            }
+        }
+        "z" => {
+            let dec = percent_decode(v);
+            if let Some(zv) = parse_u8_like(&dec) {
+                pp.z = Some(zv);
+                pp.z_error = None;
+            } else {
+                pp.z_error = Some(format!("invalid zoom parameter z='{dec}'"));
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum FamilyParams {
     Cog,
@@ -125,12 +151,22 @@ pub(super) enum FamilyParams {
 pub(super) struct FamilyRequestParams {
     pub(super) common: RequestParams,
     pub(super) family: FamilyParams,
+    pub(super) dialect: QueryDialect,
+    #[cfg(feature = "pgstac")]
+    pub(super) pairs: Vec<(String, String)>,
+    #[cfg(feature = "pgstac")]
+    pub(super) normalized_query: Option<String>,
 }
 
 fn parse_simple_family(raw_query: &str, family: FamilyParams) -> FamilyRequestParams {
     FamilyRequestParams {
         common: parse_query((!raw_query.is_empty()).then_some(raw_query)),
         family,
+        dialect: QueryDialect::StandardCogzilla,
+        #[cfg(feature = "pgstac")]
+        pairs: Vec::new(),
+        #[cfg(feature = "pgstac")]
+        normalized_query: None,
     }
 }
 
@@ -146,15 +182,53 @@ pub(super) fn parse_mosaic_request(raw_query: &str) -> FamilyRequestParams {
     parse_simple_family(raw_query, FamilyParams::MosaicJson)
 }
 
+#[cfg(any(feature = "pgstac", test))]
 pub(super) fn parse_searches_request(raw_query: &str) -> FamilyRequestParams {
-    parse_simple_family(raw_query, FamilyParams::Searches)
+    parse_searches_request_with_norm(raw_query, false)
 }
 
-pub(super) fn parse_family_request(family_segment: Option<&str>, raw_query: &str) -> FamilyRequestParams {
+fn parse_searches_request_with_norm(raw_query: &str, normalize_numbers: bool) -> FamilyRequestParams {
+    #[cfg(feature = "pgstac")]
+    {
+        let mut pairs = Vec::new();
+        let mut normalized_query = None;
+        let common = parse::parse_query_with_opts(
+            (!raw_query.is_empty()).then_some(raw_query),
+            parse::ParseOpts {
+                dialect: QueryDialect::StrictTiTilerPgStac,
+                pairs_out: Some(&mut pairs),
+                normalize_numbers,
+                normalized_query_out: Some(&mut normalized_query),
+                ..parse::ParseOpts::default()
+            },
+        );
+        FamilyRequestParams {
+            common,
+            family: FamilyParams::Searches,
+            dialect: QueryDialect::StrictTiTilerPgStac,
+            pairs,
+            normalized_query,
+        }
+    }
+    #[cfg(not(feature = "pgstac"))]
+    {
+        let _ = normalize_numbers;
+        parse_simple_family(raw_query, FamilyParams::Searches)
+    }
+}
+
+pub(super) fn parse_family_request(
+    path: &str,
+    family_segment: Option<&str>,
+    raw_query: &str,
+) -> FamilyRequestParams {
     match family_segment {
         Some("stac") => parse_stac_request(raw_query),
         Some("mosaicjson" | "mosaic") => parse_mosaic_request(raw_query),
-        Some("searches" | "collections") => parse_searches_request(raw_query),
+        Some("searches" | "collections") => {
+            let normalize_numbers = path.starts_with("/searches/") || path.starts_with("/collections/");
+            parse_searches_request_with_norm(raw_query, normalize_numbers)
+        }
         Some("zarr") => parse_zarr_request(raw_query),
         Some("pmtiles") => parse_pmtiles_request(raw_query),
         _ => parse_cog_request(raw_query),
@@ -162,43 +236,37 @@ pub(super) fn parse_family_request(family_segment: Option<&str>, raw_query: &str
 }
 
 pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
-    let common = parse_query((!raw_query.is_empty()).then_some(raw_query));
     let mut pp = PmTilesParams::default();
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = query_key(k);
-        match key.as_ref() {
-            "terrain_encoding" | "encoding" => {
-                let dec = percent_decode(v);
-                if let Some(enc) = cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec) {
-                    pp.terrain_encoding = Some(enc);
-                    pp.encoding_error = None;
-                } else {
-                    pp.encoding_error = Some(format!(
-                        "unsupported {} '{dec}' (expected 'terrarium' or 'terrainrgb')",
-                        key.as_ref()
-                    ));
-                }
-            }
-            "z" => {
-                let dec = percent_decode(v);
-                if let Some(zv) = parse_u8_like(&dec) {
-                    pp.z = Some(zv);
-                    pp.z_error = None;
-                } else {
-                    pp.z_error = Some(format!("invalid zoom parameter z='{dec}'"));
-                }
-            }
-            _ => {}
-        }
+    let common = parse::parse_query_with_opts(
+        (!raw_query.is_empty()).then_some(raw_query),
+        parse::ParseOpts { pmtiles: Some(&mut pp), ..parse::ParseOpts::default() },
+    );
+    FamilyRequestParams {
+        common,
+        family: FamilyParams::PmTiles(Box::new(pp)),
+        dialect: QueryDialect::StandardCogzilla,
+        #[cfg(feature = "pgstac")]
+        pairs: Vec::new(),
+        #[cfg(feature = "pgstac")]
+        normalized_query: None,
     }
-    FamilyRequestParams { common, family: FamilyParams::PmTiles(Box::new(pp)) }
 }
 
 pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
     let mut zp = ZarrParams::default();
-    let common = parse::parse_query_with_zarr(Some(raw_query), &mut zp);
-    FamilyRequestParams { common, family: FamilyParams::Zarr(Box::new(zp)) }
+    let common = parse::parse_query_with_opts(
+        (!raw_query.is_empty()).then_some(raw_query),
+        parse::ParseOpts { zarr: Some(&mut zp), ..parse::ParseOpts::default() },
+    );
+    FamilyRequestParams {
+        common,
+        family: FamilyParams::Zarr(Box::new(zp)),
+        dialect: QueryDialect::StandardCogzilla,
+        #[cfg(feature = "pgstac")]
+        pairs: Vec::new(),
+        #[cfg(feature = "pgstac")]
+        normalized_query: None,
+    }
 }
 
 /// FastAPI-compatible 422 response for syntactically invalid `algorithm_params` JSON.
@@ -218,10 +286,14 @@ pub(in crate::http) fn invalid_algorithm_params_422(input: &str) -> super::Resp 
     )
 }
 
+mod dialect;
 mod parse;
 mod parse_ext;
 mod types;
 
+pub(crate) use self::dialect::QueryDialect;
+#[cfg(feature = "pgstac")]
+pub(super) use self::dialect::{StrictRenderScope, strict_render_error};
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
 #[cfg(any(feature = "pgstac", test))]
 pub(crate) use self::types::{QueryErrorKind, QueryParseError};
@@ -231,8 +303,6 @@ pub(super) use self::types::{
     HistogramBinsSpec, looks_like_rfc3339_datetime, parse_bool, parse_histogram_bins_spec,
     parse_histogram_range_strict,
 };
-#[cfg(feature = "pgstac")]
-pub(super) use self::types::parse_resample_mode_strict;
 pub(super) use self::parse::parse_query;
 
 #[cfg(test)]

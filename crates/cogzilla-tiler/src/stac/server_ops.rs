@@ -315,6 +315,144 @@ pub fn check_epochs_intersect_tile_native<S: CogBlockStore>(
     })
 }
 
+fn expr_band_key(idx: usize) -> String {
+    format!("b{}", idx + 1)
+}
+
+fn build_expr_stats_style(
+    prog: ExprProgram,
+    unscale: bool,
+    apply_unscale: &impl Fn(&mut RenderStyle),
+) -> RenderStyle {
+    let mut bands = RenderStyle::ExprVm {
+        prog,
+        rescale: (0.0, 1.0),
+        colormap: ColormapName::Grayscale,
+    };
+    if unscale {
+        apply_unscale(&mut bands);
+    }
+    bands
+}
+
+fn bbox_stats_req_from_render<'a>(
+    req: &crate::bbox::BboxRenderRequest<'a>,
+    description: &'a str,
+    stats_opts: &'a StatsOptions,
+) -> crate::bbox::BboxStatsRequest<'a> {
+    crate::bbox::BboxStatsRequest {
+        bbox: req.bbox,
+        width: req.width,
+        height: req.height,
+        poly_mask: req.poly_mask,
+        style: req.style,
+        resample: req.resample,
+        nodata_override: req.nodata_override,
+        unscale: req.unscale,
+        description,
+        stats_opts,
+        ortho: req.ortho,
+    }
+}
+
+/// Pure accumulator for computing the union of `[min_x, min_y, max_x, max_y]` bounding boxes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundsUnionAccumulator {
+    acc: [f64; 4],
+}
+
+impl Default for BoundsUnionAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundsUnionAccumulator {
+    pub(crate) const fn new() -> Self {
+        Self {
+            acc: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        }
+    }
+
+    pub(crate) fn include(&mut self, b: [f64; 4]) {
+        self.acc = [
+            self.acc[0].min(b[0]),
+            self.acc[1].min(b[1]),
+            self.acc[2].max(b[2]),
+            self.acc[3].max(b[3]),
+        ];
+    }
+
+    pub(crate) fn finish(self) -> Option<[f64; 4]> {
+        self.acc.iter().all(|v| v.is_finite()).then_some(self.acc)
+    }
+}
+
+/// Build a [`crate::bbox::BboxRenderRequest`] for `OutputFormat::RawF32` statistics extraction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn raw_f32_stats_render_req<'a>(
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+    native_preview: bool,
+    dims: (u32, u32),
+    poly_mask: Option<&'a PolygonMask>,
+    style: &'a RenderStyle,
+    resample: ResampleMode,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    ortho: &'a OrthoOptions,
+) -> crate::bbox::BboxRenderRequest<'a> {
+    crate::bbox::BboxRenderRequest {
+        bbox,
+        dst_crs,
+        native_preview,
+        width: dims.0,
+        height: dims.1,
+        poly_mask,
+        style,
+        resample,
+        format: OutputFormat::RawF32,
+        nodata_override,
+        custom_lut: None,
+        color_formula: None,
+        return_mask: true,
+        unscale,
+        ortho,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore + crate::stac::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
+    cogs_opt: Option<&[Arc<OpenedCog>]>,
+    dem_slots: Option<&[u16]>,
+    alg_name: &str,
+    stats_opts: &StatsOptions,
+    req: &crate::bbox::BboxRenderRequest<'_>,
+) -> Result<Value, TilerError> {
+    if let Some(cogs) = cogs_opt
+        && dem_slots.is_none()
+        && is_single_band_fast_stats(req.style)
+    {
+        let stats_req = bbox_stats_req_from_render(req, alg_name, stats_opts);
+        let stat = if req.native_preview {
+            render_native_preview_stats_style(ctx, cogs, &stats_req).await?
+        } else {
+            render_wgs84_bbox_stats_style_with_ortho(ctx, cogs, &stats_req).await?
+        };
+        return Ok(json!({ "b1": stat }));
+    }
+    let raw = if req.native_preview {
+        crate::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho(ctx, assets, dem_slots, req).await?
+    } else {
+        render_mixed_raster_bbox_with_ortho(ctx, assets, req, dem_slots).await?
+    };
+    Ok(raw_f32_planes_to_stats_map(
+        ctx, &raw, (req.width as usize) * (req.height as usize), alg_name, stats_opts,
+    ))
+}
+
 /// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
 #[allow(clippy::too_many_arguments)]
 pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
@@ -336,65 +474,22 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::Zar
     let all_cog = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_)));
     let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
         .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
+    let default_ortho = OrthoOptions::default();
     let mut map = Map::new();
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let mut bands = RenderStyle::ExprVm {
-            prog,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        };
-        if unscale {
-            apply_unscale(&mut bands);
-        }
+        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+        let req = raw_f32_stats_render_req(
+            bbox, eval_crs, native_preview, (out_w, out_h), None,
+            &bands, resample, nodata, unscale, &default_ortho,
+        );
         let stat = if let Some(ref cogs) = cogs_fast {
-            let default_ortho = OrthoOptions::default();
-            render_native_preview_stats_style(
-                ctx,
-                cogs,
-                &crate::bbox::BboxStatsRequest {
-                    bbox,
-                    width: out_w,
-                    height: out_h,
-                    poly_mask: None,
-                    style: &bands,
-                    resample,
-                    nodata_override: nodata,
-                    unscale,
-                    description: &desc,
-                    stats_opts,
-                    ortho: &default_ortho,
-                },
-            )
-            .await?
+            let stats_req = bbox_stats_req_from_render(&req, &desc, stats_opts);
+            render_native_preview_stats_style(ctx, cogs, &stats_req).await?
         } else {
-            let default_ortho = OrthoOptions::default();
-            let pixels = render_expr_f32_plane(
-                ctx,
-                &tiler_assets,
-                &crate::bbox::BboxRenderRequest {
-                    bbox,
-                    dst_crs: eval_crs,
-                    native_preview,
-                    width: out_w,
-                    height: out_h,
-                    poly_mask: None,
-                    style: &bands,
-                    resample,
-                    format: OutputFormat::RawF32,
-                    nodata_override: nodata,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask: true,
-                    unscale,
-                    ortho: &default_ortho,
-                },
-                slot_bands,
-            )
-            .await?;
+            let pixels = render_expr_f32_plane(ctx, assets, &req, slot_bands).await?;
             compute_f32_band_stats_with_context(ctx, &pixels, &desc, stats_opts)
         };
-        map.insert(format!("b{}", idx + 1), stat);
+        map.insert(expr_band_key(idx), stat);
     }
     Ok(Value::Object(map))
 }
@@ -458,58 +553,12 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::stac::
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
     }
     let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
-    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    if let Some(cogs) = cogs_opt
-        && dem_slots.is_none()
-        && is_single_band_fast_stats(bands)
-    {
-        let stat = render_wgs84_bbox_stats_style_with_ortho(
-            ctx,
-            cogs,
-            &crate::bbox::BboxStatsRequest {
-                bbox: poly_bbox,
-                width: out_w,
-                height: out_h,
-                poly_mask: Some(mask),
-                style: bands,
-                resample,
-                nodata_override: nodata,
-                unscale,
-                description: alg_name,
-                stats_opts,
-                ortho,
-            },
-        )
-        .await?;
-        return Ok(json!({ "b1": stat }));
-    }
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    let raw = render_mixed_raster_bbox_with_ortho(
-        ctx,
-        &tiler_assets,
-        &crate::bbox::BboxRenderRequest {
-            bbox: poly_bbox,
-            dst_crs: &CrsModel::Geographic,
-            native_preview: false,
-            width: out_w,
-            height: out_h,
-            poly_mask: Some(mask),
-            style: bands,
-            resample,
-            format: OutputFormat::RawF32,
-            nodata_override: nodata,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: true,
-            unscale,
-            ortho,
-        },
-        dem_slots,
-    )
-    .await?;
-    Ok(raw_f32_planes_to_stats_map(
-        ctx, &raw, (out_w as usize) * (out_h as usize), alg_name, stats_opts,
-    ))
+    let dims = resolve_query_dims(def_w, def_h, width, height);
+    let req = raw_f32_stats_render_req(
+        poly_bbox, &CrsModel::Geographic, false, dims, Some(mask),
+        bands, resample, nodata, unscale, ortho,
+    );
+    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
 }
 
 /// Parameters for [`eval_post_expr_polygon_stats_native`].
@@ -642,41 +691,15 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
     }
     let (def_w, def_h) = aspect_preserving_dims(eval_bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let mut rendered = Vec::with_capacity(compiled.len());
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let mut bands = RenderStyle::ExprVm {
-            prog,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        };
-        if unscale {
-            apply_unscale(&mut bands);
-        }
-        let pixels = render_expr_f32_plane(
-            ctx,
-            &tiler_assets,
-            &crate::bbox::BboxRenderRequest {
-                bbox: eval_bbox,
-                dst_crs: &eval_crs,
-                native_preview: false,
-                width: out_w,
-                height: out_h,
-                poly_mask: None,
-                style: &bands,
-                resample,
-                format: OutputFormat::RawF32,
-                nodata_override: nodata,
-                custom_lut: None,
-                color_formula: None,
-                return_mask: true,
-                unscale,
-                ortho,
-            },
-            slots,
-        )
-        .await?;
-        rendered.push((format!("b{}", idx + 1), desc, pixels));
+        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+        let req = raw_f32_stats_render_req(
+            eval_bbox, &eval_crs, false, (out_w, out_h), None,
+            &bands, resample, nodata, unscale, ortho,
+        );
+        let pixels = render_expr_f32_plane(ctx, assets, &req, slots).await?;
+        rendered.push((expr_band_key(idx), desc, pixels));
     }
     let plane_refs: Vec<(&str, &str, &[f32])> = rendered
         .iter()
@@ -693,14 +716,12 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
     assets: &[NativeStacAsset<S>],
     ortho: &OrthoOptions,
 ) -> Result<[f64; 4], TilerError> {
-    let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut bounds = BoundsUnionAccumulator::new();
     for asset in assets {
-        let b = asset.wgs84_bounds_with_ortho(ctx, ortho)?;
-        acc = [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])];
+        bounds.include(asset.wgs84_bounds_with_ortho(ctx, ortho)?);
     }
-    acc.iter()
-        .all(|v| v.is_finite())
-        .then_some(acc)
+    bounds
+        .finish()
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
 }
 
@@ -794,10 +815,8 @@ mod tests {
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::DemAlgorithm;
-    use cogzilla_raster::{SampleType, SpeckleAlgorithm};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_raster::SpeckleAlgorithm;
+    
 
     use crate::stac::{StacAssetMeta, StacItem};
 
@@ -809,30 +828,10 @@ mod tests {
         epsg: u16,
         pixel_fn: impl Fn(usize, u32, u32) -> f32,
     ) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(bands * (w * h) as usize * 4);
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    raw.extend_from_slice(&pixel_fn(b, x, y).to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .build_f32_fn(bands, pixel_fn)
     }
 
     fn make_stac_item(id: &str, bbox: Option<[f64; 4]>, asset_names: &[&str]) -> Arc<StacItem> {
@@ -1585,5 +1584,43 @@ mod tests {
         .await
         .expect("multi-epoch union");
         assert_eq!(uni, [0.0, 10.0, 4.0, 15.0]);
+    }
+
+    #[tokio::test]
+    async fn strict_vs_preview_bounds_union_error_and_partial_success() {
+        let store = MemoryByteStore::new();
+        let good_uri = "mem://stac_server_ops_bounds_good.tif";
+        let bad_uri = "mem://stac_server_ops_bounds_bad_crs.tif";
+        store.insert(good_uri, make_f32_cog(1, 8, 8, [2.0, 10.0, 5.0, 14.0], 4326, |_, _, _| 1.0));
+        // Unsupported EPSG forces `wgs84_bounds_with_ortho` to return `Err`.
+        store.insert(bad_uri, make_f32_cog(1, 8, 8, [0.0, 0.0, 1.0, 1.0], 65535, |_, _, _| 1.0));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let good = NativeStacAsset::Cog(ctx.open_cog(good_uri).await.expect("open good"));
+        let bad = NativeStacAsset::Cog(ctx.open_cog(bad_uri).await.expect("open bad"));
+        let ortho = OrthoOptions::default();
+
+        // Strict union propagates the first asset error.
+        assert!(union_native_assets_bounds(&ctx, &[bad.clone(), good.clone()], &ortho).is_err());
+
+        // Preview union skips individual asset errors and returns the union of remaining assets.
+        assert_eq!(
+            crate::stac::tile_helpers::union_assets_wgs84_bounds(&ctx, &[bad, good]),
+            Some([2.0, 10.0, 5.0, 14.0])
+        );
+        let empty_assets: [NativeStacAsset<MemoryByteStore>; 0] = [];
+        assert_eq!(
+            crate::stac::tile_helpers::union_assets_wgs84_bounds(&ctx, &empty_assets),
+            None
+        );
+
+        let mut non_finite = BoundsUnionAccumulator::new();
+        non_finite.include([f64::INFINITY, 0.0, 1.0, 1.0]);
+        assert_eq!(non_finite.finish(), None);
+        let calls = AtomicUsize::new(0);
+        let prog = ExprProgram::compile("b1 + 1").expect("compile");
+        let _ = build_expr_stats_style(prog.clone(), false, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let _ = build_expr_stats_style(prog, true, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

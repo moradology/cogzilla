@@ -6,6 +6,185 @@ use crate::expr_ast::{
 };
 use crate::expr_focal::{SpatialOp, eval_spatial_op};
 
+/// Maximum distinct band slots supported by the GPU WGSL expression VM.
+pub const GPU_MAX_BANDS: usize = 8;
+
+/// Hard instruction budget supported by the GPU WGSL expression VM (single or packed RGB).
+pub const GPU_MAX_OPS: usize = 256;
+
+/// Floating-point evaluation precision of an expression backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExprPrecision {
+    /// 32-bit IEEE-754 floating point (`expr_vm` and `common_expr_vm.wgsl`).
+    F32,
+    /// 64-bit IEEE-754 floating point (`point_expr`).
+    F64,
+}
+
+/// Division and non-finite arithmetic policy of an expression backend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExprArithmetic {
+    /// Tile-rendering policy: near-zero denominators (`|d| < div_epsilon`) yield `NaN`
+    /// (transparent/nodata pixel).
+    Tile { div_epsilon: f32 },
+    /// Point/numexpr policy: IEEE-754 division with NumPy `nan_to_num` applied when every
+    /// referenced band is non-NaN (`0/0 -> 0.0`, `±1/0 -> f64::MAX / f64::MIN`).
+    PointIeeeNanToNum,
+}
+
+/// Bytecode instruction-count budget of an expression backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpBudget {
+    /// Tree-walking evaluator with no VM bytecode ceiling (bounded by parser byte/result limits).
+    NoBytecode,
+    /// Default bytecode ceiling (`ExprProgram::compile`), raisable via `compile_with_limit`.
+    Default(usize),
+    /// Hard bytecode ceiling enforced by the backend buffer and shader dispatch.
+    Hard(usize),
+}
+
+/// Explicit compile-time capability contract for each expression backend in cogzilla.
+///
+/// Covers CPU-`f32` ([`Self::CPU_F32`]), CPU-`f64` ([`Self::CPU_F64`]), and GPU-WGSL
+/// ([`Self::GPU_WGSL`]), serving as the single source of truth for precision, division policy,
+/// bitwise width, band/op limits, and GPU call eligibility.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExprCapabilities {
+    /// Front-end syntax and function-resolution dialect.
+    pub dialect: ExprDialect,
+    /// Native scalar evaluation precision.
+    pub precision: ExprPrecision,
+    /// Division-by-zero and non-finite result policy.
+    pub arithmetic: ExprArithmetic,
+    /// Integer bit width for bitwise and shift operators (note: `bit(x, k)` accepts `0..32` on all backends).
+    pub bitwise_width: u8,
+    /// Maximum distinct input bands (`None` means bounded by the caller's dataset band count).
+    pub max_bands: Option<usize>,
+    /// Bytecode instruction budget.
+    pub max_ops: OpBudget,
+    /// Whether 2D spatial neighborhood operators (`focal_*`, `dx`, `dy`, `grad`) are supported.
+    pub spatial_ops: bool,
+}
+
+impl ExprCapabilities {
+    /// CPU `f32` tile-rendering stack-VM (`crate::expr_vm::ExprProgram`).
+    pub const CPU_F32: Self = Self {
+        dialect: ExprDialect::TileF32,
+        precision: ExprPrecision::F32,
+        arithmetic: ExprArithmetic::Tile {
+            div_epsilon: DIV_EPSILON,
+        },
+        bitwise_width: 32,
+        max_bands: Some(MAX_EXPR_BANDS),
+        max_ops: OpBudget::Default(ExprProgram::MAX_OPS),
+        spatial_ops: true,
+    };
+
+    /// CPU `f64` numexpr tree-walker (`crate::point_expr::Program`).
+    pub const CPU_F64: Self = Self {
+        dialect: ExprDialect::PointF64,
+        precision: ExprPrecision::F64,
+        arithmetic: ExprArithmetic::PointIeeeNanToNum,
+        bitwise_width: 64,
+        max_bands: None,
+        max_ops: OpBudget::NoBytecode,
+        spatial_ops: false,
+    };
+
+    /// GPU WGSL `f32` stack-VM (`crates/cogzilla-gpu/src/shaders/common_expr_vm.wgsl`).
+    pub const GPU_WGSL: Self = Self {
+        dialect: ExprDialect::TileF32,
+        precision: ExprPrecision::F32,
+        arithmetic: ExprArithmetic::Tile {
+            div_epsilon: DIV_EPSILON,
+        },
+        bitwise_width: 32,
+        max_bands: Some(GPU_MAX_BANDS),
+        max_ops: OpBudget::Hard(GPU_MAX_OPS),
+        spatial_ops: false,
+    };
+
+    /// Whether `^` is accepted as an exponentiation alias for `**`.
+    pub const fn caret_pow(self) -> bool {
+        self.dialect.parse_options().allow_caret_pow
+    }
+
+    /// Whether the bare `nan` identifier literal is accepted.
+    pub const fn nan_literal(self) -> bool {
+        self.dialect.allows_nan_literal()
+    }
+}
+
+/// Map a resolved pointwise `TileF32` function call to its VM [`Op`].
+/// Returns `None` for spatial neighborhood operators and `PointF64`-only calls.
+pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
+    Some(match call {
+        ResolvedCall::Log10 => Op::Log10,
+        ResolvedCall::Ln => Op::Ln,
+        ResolvedCall::Log2 => Op::Log2,
+        ResolvedCall::Log1p => Op::Log1p,
+        ResolvedCall::Db => Op::Db,
+        ResolvedCall::Exp => Op::Exp,
+        ResolvedCall::Expm1 => Op::Expm1,
+        ResolvedCall::Sqrt => Op::Sqrt,
+        ResolvedCall::Abs => Op::Abs,
+        ResolvedCall::Sign => Op::Sign,
+        ResolvedCall::Sin => Op::Sin,
+        ResolvedCall::Cos => Op::Cos,
+        ResolvedCall::Tan => Op::Tan,
+        ResolvedCall::Arcsin => Op::Arcsin,
+        ResolvedCall::Arccos => Op::Arccos,
+        ResolvedCall::Arctan => Op::Arctan,
+        ResolvedCall::Arctan2 => Op::Arctan2,
+        ResolvedCall::Sinh => Op::Sinh,
+        ResolvedCall::Cosh => Op::Cosh,
+        ResolvedCall::Tanh => Op::Tanh,
+        ResolvedCall::Ceil => Op::Ceil,
+        ResolvedCall::Floor => Op::Floor,
+        ResolvedCall::Round => Op::Round,
+        ResolvedCall::Trunc => Op::Trunc,
+        ResolvedCall::IsFinite => Op::IsFinite,
+        ResolvedCall::IsNan => Op::IsNan,
+        ResolvedCall::IsInf => Op::IsInf,
+        ResolvedCall::Minimum => Op::Min,
+        ResolvedCall::Maximum => Op::Max,
+        ResolvedCall::Clip => Op::Clip,
+        ResolvedCall::Where => Op::Where,
+        ResolvedCall::BitAnd => Op::BitAnd,
+        ResolvedCall::BitOr => Op::BitOr,
+        ResolvedCall::BitXor => Op::BitXor,
+        ResolvedCall::BitNotInt => Op::BitNotInt,
+        ResolvedCall::Shl => Op::Shl,
+        ResolvedCall::Shr => Op::Shr,
+        ResolvedCall::Bit => Op::Bit,
+        ResolvedCall::In(n) => Op::In(n),
+        ResolvedCall::Median(n) => Op::Median(n),
+        ResolvedCall::Std(n) => Op::Std(n),
+        ResolvedCall::Var(n) => Op::Var(n),
+        ResolvedCall::FocalMax
+        | ResolvedCall::FocalMin
+        | ResolvedCall::FocalMean
+        | ResolvedCall::FocalStd
+        | ResolvedCall::Dx
+        | ResolvedCall::Dy
+        | ResolvedCall::Grad
+        | ResolvedCall::Fmod
+        | ResolvedCall::Arcsinh
+        | ResolvedCall::Arccosh
+        | ResolvedCall::Arctanh
+        | ResolvedCall::Real
+        | ResolvedCall::OnesLike => return None,
+    })
+}
+
+/// Whether `call` lowers to a GPU-supported WGSL VM opcode.
+pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
+    match pointwise_op(call) {
+        Some(op) => op.gpu_supported(),
+        None => false,
+    }
+}
+
 /// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
 pub const DIV_EPSILON: f32 = 1e-12;
@@ -14,6 +193,18 @@ pub const DIV_EPSILON: f32 = 1e-12;
 #[inline(always)]
 pub(crate) fn tile_div(n: f32, d: f32) -> f32 {
     if d.abs() < DIV_EPSILON { f32::NAN } else { n / d }
+}
+
+/// Shared post-quotient `ModPow2` remainder for scalar (`q = a / c`) and row (`q = a * c.recip()`).
+#[inline(always)]
+fn mod_pow2_finish(a: f32, c: f32, q: f32) -> f32 {
+    if a.is_finite() && !q.is_finite() {
+        0.0
+    } else if a < 0.0 && q == 0.0 {
+        a + c
+    } else {
+        a - c * q.floor()
+    }
 }
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
@@ -27,8 +218,14 @@ pub fn fast_db_from_power(power: f32) -> f32 {
     if !power.is_finite() {
         return f32::INFINITY;
     }
-    let bits = power.to_bits();
-    let exp = ((bits >> 23) as i32 - 127) as f32;
+    let (norm_power, exp_adjust) = if power < f32::MIN_POSITIVE {
+        // Subnormal: scale by 2^24 so bit extraction sees a normalized mantissa.
+        (power * 16_777_216.0, -24.0_f32)
+    } else {
+        (power, 0.0_f32)
+    };
+    let bits = norm_power.to_bits();
+    let exp = ((bits >> 23) as i32 - 127) as f32 + exp_adjust;
     let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // m in [1.0, 2.0)
     // Degree-4 minimax polynomial for log2(m) on [1, 2) via t = m - 1 in [0, 1)
     let t = m - 1.0;
@@ -48,6 +245,9 @@ fn eval_db_row_wasm(s: &mut [f32]) {
     let v_one = f32x4_splat(1.0);
     let v_inf = f32x4_splat(f32::INFINITY);
     let v_nan = f32x4_splat(f32::NAN);
+    let v_min_norm = f32x4_splat(f32::MIN_POSITIVE);
+    let v_sub_scale = f32x4_splat(16_777_216.0);
+    let v_sub_bias = f32x4_splat(-24.0);
     let v_bias = i32x4_splat(127);
     let v_mant_mask = i32x4_splat(0x007F_FFFF);
     let v_exp_one = i32x4_splat(0x3F80_0000);
@@ -66,8 +266,14 @@ fn eval_db_row_wasm(s: &mut [f32]) {
             let x = v128_load(ptr.add(i) as *const v128);
             let is_pos = f32x4_gt(x, v_zero);
             let is_inf = f32x4_eq(x, v_inf);
-            let exp = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(x, 23), v_bias));
-            let m = v128_or(v128_and(x, v_mant_mask), v_exp_one);
+            let is_sub = v128_and(is_pos, f32x4_lt(x, v_min_norm));
+            let x_norm = v128_bitselect(f32x4_mul(x, v_sub_scale), x, is_sub);
+            let exp_adj = v128_bitselect(v_sub_bias, v_zero, is_sub);
+            let exp = f32x4_add(
+                f32x4_convert_i32x4(i32x4_sub(u32x4_shr(x_norm, 23), v_bias)),
+                exp_adj,
+            );
+            let m = v128_or(v128_and(x_norm, v_mant_mask), v_exp_one);
             let t = f32x4_sub(m, v_one);
             let p = f32x4_add(f32x4_mul(c4, t), c3);
             let p = f32x4_add(f32x4_mul(p, t), c2);
@@ -814,7 +1020,8 @@ pub struct ExprProgram {
     pub halo_px: u8,
 }
 
-const MAX_VM_STACK: usize = 32;
+/// Maximum operand stack depth enforced by both CPU `expr_vm` and GPU `common_expr_vm.wgsl`.
+pub const MAX_VM_STACK: usize = 32;
 const MAX_STAGES: usize = 64;
 
 fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
@@ -1373,7 +1580,7 @@ fn eval_ops_scalar(
                 }
                 Op::ModPow2(c) => {
                     let a = stack[sp - 1];
-                    stack[sp - 1] = a - c * (a / c).floor();
+                    stack[sp - 1] = mod_pow2_finish(a, c, a / c);
                 }
                 Op::Mod => {
                     sp -= 1;
@@ -2091,7 +2298,8 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let s = &mut stack[sp - 1];
                     let r = c.recip();
                     for v in s.iter_mut() {
-                        *v -= c * (*v * r).floor();
+                        let a = *v;
+                        *v = mod_pow2_finish(a, c, a * r);
                     }
                 }
                 Op::Mod => {
@@ -2649,7 +2857,7 @@ impl VmCompiler {
             }
             Expr::Ident(raw) => {
                 let name = raw.to_ascii_lowercase();
-                if name == "nan" {
+                if ExprDialect::TileF32.allows_nan_literal() && name == "nan" {
                     self.ops.push(Op::PushConst(f32::NAN));
                     Ok(false)
                 } else if let Some(rest) = name.strip_prefix('b') {
@@ -2755,64 +2963,8 @@ impl VmCompiler {
                         arg_bools[i] = b;
                     }
                 }
-                let op = match resolved {
-                    ResolvedCall::Log10 => Op::Log10,
-                    ResolvedCall::Ln => Op::Ln,
-                    ResolvedCall::Log2 => Op::Log2,
-                    ResolvedCall::Log1p => Op::Log1p,
-                    ResolvedCall::Db => Op::Db,
-                    ResolvedCall::Exp => Op::Exp,
-                    ResolvedCall::Expm1 => Op::Expm1,
-                    ResolvedCall::Sqrt => Op::Sqrt,
-                    ResolvedCall::Abs => Op::Abs,
-                    ResolvedCall::Sign => Op::Sign,
-                    ResolvedCall::Sin => Op::Sin,
-                    ResolvedCall::Cos => Op::Cos,
-                    ResolvedCall::Tan => Op::Tan,
-                    ResolvedCall::Arcsin => Op::Arcsin,
-                    ResolvedCall::Arccos => Op::Arccos,
-                    ResolvedCall::Arctan => Op::Arctan,
-                    ResolvedCall::Arctan2 => Op::Arctan2,
-                    ResolvedCall::Sinh => Op::Sinh,
-                    ResolvedCall::Cosh => Op::Cosh,
-                    ResolvedCall::Tanh => Op::Tanh,
-                    ResolvedCall::Ceil => Op::Ceil,
-                    ResolvedCall::Floor => Op::Floor,
-                    ResolvedCall::Round => Op::Round,
-                    ResolvedCall::Trunc => Op::Trunc,
-                    ResolvedCall::IsFinite => Op::IsFinite,
-                    ResolvedCall::IsNan => Op::IsNan,
-                    ResolvedCall::IsInf => Op::IsInf,
-                    ResolvedCall::Minimum => Op::Min,
-                    ResolvedCall::Maximum => Op::Max,
-                    ResolvedCall::Clip => Op::Clip,
-                    ResolvedCall::Where => Op::Where,
-                    ResolvedCall::BitAnd => Op::BitAnd,
-                    ResolvedCall::BitOr => Op::BitOr,
-                    ResolvedCall::BitXor => Op::BitXor,
-                    ResolvedCall::BitNotInt => Op::BitNotInt,
-                    ResolvedCall::Shl => Op::Shl,
-                    ResolvedCall::Shr => Op::Shr,
-                    ResolvedCall::Bit => Op::Bit,
-                    ResolvedCall::In(n) => Op::In(n),
-                    ResolvedCall::Median(n) => Op::Median(n),
-                    ResolvedCall::Std(n) => Op::Std(n),
-                    ResolvedCall::Var(n) => Op::Var(n),
-                    ResolvedCall::FocalMax
-                    | ResolvedCall::FocalMin
-                    | ResolvedCall::FocalMean
-                    | ResolvedCall::FocalStd
-                    | ResolvedCall::Dx
-                    | ResolvedCall::Dy
-                    | ResolvedCall::Grad
-                    | ResolvedCall::Fmod
-                    | ResolvedCall::Arcsinh
-                    | ResolvedCall::Arccosh
-                    | ResolvedCall::Arctanh
-                    | ResolvedCall::Real
-                    | ResolvedCall::OnesLike => {
-                        unreachable!("handled above or rejected by ExprDialect::TileF32")
-                    }
+                let Some(op) = pointwise_op(resolved) else {
+                    unreachable!("handled above or rejected by ExprDialect::TileF32");
                 };
                 self.ops.push(op);
                 Ok(resolved.returns_bool(&arg_bools[..args.len().min(3)]))
@@ -3775,5 +3927,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn expr_capabilities_contract_and_modpow2_overflow_parity() {
+        // Explicit capability table invariants across CPU-f32, CPU-f64, and GPU-WGSL.
+        const {
+            assert!(ExprCapabilities::CPU_F32.spatial_ops);
+            assert!(!ExprCapabilities::CPU_F64.spatial_ops);
+            assert!(!ExprCapabilities::GPU_WGSL.spatial_ops);
+        }
+        for (caps, max_bands, max_ops) in [
+            (ExprCapabilities::CPU_F32, MAX_EXPR_BANDS, OpBudget::Default(ExprProgram::MAX_OPS)),
+            (ExprCapabilities::GPU_WGSL, GPU_MAX_BANDS, OpBudget::Hard(GPU_MAX_OPS)),
+        ] {
+            assert_eq!(caps.dialect, ExprDialect::TileF32);
+            assert_eq!(caps.precision, ExprPrecision::F32);
+            assert_eq!(caps.arithmetic, ExprArithmetic::Tile { div_epsilon: DIV_EPSILON });
+            assert_eq!(caps.bitwise_width, 32);
+            assert_eq!(caps.max_bands, Some(max_bands));
+            assert_eq!(caps.max_ops, max_ops);
+            assert!(caps.caret_pow());
+            assert!(caps.nan_literal());
+        }
+
+        assert_eq!(ExprCapabilities::CPU_F64.dialect, ExprDialect::PointF64);
+        assert_eq!(ExprCapabilities::CPU_F64.precision, ExprPrecision::F64);
+        assert_eq!(ExprCapabilities::CPU_F64.arithmetic, ExprArithmetic::PointIeeeNanToNum);
+        assert_eq!(ExprCapabilities::CPU_F64.bitwise_width, 64);
+        assert_eq!(ExprCapabilities::CPU_F64.max_bands, None);
+        assert_eq!(ExprCapabilities::CPU_F64.max_ops, OpBudget::NoBytecode);
+        assert!(!ExprCapabilities::CPU_F64.caret_pow());
+        assert!(!ExprCapabilities::CPU_F64.nan_literal());
+
+        // `gpu_supports_call` matches `Op::gpu_supported()` without a duplicate allowlist.
+        assert!(gpu_supports_call(ResolvedCall::In(3)));
+        assert!(gpu_supports_call(ResolvedCall::Sqrt));
+        assert!(gpu_supports_call(ResolvedCall::Where));
+        assert!(!gpu_supports_call(ResolvedCall::IsFinite));
+        assert!(!gpu_supports_call(ResolvedCall::IsNan));
+        assert!(!gpu_supports_call(ResolvedCall::IsInf));
+        assert!(!gpu_supports_call(ResolvedCall::Median(3)));
+        assert!(!gpu_supports_call(ResolvedCall::Dx));
+        assert!(!gpu_supports_call(ResolvedCall::FocalMean));
+        assert!(!gpu_supports_call(ResolvedCall::Fmod));
+
+        // ModPow2 overflow parity: `±f32::MAX % 0.5` must return `+0.0` (matching dynamic `Mod`),
+        // while non-finite inputs return `NaN` in both scalar and row VM.
+        let fast = ExprProgram::compile("b1 % 0.5").unwrap();
+        assert_eq!(fast.ops.last(), Some(&Op::ModPow2(0.5)));
+        let dyn_mod = ExprProgram::compile("b1 % b2").unwrap();
+        let row_in = [f32::MAX, -f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, 0.0, 0.0];
+        let row_c = [0.5f32; 8];
+        let mut fast_row = [0.0f32; 8];
+        let mut dyn_row = [0.0f32; 8];
+        fast.eval_row::<8>(&[row_in], &mut fast_row);
+        dyn_mod.eval_row::<8>(&[row_in, row_c], &mut dyn_row);
+        for i in 0..2 {
+            let fs = fast.eval(&[row_in[i]]);
+            let ds = dyn_mod.eval(&[row_in[i], 0.5]);
+            assert_eq!(fs.to_bits(), 0.0f32.to_bits(), "scalar ModPow2({})", row_in[i]);
+            assert_eq!(fast_row[i].to_bits(), 0.0f32.to_bits(), "row ModPow2({})", row_in[i]);
+            assert_eq!(ds.to_bits(), 0.0f32.to_bits(), "scalar Mod({})", row_in[i]);
+            assert_eq!(dyn_row[i].to_bits(), 0.0f32.to_bits(), "row Mod({})", row_in[i]);
+        }
+        for i in 2..5 {
+            assert!(fast.eval(&[row_in[i]]).is_nan());
+            assert!(fast_row[i].is_nan());
+            assert!(dyn_mod.eval(&[row_in[i], 0.5]).is_nan());
+            assert!(dyn_row[i].is_nan());
+        }
+
+        // ModPow2 underflow parity: tiny negative dividend with huge power-of-two divisor
+        // (`-2^-100 % 2^90`) where `a / c` underflows to `-0.0` must return `a + c == 2^90`.
+        let c_big = 2.0f32.powi(90);
+        let a_tiny_neg = -(2.0f32.powi(-100));
+        let fast_big = ExprProgram::compile(&format!("b1 % {c_big:e}")).unwrap();
+        assert_eq!(fast_big.ops.last(), Some(&Op::ModPow2(c_big)));
+        let want_big = dyn_mod.eval(&[a_tiny_neg, c_big]);
+        assert_eq!(fast_big.eval(&[a_tiny_neg]).to_bits(), want_big.to_bits());
+        let mut big_row = [0.0f32; 4];
+        fast_big.eval_row::<4>(&[[a_tiny_neg; 4]], &mut big_row);
+        assert_eq!(big_row[0].to_bits(), want_big.to_bits());
+
+        // Row VM division fast paths (band/band, computed numerator, literal denominator)
+        // must all enforce the strict `< DIV_EPSILON` guard.
+        let eps_below = f32::from_bits(DIV_EPSILON.to_bits() - 1);
+        let p_bb = ExprProgram::compile("b1 / b2").unwrap();
+        let p_comp = ExprProgram::compile("(b1 + 1) / b2").unwrap();
+        let p_lit_nan = ExprProgram::compile(&format!("b1 / {eps_below:e}")).unwrap();
+        let p_lit_ok = ExprProgram::compile("b1 / 1e-12").unwrap();
+        let b1 = [1.0f32; 4];
+        let b2 = [eps_below, -eps_below, DIV_EPSILON, -DIV_EPSILON];
+        for prog in [&p_bb, &p_comp] {
+            let mut out = [0.0f32; 4];
+            prog.eval_row::<4>(&[b1, b2], &mut out);
+            assert!(out[0].is_nan() && out[1].is_nan());
+            assert!(out[2].is_finite() && out[3].is_finite());
+        }
+        let mut out_nan = [0.0f32; 4];
+        let mut out_ok = [0.0f32; 4];
+        p_lit_nan.eval_row::<4>(&[b1], &mut out_nan);
+        p_lit_ok.eval_row::<4>(&[b1], &mut out_ok);
+        assert!(out_nan.iter().all(|v| v.is_nan()));
+        assert!(out_ok.iter().all(|v| v.is_finite()));
     }
 }

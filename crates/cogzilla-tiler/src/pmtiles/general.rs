@@ -4,11 +4,12 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_codec::DecodedTile;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemPlaneGrid, OutputFormat, ResampleMode,
-    apply_continuous_alpha_to_rgba, encode_terrain_plane_rgba, eval_dem_scalar_plane,
-    eval_shaded_relief_plane_rgba, sample_general, wrap_raw_f32_as_npy_with_mask,
+    apply_continuous_alpha_to_rgba, colorize_f32_plane_rgba, encode_terrain_plane_rgba,
+    eval_dem_scalar_plane, eval_shaded_relief_plane_rgba, sample_general,
+    wrap_raw_f32_as_npy_with_mask,
 };
 
 use crate::cog::BandRequest;
@@ -80,6 +81,68 @@ pub struct PmTilesRasterGrid<'a> {
     pub continuous_alpha: bool,
 }
 
+fn sample_general_plane(
+    src: &cogzilla_kernel::BandSource<'_>,
+    layout: PmTilesGeneralLayout,
+    resample: ResampleMode,
+    halo: usize,
+) -> Vec<f32> {
+    let w = layout.out_dim as usize;
+    let step = (layout.tile_px as f64) / (layout.tile_size.max(1) as f64);
+    let buf = layout.buffer as f64;
+    let ox_f = layout.ox as f64;
+    let oy_f = layout.oy as f64;
+    let pad = w + 2 * halo;
+    let halo_i = halo as isize;
+    let mut out = vec![f32::NAN; pad * pad];
+    for py in 0..pad {
+        let v = (oy_f + ((py as isize - halo_i) as f64 - buf + 0.5) * step - 0.5) as f32;
+        for px in 0..pad {
+            let u = (ox_f + ((px as isize - halo_i) as f64 - buf + 0.5) * step - 0.5) as f32;
+            out[py * pad + px] = sample_general(src, u, v, resample);
+        }
+    }
+    out
+}
+
+fn encode_f32_planes_raw_or_npy(
+    planes: &[&[f32]],
+    out_dim: u32,
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    let total_floats: usize = planes.iter().map(|p| p.len()).sum();
+    let mut raw = Vec::with_capacity(total_floats * 4);
+    for plane in planes {
+        for &v in *plane {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let raw_b = Bytes::from(raw);
+    if matches!(format, OutputFormat::Npy) {
+        wrap_raw_f32_as_npy_with_mask(raw_b, planes.len(), out_dim, out_dim, return_mask)
+    } else {
+        raw_b
+    }
+}
+
+pub(super) fn finalize_pmtiles_rgba(
+    rgba: &mut [u8],
+    alpha: Option<&[f32]>,
+    color_formula: Option<&ColorFormula>,
+    out_dim: usize,
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    if let Some(a) = alpha {
+        apply_continuous_alpha_to_rgba(rgba, a);
+    }
+    if let Some(cf) = color_formula {
+        cf.apply_buffer_in_place(rgba, 4);
+    }
+    encode_rgba_output(out_dim, out_dim, rgba, format, return_mask)
+}
+
 pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,
     bands: &BandRequest,
@@ -87,23 +150,12 @@ pub fn render_pmtiles_general_terrain(
     pixel_size_m: f32,
     out: PmTilesGeneralOutput<'_>,
 ) -> Result<Bytes, TilerError> {
-    let PmTilesGeneralLayout { tile_px, tile_size, out_dim, buffer, ox, oy } = layout;
+    let out_dim = layout.out_dim;
     let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
     let w = out_dim as usize;
     let h = out_dim as usize;
-    let step = (tile_px as f64) / (tile_size.max(1) as f64);
-    let buf = buffer as f64;
-    let ox_f = ox as f64;
-    let oy_f = oy as f64;
 
-    let sample_at = |px_i: isize, py_i: isize| -> f32 {
-        let u = (ox_f + (px_i as f64 - buf + 0.5) * step - 0.5) as f32;
-        let v = (oy_f + (py_i as f64 - buf + 0.5) * step - 0.5) as f32;
-        sample_general(src, u, v, opts.resample)
-    };
-
-    let mut out_plane = vec![f32::NAN; w * h];
-    let (default_rescale, default_cmap, is_terrain_rgb_alg) = match bands {
+    let (out_plane, default_rescale, default_cmap, is_terrain_rgb_alg) = match bands {
         BandRequest::Dem {
             algorithm,
             rescale,
@@ -112,15 +164,7 @@ pub fn render_pmtiles_general_terrain(
         } => {
             let resolved = algorithm.resolve_for_pixel_size(pixel_size_m as f64);
             let halo = resolved.halo_pixels().max(1) as usize;
-            let pad_w = w + 2 * halo;
-            let pad_h = h + 2 * halo;
-            let mut padded = vec![f32::NAN; pad_w * pad_h];
-            for py in 0..pad_h {
-                for px in 0..pad_w {
-                    padded[py * pad_w + px] =
-                        sample_at(px as isize - halo as isize, py as isize - halo as isize);
-                }
-            }
+            let padded = sample_general_plane(src, layout, opts.resample, halo);
             let d_m = pixel_size_m.max(1e-9);
             let grid = DemPlaneGrid {
                 w,
@@ -165,27 +209,27 @@ pub fn render_pmtiles_general_terrain(
                 }
                 return Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask));
             }
-            out_plane = eval_dem_scalar_plane(&padded, grid, resolved);
-            (*rescale, *colormap, None)
+            (
+                eval_dem_scalar_plane(&padded, grid, resolved),
+                *rescale,
+                *colormap,
+                None,
+            )
         }
-        BandRequest::Terrain { algorithm, .. } => {
-            for py in 0..h {
-                for px in 0..w {
-                    out_plane[py * w + px] = sample_at(px as isize, py as isize);
-                }
-            }
-            ((0.0, 255.0), ColormapName::Grayscale, Some(*algorithm))
-        }
+        BandRequest::Terrain { algorithm, .. } => (
+            sample_general_plane(src, layout, opts.resample, 0),
+            (0.0, 255.0),
+            ColormapName::Grayscale,
+            Some(*algorithm),
+        ),
         BandRequest::Single {
             rescale, colormap, ..
-        } => {
-            for py in 0..h {
-                for px in 0..w {
-                    out_plane[py * w + px] = sample_at(px as isize, py as isize);
-                }
-            }
-            (*rescale, *colormap, None)
-        }
+        } => (
+            sample_general_plane(src, layout, opts.resample, 0),
+            *rescale,
+            *colormap,
+            None,
+        ),
         BandRequest::CustomExpr {
             prog,
             rescale,
@@ -198,17 +242,11 @@ pub fn render_pmtiles_general_terrain(
                     )));
                 }
             }
-            for py in 0..h {
-                for px in 0..w {
-                    let v = sample_at(px as isize, py as isize);
-                    out_plane[py * w + px] = if v.is_finite() {
-                        prog.eval(&[v])
-                    } else {
-                        f32::NAN
-                    };
-                }
+            let mut plane = sample_general_plane(src, layout, opts.resample, 0);
+            for v in &mut plane {
+                *v = if v.is_finite() { prog.eval(&[*v]) } else { f32::NAN };
             }
-            (*rescale, *colormap, None)
+            (plane, *rescale, *colormap, None)
         }
         _ => {
             return Err(TilerError::BadRequest(
@@ -217,63 +255,37 @@ pub fn render_pmtiles_general_terrain(
         }
     };
 
-    if matches!(format, OutputFormat::Npy) {
-        return Ok(wrap_raw_f32_as_npy_with_mask(
-            Bytes::from(
-                out_plane
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>(),
-            ),
-            1,
+    if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
+        return Ok(encode_f32_planes_raw_or_npy(
+            &[&out_plane],
             out_dim,
-            out_dim,
+            format,
             opts.return_mask,
         ));
     }
-    if matches!(format, OutputFormat::RawF32) {
-        let mut raw = Vec::with_capacity(out_plane.len() * 4);
-        for v in &out_plane {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        return Ok(Bytes::from(raw));
-    }
 
-    let mut rgba = if let Some(alg) = is_terrain_rgb_alg {
-        encode_terrain_plane_rgba(&out_plane, alg)
+    let (mut rgba, post_formula) = if let Some(alg) = is_terrain_rgb_alg {
+        (encode_terrain_plane_rgba(&out_plane, alg), color_formula)
     } else {
-        let mut rgba = vec![0u8; w * h * 4];
-        let (rmin, rmax) = default_rescale;
-        let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-        if let Some(custom) = custom_cmap {
-            let inv_range = 255.0 / denom;
-            for (i, &val) in out_plane.iter().enumerate() {
-                if val.is_finite() {
-                    let c = custom.lookup(val, rmin, inv_range);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
-                }
-            }
-        } else {
-            let lut = default_cmap.lut();
-            for (i, &val) in out_plane.iter().enumerate() {
-                if val.is_finite() {
-                    let idx = (((val - rmin) / denom) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as usize;
-                    let c = lut.rgb[idx];
-                    rgba[i * 4] = c[0];
-                    rgba[i * 4 + 1] = c[1];
-                    rgba[i * 4 + 2] = c[2];
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
-        }
-        rgba
+        (
+            colorize_f32_plane_rgba(
+                &out_plane,
+                default_rescale,
+                default_cmap,
+                custom_cmap,
+                color_formula,
+            ),
+            None,
+        )
     };
-    if let Some(cf) = color_formula {
-        cf.apply_buffer_in_place(&mut rgba, 4);
-    }
-    Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
+    Ok(finalize_pmtiles_rgba(
+        &mut rgba,
+        None,
+        post_formula,
+        w,
+        format,
+        opts.return_mask,
+    ))
 }
 
 pub fn render_pmtiles_general_raster(
@@ -290,63 +302,28 @@ pub fn render_pmtiles_general_raster(
         alpha_src,
         continuous_alpha,
     } = *grid;
-    let PmTilesGeneralLayout { tile_px, tile_size, out_dim, buffer, ox, oy } = layout;
+    let out_dim = layout.out_dim;
     let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
     let w = out_dim as usize;
-    let h = out_dim as usize;
-    let step = (tile_px as f64) / (tile_size.max(1) as f64);
-    let buf = buffer as f64;
-    let ox_f = ox as f64;
-    let oy_f = oy as f64;
+    let grid_layout = super::dispatch::PmTilesGridLayout {
+        tile_px: layout.tile_px,
+        tile_size: layout.tile_size,
+        buffer: layout.buffer,
+        ox: layout.ox,
+        oy: layout.oy,
+        grid_w,
+        grid_h,
+    };
 
-    let sample_band = |b0: usize| -> Result<Vec<f32>, TilerError> {
-        if b0 >= n_channels {
-            return Err(TilerError::BadRequest(format!(
-                "band {} out of range (PMTiles tile has {n_channels} channels)",
-                b0 + 1
-            )));
-        }
-        let refs: Vec<Option<&DecodedBand>> = grid_tiles
-            .iter()
-            .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0)))
-            .collect();
-        let src = cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
-            tile_px,
-            tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            &refs,
-        )
-        .with_nodata_override(opts.nodata);
-        let mut out = vec![f32::NAN; w * h];
-        for py in 0..h {
-            let v = (oy_f + (py as f64 - buf + 0.5) * step - 0.5) as f32;
-            for px in 0..w {
-                let u = (ox_f + (px as f64 - buf + 0.5) * step - 0.5) as f32;
-                out[py * w + px] = sample_general(&src, u, v, opts.resample);
-            }
-        }
-        Ok(out)
+    let sample_band = |band_1based: u16| -> Result<Vec<f32>, TilerError> {
+        let refs = super::dispatch::channel_refs_1based(grid_tiles, n_channels, band_1based)?;
+        let src = grid_layout.band_source(&refs, opts.nodata);
+        Ok(sample_general_plane(&src, layout, opts.resample, 0))
     };
 
     let sample_alpha_plane = || -> Option<Vec<f32>> {
-        let a_src = alpha_src?;
-        if !continuous_alpha {
-            return None;
-        }
-        let mut out = vec![f32::NAN; w * h];
-        for py in 0..h {
-            let v = (oy_f + (py as f64 - buf + 0.5) * step - 0.5) as f32;
-            for px in 0..w {
-                let u = (ox_f + (px as f64 - buf + 0.5) * step - 0.5) as f32;
-                out[py * w + px] = sample_general(a_src, u, v, opts.resample);
-            }
-        }
-        Some(out)
+        let a_src = alpha_src.filter(|_| continuous_alpha)?;
+        Some(sample_general_plane(a_src, layout, opts.resample, 0))
     };
 
     match bands {
@@ -355,114 +332,76 @@ pub fn render_pmtiles_general_raster(
             rescale_min,
             rescale_max,
         } => {
-            let p0 = sample_band(bands_1based[0].saturating_sub(1) as usize)?;
-            let p1 = sample_band(bands_1based[1].saturating_sub(1) as usize)?;
-            let p2 = sample_band(bands_1based[2].saturating_sub(1) as usize)?;
+            let p0 = sample_band(bands_1based[0])?;
+            let p1 = sample_band(bands_1based[1])?;
+            let p2 = sample_band(bands_1based[2])?;
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                let mut raw = Vec::with_capacity(w * h * 12);
-                for p in [&p0, &p1, &p2] {
-                    for &v in p {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                let raw_b = Bytes::from(raw);
-                return Ok(if matches!(format, OutputFormat::Npy) {
-                    wrap_raw_f32_as_npy_with_mask(raw_b, 3, out_dim, out_dim, opts.return_mask)
-                } else {
-                    raw_b
-                });
+                return Ok(encode_f32_planes_raw_or_npy(
+                    &[&p0, &p1, &p2],
+                    out_dim,
+                    format,
+                    opts.return_mask,
+                ));
             }
-            let mut rgba = vec![0u8; w * h * 4];
-            let d0 = cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]);
-            let d1 = cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]);
-            let d2 = cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]);
-            for i in 0..(w * h) {
-                let (v0, v1, v2) = (p0[i], p1[i], p2[i]);
-                if v0.is_finite() && v1.is_finite() && v2.is_finite() {
-                    rgba[i * 4] =
-                        (((v0 - rescale_min[0]) / d0) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] =
-                        (((v1 - rescale_min[1]) / d1) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] =
-                        (((v2 - rescale_min[2]) / d2) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
-            if let Some(a) = sample_alpha_plane() {
-                apply_continuous_alpha_to_rgba(&mut rgba, &a);
-            }
-            if let Some(cf) = color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
-            }
-            Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
+            let mut rgba = super::dispatch::rescale_rgb_planes_to_rgba(
+                [&p0, &p1, &p2],
+                *rescale_min,
+                *rescale_max,
+                true,
+            );
+            let alpha = sample_alpha_plane();
+            Ok(finalize_pmtiles_rgba(
+                &mut rgba,
+                alpha.as_deref(),
+                color_formula,
+                w,
+                format,
+                opts.return_mask,
+            ))
         }
         BandRequest::Single {
             band_1based,
             rescale,
             colormap,
         } => {
-            let p = sample_band(band_1based.saturating_sub(1) as usize)?;
+            let p = sample_band(*band_1based)?;
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                let raw_b = Bytes::from(p.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-                return Ok(if matches!(format, OutputFormat::Npy) {
-                    wrap_raw_f32_as_npy_with_mask(raw_b, 1, out_dim, out_dim, opts.return_mask)
-                } else {
-                    raw_b
-                });
+                return Ok(encode_f32_planes_raw_or_npy(
+                    &[&p],
+                    out_dim,
+                    format,
+                    opts.return_mask,
+                ));
             }
-            let mut rgba = vec![0u8; w * h * 4];
-            let denom = cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-            if let Some(custom) = custom_cmap {
-                let inv_r = 255.0 / denom;
-                for (i, &val) in p.iter().enumerate() {
-                    if val.is_finite() {
-                        let c = custom.lookup(val, rescale.0, inv_r);
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
-                    }
-                }
-            } else {
-                let lut = colormap.lut();
-                for (i, &val) in p.iter().enumerate() {
-                    if val.is_finite() {
-                        let idx = (((val - rescale.0) / denom) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as usize;
-                        let c = lut.rgb[idx];
-                        rgba[i * 4] = c[0];
-                        rgba[i * 4 + 1] = c[1];
-                        rgba[i * 4 + 2] = c[2];
-                        rgba[i * 4 + 3] = 255;
-                    }
-                }
-            }
-            if let Some(a) = sample_alpha_plane() {
-                apply_continuous_alpha_to_rgba(&mut rgba, &a);
-            }
-            if let Some(cf) = color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
-            }
-            Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
+            let mut rgba = colorize_f32_plane_rgba(
+                &p,
+                *rescale,
+                *colormap,
+                custom_cmap,
+                color_formula,
+            );
+            let alpha = sample_alpha_plane();
+            Ok(finalize_pmtiles_rgba(
+                &mut rgba,
+                alpha.as_deref(),
+                None,
+                w,
+                format,
+                opts.return_mask,
+            ))
         }
         BandRequest::MultiBand { bands_1based } => {
-            let mut raw = Vec::with_capacity(w * h * bands_1based.len() * 4);
-            for &b in bands_1based {
-                let p = sample_band(b.saturating_sub(1) as usize)?;
-                for v in p {
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            let raw_b = Bytes::from(raw);
-            Ok(if matches!(format, OutputFormat::Npy) {
-                wrap_raw_f32_as_npy_with_mask(
-                    raw_b,
-                    bands_1based.len(),
-                    out_dim,
-                    out_dim,
-                    opts.return_mask,
-                )
-            } else {
-                raw_b
-            })
+            let planes: Vec<Vec<f32>> = bands_1based
+                .iter()
+                .map(|&b| sample_band(b))
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+            Ok(encode_f32_planes_raw_or_npy(
+                &refs,
+                out_dim,
+                format,
+                opts.return_mask,
+            ))
         }
         _ => Err(TilerError::BadRequest(
             "unsupported custom expression/tilesize combination on PMTiles raster tile".into(),
@@ -473,7 +412,7 @@ pub fn render_pmtiles_general_raster(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
     use cogzilla_kernel::{BandSource, ExprProgram};
     use cogzilla_raster::DemAlgorithm;
 
@@ -635,7 +574,7 @@ mod tests {
             return_mask: true,
         };
 
-        // Built-in grayscale LUT: 0 -> 0, 50 -> 128, 100 -> 255, NaN -> transparent.
+        // Built-in grayscale LUT: 0 -> 0, 50 -> 127 (rio-tiler rescale_byte), 100 -> 255, NaN -> transparent.
         let rgba = render_pmtiles_general_terrain(
             &src,
             &bands,
@@ -651,7 +590,7 @@ mod tests {
         .expect("grayscale rgba");
         assert_eq!(rgba.len(), 16);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&rgba[4..8], &[128, 128, 128, 255]);
+        assert_eq!(&rgba[4..8], &[127, 127, 127, 255]);
         assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
         assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
 

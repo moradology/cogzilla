@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
+use cogzilla_raster::{WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
@@ -11,6 +12,7 @@ use crate::bbox::render_native_preview;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
+use crate::work::{Admitted, acquire_lease_checked};
 
 pub(super) struct ResampledStatsParams<'a> {
     pub(super) cog: &'a Arc<OpenedCog>,
@@ -43,17 +45,13 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         opts,
     } = *p;
     let full = cog.index.full_res();
-    let count = full.samples_per_pixel;
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
     let read_bands: Vec<u16> = if let Some(exprs) = &opts.expressions {
         let mut used: Vec<u16> = exprs.iter().flat_map(|(_, prog)| prog.used_bands.iter().copied()).collect();
         used.sort_unstable();
         used.dedup();
         used
-    } else if let Some(bidx) = opts.bidx.as_ref().filter(|b| !b.is_empty()) {
-        bidx.clone()
     } else {
-        (1..=count).filter(|&b| Some((b - 1) as usize) != alpha_idx).collect()
+        crate::zonal_native::select_default_bands(full, opts.bidx.as_deref())
     };
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
@@ -100,7 +98,21 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     let wide = unscale
         && opts.expressions.is_none()
         && scales.iter().any(|&(sc, off)| super::scale_offset_needs_f64(sc, off));
+    let worker_est = if wide {
+        checked_working_bytes(&[n_px, 16])
+    } else {
+        let extra = if opts.categorical { 4 } else { 2 };
+        checked_working_bytes(&[n_px, read_bands.len().saturating_add(extra), 4])
+    }
+    .and_then(|b| (raw.len() as u64).checked_add(b));
+    let work_lease = acquire_lease_checked(
+        &engine.working_mem,
+        WorkingMemorySite::StatisticsPolygonPlanes,
+        worker_est,
+    )?;
+    let admitted_raw = Admitted::with_lease(raw, work_lease);
     let compute = move || -> serde_json::Value {
+        let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
             let v = f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
@@ -188,9 +200,8 @@ mod tests {
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
     use cogzilla_kernel::{ExprProgram, ResampleMode};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample};
     use cogzilla_zonal::{HistDtype, StatsOptions};
 
     use crate::cog::TilerContext;
@@ -218,24 +229,16 @@ mod tests {
         nodata: Option<&str>,
         extra_samples: &[u16],
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b = GeoTiffBuilder::new(w, h)
+            .photometric(GeoTiffPhotometric::MinIsBlack)
+            .extra_samples(extra_samples);
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
         }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples,
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let bytes = b.build_raw(bands, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            buf.extend_from_slice(&raw);
+        });
         open_cog_bytes(uri, bytes).await
     }
 
@@ -250,20 +253,15 @@ mod tests {
         extra_samples: &[u16],
         photometric: GeoTiffPhotometric,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric,
-            extra_samples,
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(vals)).to_vec();
+        let mut b = GeoTiffBuilder::new(w, h)
+            .photometric(photometric)
+            .extra_samples(extra_samples);
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
+        }
+        let bytes = b.build_raw(bands, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+            buf.extend_from_slice(vals);
+        });
         open_cog_bytes(uri, bytes).await
     }
 
@@ -274,24 +272,14 @@ mod tests {
         vals: &[i16],
         nodata: Option<&str>,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let mut raw = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b = GeoTiffBuilder::new(w, h);
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
         }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::I16,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let bytes = b.build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| {
+            buf.extend_from_slice(&raw);
+        });
         open_cog_bytes(uri, bytes).await
     }
 
@@ -305,8 +293,6 @@ mod tests {
         scales_offsets: &[(f64, f64)],
         nodata: Option<&str>,
     ) -> Vec<u8> {
-        use cogzilla_tiff::tags::*;
-
         let mut xml = String::from("<GDALMetadata>");
         for (i, &(scale, offset)) in scales_offsets.iter().enumerate() {
             xml.push_str(&format!(
@@ -314,132 +300,16 @@ mod tests {
                  <Item name=\"OFFSET\" sample=\"{i}\">{offset}</Item>"
             ));
         }
-        xml.push_str("</GDALMetadata>\0");
-
-        let mut raw_bytes = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
+        xml.push_str("</GDALMetadata>");
+        let raw_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let extra_samples = vec![0u16; usize::from(bands.saturating_sub(1))];
+        let mut b = GeoTiffBuilder::new(w, h)
+            .extra_samples(&extra_samples)
+            .gdal_metadata(xml);
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
         }
-
-        let has_nodata = nodata.is_some();
-        let has_extra_samples = bands > 1;
-        let n_entries: u16 = 15 + u16::from(has_nodata) + u16::from(has_extra_samples);
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-
-        let mut extra = Vec::new();
-        let data_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(&raw_bytes);
-
-        let bps_val_or_off = if bands == 1 {
-            16u32
-        } else if bands == 2 {
-            16u32 | (16u32 << 16)
-        } else {
-            let off = (ifd_end + extra.len()) as u32;
-            for _ in 0..bands {
-                extra.extend_from_slice(&16u16.to_le_bytes());
-            }
-            off
-        };
-
-        let sf_val_or_off = if bands == 1 {
-            1u32
-        } else if bands == 2 {
-            1u32 | (1u32 << 16)
-        } else {
-            let off = (ifd_end + extra.len()) as u32;
-            for _ in 0..bands {
-                extra.extend_from_slice(&1u16.to_le_bytes());
-            }
-            off
-        };
-
-        let extra_samples_count = bands.saturating_sub(1);
-        let es_val_or_off = if extra_samples_count <= 2 {
-            0u32
-        } else {
-            let off = (ifd_end + extra.len()) as u32;
-            for _ in 0..extra_samples_count {
-                extra.extend_from_slice(&0u16.to_le_bytes());
-            }
-            off
-        };
-
-        let scale_off = (ifd_end + extra.len()) as u32;
-        for v in [1.0f64, 1.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let tie_off = (ifd_end + extra.len()) as u32;
-        for v in [0.0f64, 0.0, 0.0, 0.0, h as f64, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let gkd_off = (ifd_end + extra.len()) as u32;
-        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let xml_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(xml.as_bytes());
-
-        let nd_entry = nodata.map(|nd| {
-            let mut s = nd.as_bytes().to_vec();
-            s.push(0);
-            let len = s.len() as u32;
-            let val = if s.len() <= 4 {
-                let mut buf = [0u8; 4];
-                buf[..s.len()].copy_from_slice(&s);
-                u32::from_le_bytes(buf)
-            } else {
-                let off = (ifd_end + extra.len()) as u32;
-                extra.extend_from_slice(&s);
-                off
-            };
-            (TAG_GDAL_NODATA, TYPE_ASCII, len, val)
-        });
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, u32::from(bands), bps_val_or_off),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, u32::from(bands)),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, h),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, raw_bytes.len() as u32),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, u32::from(bands), sf_val_or_off),
-            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
-            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
-            (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, 12, gkd_off),
-            (TAG_GDAL_METADATA, TYPE_ASCII, xml.len() as u32, xml_off),
-        ];
-        if has_extra_samples {
-            entries.push((
-                TAG_EXTRA_SAMPLES,
-                TYPE_SHORT,
-                u32::from(extra_samples_count),
-                es_val_or_off,
-            ));
-        }
-        if let Some(e) = nd_entry {
-            entries.push(e);
-        }
-        entries.sort_by_key(|e| e.0);
-
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&typ.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&extra);
-        tiff
+        b.build_raw_ifd(bands, 16, 1, &raw_bytes)
     }
 
     #[tokio::test]

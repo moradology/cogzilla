@@ -62,8 +62,13 @@
 //! # Ok::<(), cogzilla_raster::ParseEnumError>(())
 //! ```
 
+pub mod coord_scale;
+pub mod datetime;
 pub mod dem;
+pub mod flatbuffers;
 pub mod fs_identity;
+#[cfg(feature = "geojson")]
+pub mod geojson;
 pub mod georef;
 pub mod mercator;
 pub mod pansharpen;
@@ -74,6 +79,7 @@ pub mod speckle;
 pub mod telemetry;
 pub mod temporal;
 pub mod text;
+pub mod uri;
 pub mod vocab;
 pub mod wkb;
 pub mod work;
@@ -100,6 +106,34 @@ pub use work::{
     WorkingMemorySite, WorkingMemorySiteDenialSnapshot, WorkingMemorySnapshot,
     checked_working_bytes,
 };
+
+/// High-level cause classification shared across all Cogzilla library error types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
+    InvalidInput,
+    /// Requested dataset, asset, object, or tile matrix set does not exist.
+    NotFound,
+    /// Query falls outside the dataset's spatial, temporal, or zoom extent (or produced no content).
+    OutOfBounds,
+    /// Access refused by policy allowlist or upstream authentication/authorization (HTTP 401/403).
+    Forbidden,
+    /// Feature, compression, sample format, codec, or operation is not supported.
+    Unsupported,
+    /// Request or payload exceeded a configured policy cap or size limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed (HTTP 5xx, transport error, source mutated mid-read).
+    Upstream,
+    /// Request or upstream operation timed out.
+    Timeout,
+    /// Input file, metadata, or compressed stream is structurally corrupt or truncated.
+    Corrupt,
+    /// Local filesystem or generic I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
 
 /// Whether per-pixel alpha/nodata mask application is active when decoding source blocks.
 ///

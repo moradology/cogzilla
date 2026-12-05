@@ -1,7 +1,7 @@
 //! Unit tests for `/zarr/*` HTTP status table, caches, query parsing, and render specs.
 
 use super::metadata::require_tms;
-use super::query::{ZarrQuery, parse_output_format, zarr_render_spec_from_query};
+use super::query::{parse_output_format, zarr_render_spec_from_query};
 use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
 use cogzilla_tiler::deps::kernel::OutputFormat;
@@ -51,71 +51,45 @@ pub(super) async fn spawn_mock_http_server(
     build_routes: impl FnOnce(std::net::SocketAddr) -> HashMap<String, Vec<u8>>,
     etag: Option<&'static str>,
     on_req: impl Fn(&str, &str, Option<(usize, usize)>) + Send + Sync + 'static,
-) -> (std::net::SocketAddr, Arc<HashMap<String, Vec<u8>>>, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let routes = Arc::new(build_routes(addr));
-    let routes_srv = Arc::clone(&routes);
-    let on_req = Arc::new(on_req);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
-            let routes_h = Arc::clone(&routes_srv);
-            let on_req_h = Arc::clone(&on_req);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 { break; }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let mut parts = lines.next().unwrap_or("").split_whitespace();
-                    let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-                    let range_hdr = lines.find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
-                    });
-                    let etag_line = etag.map(|e| format!("ETag: \"{e}\"\r\n")).unwrap_or_default();
-                    let (hdr, body) = if let Some(blob) = routes_h.get(path) {
-                        if method == "HEAD" {
-                            on_req_h(method, path, None);
-                            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len()), Vec::new())
-                        } else if let Some(r) = range_hdr {
-                            let spec = r.strip_prefix("bytes=").unwrap();
-                            let (s, e) = if let Some(suf) = spec.strip_prefix('-') {
-                                (blob.len().saturating_sub(suf.parse::<usize>().unwrap()), blob.len() - 1)
-                            } else {
-                                let (ss, ee) = spec.split_once('-').unwrap();
-                                (ss.parse::<usize>().unwrap(), ee.parse::<usize>().unwrap().min(blob.len() - 1))
-                            };
-                            on_req_h(method, path, Some((s, e)));
-                            (
-                                format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len(), e - s + 1),
-                                blob[s..=e].to_vec(),
-                            )
-                        } else {
-                            on_req_h(method, path, None);
-                            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len()), blob.clone())
-                        }
-                    } else {
-                        ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(), Vec::new())
-                    };
-                    if sock.write_all(hdr.as_bytes()).await.is_err() || (!body.is_empty() && sock.write_all(&body).await.is_err()) {
-                        break;
-                    }
-                }
-            });
+) -> (
+    std::net::SocketAddr,
+    Arc<HashMap<String, Vec<u8>>>,
+    cogzilla_tiler::deps::io::test_http::MockHttpServer,
+) {
+    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    let routes_out = Arc::new(std::sync::Mutex::new(None));
+    let routes_out_c = Arc::clone(&routes_out);
+    let srv = MockHttpServer::spawn_with_addr(move |addr| {
+        let routes = Arc::new(build_routes(addr));
+        *routes_out_c.lock().unwrap() = Some(Arc::clone(&routes));
+        move |req| {
+            let Some(blob) = routes.get(&req.path) else {
+                return MockResponse::status(404, "");
+            };
+            let resp = if req.method == "HEAD" {
+                on_req(&req.method, &req.path, None);
+                MockResponse::ok(blob.clone())
+            } else if let Some((s, e)) = req.range_span(blob.len()) {
+                on_req(&req.method, &req.path, Some((s, e)));
+                MockResponse::partial(&blob[s..=e], s, e, blob.len())
+            } else {
+                on_req(&req.method, &req.path, None);
+                MockResponse::ok(blob.clone())
+            };
+            if let Some(e) = etag {
+                resp.header("ETag", format!("\"{e}\""))
+            } else {
+                resp
+            }
         }
-    });
+    })
+    .await;
+    let addr = srv.addr();
+    let routes = routes_out.lock().unwrap().take().unwrap();
     (addr, routes, srv)
 }
 
-fn parse_zarr_q(qs: &str) -> ZarrQuery {
-    let parsed = super::super::query::parse_zarr_request(qs);
-    let super::super::query::FamilyParams::Zarr(zp) = parsed.family else { unreachable!() };
-    ZarrQuery::from_parts(parsed.common, *zp)
-}
+use super::test_fixtures::parse_zarr_q;
 
 /// Asserts every single row of #388's failure-to-HTTP-status table: both the status code AND
 /// that the JSON `detail` message names the offending thing.
@@ -478,42 +452,14 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(dir.join("x")).unwrap();
-    std::fs::create_dir_all(dir.join("y")).unwrap();
-    std::fs::create_dir_all(dir.join("temp")).unwrap();
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "temp/.zarray": {
-                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-        }
-    });
-    std::fs::write(dir.join(".zmetadata"), zmeta.to_string()).unwrap();
-    let f64_bytes = |xs: &[f64]| -> Vec<u8> {
-        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
-    let f32_bytes = |xs: &[f32]| -> Vec<u8> {
-        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
-    std::fs::write(dir.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
-    std::fs::write(dir.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
     let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
-    std::fs::write(dir.join("temp/0.0"), f32_bytes(&grid)).unwrap();
+    let grid_bytes: Vec<u8> = grid.iter().flat_map(|v| v.to_le_bytes()).collect();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .chunk("temp", &[0, 0], grid_bytes)
+        .write_to_dir(&dir);
 
     let url = dir.to_string_lossy().to_string();
     let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
@@ -723,6 +669,27 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
         assert_eq!(via_tiler, expected, "{label}: zarr_err_to_tiler_err -> error_to_http_response mismatch");
         assert_eq!(roundtrip, expected, "{label}: tiler_err_to_zarr_err roundtrip mismatch");
     }
+
+    // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry header)
+    // and store-adapted TilerError::Io(SourceChanged) (502 + x-cogzilla-retry: 1).
+    let direct_sc = zarr_error_to_response(&ZarrError::SourceChanged { key: "k".into() });
+    assert_eq!(direct_sc.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        direct_sc
+            .headers()
+            .get_all(hyper::header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|tok| tok.trim().eq_ignore_ascii_case("accept"))
+    );
+    assert!(direct_sc.headers().get("x-cogzilla-retry").is_none());
+
+    let via_tiler_sc = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(
+        ZarrError::SourceChanged { key: "k".into() },
+    ));
+    assert_eq!(via_tiler_sc.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(via_tiler_sc.headers().get("x-cogzilla-retry").unwrap(), "1");
 }
 
 #[test]
@@ -771,54 +738,20 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(dir.join("x")).unwrap();
-    std::fs::create_dir_all(dir.join("y")).unwrap();
-    std::fs::create_dir_all(dir.join("band")).unwrap();
-    std::fs::create_dir_all(dir.join("temp")).unwrap();
-    std::fs::create_dir_all(dir.join("stack")).unwrap();
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "band/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i4", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "band/.zattrs": { "_ARRAY_DIMENSIONS": ["band"] },
-            "temp/.zarray": {
-                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
-            "stack/.zarray": {
-                "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "stack/.zattrs": { "_ARRAY_DIMENSIONS": ["band", "y", "x"] }
-        }
-    });
-    std::fs::write(dir.join(".zmetadata"), zmeta.to_string()).unwrap();
-    let f64_bytes = |xs: &[f64]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let i32_bytes = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    std::fs::write(dir.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
-    std::fs::write(dir.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
-    std::fs::write(dir.join("band/0"), i32_bytes(&[1, 2, 3])).unwrap();
     let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
-    std::fs::write(dir.join("temp/0.0"), f32_bytes(&grid)).unwrap();
     let stack: Vec<f32> = (0..48).map(|i| 10.0 + (i as f32) * 2.0).collect();
-    std::fs::write(dir.join("stack/0.0.0"), f32_bytes(&stack)).unwrap();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+        .array_meta("band", &[3], &[3], "<i4", &["band"], serde_json::Value::Null, serde_json::json!({}))
+        .chunk("band", &[0], i32_bytes(&[1, 2, 3]))
+        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .chunk("temp", &[0, 0], f32_bytes(&grid))
+        .array_meta("stack", &[3, 4, 4], &[3, 4, 4], "<f4", &["band", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .chunk("stack", &[0, 0, 0], f32_bytes(&stack))
+        .write_to_dir(&dir);
 
     let url = dir.to_string_lossy().to_string();
     let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
@@ -904,55 +837,17 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
 
     let write_utm_store = |name: &str, group_attrs: Value| -> String {
         let dir = base.join(name);
-        std::fs::create_dir_all(dir.join("x/c")).unwrap();
-        std::fs::create_dir_all(dir.join("y/c")).unwrap();
-        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
         let xs: Vec<f64> = (0..4).map(|i| 400_000.0 + (i as f64) * 30.0).collect();
         let ys: Vec<f64> = (0..4).map(|i| 3_800_000.0 - (i as f64) * 30.0).collect();
-        let vals: Vec<f32> = (0..16).map(|i| 100.0 + i as f32).collect();
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": group_attrs,
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "x": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["x"],
-                        "attributes": {}
-                    },
-                    "y": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y"],
-                        "attributes": {}
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y", "x"],
-                        "attributes": {}
-                    }
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        let f64_bytes = |s: &[f64]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        let f32_bytes = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        std::fs::write(dir.join("x/c/0"), f64_bytes(&xs)).unwrap();
-        std::fs::write(dir.join("y/c/0"), f64_bytes(&ys)).unwrap();
-        std::fs::write(dir.join("band/c/0/0"), f32_bytes(&vals)).unwrap();
+        let vals: Vec<u8> = (0..16).flat_map(|i| (100.0 + i as f32).to_le_bytes()).collect();
+        cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(group_attrs)
+            .coord_f64("x", &xs, json!({}))
+            .coord_f64("y", &ys, json!({}))
+            .array_meta("band", &[4, 4], &[4, 4], "float32", &["y", "x"], json!("NaN"), json!({}))
+            .chunk("band", &[0, 0], vals)
+            .write_to_dir(&dir);
         dir.to_string_lossy().to_string()
     };
 

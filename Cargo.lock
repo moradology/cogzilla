@@ -587,6 +587,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cogzilla-codec",
+ "cogzilla-io",
  "cogzilla-raster",
  "cogzilla-tiff",
  "crc32fast",
@@ -595,9 +596,6 @@ dependencies = [
  "hashbrown 0.15.5",
  "hex",
  "hmac 0.12.1",
- "http-body-util",
- "hyper",
- "hyper-util",
  "js-sys",
  "parking_lot",
  "quick-xml",
@@ -740,6 +738,9 @@ dependencies = [
 [[package]]
 name = "cogzilla-raster"
 version = "0.14.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "cogzilla-server"

@@ -16,11 +16,12 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
 };
 use cogzilla_proj::CrsModel;
+use cogzilla_raster::Affine2D;
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::core::{
-    BboxRenderRequest, render_same_grid_bbox_preleased, render_same_grid_bbox_with_ortho,
-    reserve_multi_asset_planes_working_mem,
+    BboxRenderRequest, check_general_affine_render, render_same_grid_bbox_preleased,
+    render_same_grid_bbox_with_ortho_and_affine, reserve_multi_asset_planes_working_mem,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -80,6 +81,41 @@ pub(crate) fn pad_bbox_for_halo(
         bbox[3] + (halo as f64) * step_y,
     ];
     (pad, w + 2 * halo, h + 2 * halo)
+}
+
+#[inline]
+fn pad_affine_and_bbox(
+    bbox: [f64; 4],
+    dst_affine: Option<Affine2D>,
+    w: usize,
+    h: usize,
+    halo: usize,
+) -> ([f64; 4], Option<Affine2D>, usize, usize) {
+    let Some(aff) = dst_affine else {
+        let (b, pw, ph) = pad_bbox_for_halo(bbox, w, h, halo);
+        return (b, None, pw, ph);
+    };
+    let (pw, ph) = (w + 2 * halo, h + 2 * halo);
+    let (c, f) = aff.forward(-(halo as f64), -(halo as f64));
+    let pad_aff = Affine2D { c, f, ..aff };
+    let pad_bbox = [(0.0, 0.0), (pw as f64, 0.0), (0.0, ph as f64), (pw as f64, ph as f64)]
+        .into_iter()
+        .map(|(x, y)| pad_aff.forward(x, y))
+        .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, (x, y)| {
+            [a[0].min(x), a[1].min(y), a[2].max(x), a[3].max(y)]
+        });
+    (pad_bbox, Some(pad_aff), pw, ph)
+}
+
+#[inline]
+fn check_slot_dims(w: usize, h: usize, label: &str) -> Result<(), TilerError> {
+    let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(TilerError::BadRequest(format!(
+            "{label} dimensions {w}x{h} must be in 1..={max_dim}"
+        )));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -228,6 +264,8 @@ pub struct SlotPlaneParams<'a> {
 pub(crate) struct SlotFootprintParams<'a> {
     /// Effective bounding box in `eff_crs`.
     pub eff_bbox: [f64; 4],
+    /// Optional non-north-up destination affine (`None` for north-up `eff_bbox`).
+    pub dst_affine: Option<Affine2D>,
     /// Effective coordinate reference system.
     pub eff_crs: &'a CrsModel,
     /// Output width in pixels.
@@ -271,6 +309,7 @@ pub(crate) trait AssetSlotSource: MaybeSync {
         ctx: &'a TilerContext<S>,
         params: &'a SlotPlaneParams<'a>,
         complex_mode: Option<cogzilla_raster::ComplexMode>,
+        dst_affine: Option<Affine2D>,
     ) -> impl Future<Output = Result<Vec<f32>, TilerError>> + MaybeSend + 'a;
 
     /// Sample a `(w * h)` boolean footprint validity mask from this slot (pre-leased).
@@ -286,6 +325,7 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
     cog: &Arc<OpenedCog>,
     p: &SlotPlaneParams<'_>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
+    dst_affine: Option<Affine2D>,
     reserve_working_mem: bool,
 ) -> Result<Vec<f32>, TilerError> {
     let single_cog = [Arc::clone(cog)];
@@ -302,13 +342,7 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
-    let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
-    if p.w > max_dim || p.h > max_dim {
-        return Err(TilerError::BadRequest(format!(
-            "mixed-grid slot sample dimensions {}x{} exceed maximum {}x{}",
-            p.w, p.h, max_dim, max_dim
-        )));
-    }
+    check_slot_dims(p.w, p.h, "mixed-grid slot sample")?;
     let req = BboxRenderRequest {
         bbox: p.eff_bbox,
         dst_crs: p.eff_crs,
@@ -327,9 +361,11 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
         ortho: p.ortho,
     };
     let raw = if reserve_working_mem {
-        Box::pin(render_same_grid_bbox_with_ortho(ctx, &single_cog, &req)).await?
+        Box::pin(render_same_grid_bbox_with_ortho_and_affine(ctx, &single_cog, &req, dst_affine))
+            .await?
+            .0
     } else {
-        Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req)).await?
+        Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req, dst_affine)).await?
     };
     Ok(le_bytes_to_f32_vec(&raw, p.w * p.h))
 }
@@ -348,8 +384,9 @@ impl AssetSlotSource for Arc<OpenedCog> {
         ctx: &'a TilerContext<S>,
         params: &'a SlotPlaneParams<'a>,
         complex_mode: Option<cogzilla_raster::ComplexMode>,
+        dst_affine: Option<Affine2D>,
     ) -> impl Future<Output = Result<Vec<f32>, TilerError>> + MaybeSend + 'a {
-        sample_cog_slot_plane_inner(ctx, self, params, complex_mode, false)
+        sample_cog_slot_plane_inner(ctx, self, params, complex_mode, dst_affine, false)
     }
 
     async fn sample_footprint_preleased<S: CogBlockStore>(
@@ -357,13 +394,7 @@ impl AssetSlotSource for Arc<OpenedCog> {
         ctx: &TilerContext<S>,
         p: &SlotFootprintParams<'_>,
     ) -> Result<Vec<bool>, TilerError> {
-        let max_dim = crate::reader::MAX_GEOTIFF_RENDER_DIM as usize;
-        if p.w > max_dim || p.h > max_dim {
-            return Err(TilerError::BadRequest(format!(
-                "mixed-grid slot footprint dimensions {}x{} exceed maximum {}x{}",
-                p.w, p.h, max_dim, max_dim
-            )));
-        }
+        check_slot_dims(p.w, p.h, "mixed-grid slot footprint")?;
         let single_cog = [Arc::clone(self)];
         let raw = Box::pin(render_same_grid_bbox_preleased(
             ctx,
@@ -385,6 +416,7 @@ impl AssetSlotSource for Arc<OpenedCog> {
                 unscale: false,
                 ortho: p.ortho,
             },
+            p.dst_affine,
         ))
         .await?;
         Ok(raw
@@ -457,11 +489,7 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSo
 }
 
 fn collect_all_cogs<A: AssetSlotSource>(slots: &[A]) -> Option<Vec<Arc<OpenedCog>>> {
-    let mut out = Vec::with_capacity(slots.len());
-    for slot in slots {
-        out.push(Arc::clone(slot.as_cog()?));
-    }
-    Some(out)
+    slots.iter().map(|s| s.as_cog().cloned()).collect()
 }
 
 pub(crate) struct MixedPlanesEncodeParams<'a> {
@@ -673,10 +701,9 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         }
     }
 
-    let w_u32 = req.width.clamp(1, 4096);
-    let h_u32 = req.height.clamp(1, 4096);
-    let w_us = w_u32 as usize;
-    let h_us = h_u32 as usize;
+    let (w_u32, h_u32) = (req.width, req.height);
+    let (w_us, h_us) = (w_u32 as usize, h_u32 as usize);
+    check_slot_dims(w_us, h_us, "exact f64 multi-asset render")?;
     let n_px = w_us * h_us;
 
     let grid_idx = target_grid_asset_index(cogs.len(), req.style);
@@ -739,8 +766,14 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         .await?;
         crate::buffer::ChwShape::new(1, h_us, w_us)
             .validate_byte_len(8, plane_bytes.len())?;
+        let start = vals.len();
         for &chunk in plane_bytes.as_chunks::<8>().0 {
             vals.push(f64::from_le_bytes(chunk));
+        }
+        // Each asset is read into its own type, as TiTiler stacks them.
+        let npy = req.format == OutputFormat::NpyF64;
+        if let Some(round) = crate::array_type::SceneRounding::of(npy, st, req.resample) {
+            round.apply_all(&mut vals[start..]);
         }
     }
 
@@ -765,6 +798,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
 
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
 #[cfg_attr(not(all(feature = "stac", feature = "server-compat")), allow(unreachable_pub))]
+#[cfg_attr(not(any(feature = "stac", feature = "mosaic")), allow(dead_code))]
 pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -775,12 +809,34 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
 }
 
 /// Shared mixed-grid multi-asset bbox renderer over any static-dispatch [`AssetSlotSource`]
-/// slice (`Arc<OpenedCog>` or `StacRasterAsset<Z>`).
+/// slice (`Arc<OpenedCog>` or `StacRasterAsset<Z>`), clamping legacy bbox dimensions to `1..=4096`.
+#[cfg_attr(not(any(feature = "stac", feature = "mosaic")), allow(dead_code))]
 pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: AssetSlotSource>(
     ctx: &TilerContext<S>,
     slots: &[A],
     req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
+) -> Result<Bytes, TilerError> {
+    let clamped = BboxRenderRequest {
+        width: req.width.clamp(1, crate::reader::MAX_GEOTIFF_RENDER_DIM),
+        height: req.height.clamp(1, crate::reader::MAX_GEOTIFF_RENDER_DIM),
+        ..*req
+    };
+    render_asset_slots_bbox_with_ortho_and_affine(ctx, slots, &clamped, asset_bands, None).await
+}
+
+/// Shared mixed-grid multi-asset renderer over any static-dispatch [`AssetSlotSource`] slice,
+/// honoring an explicit `dst_affine` (from [`crate::plan::grid::ValidatedGrid::general_affine`])
+/// and rejecting out-of-range dimensions instead of clamping.
+pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
+    S: CogBlockStore,
+    A: AssetSlotSource,
+>(
+    ctx: &TilerContext<S>,
+    slots: &[A],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+    dst_affine: Option<Affine2D>,
 ) -> Result<Bytes, TilerError> {
     let BboxRenderRequest {
         bbox,
@@ -799,8 +855,8 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         unscale,
         ortho,
     } = *req;
-    let w = (width as usize).clamp(1, 4096);
-    let h = (height as usize).clamp(1, 4096);
+    let (w, h) = (width as usize, height as usize);
+    check_slot_dims(w, h, "mixed-grid render")?;
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
             .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
@@ -816,24 +872,33 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         ));
     }
 
-    if matches!(bands, RenderStyle::Dem { .. })
+    let slot_affine = if native_preview && !slots.is_empty() {
+        None
+    } else {
+        dst_affine
+    };
+    if let Some(aff) = slot_affine {
+        if slots.iter().any(|s| s.as_cog().is_none()) {
+            return Err(TilerError::NotImplemented(
+                "non-north-up GeoBox requires all-COG assets".into(),
+            ));
+        }
+        let has_wide = slots
+            .iter()
+            .any(|s| s.as_cog().is_some_and(|c| c.index.full_res().sample_type.needs_f64()));
+        check_general_affine_render(aff, req, has_wide)?;
+    }
+
+    if slot_affine.is_none()
+        && matches!(bands, RenderStyle::Dem { .. })
         && let Some(cogs) = collect_all_cogs(slots)
-        && let Some(bytes) = try_render_all_cog_dem(
-            ctx,
-            &cogs,
-            &BboxRenderRequest {
-                width: w as u32,
-                height: h as u32,
-                ..*req
-            },
-            asset_bands,
-        )
-        .await?
+        && let Some(bytes) = try_render_all_cog_dem(ctx, &cogs, req, asset_bands).await?
     {
         return Ok(bytes);
     }
 
-    if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+    if slot_affine.is_none()
+        && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
         && let Some(cogs) = collect_all_cogs(slots)
         && let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, &cogs, req, asset_bands).await?
     {
@@ -941,6 +1006,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
     } else {
         (w, h, needed.len())
     };
+    check_slot_dims(est_w, est_h, "mixed-grid padded slot")?;
     let _req_lease = reserve_multi_asset_planes_working_mem(
         &ctx.working_mem,
         est_w,
@@ -950,33 +1016,44 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
 
     if let RenderStyle::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
-        let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, halo);
-        let mut comp_pairs = Vec::with_capacity(2);
-        for &b1 in bands_1based {
-            let src_band = slot_band_at(asset_bands, b1);
-            let slot = &slots[(b1 - 1) as usize];
-            let slot_params = SlotPlaneParams {
-                src_band,
-                eff_bbox: pad_bbox,
-                eff_crs,
-                w: pw,
-                h: ph,
-                poly_mask: None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                native_preview: false,
-            };
-            let re = slot
-                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Real))
+        let (pad_bbox, pad_aff, pw, ph) = pad_affine_and_bbox(eff_bbox, slot_affine, w, h, halo);
+        let comp_pairs: Vec<(Vec<f32>, Vec<f32>)> = futures_util::future::try_join_all(
+            bands_1based.iter().map(|&b1| async move {
+                let src_band = slot_band_at(asset_bands, b1);
+                let slot = &slots[(b1 - 1) as usize];
+                let slot_params = SlotPlaneParams {
+                    src_band,
+                    eff_bbox: pad_bbox,
+                    eff_crs,
+                    w: pw,
+                    h: ph,
+                    poly_mask: None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    native_preview: false,
+                };
+                let (re, im) = futures_util::future::try_join(
+                    slot.sample_plane_preleased(
+                        ctx,
+                        &slot_params,
+                        Some(cogzilla_raster::ComplexMode::Real),
+                        pad_aff,
+                    ),
+                    slot.sample_plane_preleased(
+                        ctx,
+                        &slot_params,
+                        Some(cogzilla_raster::ComplexMode::Imag),
+                        pad_aff,
+                    ),
+                )
                 .await?;
-            let im = slot
-                .sample_plane_preleased(ctx, &slot_params, Some(cogzilla_raster::ComplexMode::Imag))
-                .await?;
-            comp_pairs.push((re, im));
-        }
+                Ok::<_, TilerError>((re, im))
+            }),
+        )
+        .await?;
         let mut coh = cogzilla_kernel::eval_coherence_plane(
             &comp_pairs[0].0, &comp_pairs[0].1, &comp_pairs[1].0, &comp_pairs[1].1, w, h, halo,
         );
@@ -985,64 +1062,50 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         }
         planes.push((0, coh));
     } else {
-        for &b1 in &needed {
-            let src_band = slot_band_at(asset_bands, b1);
-            let slot = &slots[(b1 - 1) as usize];
-            let vals = if any_halo > 0 {
-                let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
-                let padded = slot
-                    .sample_plane_preleased(
-                        ctx,
-                        &SlotPlaneParams {
-                            src_band,
-                            eff_bbox: pad_bbox,
-                            eff_crs,
-                            w: pw,
-                            h: ph,
-                            poly_mask: None,
-                            resample,
-                            nodata_override,
-                            return_mask,
-                            sub_unscale,
-                            ortho,
-                            native_preview: false,
-                        },
-                        None,
-                    )
-                    .await?;
-                if let Some((_, filter_alg)) = speckle_cfg {
-                    let mut filtered =
-                        cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
-                    if let Some(ref keep) = halo_poly_keep {
-                        apply_bool_mask_nan(&mut filtered, keep);
-                    }
-                    filtered
-                } else {
-                    padded
-                }
-            } else {
-                slot.sample_plane_preleased(
-                    ctx,
-                    &SlotPlaneParams {
-                        src_band,
-                        eff_bbox,
+        let (sample_bbox, sample_aff, sw, sh) = if any_halo > 0 {
+            pad_affine_and_bbox(eff_bbox, slot_affine, w, h, any_halo)
+        } else {
+            (eff_bbox, slot_affine, w, h)
+        };
+        let fetched: Vec<(u16, Vec<f32>)> = futures_util::future::try_join_all(
+            needed.iter().map(|&b1| {
+                let halo_poly_keep = halo_poly_keep.as_ref();
+                async move {
+                    let slot = &slots[(b1 - 1) as usize];
+                    let params = SlotPlaneParams {
+                        src_band: slot_band_at(asset_bands, b1),
+                        eff_bbox: sample_bbox,
                         eff_crs,
-                        w,
-                        h,
-                        poly_mask,
+                        w: sw,
+                        h: sh,
+                        poly_mask: if any_halo > 0 { None } else { poly_mask },
                         resample,
                         nodata_override,
                         return_mask,
                         sub_unscale,
                         ortho,
-                        native_preview: native_preview && slots.len() == 1,
-                    },
-                    slot_complex_mode,
-                )
-                .await?
-            };
-            planes.push((b1, vals));
-        }
+                        native_preview: any_halo == 0 && native_preview && slots.len() == 1,
+                    };
+                    let mut vals = slot
+                        .sample_plane_preleased(
+                            ctx,
+                            &params,
+                            if any_halo > 0 { None } else { slot_complex_mode },
+                            sample_aff,
+                        )
+                        .await?;
+                    if let Some((_, filter_alg)) = speckle_cfg {
+                        vals = cogzilla_kernel::speckle_filter_plane(&vals, w, h, filter_alg);
+                        if let Some(keep) = halo_poly_keep {
+                            apply_bool_mask_nan(&mut vals, keep);
+                        }
+                    }
+                    Ok::<_, TilerError>((b1, vals))
+                }
+            }),
+        )
+        .await?;
+        planes.extend(fetched);
     }
 
     let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
@@ -1065,6 +1128,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho<S: CogBlockStore, A: Asse
         let mut resolved = Vec::with_capacity(expr_progs.len());
         let fp_params = SlotFootprintParams {
             eff_bbox,
+            dst_affine: slot_affine,
             eff_crs,
             w,
             h,

@@ -113,8 +113,8 @@ impl CatalogError {
 }
 
 pub use catalog::{
-    CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog,
-    SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
+    CatalogFuture, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
+    SceneCatalog, SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
     load_catalog_json_str_for_uri, parse_iso_datetime_bounds_ns, tile_to_quadkey,
     wgs84_bbox_to_3857,
 };
@@ -124,7 +124,8 @@ pub use coverage::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
-    GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,
+    GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
+    is_geoparquet_catalog_uri, is_geoparquet_path, query_geoparquet_extents,
 };
 
 #[cfg(test)]

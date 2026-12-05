@@ -22,19 +22,20 @@ pub mod test_fixtures;
 mod tests;
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cogzilla_io::{ByteStore, Bytes, CogStore, RemoteValidator, TileByteReq};
+use cogzilla_io::{ByteStore, Bytes, CogStore};
 pub use cogzilla_parquet::is_geoparquet_path;
+pub use decode::decoded_column_to_row_values_with_dt;
 use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
 use cogzilla_proj::mercator_to_lonlat_deg;
 use crate::coverage::SampleGrid;
 use serde_json::Value;
 
 use crate::CatalogError;
-use crate::catalog::{CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation};
+use crate::catalog::{
+    CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation,
+};
 use crate::cql2::ColumnStatSummary;
 
 use decode::AssetSchema;
@@ -43,6 +44,7 @@ use partitions::{
     parse_hive_partition_metadata, parse_iceberg_metadata, parse_json_manifest, resolve_child_uri,
     sum_partition_rows, union_partition_bounds, uri_is_remote,
 };
+pub use query::{SceneExtent, query_geoparquet_extents};
 use query::{BoundedQueryCache, surviving_rgs_in_partition};
 
 const DEFAULT_SCAN_LIMIT: usize = 200;
@@ -81,11 +83,7 @@ enum CatalogSourceKind {
 }
 
 struct OpenedPartition {
-    uri: String,
-    file_size: u64,
-    validator: Option<RemoteValidator>,
-    tail: Bytes,
-    tail_start: u64,
+    tail: cogzilla_io::PinnedTailReader,
     meta: Arc<FileMetaData>,
     bbox_cols: Option<BboxCols>,
     rg_bounds: Vec<SpatialBoundEvidence>,
@@ -101,66 +99,14 @@ struct OpenedPartition {
 }
 
 impl OpenedPartition {
-    /// Read `ranges` (`(offset, len)`) pinned to this partition's revision: bytes covered by the
-    /// cached tail are served directly from `self.tail`, and any ranges outside the cached tail
-    /// are fetched via [`ByteStore::get_ranges_validated`] / [`ByteStore::get_range_validated`]
-    /// using `self.validator`.
+    /// Read `ranges` (`(offset, len)`) pinned to this partition's revision via [`PinnedTailReader`].
     pub(super) async fn read_ranges<S: ByteStore>(
         &self,
         io: &S,
         ranges: &[(u64, u64)],
         max_concurrency: usize,
     ) -> Result<Vec<Bytes>, CatalogError> {
-        let mut results: Vec<Bytes> = vec![Bytes::new(); ranges.len()];
-        let mut uncached_slots: Vec<usize> = Vec::new();
-        let mut uncached_ranges: Vec<(u64, u64)> = Vec::new();
-
-        for (slot, &(start, len)) in ranges.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            let end = start.saturating_add(len);
-            if start >= self.tail_start && end <= self.file_size {
-                let s = (start - self.tail_start) as usize;
-                let e = (end - self.tail_start) as usize;
-                if e <= self.tail.len() {
-                    results[slot] = self.tail.slice(s..e);
-                    continue;
-                }
-            }
-            uncached_slots.push(slot);
-            uncached_ranges.push((start, len));
-        }
-
-        if uncached_ranges.is_empty() {
-            return Ok(results);
-        }
-
-        if uncached_ranges.iter().all(|&(_, len)| u32::try_from(len).is_ok()) {
-            let reqs: Vec<TileByteReq> = uncached_ranges
-                .iter()
-                .enumerate()
-                .map(|(slot, &(offset, len))| TileByteReq {
-                    slot,
-                    offset,
-                    len: len as u32,
-                })
-                .collect();
-            let fetched = io
-                .get_ranges_validated(&self.uri, &reqs, max_concurrency, self.validator.as_ref())
-                .await?;
-            for (slot, bytes) in uncached_slots.into_iter().zip(fetched) {
-                results[slot] = bytes;
-            }
-        } else {
-            for (slot, (offset, len)) in uncached_slots.into_iter().zip(uncached_ranges) {
-                let resp = io
-                    .get_range_validated(&self.uri, offset, len, self.validator.as_ref())
-                    .await?;
-                results[slot] = resp.bytes;
-            }
-        }
-        Ok(results)
+        Ok(self.tail.read_ranges(io, ranges, max_concurrency, None).await?)
     }
 }
 
@@ -490,7 +436,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
         max_x: f64,
         max_y: f64,
         grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<String>> {
         Box::pin(async move {
             let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
             let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
@@ -501,7 +447,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<CatalogScene>> {
         Box::pin(async move {
             let wgs84_bbox = q.wgs84_bbox.unwrap_or_else(|| {
                 let (west, south) = mercator_to_lonlat_deg(q.bbox_3857[0], q.bbox_3857[1]);
@@ -521,7 +467,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
         max_y: f64,
         range: &'a crate::catalog::DatetimeRange,
         grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<String>> {
         Box::pin(async move {
             let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
             let (east, north) = mercator_to_lonlat_deg(max_x, max_y);

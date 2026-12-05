@@ -25,129 +25,46 @@ use tokio::net::TcpListener;
 /// Build a valid 2048×2048 3-band F32 tiled GeoTIFF (EPSG:4326, `[-10.0, 35.0, -8.0, 37.0]`,
 /// 512×512 tiles, planar configuration = 2).
 fn build_3band_2048_cog_bytes() -> Vec<u8> {
-    let w: u32 = 2048;
-    let h: u32 = 2048;
-    let tw: u32 = 512;
-    let th: u32 = 512;
-    let tiles_x = w / tw;
-    let tiles_y = h / th;
-    let tiles_per_band = (tiles_x * tiles_y) as usize;
-    let total_tiles = tiles_per_band * 3;
-    let tile_bytes = (tw * th * 4) as usize;
-
-    let mut tile_data: Vec<Vec<u8>> = Vec::with_capacity(total_tiles);
-    for band in 0..3u32 {
-        for ty in 0..tiles_y {
-            for tx in 0..tiles_x {
-                let mut raw = Vec::with_capacity(tile_bytes);
-                for py in 0..th {
-                    let gy = ty * th + py;
-                    for px in 0..tw {
-                        let gx = tx * tw + px;
-                        let fx = gx as f32 / w as f32;
-                        let fy = gy as f32 / h as f32;
-                        let v = match band {
-                            0 => 1200.0 + 900.0 * (fx * 14.0).sin() + 400.0 * (fy * 11.0).cos(),
-                            1 => 650.0 + 450.0 * (fx * 9.0 + 1.0).cos() + 250.0 * (fy * 13.0).sin(),
-                            _ => 400.0 + 300.0 * ((fx + fy) * 8.0).sin(),
-                        };
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                tile_data.push(raw);
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        write_geotiff_tiled_with_options,
+    };
+    let (w, h, tw) = (2048u32, 2048u32, 512u32);
+    let spec = GeoTiffSpec {
+        width: w,
+        height: h,
+        bands: 3,
+        sample: GeoTiffSample::F32,
+        sample_format_tag: true,
+        layout: GeoTiffLayout::Planar,
+        photometric: GeoTiffPhotometric::Rgb,
+        extra_samples: &[],
+        nodata: None,
+        bbox: [-10.0, 35.0, -8.0, 37.0],
+        epsg: 4326,
+    };
+    let opts = GeoTiffWriteOptions {
+        tile_size: Some(tw),
+        ..GeoTiffWriteOptions::default()
+    };
+    write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, tile_buf| {
+        for py in 0..tw {
+            let gy = ty * tw + py;
+            for px in 0..tw {
+                let gx = tx * tw + px;
+                let fx = gx as f32 / w as f32;
+                let fy = gy as f32 / h as f32;
+                let v = match band {
+                    0 => 1200.0 + 900.0 * (fx * 14.0).sin() + 400.0 * (fy * 11.0).cos(),
+                    1 => 650.0 + 450.0 * (fx * 9.0 + 1.0).cos() + 250.0 * (fy * 13.0).sin(),
+                    _ => 400.0 + 300.0 * ((fx + fy) * 8.0).sin(),
+                };
+                let off = ((py * tw + px) * 4) as usize;
+                tile_buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-    }
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-
-    let num_entries: u16 = 16;
-    buf.extend_from_slice(&num_entries.to_le_bytes());
-    let entries_start = buf.len();
-    buf.resize(entries_start + (num_entries as usize) * 12 + 4, 0);
-
-    let write_extra = |buf: &mut Vec<u8>, bytes: &[u8]| -> u32 {
-        let off = buf.len() as u32;
-        buf.extend_from_slice(bytes);
-        if buf.len() % 2 == 1 {
-            buf.push(0);
-        }
-        off
-    };
-
-    let bps_off = write_extra(&mut buf, &[32, 0, 32, 0, 32, 0]);
-    let sf_off = write_extra(&mut buf, &[3, 0, 3, 0, 3, 0]);
-
-    let mut scale_bytes = Vec::with_capacity(24);
-    let dx = 2.0f64 / w as f64;
-    let dy = 2.0f64 / h as f64;
-    scale_bytes.extend_from_slice(&dx.to_le_bytes());
-    scale_bytes.extend_from_slice(&dy.to_le_bytes());
-    scale_bytes.extend_from_slice(&0.0f64.to_le_bytes());
-    let scale_off = write_extra(&mut buf, &scale_bytes);
-
-    let mut tie_bytes = Vec::with_capacity(48);
-    for v in [0.0f64, 0.0, 0.0, -10.0, 37.0, 0.0] {
-        tie_bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let tie_off = write_extra(&mut buf, &tie_bytes);
-
-    let gkd: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
-    let mut gkd_bytes = Vec::with_capacity(32);
-    for v in gkd {
-        gkd_bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let gkd_off = write_extra(&mut buf, &gkd_bytes);
-
-    let offsets_pos = buf.len() as u32;
-    buf.resize(buf.len() + total_tiles * 4, 0);
-    let counts_pos = buf.len() as u32;
-    buf.resize(buf.len() + total_tiles * 4, 0);
-
-    let mut offsets = Vec::with_capacity(total_tiles);
-    let mut counts = Vec::with_capacity(total_tiles);
-    for td in &tile_data {
-        offsets.push(buf.len() as u32);
-        counts.push(td.len() as u32);
-        buf.extend_from_slice(td);
-    }
-
-    for (i, (&off, &cnt)) in offsets.iter().zip(&counts).enumerate() {
-        let po = offsets_pos as usize + i * 4;
-        buf[po..po + 4].copy_from_slice(&off.to_le_bytes());
-        let pc = counts_pos as usize + i * 4;
-        buf[pc..pc + 4].copy_from_slice(&cnt.to_le_bytes());
-    }
-
-    let entries: [(u16, u16, u32, u32); 16] = [
-        (256, 4, 1, w),
-        (257, 4, 1, h),
-        (258, 3, 3, bps_off),
-        (259, 3, 1, 1),
-        (262, 3, 1, 2),
-        (277, 3, 1, 3),
-        (284, 3, 1, 2),
-        (322, 4, 1, tw),
-        (323, 4, 1, th),
-        (324, 4, total_tiles as u32, offsets_pos),
-        (325, 4, total_tiles as u32, counts_pos),
-        (339, 3, 3, sf_off),
-        (33550, 12, 3, scale_off),
-        (33922, 12, 6, tie_off),
-        (34735, 3, 16, gkd_off),
-        (42113, 2, 1, 0),
-    ];
-    for (idx, &(tag, typ, cnt, val)) in entries.iter().enumerate() {
-        let p = entries_start + idx * 12;
-        buf[p..p + 2].copy_from_slice(&tag.to_le_bytes());
-        buf[p + 2..p + 4].copy_from_slice(&typ.to_le_bytes());
-        buf[p + 4..p + 8].copy_from_slice(&cnt.to_le_bytes());
-        buf[p + 8..p + 12].copy_from_slice(&val.to_le_bytes());
-    }
-    buf
+    })
+    .to_vec()
 }
 
 fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {

@@ -17,6 +17,7 @@ pub(super) enum AssetSchema {
     StructHrefs(Vec<(String, usize)>),
     JsonString(usize),
     DirectHref(usize),
+    None,
 }
 
 pub(super) fn parse_bbox4_ordered(v: &Value) -> Option<[f64; 4]> {
@@ -139,100 +140,94 @@ pub(super) fn decode_datetime_intervals_column(
     }
 }
 
+fn map_def_values<T>(
+    dc: &DecodedColumn,
+    vals: &[T],
+    out: &mut Vec<RowValue>,
+    leaf: &cogzilla_parquet::LeafColumn,
+    mut map: impl FnMut(&T) -> RowValue,
+) -> Result<(), cogzilla_parquet::ParquetError> {
+    let mut vi = 0usize;
+    for &d in &dc.def_levels {
+        if d == dc.max_def_level {
+            let v = vals.get(vi).ok_or_else(|| {
+                cogzilla_parquet::ParquetError::Format(format!(
+                    "corrupt Parquet column {:?}: fewer non-null values than definition levels",
+                    leaf.path.join(".")
+                ))
+            })?;
+            vi += 1;
+            out.push(map(v));
+        } else {
+            out.push(RowValue::Null);
+        }
+    }
+    Ok(())
+}
+
+/// Convert a decoded Parquet column into `n_rows` CQL2 [`RowValue`]s with bounds-checked
+/// definition-level alignment. When `parse_dt_strings` is `true`, UTF-8 byte-array columns
+/// named `datetime` or `timestamp` are parsed as RFC 3339 [`RowValue::TimestampNs`].
+pub fn decoded_column_to_row_values_with_dt(
+    dc: &DecodedColumn,
+    leaf: &cogzilla_parquet::LeafColumn,
+    n_rows: usize,
+    parse_dt_strings: bool,
+) -> Result<Vec<RowValue>, cogzilla_parquet::ParquetError> {
+    let cap = n_rows.max(dc.def_levels.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| {
+        cogzilla_parquet::ParquetError::Format(format!(
+            "cannot allocate {cap} row values for column {:?}",
+            leaf.path.join(".")
+        ))
+    })?;
+    match &dc.values {
+        TypedValues::Boolean(vals) => map_def_values(dc, vals, &mut out, leaf, |&b| RowValue::Bool(b))?,
+        TypedValues::Int32(vals) => {
+            let (is_date, is_unsigned) = (leaf.is_date(), leaf.is_unsigned_int());
+            map_def_values(dc, vals, &mut out, leaf, |&raw| {
+                let v = if is_unsigned { i64::from(raw as u32) } else { i64::from(raw) };
+                if is_date { RowValue::TimestampNs(i128::from(v) * NS_PER_DAY) } else { RowValue::Int(v) }
+            })?;
+        }
+        TypedValues::Int64(vals) => {
+            let ts_unit = leaf.timestamp_unit();
+            map_def_values(dc, vals, &mut out, leaf, |&v| {
+                ts_unit.map_or(RowValue::Int(v), |(u, _)| RowValue::TimestampNs(scale_ts_to_ns(v, u)))
+            })?;
+        }
+        TypedValues::Float(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(f64::from(v)))?,
+        TypedValues::Double(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(v))?,
+        TypedValues::ByteArray(vals) => {
+            let is_dt_col = parse_dt_strings
+                && leaf.path.last().is_some_and(|n| n == "datetime" || n == "timestamp");
+            map_def_values(dc, vals, &mut out, leaf, |raw| {
+                let s = if parse_dt_strings {
+                    String::from_utf8_lossy(raw).into_owned()
+                } else {
+                    std::str::from_utf8(raw).map(str::to_string).unwrap_or_default()
+                };
+                if is_dt_col
+                    && let Some((ns, _)) = crate::datetime::parse_rfc3339_to_utc_ns(&s)
+                {
+                    RowValue::TimestampNs(ns)
+                } else {
+                    RowValue::Str(s)
+                }
+            })?;
+        }
+    }
+    out.resize(out.len().max(n_rows), RowValue::Null);
+    Ok(out)
+}
+
 pub(super) fn decoded_column_to_row_values(
     dc: &DecodedColumn,
     leaf: &cogzilla_parquet::LeafColumn,
     n_rows: usize,
 ) -> Result<Vec<RowValue>, cogzilla_parquet::ParquetError> {
-    let mut out = Vec::with_capacity(n_rows);
-    let mut vi = 0usize;
-    match &dc.values {
-        TypedValues::Boolean(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    out.push(RowValue::Bool(vals[vi]));
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Int32(vals) => {
-            let is_date = leaf.is_date();
-            let is_unsigned = leaf.is_unsigned_int();
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let raw = vals[vi];
-                    let v = if is_unsigned {
-                        (raw as u32) as i64
-                    } else {
-                        raw as i64
-                    };
-                    if is_date {
-                        out.push(RowValue::TimestampNs((v as i128) * NS_PER_DAY));
-                    } else {
-                        out.push(RowValue::Int(v));
-                    }
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Int64(vals) => {
-            let ts_unit = leaf.timestamp_unit();
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let v = vals[vi];
-                    if let Some((unit, _)) = ts_unit {
-                        out.push(RowValue::TimestampNs(scale_ts_to_ns(v, unit)));
-                    } else {
-                        out.push(RowValue::Int(v));
-                    }
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Float(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    out.push(RowValue::Float(vals[vi] as f64));
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Double(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    out.push(RowValue::Float(vals[vi]));
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::ByteArray(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let s = std::str::from_utf8(&vals[vi])
-                        .map(|x| x.to_string())
-                        .unwrap_or_default();
-                    out.push(RowValue::Str(s));
-                    vi += 1;
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-    }
-    while out.len() < n_rows {
-        out.push(RowValue::Null);
-    }
-    Ok(out)
+    decoded_column_to_row_values_with_dt(dc, leaf, n_rows, false)
 }
 
 pub(super) fn extract_row_assets(
@@ -359,6 +354,7 @@ pub(super) fn extract_row_assets(
             }
             Ok(out)
         }
+        AssetSchema::None => Ok(vec![BTreeMap::new(); n_rows]),
     }
 }
 #[cfg(test)]

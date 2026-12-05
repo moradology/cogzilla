@@ -25,91 +25,34 @@ struct RawPlaneInfo {
 }
 
 fn plane_raw_info(planes: &RasterPlanes) -> RawPlaneInfo {
-    match planes {
-        RasterPlanes::Bool(v) => RawPlaneInfo {
-            ptr: v.as_ptr(),
-            npy_type: NPY_TYPES::NPY_BOOL,
-            itemsize: std::mem::size_of::<u8>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::U8(v) => RawPlaneInfo {
-            ptr: v.as_ptr(),
-            npy_type: NPY_TYPES::NPY_UBYTE,
-            itemsize: std::mem::size_of::<u8>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::I8(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_BYTE,
-            itemsize: std::mem::size_of::<i8>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::U16(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_USHORT,
-            itemsize: std::mem::size_of::<u16>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::I16(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_SHORT,
-            itemsize: std::mem::size_of::<i16>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::U32(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_UINT,
-            itemsize: std::mem::size_of::<u32>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::I32(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_INT,
-            itemsize: std::mem::size_of::<i32>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::U64(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_ULONGLONG,
-            itemsize: std::mem::size_of::<u64>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::I64(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_LONGLONG,
-            itemsize: std::mem::size_of::<i64>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::F16(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_HALF,
-            itemsize: std::mem::size_of::<half::f16>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::F32(s) => RawPlaneInfo {
-            ptr: s.as_slice().as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_FLOAT,
-            itemsize: std::mem::size_of::<f32>(),
-            len_elems: s.len(),
-        },
-        RasterPlanes::F64(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_DOUBLE,
-            itemsize: std::mem::size_of::<f64>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::ComplexF32(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_CFLOAT,
-            itemsize: std::mem::size_of::<[f32; 2]>(),
-            len_elems: v.len(),
-        },
-        RasterPlanes::ComplexF64(v) => RawPlaneInfo {
-            ptr: v.as_ptr().cast::<u8>(),
-            npy_type: NPY_TYPES::NPY_CDOUBLE,
-            itemsize: std::mem::size_of::<[f64; 2]>(),
-            len_elems: v.len(),
-        },
+    use cogzilla_tiler::SampleType;
+    let st = planes.sample_type();
+    let npy_type = match st {
+        SampleType::Bool => NPY_TYPES::NPY_BOOL,
+        SampleType::Uint8 => NPY_TYPES::NPY_UBYTE,
+        SampleType::Int8 => NPY_TYPES::NPY_BYTE,
+        SampleType::Uint16 => NPY_TYPES::NPY_USHORT,
+        SampleType::Int16 => NPY_TYPES::NPY_SHORT,
+        SampleType::Uint32 => NPY_TYPES::NPY_UINT,
+        SampleType::Int32 => NPY_TYPES::NPY_INT,
+        SampleType::Uint64 => NPY_TYPES::NPY_ULONGLONG,
+        SampleType::Int64 => NPY_TYPES::NPY_LONGLONG,
+        SampleType::Float16 => NPY_TYPES::NPY_HALF,
+        SampleType::Float32 => NPY_TYPES::NPY_FLOAT,
+        SampleType::Float64 => NPY_TYPES::NPY_DOUBLE,
+        SampleType::CFloat32 => NPY_TYPES::NPY_CFLOAT,
+        SampleType::CFloat64 => NPY_TYPES::NPY_CDOUBLE,
+        SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32 => unreachable!("RasterPlanes does not store {st:?}"),
+    };
+    RawPlaneInfo {
+        ptr: planes.as_raw_bytes().as_ptr(),
+        npy_type,
+        itemsize: st.bytes_per_sample(),
+        len_elems: planes.len(),
     }
 }
 

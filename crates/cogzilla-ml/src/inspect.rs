@@ -4,13 +4,12 @@
 use std::sync::Arc;
 
 use cogzilla_tiler::parquet::{
-    FooterParse, SPECULATIVE_FOOTER_BYTES, aggregate_spatial_bounds,
-    extract_rg_bbox_evidence_with_meta, find_bbox_cols, is_geoparquet_path, parse_file_metadata,
-    parse_footer_from_tail, parse_geo_metadata,
+    SPECULATIVE_FOOTER_BYTES, aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta,
+    find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
 };
 use cogzilla_tiler::{
-    ByteStore, CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
-    ZarrAssetOpenOpts, build_zarr_asset_info_value, open_zarr_asset,
+    ByteStore, CogBlockStore, CogReader, DatasetReader, PinnedTailReader, TilerContext,
+    ZarrAssetOpenOpts, ZarrByteStore, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset,
 };
 use serde_json::{Value, json};
 
@@ -209,20 +208,22 @@ async fn inspect_stac_item<S: ByteStore>(store: &S, uri: &str) -> Result<Value, 
 }
 
 async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, MlError> {
-    let total_size = store
-        .get_size(uri)
-        .await?
-        .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
-    let tail_len = SPECULATIVE_FOOTER_BYTES.min(total_size);
-    let tail_start = total_size.saturating_sub(tail_len);
-    let tail = store.get_range(uri, tail_start, tail_len).await?;
-    let meta = match parse_footer_from_tail(&tail.bytes, total_size)? {
-        FooterParse::Complete(m) => m,
-        FooterParse::NeedBytes { offset, length } => {
-            let full = store.get_range(uri, offset, length).await?;
-            parse_file_metadata(&full.bytes)?
-        }
-    };
+    let mut tail_reader =
+        PinnedTailReader::open(store, uri, SPECULATIVE_FOOTER_BYTES, 0, None, None)
+            .await?
+            .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
+    let total_size = tail_reader.file_size;
+    let tail_clone = tail_reader.tail.clone();
+    let meta = parse_footer_with_fetch(
+        &tail_clone,
+        total_size,
+        |offset, length| {
+            let reader = &mut tail_reader;
+            async move { reader.fetch_range(store, offset, length, None).await.map_err(MlError::from) }
+        },
+        MlError::from,
+    )
+    .await?;
 
     let geo = parse_geo_metadata(&meta)?;
     let covering = geo

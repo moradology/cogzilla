@@ -169,242 +169,10 @@ fn read_array_at<const N: usize>(buf: &[u8], offset: usize, err: &str) -> Result
         .ok_or_else(|| IoError::InvalidZone(err.into()))
 }
 
-#[derive(Clone, Copy)]
-struct FbTable<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    vtable: usize,
-    vtable_len: usize,
-}
+use cogzilla_raster::flatbuffers::{FbError, FbTable};
 
-impl<'a> FbTable<'a> {
-    fn root(buf: &'a [u8]) -> Result<Self, IoError> {
-        if buf.len() < 8 {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers payload truncated before root offset".into(),
-            ));
-        }
-        let root_off = u32::from_le_bytes(read_array_at::<4>(
-            buf,
-            0,
-            "FlatBuffers payload truncated before root offset",
-        )?) as usize;
-        Self::at(buf, root_off)
-    }
-
-    fn at(buf: &'a [u8], pos: usize) -> Result<Self, IoError> {
-        let soff_bytes = pos
-            .checked_add(4)
-            .and_then(|end| buf.get(pos..end))
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            .ok_or_else(|| {
-                IoError::InvalidZone(format!(
-                    "FlatBuffers table offset {pos} out of bounds ({})",
-                    buf.len()
-                ))
-            })?;
-        let soff = i32::from_le_bytes(soff_bytes);
-        let vtable_isize = (pos as isize).checked_sub(soff as isize).ok_or_else(|| {
-            IoError::InvalidZone("FlatBuffers vtable offset underflow".into())
-        })?;
-        let vtable = usize::try_from(vtable_isize).map_err(|_| {
-            IoError::InvalidZone("FlatBuffers vtable before buffer start".into())
-        })?;
-        if vtable.checked_add(4).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers vtable header out of bounds".into(),
-            ));
-        }
-        let vtable_len = u16::from_le_bytes(read_array_at::<2>(
-            buf,
-            vtable,
-            "FlatBuffers vtable header out of bounds",
-        )?) as usize;
-        if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers vtable length out of bounds".into(),
-            ));
-        }
-        Ok(Self {
-            buf,
-            pos,
-            vtable,
-            vtable_len,
-        })
-    }
-
-    fn field_pos(&self, slot: usize) -> Option<usize> {
-        let entry = 4 + slot * 2;
-        if entry + 2 > self.vtable_len {
-            return None;
-        }
-        let voff = self
-            .buf
-            .get(self.vtable + entry..self.vtable + entry + 2)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .map(u16::from_le_bytes)? as usize;
-        if voff == 0 {
-            return None;
-        }
-        let p = self.pos.checked_add(voff)?;
-        (p < self.buf.len()).then_some(p)
-    }
-
-    fn get_u8(&self, slot: usize, default: u8) -> Result<u8, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        self.buf
-            .get(p)
-            .copied()
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u8 out of bounds".into()))
-    }
-
-    fn get_bool(&self, slot: usize, default: bool) -> Result<bool, IoError> {
-        Ok(self.get_u8(slot, u8::from(default))? != 0)
-    }
-
-    fn get_u16(&self, slot: usize, default: u16) -> Result<u16, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(u16::from_le_bytes(read_array_at::<2>(
-            self.buf,
-            p,
-            "FlatBuffers u16 out of bounds",
-        )?))
-    }
-
-    fn get_i32(&self, slot: usize, default: i32) -> Result<i32, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(i32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            p,
-            "FlatBuffers i32 out of bounds",
-        )?))
-    }
-
-    fn get_u64(&self, slot: usize, default: u64) -> Result<u64, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(u64::from_le_bytes(read_array_at::<8>(
-            self.buf,
-            p,
-            "FlatBuffers u64 out of bounds",
-        )?))
-    }
-
-    fn follow_uoffset(&self, slot: usize) -> Result<Option<usize>, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(None);
-        };
-        let off = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            p,
-            "FlatBuffers uoffset out of bounds",
-        )?) as usize;
-        let target = p
-            .checked_add(off)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset overflow".into()))?;
-        if target > self.buf.len() {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers indirect offset out of bounds".into(),
-            ));
-        }
-        Ok(Some(target))
-    }
-
-    fn follow_vec_bytes(
-        &self,
-        slot: usize,
-        elem_size: usize,
-        kind: &str,
-    ) -> Result<Option<(usize, &'a [u8])>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
-            return Ok(None);
-        };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers vector length out of bounds",
-        )?) as usize;
-        let byte_len = len
-            .checked_mul(elem_size)
-            .ok_or_else(|| IoError::InvalidZone(format!("FlatBuffers {kind} overflow")))?;
-        let base = target + 4;
-        let slice = base
-            .checked_add(byte_len)
-            .and_then(|end| self.buf.get(base..end))
-            .ok_or_else(|| {
-                IoError::InvalidZone(format!("FlatBuffers {kind} payload out of bounds"))
-            })?;
-        Ok(Some((base, slice)))
-    }
-
-    fn get_str(&self, slot: usize) -> Result<Option<String>, IoError> {
-        let Some((_, bytes)) = self.follow_vec_bytes(slot, 1, "string")? else {
-            return Ok(None);
-        };
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| IoError::InvalidZone("FlatBuffers string is not valid UTF-8".into()))?;
-        Ok(Some(s.to_string()))
-    }
-
-    fn get_table(&self, slot: usize) -> Result<Option<FbTable<'a>>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
-            return Ok(None);
-        };
-        Self::at(self.buf, target).map(Some)
-    }
-
-    fn get_bytes_vec(&self, slot: usize) -> Result<Option<&'a [u8]>, IoError> {
-        Ok(self.follow_vec_bytes(slot, 1, "byte vector")?.map(|(_, s)| s))
-    }
-
-    fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, IoError> {
-        let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect())
-    }
-
-    fn get_f64_vec(&self, slot: usize) -> Result<Vec<f64>, IoError> {
-        let Some((_, slice)) = self.follow_vec_bytes(slot, 8, "f64 vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .copied()
-            .map(f64::from_le_bytes)
-            .collect())
-    }
-
-    fn get_table_vec(&self, slot: usize) -> Result<Vec<FbTable<'a>>, IoError> {
-        let Some((base, elem_slice)) = self.follow_vec_bytes(slot, 4, "table vec")? else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(elem_slice.len() / 4);
-        for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
-            let elem_pos = base + i * 4;
-            let rel = u32::from_le_bytes(rel_bytes) as usize;
-            let tbl_pos = elem_pos
-                .checked_add(rel)
-                .ok_or_else(|| IoError::InvalidZone("FlatBuffers element offset overflow".into()))?;
-            out.push(Self::at(self.buf, tbl_pos)?);
-        }
-        Ok(out)
-    }
+fn fb_to_io(err: FbError) -> IoError {
+    IoError::InvalidZone(err.into_detail())
 }
 
 // ============================================================================
@@ -447,10 +215,10 @@ pub fn packed_rtree_level_bounds(
     Ok(bounds)
 }
 
-fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, IoError> {
+fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, FbError> {
     let mut cols = Vec::with_capacity(tables.len());
     for t in tables {
-        let name = t.get_str(0)?.unwrap_or_default();
+        let name = t.get_string(0)?.unwrap_or_default();
         let col_type = t.get_u8(1, ColumnType::String as u8)?;
         cols.push(ZoneColumn { name, col_type });
     }
@@ -462,30 +230,43 @@ fn parse_header_bytes(
     index_offset: u64,
     total_size: Option<u64>,
 ) -> Result<ZoneHeader, IoError> {
-    let tbl = FbTable::root(hdr_buf)?;
-    let name = tbl.get_str(0)?;
-    let env_vec = tbl.get_f64_vec(1)?;
-    let envelope = (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
-    let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
-    let _has_z = tbl.get_bool(3, false)?;
-    let _has_m = tbl.get_bool(4, false)?;
-    let _has_t = tbl.get_bool(5, false)?;
-    let _has_tm = tbl.get_bool(6, false)?;
-    let col_tables = tbl.get_table_vec(7)?;
-    let columns = parse_columns(&col_tables)?;
-    let features_count = tbl.get_u64(8, 0)?;
-    let index_node_size = tbl.get_u16(9, 16)?;
-    let crs = if let Some(ct) = tbl.get_table(10)? {
-        Some(ZoneCrsMeta {
-            org: ct.get_str(0)?,
-            code: ct.get_i32(1, 0)?,
-            name: ct.get_str(2)?,
-            wkt: ct.get_str(4)?,
-            code_string: ct.get_str(5)?,
-        })
-    } else {
-        None
-    };
+    let (name, envelope, geometry_type, columns, features_count, index_node_size, crs) =
+        (|| -> Result<_, FbError> {
+            let tbl = FbTable::root(hdr_buf)?;
+            let name = tbl.get_string(0)?;
+            let env_vec = tbl.get_f64_vec(1)?;
+            let envelope =
+                (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
+            let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
+            let _has_z = tbl.get_bool(3, false)?;
+            let _has_m = tbl.get_bool(4, false)?;
+            let _has_t = tbl.get_bool(5, false)?;
+            let _has_tm = tbl.get_bool(6, false)?;
+            let columns = parse_columns(&tbl.get_table_vec(7)?)?;
+            let features_count = tbl.get_u64(8, 0)?;
+            let index_node_size = tbl.get_u16(9, 16)?;
+            let crs = if let Some(ct) = tbl.get_table(10)? {
+                Some(ZoneCrsMeta {
+                    org: ct.get_string(0)?,
+                    code: ct.get_i32(1, 0)?,
+                    name: ct.get_string(2)?,
+                    wkt: ct.get_string(4)?,
+                    code_string: ct.get_string(5)?,
+                })
+            } else {
+                None
+            };
+            Ok((
+                name,
+                envelope,
+                geometry_type,
+                columns,
+                features_count,
+                index_node_size,
+                crs,
+            ))
+        })()
+        .map_err(fb_to_io)?;
 
     let tree_nodes = packed_rtree_level_bounds(features_count, index_node_size)?
         .last()
@@ -664,16 +445,16 @@ fn parse_geometry(tbl: FbTable<'_>, default_type: GeometryType, depth: usize) ->
         ));
     }
     let gtype = {
-        let raw_t = tbl.get_u8(6, 0)?;
+        let raw_t = tbl.get_u8(6, 0).map_err(fb_to_io)?;
         if raw_t == 0 {
             default_type
         } else {
             GeometryType::from_u8(raw_t)
         }
     };
-    let ends = tbl.get_u32_vec(0)?;
-    let xy = tbl.get_f64_vec(1)?;
-    let parts = tbl.get_table_vec(7)?;
+    let ends = tbl.get_u32_vec(0).map_err(fb_to_io)?;
+    let xy = tbl.get_f64_vec(1).map_err(fb_to_io)?;
+    let parts = tbl.get_table_vec(7).map_err(fb_to_io)?;
 
     match gtype {
         GeometryType::Point => {
@@ -738,19 +519,19 @@ fn parse_feature_bytes(
     header: &ZoneHeader,
     id_field: Option<&str>,
 ) -> Result<ZoneFeature, IoError> {
-    let tbl = FbTable::root(feat_buf)?;
-    let geom = match tbl.get_table(0)? {
+    let tbl = FbTable::root(feat_buf).map_err(fb_to_io)?;
+    let geom = match tbl.get_table(0).map_err(fb_to_io)? {
         Some(gt) => parse_geometry(gt, header.geometry_type, 0)?,
         None => ZoneGeometry::Null,
     };
-    let feat_cols_tbls = tbl.get_table_vec(2)?;
+    let feat_cols_tbls = tbl.get_table_vec(2).map_err(fb_to_io)?;
     let cols_owned: Option<Vec<ZoneColumn>> = if !feat_cols_tbls.is_empty() {
-        Some(parse_columns(&feat_cols_tbls)?)
+        Some(parse_columns(&feat_cols_tbls).map_err(fb_to_io)?)
     } else {
         None
     };
     let cols: &[ZoneColumn] = cols_owned.as_deref().unwrap_or(&header.columns);
-    let properties = match tbl.get_bytes_vec(1)? {
+    let properties = match tbl.get_bytes_vec(1).map_err(fb_to_io)? {
         Some(raw_props) => parse_properties(raw_props, cols)?,
         None => BTreeMap::new(),
     };
@@ -1726,79 +1507,125 @@ pub fn json_to_zone_value(val: &serde_json::Value) -> ZoneValue {
     }
 }
 
-fn parse_json_xy_pair(v: &serde_json::Value) -> Option<[f64; 2]> {
-    let arr = v.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-    let x = arr[0].as_f64()?;
-    let y = arr[1].as_f64()?;
-    (x.is_finite() && y.is_finite()).then_some([x, y])
-}
-
-fn parse_json_xy_ring(v: &serde_json::Value) -> Vec<[f64; 2]> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(parse_json_xy_pair).collect())
-        .unwrap_or_default()
-}
-
-fn parse_json_xy_rings(v: &serde_json::Value) -> Vec<Vec<[f64; 2]>> {
-    v.as_array()
-        .map(|a| a.iter().map(parse_json_xy_ring).collect())
-        .unwrap_or_default()
-}
-
-fn json_to_zone_geometry_depth(geom: &serde_json::Value, depth: usize) -> ZoneGeometry {
-    if depth > MAX_GEOJSON_GEOM_DEPTH {
-        return ZoneGeometry::Null;
-    }
-    let Some(obj) = geom.as_object() else {
-        return ZoneGeometry::Null;
-    };
-    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let coords = obj.get("coordinates");
-    match gtype {
-        "Point" => coords
-            .and_then(parse_json_xy_pair)
-            .map(ZoneGeometry::Point)
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPoint" => coords
-            .map(|c| ZoneGeometry::MultiPoint(parse_json_xy_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "LineString" => coords
-            .map(|c| ZoneGeometry::LineString(parse_json_xy_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiLineString" => coords
-            .map(|c| ZoneGeometry::MultiLineString(parse_json_xy_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "Polygon" => coords
-            .map(|c| ZoneGeometry::Polygon(parse_json_xy_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPolygon" => coords
-            .and_then(|c| c.as_array())
-            .map(|polys| {
-                ZoneGeometry::MultiPolygon(polys.iter().map(parse_json_xy_rings).collect())
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        "GeometryCollection" => obj
-            .get("geometries")
-            .and_then(|g| g.as_array())
-            .map(|geoms| {
-                ZoneGeometry::GeometryCollection(
-                    geoms
-                        .iter()
-                        .map(|g| json_to_zone_geometry_depth(g, depth + 1))
-                        .collect(),
-                )
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        _ => ZoneGeometry::Null,
-    }
-}
-
 /// Convert a GeoJSON geometry object (all 7 RFC 7946 geometry types) into a [`ZoneGeometry`].
 pub fn json_to_zone_geometry(geom: &serde_json::Value) -> ZoneGeometry {
-    json_to_zone_geometry_depth(geom, 0)
+    use cogzilla_raster::geojson::{
+        GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor,
+        walk_geojson_geometry,
+    };
+
+    enum Frame {
+        Point(Option<[f64; 2]>),
+        MultiPoint(Vec<[f64; 2]>),
+        LineString(Vec<[f64; 2]>),
+        MultiLineString(Vec<Vec<[f64; 2]>>),
+        Polygon(Vec<Vec<[f64; 2]>>),
+        MultiPolygon(Vec<Vec<Vec<[f64; 2]>>>),
+        GeometryCollection(Vec<ZoneGeometry>),
+    }
+
+    #[derive(Default)]
+    struct Builder {
+        stack: Vec<Frame>,
+        root: Option<ZoneGeometry>,
+    }
+
+    impl Builder {
+        fn finish_node(&mut self, geom: ZoneGeometry) {
+            if let Some(Frame::GeometryCollection(children)) = self.stack.last_mut() {
+                children.push(geom);
+            } else {
+                self.root = Some(geom);
+            }
+        }
+    }
+
+    impl GeoJsonVisitor for Builder {
+        type Error = GeoJsonError;
+
+        fn on_null(&mut self) -> Result<(), GeoJsonError> {
+            self.finish_node(ZoneGeometry::Null);
+            Ok(())
+        }
+
+        fn begin_geometry(&mut self, kind: GeoJsonKind, count: usize) -> Result<(), GeoJsonError> {
+            let frame = match kind {
+                GeoJsonKind::Point => Frame::Point(None),
+                GeoJsonKind::MultiPoint => Frame::MultiPoint(Vec::new()),
+                GeoJsonKind::LineString => Frame::LineString(Vec::new()),
+                GeoJsonKind::MultiLineString => Frame::MultiLineString(Vec::with_capacity(count)),
+                GeoJsonKind::Polygon => Frame::Polygon(Vec::with_capacity(count)),
+                GeoJsonKind::MultiPolygon => Frame::MultiPolygon(Vec::with_capacity(count)),
+                GeoJsonKind::GeometryCollection => {
+                    Frame::GeometryCollection(Vec::with_capacity(count))
+                }
+            };
+            self.stack.push(frame);
+            Ok(())
+        }
+
+        fn begin_ring(&mut self, _len: usize) -> Result<(), GeoJsonError> {
+            if let Some(Frame::Polygon(rings)) = self.stack.last_mut() {
+                rings.push(Vec::new());
+            }
+            Ok(())
+        }
+
+        fn on_xy(&mut self, xy: [f64; 2]) -> Result<(), GeoJsonError> {
+            match self.stack.last_mut() {
+                Some(Frame::Point(slot)) => *slot = Some(xy),
+                Some(Frame::MultiPoint(pts) | Frame::LineString(pts)) => pts.push(xy),
+                Some(Frame::Polygon(rings)) => {
+                    if let Some(ring) = rings.last_mut() {
+                        ring.push(xy);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn end_geometry(&mut self, _kind: GeoJsonKind) -> Result<(), GeoJsonError> {
+            let Some(frame) = self.stack.pop() else {
+                return Ok(());
+            };
+            match frame {
+                Frame::LineString(pts) => {
+                    if let Some(Frame::MultiLineString(lines)) = self.stack.last_mut() {
+                        lines.push(pts);
+                    } else {
+                        self.finish_node(ZoneGeometry::LineString(pts));
+                    }
+                }
+                Frame::Polygon(rings) => {
+                    if let Some(Frame::MultiPolygon(polys)) = self.stack.last_mut() {
+                        polys.push(rings);
+                    } else {
+                        self.finish_node(ZoneGeometry::Polygon(rings));
+                    }
+                }
+                Frame::Point(slot) => {
+                    self.finish_node(slot.map_or(ZoneGeometry::Null, ZoneGeometry::Point));
+                }
+                Frame::MultiPoint(pts) => self.finish_node(ZoneGeometry::MultiPoint(pts)),
+                Frame::MultiLineString(ls) => self.finish_node(ZoneGeometry::MultiLineString(ls)),
+                Frame::MultiPolygon(ps) => self.finish_node(ZoneGeometry::MultiPolygon(ps)),
+                Frame::GeometryCollection(gs) => {
+                    self.finish_node(ZoneGeometry::GeometryCollection(gs));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut builder = Builder::default();
+    let limits = GeoJsonLimits {
+        max_node_depth: MAX_GEOJSON_GEOM_DEPTH,
+        max_collection_levels: None,
+        max_leaves: None,
+    };
+    let _ = walk_geojson_geometry(geom, GeoJsonMode::Lenient, limits, &mut builder);
+    builder.root.unwrap_or(ZoneGeometry::Null)
 }
 
 fn parse_geojson_feature(val: &serde_json::Value, fallback_id: Option<ZoneValue>) -> ZoneFeature {
@@ -1898,184 +1725,15 @@ pub fn geojson_str_to_zone_features(
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_fgb_builder {
     use super::*;
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField as TableField};
 
-    // Standard bottom-up FlatBuffer table encoder (`data written right-to-left`).
     fn finish_fb_with_table<F>(build: F) -> Vec<u8>
     where
-        F: FnOnce(&mut RevFb) -> usize,
+        F: FnOnce(&mut FbBuilder) -> usize,
     {
-        let mut r = RevFb { buf: Vec::new() };
+        let mut r = FbBuilder::new();
         let root = build(&mut r);
         r.finish(root)
-    }
-
-    struct RevFb {
-        // Stores bytes in reverse order; `finish` reverses once or builds from back!
-        // Simpler: hold chunks or grow from end of a vec using a cursor! Even cleaner: just store `tail: Vec<u8>` reversed at the end!
-        buf: Vec<u8>,
-    }
-
-    impl RevFb {
-        fn cur_off(&self) -> usize {
-            self.buf.len()
-        }
-
-        fn align(&mut self, a: usize) {
-            while !self.buf.len().is_multiple_of(a) {
-                self.buf.push(0);
-            }
-        }
-
-        fn write_bytes_rev(&mut self, b: &[u8]) {
-            for &byte in b.iter().rev() {
-                self.buf.push(byte);
-            }
-        }
-
-        fn pad_to_align_after(&mut self, payload_len: usize, align: usize) {
-            let rem = (self.buf.len() + payload_len) % align;
-            if rem != 0 {
-                for _ in 0..(align - rem) {
-                    self.buf.push(0);
-                }
-            }
-        }
-
-        fn push_str(&mut self, s: &str) -> usize {
-            self.pad_to_align_after(s.len() + 1, 4);
-            self.buf.push(0); // null terminator
-            self.write_bytes_rev(s.as_bytes());
-            self.write_bytes_rev(&(s.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_bytes_vec(&mut self, b: &[u8]) -> usize {
-            self.pad_to_align_after(b.len(), 4);
-            self.write_bytes_rev(b);
-            self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            for v in vals.iter().rev() {
-                self.write_bytes_rev(&v.to_le_bytes());
-            }
-            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_f64_vec(&mut self, vals: &[f64]) -> usize {
-            self.align(8);
-            for v in vals.iter().rev() {
-                self.write_bytes_rev(&v.to_le_bytes());
-            }
-            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
-            // Each element at `pos` stores `pos_from_end - target` as u32
-            self.align(4);
-            for &t in targets.iter().rev() {
-                let elem_off = self.cur_off() + 4;
-                let rel = (elem_off - t) as u32;
-                self.write_bytes_rev(&rel.to_le_bytes());
-            }
-            self.write_bytes_rev(&(targets.len() as u32).to_le_bytes());
-            self.cur_off()
-        }
-
-        fn push_table(&mut self, num_slots: usize, fields: &[(usize, TableField)]) -> usize {
-            // Write fields in reverse, recording vtable relative offsets from table start!
-            let mut slot_voffs = vec![0u16; num_slots];
-            let mut bytes_written_for_fields = Vec::<u8>::new();
-            let mut cur_rel = 4usize;
-            for &(slot, f) in fields {
-                slot_voffs[slot] = cur_rel as u16;
-                match f {
-                    TableField::U8(v) => {
-                        bytes_written_for_fields.push(v);
-                        cur_rel += 1;
-                    }
-                    TableField::U16(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 2;
-                    }
-                    TableField::I32(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                    TableField::U64(v) => {
-                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 8;
-                    }
-                    TableField::Offset(_) => {
-                        // Placeholder 4 bytes; we patch relative offset after pushing vtable!
-                        bytes_written_for_fields.extend_from_slice(&0u32.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                }
-            }
-            // Push vtable FIRST (at higher offset in reverse -> lower offset in final file? No: wait!
-            // If table_pos - soffset = vtable_pos, then vtable MUST be at LOWER offset than table, i.e., pushed AFTER table in RevFb!)
-            // Wait: if we push vtable AFTER table in RevFb, then soffset is positive (`table_pos - vtable_pos`).
-            // Even simpler: compute vtable_len = 4 + num_slots * 2; write field bytes, patch offsets right now knowing exact cur_off!
-            self.align(4);
-            let tbl_end = self.cur_off();
-            let tbl_len = 4 + bytes_written_for_fields.len();
-            let tbl_start = tbl_end + tbl_len;
-            // Patch TableField::Offset slots inside `bytes_written_for_fields`!
-            let mut rel_cursor = 4usize;
-            for &(_, f) in fields {
-                match f {
-                    TableField::U8(_) => rel_cursor += 1,
-                    TableField::U16(_) => rel_cursor += 2,
-                    TableField::I32(_) => rel_cursor += 4,
-                    TableField::U64(_) => rel_cursor += 8,
-                    TableField::Offset(target) => {
-                        let field_off_in_rev = tbl_start - rel_cursor;
-                        let uoff = (field_off_in_rev - target) as u32;
-                        bytes_written_for_fields[rel_cursor - 4..rel_cursor]
-                            .copy_from_slice(&uoff.to_le_bytes());
-                        rel_cursor += 4;
-                    }
-                }
-            }
-            // Write fields in reverse so table_start..tbl_end matches forward order
-            self.write_bytes_rev(&bytes_written_for_fields);
-            let vtable_len = (4 + num_slots * 2) as u16;
-            // vtable will sit right before tbl_start in the final forward layout (pushed right after soffset -> soffset = 4 + vtable_len? No, soffset = +vtable_len!)
-            //Wait: in final forward layout, `vtable` is at index `vt_idx` and `table` is at `tbl_idx = vt_idx + vtable_len`, so `table - soffset = vtable` => `soffset = +(vtable_len as i32)`!
-            let soff = (vtable_len as i32).to_le_bytes();
-            self.write_bytes_rev(&soff);
-            let tbl_pos = self.cur_off();
-            // Now push vtable immediately after (which puts it immediately BEFORE tbl_pos in final reversed file!)
-            let mut vt = Vec::with_capacity(vtable_len as usize);
-            vt.extend_from_slice(&vtable_len.to_le_bytes());
-            vt.extend_from_slice(&(tbl_len as u16).to_le_bytes());
-            for s in slot_voffs {
-                vt.extend_from_slice(&s.to_le_bytes());
-            }
-            self.write_bytes_rev(&vt);
-            tbl_pos
-        }
-
-        fn finish(mut self, root: usize) -> Vec<u8> {
-            let root_uoff = (self.cur_off() + 4 - root) as u32;
-            self.write_bytes_rev(&root_uoff.to_le_bytes());
-            self.buf.reverse();
-            self.buf
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum TableField {
-        U8(u8),
-        U16(u16),
-        I32(i32),
-        U64(u64),
-        Offset(usize),
     }
 
     /// Input polygon feature tuple for [`build_polygon_fgb`]: `(bbox, rings, properties)`.
@@ -2141,7 +1799,7 @@ pub mod test_fgb_builder {
                 gfields.push((1, TableField::Offset(xy_off)));
                 gfields.push((6, TableField::U8(GeometryType::Polygon as u8)));
                 let geom_tbl = r.push_table(8, &gfields);
-                let prop_off = (!prop_bytes.is_empty()).then(|| r.push_bytes_vec(&prop_bytes));
+                let prop_off = (!prop_bytes.is_empty()).then(|| r.push_bytes(&prop_bytes));
                 let mut ffields = vec![(0, TableField::Offset(geom_tbl))];
                 if let Some(po) = prop_off {
                     ffields.push((1, TableField::Offset(po)));
@@ -3105,192 +2763,16 @@ mod geojson_tests {
 #[cfg(test)]
 mod zones_unit_tests {
     use super::*;
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
     use serde_json::json;
-
-    // ------------------------------------------------------------------------
-    // Independent minimal FlatBuffers encoder for unit-testing FbTable,
-    // parse_geometry, parse_header_bytes, and parse_feature_bytes.
-    // ------------------------------------------------------------------------
 
     fn make_single_table_fb(slots: &[(usize, &[u8])]) -> Vec<u8> {
         let num_slots = slots.iter().map(|(s, _)| *s + 1).max().unwrap_or(0);
-        let vtable_len = 4 + num_slots * 2;
-        let mut field_bytes = Vec::new();
-        let mut voffs = vec![0u16; num_slots];
-        let mut cur_rel = 4usize;
-        for &(slot, data) in slots {
-            voffs[slot] = cur_rel as u16;
-            field_bytes.extend_from_slice(data);
-            cur_rel += data.len();
-        }
-        let table_len = cur_rel;
-        let vtable_pos = 4usize;
-        let table_pos = vtable_pos + vtable_len;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(table_pos as u32).to_le_bytes());
-        buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
-        buf.extend_from_slice(&(table_len as u16).to_le_bytes());
-        for v in voffs {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
-        buf.extend_from_slice(&field_bytes);
-        buf
-    }
-
-    /// Forward-layout FlatBuffers builder for multi-table / vector payloads.
-    struct FwdFb {
-        buf: Vec<u8>,
-    }
-
-    enum FwdField {
-        U8(u8),
-        U16(u16),
-        I32(i32),
-        U64(u64),
-    }
-
-    impl FwdFb {
-        fn new() -> Self {
-            Self {
-                buf: vec![0, 0, 0, 0], // placeholder root uoffset
-            }
-        }
-
-        fn align(&mut self, a: usize) {
-            while !self.buf.len().is_multiple_of(a) {
-                self.buf.push(0);
-            }
-        }
-
-        fn add_str_raw(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.buf.extend_from_slice(bytes);
-            self.buf.push(0);
-            pos
-        }
-
-        fn add_bytes_vec(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.buf.extend_from_slice(bytes);
-            pos
-        }
-
-        fn add_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-            for v in vals {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            pos
-        }
-
-        fn add_f64_vec(&mut self, vals: &[f64]) -> usize {
-            self.align(8);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-            for v in vals {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            pos
-        }
-
-        fn add_table_vec_with<F>(&mut self, count: usize, f: F) -> usize
-        where
-            F: FnOnce(&mut Self) -> Vec<usize>,
-        {
-            self.align(4);
-            let vec_pos = self.buf.len();
-            self.buf.extend_from_slice(&(count as u32).to_le_bytes());
-            let elems_start = self.buf.len();
-            self.buf.resize(elems_start + count * 4, 0);
-            let targets = f(self);
-            assert_eq!(targets.len(), count);
-            for (i, target) in targets.into_iter().enumerate() {
-                let elem_pos = elems_start + i * 4;
-                let rel = (target - elem_pos) as u32;
-                self.buf[elem_pos..elem_pos + 4].copy_from_slice(&rel.to_le_bytes());
-            }
-            vec_pos
-        }
-
-        /// Reserve a table with `num_slots`, emit scalar fields and 4-byte placeholders for
-        /// `ref_slots`, then invoke `build_children` to allocate targets after the table and
-        /// patch their uoffsets.
-        fn add_table_with_refs(
-            &mut self,
-            num_slots: usize,
-            scalars: &[(usize, FwdField)],
-            ref_slots: &[usize],
-            build_children: impl FnOnce(&mut Self) -> Vec<usize>,
-        ) -> usize {
-            self.align(4);
-            let vtable_pos = self.buf.len();
-            let vtable_len = 4 + num_slots * 2;
-            let mut voffs = vec![0u16; num_slots];
-            let mut body = Vec::new();
-            let mut cur_rel = 4usize;
-
-            for &(slot, ref val) in scalars {
-                voffs[slot] = cur_rel as u16;
-                match val {
-                    FwdField::U8(v) => {
-                        body.push(*v);
-                        cur_rel += 1;
-                    }
-                    FwdField::U16(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 2;
-                    }
-                    FwdField::I32(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                    FwdField::U64(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 8;
-                    }
-                }
-            }
-
-            let mut ref_field_rels = Vec::with_capacity(ref_slots.len());
-            for &slot in ref_slots {
-                voffs[slot] = cur_rel as u16;
-                ref_field_rels.push(cur_rel);
-                body.extend_from_slice(&0u32.to_le_bytes());
-                cur_rel += 4;
-            }
-
-            let table_len = cur_rel;
-            self.buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
-            self.buf.extend_from_slice(&(table_len as u16).to_le_bytes());
-            for v in voffs {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            let table_pos = self.buf.len();
-            assert_eq!(table_pos - vtable_pos, vtable_len);
-            self.buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
-            self.buf.extend_from_slice(&body);
-
-            let targets = build_children(self);
-            assert_eq!(targets.len(), ref_field_rels.len());
-            for (rel, target) in ref_field_rels.into_iter().zip(targets) {
-                let field_pos = table_pos + rel;
-                let uoff = (target - field_pos) as u32;
-                self.buf[field_pos..field_pos + 4].copy_from_slice(&uoff.to_le_bytes());
-            }
-            table_pos
-        }
-
-        fn finish(mut self, root_pos: usize) -> Vec<u8> {
-            self.buf[0..4].copy_from_slice(&(root_pos as u32).to_le_bytes());
-            self.buf
-        }
+        let fields: Vec<(usize, FbField<'_>)> =
+            slots.iter().map(|&(s, b)| (s, FbField::Inline(b))).collect();
+        let mut fb = FbBuilder::new();
+        let root = fb.push_table(num_slots, &fields);
+        fb.finish(root)
     }
 
     // ------------------------------------------------------------------------
@@ -3552,6 +3034,22 @@ mod zones_unit_tests {
     }
 
     #[test]
+    fn geojson_geometry_malformed_containers_preserve_lenient_shapes() {
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Polygon", "coordinates": "bad"})),
+            ZoneGeometry::Polygon(vec![])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "MultiPolygon", "coordinates": "bad"})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "MultiPolygon", "coordinates": ["bad"]})),
+            ZoneGeometry::MultiPolygon(vec![vec![]])
+        );
+    }
+
+    #[test]
     fn json_to_zone_value_serializes_nested_object_to_string() {
         let obj = json!({"a": 1});
         assert_eq!(json_to_zone_value(&obj), ZoneValue::String("{\"a\":1}".into()));
@@ -3631,19 +3129,13 @@ mod zones_unit_tests {
 
     #[test]
     fn fb_table_root_rejects_buffer_shorter_than_8_bytes() {
-        assert!(matches!(
-            FbTable::root(&[0u8; 7]),
-            Err(IoError::InvalidZone(_))
-        ));
+        assert!(FbTable::root(&[0u8; 7]).is_err());
     }
 
     #[test]
     fn fb_table_at_rejects_out_of_bounds_offset() {
         let buf = [0u8; 16];
-        assert!(matches!(
-            FbTable::at(&buf, 14),
-            Err(IoError::InvalidZone(_))
-        ));
+        assert!(FbTable::at(&buf, 14).is_err());
     }
 
     #[test]
@@ -3652,7 +3144,7 @@ mod zones_unit_tests {
         let mut buf = vec![0u8; 12];
         buf[0..4].copy_from_slice(&4u32.to_le_bytes());
         buf[4..8].copy_from_slice(&100i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
@@ -3662,7 +3154,7 @@ mod zones_unit_tests {
         buf[0..4].copy_from_slice(&8u32.to_le_bytes());
         buf[4..6].copy_from_slice(&2u16.to_le_bytes());
         buf[8..12].copy_from_slice(&4i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
@@ -3671,18 +3163,17 @@ mod zones_unit_tests {
         buf[0..4].copy_from_slice(&8u32.to_le_bytes());
         buf[4..6].copy_from_slice(&64u16.to_le_bytes()); // 4 + 64 > 16
         buf[8..12].copy_from_slice(&4i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
     fn fb_table_get_str_rejects_invalid_utf8() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(1, &[], &[0], |f| {
-            vec![f.add_str_raw(&[0xff, 0xfe])]
-        });
+        let mut fb = FbBuilder::new();
+        let bad = fb.push_str_raw(&[0xff, 0xfe]);
+        let root = fb.push_table(1, &[(0, FbField::Offset(bad))]);
         let bytes = fb.finish(root);
         let tbl = FbTable::root(&bytes).unwrap();
-        assert!(matches!(tbl.get_str(0), Err(IoError::InvalidZone(_))));
+        assert!(tbl.get_str(0).is_err());
     }
 
     #[test]
@@ -3928,29 +3419,18 @@ mod zones_unit_tests {
     }
 
     fn build_geom_fb(gtype: u8, xy: &[f64], ends: &[u32]) -> Vec<u8> {
-        let mut fb = FwdFb::new();
-        let mut ref_slots = Vec::new();
+        let mut fb = FbBuilder::new();
+        let mut fields = Vec::new();
         if !ends.is_empty() {
-            ref_slots.push(0);
+            fields.push((0, FbField::Offset(fb.push_u32_vec(ends))));
         }
         if !xy.is_empty() {
-            ref_slots.push(1);
+            fields.push((1, FbField::Offset(fb.push_f64_vec(xy))));
         }
-        let scalars = if gtype != 0 {
-            vec![(6, FwdField::U8(gtype))]
-        } else {
-            vec![]
-        };
-        let root = fb.add_table_with_refs(8, &scalars, &ref_slots, |f| {
-            let mut targets = Vec::new();
-            if !ends.is_empty() {
-                targets.push(f.add_u32_vec(ends));
-            }
-            if !xy.is_empty() {
-                targets.push(f.add_f64_vec(xy));
-            }
-            targets
-        });
+        if gtype != 0 {
+            fields.push((6, FbField::U8(gtype)));
+        }
+        let root = fb.push_table(8, &fields);
         fb.finish(root)
     }
 
@@ -3999,29 +3479,24 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_geometry_decodes_multipolygon_from_parts() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let xy0 = fb.push_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        let p0 = fb.push_table(
             8,
-            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
-            &[7],
-            |f| {
-                let parts_vec = f.add_table_vec_with(2, |f2| {
-                    let p0 = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0])],
-                    );
-                    let p1 = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0])],
-                    );
-                    vec![p0, p1]
-                });
-                vec![parts_vec]
-            },
+            &[(1, FbField::Offset(xy0)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        );
+        let xy1 = fb.push_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0]);
+        let p1 = fb.push_table(
+            8,
+            &[(1, FbField::Offset(xy1)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        );
+        let parts_vec = fb.push_offset_vec(&[p0, p1]);
+        let root = fb.push_table(
+            8,
+            &[
+                (6, FbField::U8(GeometryType::MultiPolygon as u8)),
+                (7, FbField::Offset(parts_vec)),
+            ],
         );
         let bytes = fb.finish(root);
         let geom = parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0).unwrap();
@@ -4037,23 +3512,19 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_geometry_rejects_non_polygon_part_inside_multipolygon() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let xy = fb.push_f64_vec(&[1.0, 2.0]);
+        let pt = fb.push_table(
             8,
-            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
-            &[7],
-            |f| {
-                let parts_vec = f.add_table_vec_with(1, |f2| {
-                    let pt = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Point as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[1.0, 2.0])],
-                    );
-                    vec![pt]
-                });
-                vec![parts_vec]
-            },
+            &[(1, FbField::Offset(xy)), (6, FbField::U8(GeometryType::Point as u8))],
+        );
+        let parts_vec = fb.push_offset_vec(&[pt]);
+        let root = fb.push_table(
+            8,
+            &[
+                (6, FbField::U8(GeometryType::MultiPolygon as u8)),
+                (7, FbField::Offset(parts_vec)),
+            ],
         );
         let bytes = fb.finish(root);
         assert!(matches!(
@@ -4129,33 +3600,33 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_header_bytes_extracts_crs_metadata_and_envelope() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let org = fb.push_str("EPSG");
+        let crs_name = fb.push_str("WGS 84 / UTM zone 10N");
+        let wkt = fb.push_str("PROJCS[\"UTM10N\"]");
+        let code_str = fb.push_str("EPSG:32610");
+        let crs = fb.push_table(
+            6,
+            &[
+                (0, FbField::Offset(org)),
+                (1, FbField::I32(32610)),
+                (2, FbField::Offset(crs_name)),
+                (4, FbField::Offset(wkt)),
+                (5, FbField::Offset(code_str)),
+            ],
+        );
+        let name = fb.push_str("parcels");
+        let env = fb.push_f64_vec(&[-10.0, 20.0, 30.0, 40.0]);
+        let root = fb.push_table(
             11,
             &[
-                (2, FwdField::U8(GeometryType::Polygon as u8)),
-                (8, FwdField::U64(4)),
-                (9, FwdField::U16(16)),
+                (0, FbField::Offset(name)),
+                (1, FbField::Offset(env)),
+                (2, FbField::U8(GeometryType::Polygon as u8)),
+                (8, FbField::U64(4)),
+                (9, FbField::U16(16)),
+                (10, FbField::Offset(crs)),
             ],
-            &[0, 1, 10],
-            |f| {
-                let name = f.add_str_raw(b"parcels");
-                let env = f.add_f64_vec(&[-10.0, 20.0, 30.0, 40.0]);
-                let crs = f.add_table_with_refs(
-                    6,
-                    &[(1, FwdField::I32(32610))],
-                    &[0, 2, 4, 5],
-                    |f2| {
-                        vec![
-                            f2.add_str_raw(b"EPSG"),
-                            f2.add_str_raw(b"WGS 84 / UTM zone 10N"),
-                            f2.add_str_raw(b"PROJCS[\"UTM10N\"]"),
-                            f2.add_str_raw(b"EPSG:32610"),
-                        ]
-                    },
-                );
-                vec![name, env, crs]
-            },
         );
         let hdr_bytes = fb.finish(root);
         let hdr = parse_header_bytes(&hdr_bytes, 100, Some(500)).unwrap();
@@ -4202,20 +3673,18 @@ mod zones_unit_tests {
         raw_props.extend_from_slice(&0u16.to_le_bytes());
         raw_props.extend_from_slice(&99i32.to_le_bytes());
 
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(3, &[], &[1, 2], |f| {
-            let props_vec = f.add_bytes_vec(&raw_props);
-            let cols_vec = f.add_table_vec_with(1, |f2| {
-                let c0 = f2.add_table_with_refs(
-                    2,
-                    &[(1, FwdField::U8(ColumnType::Int as u8))],
-                    &[0],
-                    |f3| vec![f3.add_str_raw(b"local_id")],
-                );
-                vec![c0]
-            });
-            vec![props_vec, cols_vec]
-        });
+        let mut fb = FbBuilder::new();
+        let props_vec = fb.push_bytes(&raw_props);
+        let col_name = fb.push_str("local_id");
+        let c0 = fb.push_table(
+            2,
+            &[(0, FbField::Offset(col_name)), (1, FbField::U8(ColumnType::Int as u8))],
+        );
+        let cols_vec = fb.push_offset_vec(&[c0]);
+        let root = fb.push_table(
+            3,
+            &[(1, FbField::Offset(props_vec)), (2, FbField::Offset(cols_vec))],
+        );
         let feat_bytes = fb.finish(root);
 
         let header = ZoneHeader {

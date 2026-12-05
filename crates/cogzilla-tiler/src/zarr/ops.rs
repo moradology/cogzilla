@@ -269,143 +269,16 @@ pub fn parse_lon_lat_pair(coords: &str, route_hint: &str) -> Result<(f64, f64), 
 
 /// Reproject a bounding box from `src_crs` to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
 pub fn zarr_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Result<[f64; 4], ZarrError> {
-    if crs.is_wgs84_degrees() {
-        return Ok(bbox);
-    }
-    let [x0, y0, x1, y1] = bbox;
-    let (mx, my) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
-    let pts = [
-        (x0, y0),
-        (x1, y0),
-        (x0, y1),
-        (x1, y1),
-        (mx, y0),
-        (mx, y1),
-        (x0, my),
-        (x1, my),
-    ];
-    let (center_lon, center_lat) = crs.to_lonlat_deg(mx, my);
-    let mut ref_lon = (center_lon.is_finite() && center_lat.is_finite()).then_some(center_lon);
-    let (mut min_lon, mut min_lat) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_lon, mut max_lat) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for (x, y) in pts {
-        let (lo, la) = crs.to_lonlat_deg(x, y);
-        if lo.is_finite() && la.is_finite() {
-            let r = *ref_lon.get_or_insert(lo);
-            let mut delta = lo - r;
-            if delta > 180.0 {
-                delta -= 360.0;
-            } else if delta < -180.0 {
-                delta += 360.0;
-            }
-            let unwrapped = r + delta;
-            min_lon = min_lon.min(unwrapped);
-            max_lon = max_lon.max(unwrapped);
-            min_lat = min_lat.min(la);
-            max_lat = max_lat.max(la);
-        }
-    }
-    if min_lon < -180.0 {
-        min_lon += 360.0;
-        max_lon += 360.0;
-    }
-    let is_line_pole = crs.is_geographic()
-        || crs.is_web_mercator()
-        || matches!(
-            crs,
-            CrsModel::WorldMercator
-                | CrsModel::CylindricalEqualArea(_)
-                | CrsModel::EqualEarth(_)
-        );
-    if !is_line_pole {
-        let (bx0, bx1) = (x0.min(x1), x0.max(x1));
-        let (by0, by1) = (y0.min(y1), y0.max(y1));
-        for pole_lat in [90.0_f64, -90.0_f64] {
-            let (px, py) = crs.from_lonlat_deg(0.0, pole_lat);
-            if px.is_finite()
-                && py.is_finite()
-                && px >= bx0
-                && px <= bx1
-                && py >= by0
-                && py <= by1
-            {
-                min_lon = -180.0;
-                max_lon = 180.0;
-                if pole_lat > 0.0 {
-                    max_lat = 90.0;
-                } else {
-                    min_lat = -90.0;
-                }
-            }
-        }
-    }
-    if !min_lon.is_finite() || min_lon >= max_lon || min_lat >= max_lat {
-        return Err(ZarrError::InvalidSelection {
-            detail: "bbox coordinates could not be transformed to WGS84".into(),
-        });
-    }
-    Ok([min_lon, min_lat, max_lon, max_lat])
+    crate::geo::unproject_bbox_to_wgs84(bbox, crs).ok_or_else(|| ZarrError::InvalidSelection {
+        detail: "bbox coordinates could not be transformed to WGS84".into(),
+    })
 }
 
 /// Reproject a WGS84 bounding box into `dst`.
 pub fn reproject_zarr_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4], ZarrError> {
-    if dst.is_wgs84_degrees() {
-        return Ok(wgs84);
-    }
-    let [w, mut s, e, mut n] = wgs84;
-    if matches!(dst, CrsModel::TransverseMercator(_)) {
-        const MAX_TM_LAT: f64 = 89.35;
-        s = s.clamp(-MAX_TM_LAT, MAX_TM_LAT);
-        n = n.clamp(-MAX_TM_LAT, MAX_TM_LAT);
-        if s >= n {
-            return Err(ZarrError::InvalidSelection {
-                detail: "bounds could not be projected to target CRS".into(),
-            });
-        }
-    }
-    let antimeridian = e < w;
-    let crosses_180 = antimeridian || e > 180.0;
-    let lon_span = if antimeridian { (e + 360.0) - w } else { e - w };
-    let wrap_lon = |lo: f64| if lo > 180.0 { lo - 360.0 } else { lo };
-    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut accum = |lo: f64, la: f64| {
-        let (x, y) = dst.from_lonlat_deg(lo, la);
-        if x.is_finite() && y.is_finite() {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-    };
-    const SAMPLES: usize = 16;
-    for i in 0..=SAMPLES {
-        let t = i as f64 / SAMPLES as f64;
-        let lon = wrap_lon(w + lon_span * t);
-        let lat = s + (n - s) * t;
-        accum(lon, s);
-        accum(lon, n);
-        accum(wrap_lon(w), lat);
-        accum(wrap_lon(e), lat);
-        if crosses_180 {
-            accum(180.0, lat);
-            accum(-180.0, lat);
-        }
-    }
-    const INTERIOR: usize = 8;
-    for iy in 1..INTERIOR {
-        let lat = s + (n - s) * (iy as f64 / INTERIOR as f64);
-        for ix in 1..INTERIOR {
-            let lon = wrap_lon(w + lon_span * (ix as f64 / INTERIOR as f64));
-            accum(lon, lat);
-        }
-    }
-    if !min_x.is_finite() || min_x >= max_x || min_y >= max_y {
-        return Err(ZarrError::InvalidSelection {
-            detail: "bounds could not be projected to target CRS".into(),
-        });
-    }
-    Ok([min_x, min_y, max_x, max_y])
+    crate::geo::project_wgs84_bounds(wgs84, dst).ok_or_else(|| ZarrError::InvalidSelection {
+        detail: "bounds could not be projected to target CRS".into(),
+    })
 }
 
 /// Reproject a bounding box from `src_crs` to `dst_crs` via WGS84.
@@ -579,7 +452,7 @@ pub struct ResolvedProfileTarget<'a> {
 pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     caches: &ZarrCaches,
     url: Option<&str>,
-    validator: &str,
+    revision: &crate::zarr::cache::ZarrSourceRevision,
     store: &Z,
     hierarchy: &'a ZarrHierarchy,
     explicit_group: Option<&str>,
@@ -620,7 +493,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
         && let Ok(lvl_geo) = caches
             .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                 url,
-                validator,
+                revision,
                 store,
                 group: &lvl_group,
                 group_path: Some(&lvl.group_path),
@@ -1101,75 +974,32 @@ mod tests {
         use crate::zarr::store_open::open_store_and_hierarchy_url;
         use cogzilla_io::MemoryByteStore;
 
-        fn f64_le(vals: &[f64]) -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        }
-
         let mem = MemoryByteStore::new();
         let base = "mem://pyr_profile.zarr";
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {
-                    "multiscales": {
-                        "layout": [
-                            { "asset": "0" },
-                            { "asset": "1" }
-                        ]
-                    }
-                },
-                "0/.zgroup": { "zarr_format": 2 },
-                "0/.zattrs": {},
-                "0/x/.zarray": {
-                    "zarr_format": 2, "shape": [8], "chunks": [8],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "0/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "0/y/.zarray": {
-                    "zarr_format": 2, "shape": [8], "chunks": [8],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "0/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "0/dem/.zarray": {
-                    "zarr_format": 2, "shape": [8, 8], "chunks": [8, 8],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "0/dem/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
-                "1/.zgroup": { "zarr_format": 2 },
-                "1/.zattrs": {},
-                "1/x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "1/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "1/y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "1/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "1/dem/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "1/dem/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/0/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]));
-        mem.insert(format!("{base}/0/y/0"), f64_le(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5]));
-        mem.insert(format!("{base}/1/x/0"), f64_le(&[1.0, 3.0, 5.0, 7.0]));
-        mem.insert(format!("{base}/1/y/0"), f64_le(&[7.0, 5.0, 3.0, 1.0]));
+        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .group_attrs(json!({ "multiscales": { "layout": [{ "asset": "0" }, { "asset": "1" }] } }))
+            .group("0", json!({}))
+            .coord_f64("0/x", &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+            .coord_f64("0/y", &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+            .array_meta("0/dem", &[8, 8], &[8, 8], "<f4", &["y", "x"], json!("NaN"), json!({}))
+            .group("1", json!({}))
+            .coord_f64("1/x", &[1.0, 3.0, 5.0, 7.0], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+            .coord_f64("1/y", &[7.0, 5.0, 3.0, 1.0], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+            .array_meta("1/dem", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}));
+        for (k, v) in b.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
+        }
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, validator) =
+        let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
         let sel_var = select_variable(&hierarchy, Some("0"), Some("dem")).expect("sel_var");
         let grp0 = hierarchy.group(Some("0")).expect("grp0");
         let base_geo = caches
             .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 group: &grp0,
                 group_path: Some("0"),
@@ -1183,7 +1013,7 @@ mod tests {
         let base_target = resolve_zarr_profile_target(
             &caches,
             Some(base),
-            &validator,
+            &revision,
             &adapter,
             &hierarchy,
             None,
@@ -1206,7 +1036,7 @@ mod tests {
         let coarse_target = resolve_zarr_profile_target(
             &caches,
             Some(base),
-            &validator,
+            &revision,
             &adapter,
             &hierarchy,
             None,

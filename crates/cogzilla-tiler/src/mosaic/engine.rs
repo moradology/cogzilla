@@ -1,8 +1,6 @@
 //! Multi-scene mosaic & catalog tile rendering on [`TilerContext<S>`] with `MOSAIC_SCENES_AHEAD`
 //! read-ahead and early-exit pixel coverage.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,7 +8,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, empty_tile_bytes, encode_rgba_tile};
 use cogzilla_proj::CrsModel;
 use futures_util::future::try_join_all;
-use futures_util::stream::{FuturesOrdered, StreamExt};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{
@@ -19,7 +16,11 @@ use crate::cog::{
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::bbox::grid::validate_multi_cog_grid;
-use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
+use crate::encode::f32_slice_to_le_bytes;
+use crate::mosaic::fold::{
+    FirstAccumulator, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
+};
+use crate::mosaic::loader::OrderedLoads;
 
 /// Maximum scenes read ahead in parallel during front-to-back mosaic compositing.
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
@@ -32,24 +33,6 @@ pub(crate) const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
 pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
     err.into()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type SceneRead<'a> = Pin<
-    Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + Send + 'a>,
->;
-#[cfg(target_arch = "wasm32")]
-type SceneRead<'a> =
-    Pin<Box<dyn Future<Output = Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> + 'a>>;
-
-struct ScenesInOrder<'a, S: CogBlockStore> {
-    ctx: &'a TilerContext<S>,
-    scenes: &'a [Vec<String>],
-    base: TileDispatch<'a>,
-    unscale: bool,
-    next: usize,
-    window: usize,
-    reading: FuturesOrdered<SceneRead<'a>>,
 }
 
 enum SceneFailure {
@@ -146,6 +129,20 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
     total_pixels: usize,
     filled: &mut usize,
 ) {
+    composite_float_first_with(canvas, filled_mask, src, bands, total_pixels, filled, |v| v);
+}
+
+/// [`composite_float_first`], passing each value a pixel takes through `prepare` (a scene's
+/// [`crate::array_type::SceneRounding`]) on its way into `canvas`.
+pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
+    canvas: &mut [Dst],
+    filled_mask: &mut [bool],
+    src: &[u8],
+    bands: usize,
+    total_pixels: usize,
+    filled: &mut usize,
+    prepare: impl Fn(Dst) -> Dst,
+) {
     if src.len() != bands * total_pixels * Src::BYTES {
         return;
     }
@@ -162,7 +159,7 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
         }
         if any_valid {
             for b in 0..bands {
-                canvas[b * total_pixels + i] = Dst::from(Src::read_le(src, b * total_pixels + i));
+                canvas[b * total_pixels + i] = prepare(Dst::from(Src::read_le(src, b * total_pixels + i)));
             }
             filled_mask[i] = true;
             *filled += 1;
@@ -226,22 +223,6 @@ impl SceneFailure {
         match self {
             Self::Unopened(e) | Self::Unread(e) => e,
         }
-    }
-}
-
-impl<'a, S: CogBlockStore> ScenesInOrder<'a, S> {
-    async fn next(&mut self) -> Option<Result<(Bytes, crate::array_type::DtypeRule), SceneFailure>> {
-        while self.reading.len() < self.window && self.next < self.scenes.len() {
-            let scene = &self.scenes[self.next];
-            self.reading.push_back(Box::pin(
-                self.ctx
-                    .render_mosaic_scene(scene, self.base, self.unscale),
-            ));
-            self.next += 1;
-        }
-        let scene = self.reading.next().await;
-        self.window = (self.window * 2).min(MOSAIC_SCENES_AHEAD);
-        scene
     }
 }
 
@@ -331,14 +312,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.render_mosaic_scenes_style_with_report(scenes, dispatch).await
     }
 
@@ -419,24 +393,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         .map_err(SceneFailure::Unread)
     }
 
-    fn mosaic_scenes_in_order<'a>(
-        &'a self,
-        scenes: &'a [Vec<String>],
-        base: TileDispatch<'a>,
-        unscale: bool,
-        ahead: usize,
-    ) -> ScenesInOrder<'a, S> {
-        ScenesInOrder {
-            ctx: self,
-            scenes,
-            base,
-            unscale,
-            next: 0,
-            window: ahead.clamp(1, MOSAIC_SCENES_AHEAD),
-            reading: FuturesOrdered::new(),
-        }
-    }
-
     /// Read `f32` band planes of one raster over a WebMercator tile.
     pub async fn raster_planes(
         &self,
@@ -492,17 +448,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: &TileRequest,
-        each: impl FnMut(&[u8]),
+        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.mosaic_scene_values_style(scenes, dispatch, each).await
     }
 
@@ -510,7 +459,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
-        mut each: impl FnMut(&[u8]),
+        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
             return Err(TilerError::BadRequest(
@@ -522,17 +471,18 @@ impl<S: CogBlockStore> TilerContext<S> {
             format: OutputFormat::RawF32,
             ..req
         };
-        let mut reading =
-            self.mosaic_scenes_in_order(scenes, scene_req, false, MOSAIC_SCENES_AHEAD);
+        let mut reading = OrderedLoads::new(
+            (0..scenes.len()).map(|i| self.render_mosaic_scene(&scenes[i], scene_req, false)),
+        );
         let nothing = |scene: &[u8]| {
             scene
                 .chunks_exact(4)
                 .all(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan())
         };
-        while let Some(scene) = reading.next().await {
-            let (scene, _) = scene.map_err(SceneFailure::into_error)?;
+        while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
+            let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
             if scene.len() == len && !nothing(&scene) {
-                each(&scene);
+                each(&scene, kind.resolve());
             }
         }
         Ok(())
@@ -545,14 +495,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, 1, true).await?.0)
     }
 
@@ -576,14 +519,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ahead: usize,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
     }
 
@@ -591,7 +527,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         p: &MosaicSceneFoldParams<'_>,
         acc: &mut FirstAccumulator,
-        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes),
+        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes, crate::array_type::DtypeRule),
     ) -> Result<SceneErrorTracker, TilerError> {
         let MosaicSceneFoldParams {
             scenes,
@@ -601,17 +537,24 @@ impl<S: CogBlockStore> TilerContext<S> {
             skip_unopened,
         } = *p;
         let mut tracker = SceneErrorTracker::default();
-        let mut scene_i = 0usize;
         let scene_style = scene_req.style.for_mosaic_scene();
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
-        let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, unscale, ahead);
+        let mut window = ahead.clamp(1, MOSAIC_SCENES_AHEAD);
+        let mut reading = OrderedLoads::new((0..scenes.len()).map(|i| {
+            let scene = &scenes[i];
+            async move {
+                (
+                    scene.as_slice(),
+                    self.render_mosaic_scene(scene, scene_req, unscale).await,
+                )
+            }
+        }));
 
         while !acc.is_complete() {
-            let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
-            scene_i += 1;
-            let Some(src) = reading.next().await else {
+            let Some((scene_urls, src)) = reading.next(window).await else {
                 break;
             };
+            window = ramp_mosaic_ahead(window, MOSAIC_SCENES_AHEAD);
             let (src, st) = match src {
                 Ok((bytes, st)) => {
                     tracker.rendered_any = true;
@@ -628,7 +571,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Err(failure) => return Err(failure.into_error()),
             };
             acc.merge_dtype(st);
-            on_scene(acc, &src);
+            on_scene(acc, &src, st);
         }
 
         Ok(tracker)
@@ -691,6 +634,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 format: OutputFormat::RawF64,
                 ..req
             };
+            let scene_rounding = |rule: crate::array_type::DtypeRule| {
+                let kind = rule.resolve()?;
+                let whole = crate::plan::dims::reads_whole_numbers(req.unscale, req.style, kind);
+                crate::array_type::SceneRounding::of(whole, kind, req.resample)
+            };
             let mut tracker = self
                 .fold_mosaic_scenes(
                     &MosaicSceneFoldParams {
@@ -701,7 +649,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         skip_unopened,
                     },
                     &mut acc,
-                    |acc, src| acc.push_f64_or_widened_f32_bytes(src),
+                    |acc, src, st| acc.push_f64_or_widened_f32_bytes(src, scene_rounding(st)),
                 )
                 .await?;
 
@@ -716,32 +664,15 @@ impl<S: CogBlockStore> TilerContext<S> {
             if opened_any {
                 fill_unfilled_planes(&mut canvas, &filled_mask, req.style);
             }
-            if req.format == OutputFormat::NpyF64 {
-                let ts = req.tile_size as usize;
-                let kind = if req.unscale {
-                    cogzilla_raster::SampleType::Float64
-                } else {
-                    sample_type.unwrap_or(cogzilla_raster::SampleType::Float64)
-                };
-                return Ok((
-                    cogzilla_kernel::encode_npy_typed_f64(
-                        &canvas,
-                        f32_bands,
-                        ts,
-                        ts,
-                        kind,
-                        None,
-                        true,
-                    ),
-                    tracker.failed_assets,
-                    RenderPath::FusedCpu,
-                ));
-            }
-            let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 8);
-            for v in canvas {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            return Ok((out.freeze(), tracker.failed_assets, RenderPath::FusedCpu));
+            let ts = req.tile_size as usize;
+            let kind = if req.unscale {
+                cogzilla_raster::SampleType::Float64
+            } else {
+                sample_type.unwrap_or(cogzilla_raster::SampleType::Float64)
+            };
+            let bytes =
+                encode_f64_raw_or_npy(&canvas, f32_bands, ts, ts, req.format, kind, None, true);
+            return Ok((bytes, tracker.failed_assets, RenderPath::FusedCpu));
         }
 
         // RawF32 / Npy mosaic path.
@@ -763,7 +694,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         skip_unopened,
                     },
                     &mut acc,
-                    |acc, src| {
+                    |acc, src, _| {
                         if src.as_ptr() == empty_f32_sentinel.as_ptr() {
                             return;
                         }
@@ -790,11 +721,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     RenderPath::FusedCpu,
                 ));
             }
-            let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 4);
-            for v in canvas {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            let raw = out.freeze();
+            let raw = f32_slice_to_le_bytes(&canvas);
             return Ok((
                 format_float_tile(raw, f32_bands, req.tile_size, req.format),
                 tracker.failed_assets,
@@ -821,7 +748,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     skip_unopened,
                 },
                 &mut acc,
-                |acc, src| {
+                |acc, src, _| {
                     if src.as_ptr() == empty_rgba_sentinel.as_ptr() {
                         return;
                     }
@@ -874,12 +801,9 @@ impl<S: CogBlockStore> TilerContext<S> {
 mod tests {
     use super::*;
     use cogzilla_io::{IoError, MemoryByteStore};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
-    use cogzilla_raster::SampleType;
 
     fn make_3band_f64_3857_cog(
         tile: TileCoord,
@@ -887,30 +811,18 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [f64; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::F64,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        let v = pixel_fn(x, y)[b];
-                        buf.extend_from_slice(&v.to_le_bytes());
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .build_raw(3, GeoTiffSample::F64, GeoTiffLayout::Planar, |buf| {
+                for b in 0..3 {
+                    for y in 0..dim {
+                        for x in 0..dim {
+                            buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     fn make_3band_3857_cog(
@@ -919,34 +831,10 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [f32; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let n_px = (dim * dim) as usize;
-        let mut raw = vec![0u8; 3 * n_px * 4];
-        for y in 0..dim {
-            for x in 0..dim {
-                let idx = (y * dim + x) as usize;
-                let vals = pixel_fn(x, y);
-                for (b, v) in vals.into_iter().enumerate() {
-                    let off = (b * n_px + idx) * 4;
-                    raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: dim,
-                height: dim,
-                bbox: [min_x, min_y, max_x, max_y],
-                epsg: 3857,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .build_f32_fn(3, |b, x, y| pixel_fn(x, y)[b])
     }
 
     fn parse_npy_header_len(npy: &[u8]) -> usize {
@@ -1210,27 +1098,17 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [u8; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: Some(nodata),
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for y in 0..dim {
-                for x in 0..dim {
-                    buf.extend_from_slice(&pixel_fn(x, y));
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .nodata(nodata.parse().ok())
+            .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                for y in 0..dim {
+                    for x in 0..dim {
+                        buf.extend_from_slice(&pixel_fn(x, y));
+                    }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1241,29 +1119,19 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [i16; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::I16,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: Some(nodata),
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .nodata(nodata.parse().ok())
+            .build_raw(3, GeoTiffSample::I16, GeoTiffLayout::Planar, |buf| {
+                for b in 0..3 {
+                    for y in 0..dim {
+                        for x in 0..dim {
+                            buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

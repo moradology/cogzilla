@@ -1685,6 +1685,241 @@ impl ByteStore for FetchByteStore {
     }
 }
 
+/// Byte and request budget tracker for [`PinnedTailReader`] operations (`max_bytes == 0` = unbounded).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadBudget {
+    pub max_bytes: u64,
+    pub bytes_read: u64,
+    pub range_requests: usize,
+}
+
+impl ReadBudget {
+    /// Remaining byte allowance (`u64::MAX` when unbounded).
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        if self.max_bytes > 0 { self.max_bytes.saturating_sub(self.bytes_read) } else { u64::MAX }
+    }
+
+    fn ensure_remaining(&self, min_bytes: u64) -> Result<(), IoError> {
+        if self.max_bytes > 0 && self.remaining() < min_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "max_zones_bytes ({}) too small to read footer",
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check that adding `extra` bytes would not exceed `max_bytes`.
+    pub fn check_add(&self, extra: u64) -> Result<(), IoError> {
+        let next = self.bytes_read.saturating_add(extra);
+        if self.max_bytes > 0 && next > self.max_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "source read ({next} B) exceeds max_zones_bytes ({} B)",
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record `got` bytes and 1 range request, checking against `max_bytes`.
+    pub fn record(&mut self, got: u64) -> Result<(), IoError> {
+        self.bytes_read = self.bytes_read.saturating_add(got);
+        self.range_requests += 1;
+        self.check_add(0)
+    }
+}
+
+/// Revision-pinned tail buffer and cached range reader over any [`ByteStore`].
+#[derive(Debug, Clone)]
+pub struct PinnedTailReader {
+    pub uri: String,
+    pub file_size: u64,
+    pub tail: Bytes,
+    pub tail_start: u64,
+    pub validator: Option<RemoteValidator>,
+}
+
+impl PinnedTailReader {
+    /// Wrap an already-fetched complete file buffer with zero additional I/O.
+    #[must_use]
+    pub fn from_full_bytes(
+        uri: String,
+        tail: Bytes,
+        validator: Option<RemoteValidator>,
+    ) -> Self {
+        let file_size = tail.len() as u64;
+        Self { uri, file_size, tail, tail_start: 0, validator }
+    }
+
+    /// Discover file size and fetch up to `suffix_len` trailing bytes via a 1-RTT speculative
+    /// `get_suffix` (falling back to a 3-attempt `get_size` + `get_range_validated` race-retry
+    /// loop). Returns `Ok(None)` when the object does not exist (`get_size` returned `None`).
+    pub async fn open<S: ByteStore>(
+        store: &S,
+        uri: &str,
+        suffix_len: u64,
+        min_file_size: u64,
+        mut validator: Option<RemoteValidator>,
+        mut budget: Option<&mut ReadBudget>,
+    ) -> Result<Option<Self>, IoError> {
+        if let Some(b) = budget.as_deref() {
+            b.ensure_remaining(min_file_size)?;
+        }
+        let eff_suffix = budget.as_deref().map_or(suffix_len, |b| suffix_len.min(b.remaining()));
+        if let Some(rr) = store.get_suffix(uri, eff_suffix).await?
+            && let Some(file_size) = rr.total_size
+        {
+            if let Some(ref v) = validator {
+                v.check_response(uri, &rr)?;
+            } else {
+                validator = RemoteValidator::from_response(&rr);
+            }
+            if let Some(b) = budget.as_deref_mut() {
+                b.record(rr.bytes.len() as u64)?;
+            }
+            let tail_start = file_size.saturating_sub(rr.bytes.len() as u64);
+            return Ok(Some(Self { uri: uri.to_string(), file_size, tail: rr.bytes, tail_start, validator }));
+        }
+
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            if let Some(b) = budget.as_deref() {
+                b.ensure_remaining(min_file_size)?;
+            }
+            let Some(file_size) = store.get_size(uri).await? else {
+                return Ok(None);
+            };
+            if file_size < min_file_size {
+                return Err(IoError::InvalidZone(format!("file too small ({file_size} bytes)")));
+            }
+            let cap = budget.as_deref().map_or(suffix_len, |b| suffix_len.min(b.remaining()));
+            let len = file_size.min(cap);
+            let tail_start = file_size.saturating_sub(len);
+            let rr = store.get_range_validated(uri, tail_start, len, validator.as_ref()).await?;
+            if let Some(b) = budget.as_deref_mut() {
+                b.record(rr.bytes.len() as u64)?;
+            }
+            if rr.total_size.is_none_or(|t| t == file_size) && rr.bytes.len() as u64 == len {
+                if validator.is_none() {
+                    validator = RemoteValidator::from_response(&rr);
+                }
+                return Ok(Some(Self { uri: uri.to_string(), file_size, tail: rr.bytes, tail_start, validator }));
+            }
+            if attempt + 1 >= MAX_ATTEMPTS {
+                return Err(IoError::SourceChanged { url: crate::redact_http_url(uri) });
+            }
+        }
+        unreachable!()
+    }
+
+    fn slice_cached(&self, start: u64, len: u64) -> Option<Bytes> {
+        let end = start.saturating_add(len);
+        (start >= self.tail_start && end <= self.file_size).then(|| {
+            let (s, e) = ((start - self.tail_start) as usize, (end - self.tail_start) as usize);
+            (e <= self.tail.len()).then(|| self.tail.slice(s..e))
+        })?
+    }
+
+    /// Fetch `[offset, offset + len)` from the cached tail or via `get_range_validated`,
+    /// populating `self.validator` if still `None`.
+    pub async fn fetch_range<S: ByteStore>(
+        &mut self,
+        store: &S,
+        offset: u64,
+        len: u64,
+        budget: Option<&mut ReadBudget>,
+    ) -> Result<Bytes, IoError> {
+        if let Some(hit) = self.slice_cached(offset, len) {
+            return Ok(hit);
+        }
+        if let Some(b) = budget.as_deref() {
+            b.check_add(len)?;
+        }
+        let rr = store
+            .get_range_validated(&self.uri, offset, len, self.validator.as_ref())
+            .await?;
+        if self.validator.is_none() {
+            self.validator = RemoteValidator::from_response(&rr);
+        }
+        if let Some(b) = budget {
+            b.record(rr.bytes.len() as u64)?;
+        }
+        Ok(rr.bytes)
+    }
+
+    /// Read `ranges` (`(offset, len)`) pinned to `self.validator`, serving tail-covered spans
+    /// zero-copy from `self.tail` and batching uncached spans via `get_ranges_validated`.
+    pub async fn read_ranges<S: ByteStore>(
+        &self,
+        store: &S,
+        ranges: &[(u64, u64)],
+        max_concurrency: usize,
+        mut budget: Option<&mut ReadBudget>,
+    ) -> Result<Vec<Bytes>, IoError> {
+        let mut results: Vec<Bytes> = vec![Bytes::new(); ranges.len()];
+        let mut uncached_slots: Vec<usize> = Vec::new();
+        let mut uncached_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut need_bytes = 0u64;
+
+        for (slot, &(start, len)) in ranges.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            if let Some(hit) = self.slice_cached(start, len) {
+                results[slot] = hit;
+                continue;
+            }
+            need_bytes = need_bytes.saturating_add(len);
+            uncached_slots.push(slot);
+            uncached_ranges.push((start, len));
+        }
+
+        if uncached_ranges.is_empty() {
+            return Ok(results);
+        }
+        if let Some(b) = budget.as_deref() {
+            b.check_add(need_bytes)?;
+        }
+
+        if uncached_ranges.iter().all(|&(_, len)| u32::try_from(len).is_ok()) {
+            let reqs: Vec<TileByteReq> = uncached_ranges
+                .iter()
+                .enumerate()
+                .map(|(slot, &(offset, len))| TileByteReq { slot, offset, len: len as u32 })
+                .collect();
+            let fetched = store
+                .get_ranges_validated(&self.uri, &reqs, max_concurrency, self.validator.as_ref())
+                .await?;
+            let mut got_bytes = 0u64;
+            for ((slot, req), bytes) in uncached_slots.into_iter().zip(reqs.iter()).zip(fetched) {
+                if bytes.len() < req.len as usize {
+                    return Err(IoError::InvalidZone("truncated column chunk bytes".into()));
+                }
+                got_bytes = got_bytes.saturating_add(bytes.len() as u64);
+                results[slot] = bytes;
+            }
+            if let Some(b) = budget.as_deref_mut() {
+                b.record(got_bytes)?;
+            }
+        } else {
+            for (slot, (offset, len)) in uncached_slots.into_iter().zip(uncached_ranges) {
+                let rr = store
+                    .get_range_validated(&self.uri, offset, len, self.validator.as_ref())
+                    .await?;
+                if (rr.bytes.len() as u64) < len {
+                    return Err(IoError::InvalidZone("truncated column chunk bytes".into()));
+                }
+                if let Some(b) = budget.as_deref_mut() {
+                    b.record(rr.bytes.len() as u64)?;
+                }
+                results[slot] = rr.bytes;
+            }
+        }
+        Ok(results)
+    }
+}
+
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

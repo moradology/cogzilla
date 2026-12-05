@@ -154,14 +154,17 @@ pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use colormap_catalog::try_catalog_lut;
 pub use expr_focal::SpatialOp;
-pub use expr_vm::{ExprProgram, ExprStage};
+pub use expr_vm::{
+    ExprArithmetic, ExprCapabilities, ExprPrecision, ExprProgram, ExprStage, OpBudget,
+};
 pub use jpeg_fast::{
     try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,
 };
 pub use render::{
     ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
     OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
-    SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale,
+    ScalarColorizer, SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes,
+    colorize_f32_plane_rgba, coord_plan_scale, formula_levels, rescale_byte,
     encode_f32_array, eval_coherence_plane, exact_coord_scale, grid_coord_scale, project_complex,
     project_complex_f64, render_complex_coherence_tile, render_complex_tile, render_f32_array,
     render_f32_array_to_size, sample_complex_f64_general_scaled, sample_complex_general_scaled,
@@ -180,7 +183,8 @@ pub use render::{
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
     render_bandmath4, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
     render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
-    empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled,
+    empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, terrain_sample_f32,
+    terrain_sample_rgba, write_terrain_plane_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled,
     sample_general, sample_general_scaled, sample_general_unwidened, sample_kernel_widened,
     speckle_filter_plane, speckle_filter_plane_f64_cropped, speckle_filter_plane_into,
     speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,

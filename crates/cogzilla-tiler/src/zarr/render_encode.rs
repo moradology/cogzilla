@@ -230,7 +230,7 @@ pub fn window_blocks_as_band_source<'a>(
 /// Wrap decoded Zarr window blocks in a [`BandSource`] with CF scale/offset configured.
 ///
 /// Nodata masking (including any request-level `nodata` override) is applied at the Zarr chunk
-/// decode boundary by [`read_zarr_window`](super::selection::read_zarr_window), so `BandSource`
+/// decode boundary by `ZarrVarCtx::read_window`, so `BandSource`
 /// does not re-mask post-decode (#1250).
 pub fn configure_band_source<'a>(
     wb: &'a ZarrWindowBlocks,
@@ -746,7 +746,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                 opts.colormap
             };
             let grey_npy = spec.custom_cmap.is_none() && cmap == ColormapName::Grayscale;
-            let rgba = crate::style::paint::paint_scalar_rgba(
+            let rgba = cogzilla_kernel::colorize_f32_plane_rgba(
                 final_plane,
                 opts.rescale.unwrap_or(default_rescale),
                 cmap,

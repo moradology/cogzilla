@@ -1225,56 +1225,159 @@ fn fs_meta_validator(m: &std::fs::Metadata) -> String {
     cogzilla_raster::LocalFileIdentity::from_metadata(m).to_zarr_validator()
 }
 
+fn fs_io_err(key: &str, e: std::io::Error) -> ZarrError {
+    ZarrError::Io {
+        key: key.to_string(),
+        message: e.to_string(),
+    }
+}
+
+fn validate_fs_len(key: &str, len: u64, cap: usize) -> Result<usize, ZarrError> {
+    if len > cap as u64 {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: key.to_string(),
+            bytes: usize::try_from(len).unwrap_or(usize::MAX),
+            cap,
+        });
+    }
+    usize::try_from(len).map_err(|_| ZarrError::ChunkTooLarge {
+        chunk_key: key.to_string(),
+        bytes: usize::MAX,
+        cap,
+    })
+}
+
+fn open_fs_optional(path: &Path, key: &str) -> Result<Option<std::fs::File>, ZarrError> {
+    match std::fs::File::open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fs_io_err(key, e)),
+    }
+}
+
+fn read_fs_exact_at(
+    f: &mut std::fs::File,
+    key: &str,
+    start: u64,
+    len: usize,
+) -> Result<Vec<u8>, ZarrError> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(start))
+        .map_err(|e| fs_io_err(key, e))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| ZarrError::ChunkTooLarge {
+            chunk_key: key.to_string(),
+            bytes: len,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        })?;
+    buf.resize(len, 0);
+    f.read_exact(&mut buf).map_err(|e| fs_io_err(key, e))?;
+    Ok(buf)
+}
+
+fn read_fs_whole_capped(
+    f: std::fs::File,
+    key: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ZarrError> {
+    use std::io::Read;
+    let meta = f.metadata().map_err(|e| fs_io_err(key, e))?;
+    let init_cap = validate_fs_len(key, meta.len(), max_bytes)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(init_cap)
+        .map_err(|_| ZarrError::ChunkTooLarge {
+            chunk_key: key.to_string(),
+            bytes: init_cap,
+            cap: max_bytes,
+        })?;
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| fs_io_err(key, e))?;
+    if buf.len() > max_bytes {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: key.to_string(),
+            bytes: buf.len(),
+            cap: max_bytes,
+        });
+    }
+    Ok(buf)
+}
+
+fn validate_fs_range_bounds(key: &str, start: u64, end: u64) -> Result<usize, ZarrError> {
+    if start > end {
+        return Err(ZarrError::Io {
+            key: key.to_string(),
+            message: format!("invalid byte range {start}..{end}"),
+        });
+    }
+    validate_fs_len(key, end - start, MAX_DECODED_CHUNK_BYTES)
+}
+
+impl FsStore {
+    fn resolve_external_path(&self, uri: &str) -> Result<PathBuf, ZarrError> {
+        self.check_external_uri(uri)?;
+        let p = Path::new(crate::store::local_path_from_uri(uri)?);
+        Ok(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.root.join(p)
+        })
+    }
+
+    fn read_key_range_inner<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        with_validator: bool,
+        expected_validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<crate::store::RangeWithValidator>, ZarrError>> {
+        let resolved = self.resolve_key(key);
+        let expected = expected_validator.map(str::to_string);
+        Box::pin(async move {
+            let (norm, path) = resolved?;
+            let len = validate_fs_range_bounds(&norm, start, end)?;
+            run_fs_blocking(norm.clone(), move || {
+                let Some(mut f) = open_fs_optional(&path, &norm)? else {
+                    return Ok(None);
+                };
+                let val = if with_validator || expected.is_some() {
+                    let meta = f.metadata().map_err(|e| fs_io_err(&norm, e))?;
+                    let v = fs_meta_validator(&meta);
+                    if let Some(ref exp) = expected
+                        && &v != exp
+                    {
+                        return Err(ZarrError::SourceChanged { key: norm });
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                let buf = read_fs_exact_at(&mut f, &norm, start, len)?;
+                if let Some(ref exp) = expected
+                    && let Ok(post_meta) = f.metadata()
+                    && fs_meta_validator(&post_meta) != *exp
+                {
+                    return Err(ZarrError::SourceChanged { key: norm });
+                }
+                Ok(Some((buf, val)))
+            })
+            .await
+        })
+    }
+}
+
 impl ZarrStore for FsStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        use std::io::Read;
         let resolved = self.resolve_key(key);
         Box::pin(async move {
             let (norm, path) = resolved?;
             run_fs_blocking(norm.clone(), move || {
-                let f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
+                let Some(f) = open_fs_optional(&path, &norm)? else {
+                    return Ok(None);
                 };
-                let meta = f.metadata().map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                if meta.len() > MAX_DECODED_CHUNK_BYTES as u64 {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: norm,
-                        bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
-                let init_cap = usize::try_from(meta.len()).unwrap_or(0);
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(init_cap)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: norm.clone(),
-                        bytes: init_cap,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                f.take((MAX_DECODED_CHUNK_BYTES as u64).saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(|e| ZarrError::Io {
-                        key: norm.clone(),
-                        message: e.to_string(),
-                    })?;
-                if buf.len() > MAX_DECODED_CHUNK_BYTES {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: norm,
-                        bytes: buf.len(),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
-                Ok(Some(buf))
+                read_fs_whole_capped(f, &norm, MAX_DECODED_CHUNK_BYTES).map(Some)
             })
             .await
         })
@@ -1286,60 +1389,8 @@ impl ZarrStore for FsStore {
         start: u64,
         end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let resolved = self.resolve_key(key);
-        Box::pin(async move {
-            let (norm, path) = resolved?;
-            if start > end {
-                return Err(ZarrError::Io {
-                    key: norm,
-                    message: format!("invalid byte range {start}..{end}"),
-                });
-            }
-            let range_len = end - start;
-            if range_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                return Err(ZarrError::ChunkTooLarge {
-                    chunk_key: norm,
-                    bytes: usize::try_from(range_len).unwrap_or(usize::MAX),
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                });
-            }
-            let len = usize::try_from(range_len).map_err(|_| ZarrError::ChunkTooLarge {
-                chunk_key: norm.clone(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
-            run_fs_blocking(norm.clone(), move || {
-                let mut f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(len)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: norm.clone(),
-                        bytes: len,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                buf.resize(len, 0);
-                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
-                    key: norm,
-                    message: e.to_string(),
-                })?;
-                Ok(Some(buf))
-            })
-            .await
-        })
+        let fut = self.read_key_range_inner(key, start, end, false, None);
+        Box::pin(async move { Ok(fut.await?.map(|(buf, _)| buf)) })
     }
 
     fn get_range_with_validator<'a>(
@@ -1348,65 +1399,7 @@ impl ZarrStore for FsStore {
         start: u64,
         end: u64,
     ) -> BoxFuture<'a, Result<Option<crate::store::RangeWithValidator>, ZarrError>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let resolved = self.resolve_key(key);
-        Box::pin(async move {
-            let (norm, path) = resolved?;
-            if start > end {
-                return Err(ZarrError::Io {
-                    key: norm,
-                    message: format!("invalid byte range {start}..{end}"),
-                });
-            }
-            let range_len = end - start;
-            if range_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                return Err(ZarrError::ChunkTooLarge {
-                    chunk_key: norm,
-                    bytes: usize::try_from(range_len).unwrap_or(usize::MAX),
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                });
-            }
-            let len = usize::try_from(range_len).map_err(|_| ZarrError::ChunkTooLarge {
-                chunk_key: norm.clone(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
-            run_fs_blocking(norm.clone(), move || {
-                let mut f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let meta = f.metadata().map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                let val = fs_meta_validator(&meta);
-                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(len)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: norm.clone(),
-                        bytes: len,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                buf.resize(len, 0);
-                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
-                    key: norm,
-                    message: e.to_string(),
-                })?;
-                Ok(Some((buf, Some(val))))
-            })
-            .await
-        })
+        self.read_key_range_inner(key, start, end, true, None)
     }
 
     fn get_range_validated<'a>(
@@ -1416,76 +1409,8 @@ impl ZarrStore for FsStore {
         end: u64,
         validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let Some(expected) = validator else {
-            return self.get_range(key, start, end);
-        };
-        use std::io::{Read, Seek, SeekFrom};
-        let resolved = self.resolve_key(key);
-        let expected = expected.to_string();
-        Box::pin(async move {
-            let (norm, path) = resolved?;
-            if start > end {
-                return Err(ZarrError::Io {
-                    key: norm,
-                    message: format!("invalid byte range {start}..{end}"),
-                });
-            }
-            let range_len = end - start;
-            if range_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                return Err(ZarrError::ChunkTooLarge {
-                    chunk_key: norm,
-                    bytes: usize::try_from(range_len).unwrap_or(usize::MAX),
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                });
-            }
-            let len = usize::try_from(range_len).map_err(|_| ZarrError::ChunkTooLarge {
-                chunk_key: norm.clone(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
-            run_fs_blocking(norm.clone(), move || {
-                let mut f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let meta = f.metadata().map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                if fs_meta_validator(&meta) != expected {
-                    return Err(ZarrError::SourceChanged { key: norm });
-                }
-                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(len)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: norm.clone(),
-                        bytes: len,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                buf.resize(len, 0);
-                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                if let Ok(post_meta) = f.metadata()
-                    && fs_meta_validator(&post_meta) != expected
-                {
-                    return Err(ZarrError::SourceChanged { key: norm });
-                }
-                Ok(Some(buf))
-            })
-            .await
-        })
+        let fut = self.read_key_range_inner(key, start, end, false, validator);
+        Box::pin(async move { Ok(fut.await?.map(|(buf, _)| buf)) })
     }
 
     fn get_suffix_with_size_and_validator<'a>(
@@ -1493,57 +1418,19 @@ impl ZarrStore for FsStore {
         key: &'a str,
         suffix_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>> {
-        use std::io::{Read, Seek, SeekFrom};
         let resolved = self.resolve_key(key);
         Box::pin(async move {
             let (norm, path) = resolved?;
             run_fs_blocking(norm.clone(), move || {
-                let mut f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
+                let Some(mut f) = open_fs_optional(&path, &norm)? else {
+                    return Ok(None);
                 };
-                let meta = f.metadata().map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
+                let meta = f.metadata().map_err(|e| fs_io_err(&norm, e))?;
                 let total_size = meta.len();
                 let val = fs_meta_validator(&meta);
                 let n = suffix_bytes.min(total_size);
-                if n > MAX_DECODED_CHUNK_BYTES as u64 {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: norm,
-                        bytes: usize::try_from(n).unwrap_or(usize::MAX),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
-                let len = usize::try_from(n).map_err(|_| ZarrError::ChunkTooLarge {
-                    chunk_key: norm.clone(),
-                    bytes: usize::MAX,
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                })?;
-                let start = total_size - n;
-                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
-                    key: norm.clone(),
-                    message: e.to_string(),
-                })?;
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(len)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: norm.clone(),
-                        bytes: len,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                buf.resize(len, 0);
-                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
-                    key: norm,
-                    message: e.to_string(),
-                })?;
+                let len = validate_fs_len(&norm, n, MAX_DECODED_CHUNK_BYTES)?;
+                let buf = read_fs_exact_at(&mut f, &norm, total_size - n, len)?;
                 Ok(Some((buf, total_size, Some(val))))
             })
             .await
@@ -1669,73 +1556,32 @@ impl ZarrStore for FsStore {
         uri: &'a str,
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        use std::io::{Read, Seek, SeekFrom};
         Box::pin(async move {
-            self.check_external_uri(uri)?;
+            let path = self.resolve_external_path(uri)?;
+            let mut validated = Vec::new();
+            validated
+                .try_reserve_exact(ranges.len())
+                .map_err(|_| ZarrError::CapExceeded {
+                    kind: "external range count",
+                    computed: ranges.len(),
+                    cap: MAX_DECODED_CHUNK_BYTES,
+                })?;
             for &(offset, len) in ranges {
-                if len > MAX_DECODED_CHUNK_BYTES as u64 {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: uri.to_string(),
-                        bytes: usize::try_from(len).unwrap_or(usize::MAX),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
+                let len_usize = validate_fs_len(uri, len, MAX_DECODED_CHUNK_BYTES)?;
                 if offset.checked_add(len).is_none() {
                     return Err(ZarrError::Io {
                         key: uri.to_string(),
                         message: format!("external byte range {offset}+{len} overflows u64"),
                     });
                 }
+                validated.push((offset, len_usize));
             }
-            let raw = crate::store::local_path_from_uri(uri)?;
-            let p = Path::new(raw);
-            let path = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.root.join(p)
-            };
             let uri_owned = uri.to_string();
-            let ranges_owned = ranges.to_vec();
             run_fs_blocking(uri_owned.clone(), move || {
-                let mut f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: uri_owned,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let mut out = Vec::new();
-                out.try_reserve_exact(ranges_owned.len())
-                    .map_err(|_| ZarrError::CapExceeded {
-                        kind: "external range count",
-                        computed: ranges_owned.len(),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                for &(offset, len) in &ranges_owned {
-                    let len_usize = usize::try_from(len).map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: uri_owned.clone(),
-                        bytes: usize::MAX,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    })?;
-                    f.seek(SeekFrom::Start(offset)).map_err(|e| ZarrError::Io {
-                        key: uri_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    let mut buf = Vec::new();
-                    buf.try_reserve_exact(len_usize)
-                        .map_err(|_| ZarrError::ChunkTooLarge {
-                            chunk_key: uri_owned.clone(),
-                            bytes: len_usize,
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        })?;
-                    buf.resize(len_usize, 0);
-                    f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
-                        key: uri_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    out.push(Some(buf));
+                let mut f = std::fs::File::open(&path).map_err(|e| fs_io_err(&uri_owned, e))?;
+                let mut out = Vec::with_capacity(validated.len());
+                for (offset, len_usize) in validated {
+                    out.push(Some(read_fs_exact_at(&mut f, &uri_owned, offset, len_usize)?));
                 }
                 Ok(out)
             })
@@ -1748,60 +1594,12 @@ impl ZarrStore for FsStore {
         uri: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        use std::io::Read;
         Box::pin(async move {
-            self.check_external_uri(uri)?;
-            let raw = crate::store::local_path_from_uri(uri)?;
-            let p = Path::new(raw);
-            let path = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.root.join(p)
-            };
+            let path = self.resolve_external_path(uri)?;
             let uri_owned = uri.to_string();
             run_fs_blocking(uri_owned.clone(), move || {
-                let f = match std::fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: uri_owned,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let meta = f.metadata().map_err(|e| ZarrError::Io {
-                    key: uri_owned.clone(),
-                    message: e.to_string(),
-                })?;
-                if meta.len() > max_bytes as u64 {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: uri_owned,
-                        bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                        cap: max_bytes,
-                    });
-                }
-                let init_cap = usize::try_from(meta.len()).unwrap_or(0);
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(init_cap)
-                    .map_err(|_| ZarrError::ChunkTooLarge {
-                        chunk_key: uri_owned.clone(),
-                        bytes: init_cap,
-                        cap: max_bytes,
-                    })?;
-                f.take((max_bytes as u64).saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(|e| ZarrError::Io {
-                        key: uri_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                if buf.len() > max_bytes {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: uri_owned,
-                        bytes: buf.len(),
-                        cap: max_bytes,
-                    });
-                }
-                Ok(Some(buf))
+                let f = std::fs::File::open(&path).map_err(|e| fs_io_err(&uri_owned, e))?;
+                read_fs_whole_capped(f, &uri_owned, max_bytes).map(Some)
             })
             .await
         })
@@ -1834,25 +1632,21 @@ mod tests {
 
     #[tokio::test]
     async fn v3_consolidated_opens_in_exactly_one_get() {
-        let mut store = MemoryStore::new();
-        let mut meta_obj = serde_json::Map::new();
+        let mut b = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(serde_json::json!({"title": "many"}));
         for i in 0..20 {
-            meta_obj.insert(
-                format!("var_{i:02}"),
-                serde_json::from_slice(sample_v3_array_json()).unwrap(),
+            b = b.array_meta(
+                &format!("var_{i:02}"),
+                &[16, 32],
+                &[16, 32],
+                "float32",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
             );
         }
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"title": "many"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": meta_obj,
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = b.build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         assert_eq!(h.version, ZarrVersion::V3);
@@ -1867,25 +1661,21 @@ mod tests {
 
     #[tokio::test]
     async fn v2_consolidated_opens_in_one_metadata_hit() {
-        let mut store = MemoryStore::new();
-        let mut meta = serde_json::Map::new();
-        meta.insert(".zgroup".into(), serde_json::json!({"zarr_format": 2}));
-        meta.insert(".zattrs".into(), serde_json::json!({"title": "v2"}));
+        let mut b = crate::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .group_attrs(serde_json::json!({"title": "v2"}));
         for i in 0..15 {
-            meta.insert(
-                format!("v{i}/.zarray"),
-                serde_json::from_slice(sample_v2_array_json()).unwrap(),
-            );
-            meta.insert(
-                format!("v{i}/.zattrs"),
-                serde_json::json!({"_ARRAY_DIMENSIONS": ["y", "x"]}),
+            b = b.array_meta(
+                &format!("v{i}"),
+                &[16, 32],
+                &[16, 32],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
             );
         }
-        let zmeta = serde_json::json!({
-            "zarr_consolidated_format": 1,
-            "metadata": meta,
-        });
-        store.insert(".zmetadata", serde_json::to_vec(&zmeta).unwrap());
+        let store = b.build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         assert_eq!(h.version, ZarrVersion::V2);
@@ -1897,14 +1687,10 @@ mod tests {
     #[tokio::test]
     async fn v2_and_v3_unconsolidated_walk_nested_groups() {
         // v2 nested
-        let mut s2 = MemoryStore::new();
-        s2.insert(".zgroup", br#"{"zarr_format":2}"#.as_slice());
-        s2.insert("sub/.zgroup", br#"{"zarr_format":2}"#.as_slice());
-        s2.insert("sub/temp/.zarray", sample_v2_array_json());
-        s2.insert(
-            "sub/temp/.zattrs",
-            br#"{"_ARRAY_DIMENSIONS":["y","x"]}"#.as_slice(),
-        );
+        let s2 = crate::fixture::ZarrFixtureBuilder::v2()
+            .group("sub", serde_json::json!({}))
+            .array_meta("sub/temp", &[16, 32], &[16, 32], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h2 = ZarrHierarchy::open(&s2).await.unwrap();
         assert_eq!(h2.open_mode, OpenMode::V2Walked);
         assert_eq!(h2.group(None).unwrap().subgroups(), vec!["sub"]);
@@ -1913,16 +1699,10 @@ mod tests {
         assert_eq!(sub2.child_prefix("temp"), "sub/temp");
 
         // v3 nested
-        let mut s3 = MemoryStore::new();
-        s3.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.as_slice(),
-        );
-        s3.insert(
-            "level0/zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{"scale":1}}"#.as_slice(),
-        );
-        s3.insert("level0/band/zarr.json", sample_v3_array_json());
+        let s3 = crate::fixture::ZarrFixtureBuilder::v3()
+            .group("level0", serde_json::json!({"scale": 1}))
+            .array_meta("level0/band", &[16, 32], &[16, 32], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h3 = ZarrHierarchy::open(&s3).await.unwrap();
         assert_eq!(h3.open_mode, OpenMode::V3Walked);
         let g = h3.group(Some("/level0/")).unwrap();

@@ -560,79 +560,20 @@ mod tests {
     use std::sync::Arc;
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::{
-        Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig,
-        Predictor,
-    };
+    use cogzilla_tiff::{Affine2D, GeoKeys};
 
     use super::*;
 
     fn synthetic_cog(id: u64, is_georeferenced: bool, geo_keys: GeoKeys) -> OpenedCog {
-        let pixel_to_crs = Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]);
-        let ifd = IfdMeta {
-            width: 16,
-            height: 16,
-            tile_width: 16,
-            tile_height: 16,
-            tiles_across: 1,
-            tiles_down: 1,
-            samples_per_pixel: 1,
-            sample_type: SampleType::Uint8,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: vec![],
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: 16,
-                tile_height: 16,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: 1,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 1,
-                extra_samples: vec![],
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            tile_offsets: vec![256].into_boxed_slice(),
-            tile_byte_counts: vec![256].into_boxed_slice(),
-            jpeg_tables: None,
-            pixel_to_crs,
-            crs_to_pixel: pixel_to_crs.invert().unwrap(),
-            gcp_poly: None,
-            mask_ifd: None,
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            geo_keys,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            color_map: None,
-            scales: vec![1.0],
-            offsets: vec![0.0],
-            scales_f64: vec![1.0],
-            offsets_f64: vec![0.0],
-            band_descriptions: vec!["b1".into()],
-            band_metadata: vec![],
-            is_georeferenced,
-            has_geo_transform: is_georeferenced,
-            has_rpc: false,
-            rpc: None,
-            gcp_residual_px: None,
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(16, 16)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]))
+            .offsets_and_counts(vec![256], vec![256])
+            .build();
+        let mut index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .geo_keys(geo_keys)
+            .georeferenced(is_georeferenced)
+            .build();
+        index.band_descriptions = vec!["b1".into()];
         OpenedCog::from_index(id, "mem://meta_test.tif", index)
     }
 

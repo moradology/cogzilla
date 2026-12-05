@@ -2,23 +2,25 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_kernel::point_expr::Program;
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::bbox::render_crs_bbox_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
+use crate::mosaic::bitemporal::{
+    PointWindowAcc, RasterWindowAcc, WindowByteLimits, eval_temporal_window_planes,
+    eval_temporal_window_point,
+};
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
-use crate::stac::{EpochFootprintMode, rewrite_temporal_window_expr};
+use crate::stac::EpochFootprintMode;
 
 use super::warp_math::{AssetSpec, MAX_HELD_BYTES, MAX_WORKING_BYTES, asset_bands};
 
@@ -51,11 +53,6 @@ pub struct TemporalRasterParams<'a> {
     pub max_scenes_per_tile: usize,
 }
 
-/// Split semicolon-separated expression parts, ignoring empty trailing parts.
-fn split_expr_parts(expr: &str) -> impl Iterator<Item = &str> {
-    expr.split(';').map(str::trim).filter(|s| !s.is_empty())
-}
-
 /// Composite each temporal window over `bbox` in `dst_crs` and evaluate `expr_raw` across epochs.
 pub async fn composite_windows_raster<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -72,22 +69,16 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     let out_h = p.out_h.clamp(1, 4096);
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let n_epochs = windows.len().max(1);
-    let max_held_per_win = MAX_HELD_BYTES / n_epochs;
-    let max_work_per_win = MAX_WORKING_BYTES / n_epochs;
+    let limits = WindowByteLimits {
+        working: MAX_WORKING_BYTES / n_epochs,
+        held: MAX_HELD_BYTES / n_epochs,
+    };
 
     let mut per_window: Vec<Option<Selected>> = Vec::with_capacity(n_epochs);
     let mut used_assets = Vec::new();
-    let mut ref_bands = None;
 
     for (w_idx, win) in windows.iter().enumerate() {
-        if win.scenes.is_empty() {
-            per_window.push(None);
-            continue;
-        }
-        let method = win.selection;
-        let mut fold: Option<Fold> = None;
-        let mut taken = 0usize;
-        let mut any_ok = false;
+        let mut acc = RasterWindowAcc::new(win.selection, p.quality_expr, total_px, limits);
 
         for (scene_i, (item_label, hrefs)) in win.scenes.iter().take(p.max_scenes_per_tile).enumerate() {
             if scene_i > 0 {
@@ -101,7 +92,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
             let resample = if same_crs { p.resampling } else { p.reproject };
 
-            // Preflight planned scene band count against per-window working/held budgets BEFORE
+            // Preflight planned scene band count against per-window working budget BEFORE
             // rendering any asset into `scene_bytes` (#1689).
             let planned_scene_nb: usize = p
                 .assets
@@ -117,14 +108,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     }
                 })
                 .sum();
-            if planned_scene_nb > 0
-                && fold.is_none()
-                && Fold::<f32>::working_bytes(method, planned_scene_nb, total_px) > max_work_per_win
-            {
-                return Err(TilerError::BadRequest(
-                    "temporal window image exceeds pixel_selection working memory limit".into(),
-                ));
-            }
+            acc.check_planned_bands(planned_scene_nb)?;
 
             let mut scene_bytes: Vec<u8> = Vec::new();
             let mut scene_nb = 0usize;
@@ -191,102 +175,25 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
             if scene_nb == 0 || scene_bytes.len() != scene_nb * total_px * 4 {
                 continue;
             }
-            any_ok = true;
-            let fold_ref = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && scene_nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "pixel_selection by the last band needs at least two bands".into(),
-                        ));
-                    }
-                    if Fold::<f32>::working_bytes(method, scene_nb, total_px) > max_work_per_win {
-                        return Err(TilerError::BadRequest(
-                            "temporal window image exceeds pixel_selection working memory limit".into(),
-                        ));
-                    }
-                    let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
-                    fold.insert(
-                        Fold::try_new(
-                            method,
-                            scene_nb,
-                            total_px,
-                            method.accepts_quality_expr().then_some(p.quality_expr).flatten(),
-                        )
-                        .map_err(|e| TilerError::BadRequest(e.to_string()))?
-                        .absent_as(absent),
-                    )
-                }
-            };
-            if fold_ref.bands() != scene_nb {
-                continue;
-            }
-            taken += 1;
-            if Fold::<f32>::held_bytes(method, taken, scene_nb, total_px) > max_held_per_win {
-                return Err(TilerError::BadRequest(format!(
-                    "{taken} items exceed temporal window pixel_selection={} memory limit",
-                    method.name()
-                )));
-            }
-            fold_ref.add_le_bytes(&scene_bytes, scene_integer);
-            used_assets.push(format!("t{}:{item_label}", w_idx + 1));
-            if fold_ref.is_done() {
+            let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
+            if acc.push(&scene_bytes, absent, scene_integer)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }
         }
-        if !any_ok {
-            per_window.push(None);
-            continue;
-        }
-        let finished = fold.and_then(Fold::finish);
-        if let Some(ref sel) = finished {
-            ref_bands.get_or_insert(sel.bands);
-        }
-        per_window.push(finished);
+        per_window.push(acc.finish());
     }
 
-    if per_window.iter().all(Option::is_none) {
-        return Err(TilerError::NoContent);
-    }
-    let fallback_nb = ref_bands.unwrap_or_else(|| p.asset_names.len().max(1)).max(1);
-    let mut window_bands = Vec::with_capacity(n_epochs);
-    let mut stacked = Vec::new();
-    for sel_opt in per_window {
-        match sel_opt {
-            Some(sel) => {
-                window_bands.push(sel.bands);
-                stacked.extend_from_slice(&sel.values);
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                stacked.resize(stacked.len() + fallback_nb * total_px, f32::NAN);
-            }
-        }
-    }
-    let (rewritten, _, _) = rewrite_temporal_window_expr(p.expr_raw, &window_bands, Some(p.asset_names))?;
-    let orig_parts: Vec<String> = split_expr_parts(p.expr_raw).map(str::to_string).collect();
-    let mut progs = Vec::new();
-    for part in split_expr_parts(&rewritten) {
-        progs.push(ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
-            TilerError::BadRequest(format!("invalid temporal expression '{part}': {e}"))
-        })?);
-    }
-    let out_bands = progs.len().max(1);
-    let mut out_vals = vec![f32::NAN; out_bands * total_px];
-    let max_used = progs.iter().map(|p| p.used_bands.len()).max().unwrap_or(1).max(1);
-    let mut slot_vals = vec![f32::NAN; max_used];
-    for px in 0..total_px {
-        for (bi, prog) in progs.iter().enumerate() {
-            for (si, &band_1) in prog.used_bands.iter().enumerate() {
-                slot_vals[si] = stacked[(band_1 as usize - 1) * total_px + px];
-            }
-            out_vals[bi * total_px + px] = prog.eval(&slot_vals[..prog.used_bands.len()]);
-        }
-    }
-    Ok((Selected { bands: out_bands, values: out_vals }, used_assets, orig_parts))
+    let (selected, orig_parts) = eval_temporal_window_planes(
+        per_window,
+        total_px,
+        p.expr_raw,
+        Some(p.asset_names),
+        || TilerError::NoContent,
+    )?;
+    Ok((selected, used_assets, orig_parts))
 }
 
-/// Point-composited temporal window result: `(values, band_names, used_assets, orig_parts)`.
+/// Point-composited temporal window result: `(values, band_names, orig_parts, used_assets)`.
 pub type CompositeWindowsPointResult = (Vec<Value>, Vec<String>, Vec<String>, Vec<String>);
 
 /// Composite each temporal window at `(lon, lat)` and evaluate `expr_raw` across epochs.
@@ -316,16 +223,9 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     let ortho = OrthoOptions::default();
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
-    let mut ref_nb = None;
 
     for (w_idx, win) in windows.iter().enumerate() {
-        if win.scenes.is_empty() {
-            per_win_vals.push(None);
-            continue;
-        }
-        let mut fold: Option<Fold<f64>> = None;
-        let mut raw_nb_opt: Option<usize> = None;
-        let mut any_hit = false;
+        let mut acc = PointWindowAcc::new(win.selection, quality_expr, nodata);
         for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
             let mut scene_vals = Vec::new();
             let mut missed = false;
@@ -371,81 +271,18 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                 let (aplan, _) = asset_bands(spec, bands.len(), asset_as_band)?;
                 aplan.pixel(&bands, &mut scene_vals);
             }
-            if missed || scene_vals.is_empty() {
+            if missed {
                 continue;
             }
-            let nb = scene_vals.len();
-            let f = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if win.selection.by_last_band() && nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
-                        ));
-                    }
-                    raw_nb_opt = Some(nb);
-                    let win_qe = quality_expr.filter(|_| win.selection.accepts_quality_expr());
-                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, win_qe)
-                        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-                    if let Some(nd) = nodata {
-                        nf = nf.absent_as(nd);
-                    }
-                    fold.insert(nf)
-                }
-            };
-            if raw_nb_opt == Some(nb) {
-                any_hit = true;
-                used_assets.push(format!("t{}:{item_label}", w_idx + 1));
-                f.add(scene_vals.into_iter(), false);
-                if f.is_done() {
-                    break;
-                }
+            if acc.push(scene_vals)?.record(&mut used_assets, w_idx, item_label) {
+                break;
             }
         }
-        if !any_hit {
-            per_win_vals.push(None);
-            continue;
-        }
-        let vals = match fold.and_then(Fold::finish) {
-            Some(s) => s.values,
-            None => vec![f64::NAN; raw_nb_opt.unwrap_or(1)],
-        };
-        ref_nb.get_or_insert(vals.len());
-        per_win_vals.push(Some(vals));
+        per_win_vals.push(acc.finish());
     }
 
-    if per_win_vals.iter().all(Option::is_none) {
-        return Err(TilerError::NoContent);
-    }
-    let fallback = ref_nb.unwrap_or(asset_names.len().max(1)).max(1);
-    let mut window_bands = Vec::with_capacity(windows.len());
-    let mut row = Vec::new();
-    for vo in per_win_vals {
-        match vo {
-            Some(v) => {
-                window_bands.push(v.len());
-                row.extend(v);
-            }
-            None => {
-                window_bands.push(fallback);
-                row.resize(row.len() + fallback, f64::NAN);
-            }
-        }
-    }
-    let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, Some(asset_names))?;
-    let prog = Program::parse(&rewritten, row.len()).map_err(TilerError::BadRequest)?;
-    let n_parts = prog.len();
-    let descs: Vec<String> = split_expr_parts(expr_raw).map(str::to_string).collect();
-    let mut out_vals = Vec::with_capacity(n_parts);
-    let mut names = Vec::with_capacity(n_parts);
-    for p in 0..n_parts {
-        let v = prog.eval(p, &row);
-        out_vals.push(if v.is_finite() { json!(v) } else { Value::Null });
-        names.push(format!("b{}", p + 1));
-    }
-    if out_vals.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
-        return Err(TilerError::NoContent);
-    }
+    let (out_vals, names, descs) =
+        eval_temporal_window_point(per_win_vals, expr_raw, Some(asset_names), mode)?;
     Ok((out_vals, names, descs, used_assets))
 }
 
@@ -549,9 +386,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tms::TmsDef;
 
     use crate::pgstac_ops::warp_math::PartSize;
@@ -567,42 +402,17 @@ mod tests {
         nodata: Option<f64>,
         pixel_fn: impl Fn(usize, u32, u32) -> f64,
     ) -> Vec<u8> {
-        let mut values = Vec::with_capacity(bands * (w as usize) * (h as usize));
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    values.push(pixel_fn(b, x, y));
-                }
-            }
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            bands,
-            kind,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .nodata(nodata)
+            .build_typed_f64_fn(kind, bands, pixel_fn)
     }
 
     fn noop_unscale(_req: &mut BandRequest, _cogs: &[Arc<OpenedCog>]) {}
 
     fn whole_integer(_req: &BandRequest, st: SampleType) -> bool {
         !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
-    }
-
-    #[test]
-    fn split_expr_parts_trims_and_skips_empty() {
-        let parts: Vec<&str> = split_expr_parts(" t2_b1 - t1_b1 ; ; t1_b1 + t2_b1 ; ").collect();
-        assert_eq!(parts, vec!["t2_b1 - t1_b1", "t1_b1 + t2_b1"]);
-        assert_eq!(split_expr_parts(" ; ; ").count(), 0);
     }
 
     #[test]

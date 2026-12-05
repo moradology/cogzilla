@@ -737,13 +737,6 @@ where
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bytes::Bytes;
-    use http_body_util::Full;
-    use hyper::server::conn::http1;
-    use hyper::service::service_fn;
-    use hyper::{Response, StatusCode};
-    use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
 
     use crate::backend::{CogSource, IoMetrics};
@@ -753,44 +746,21 @@ mod tests {
     };
     use crate::limiter::AimdLimiter;
     use crate::s3::{S3Config, fetch_s3_object_capped};
+    use crate::test_http::{MockHttpServer, MockResponse};
 
-    async fn spawn_flaky_server(fail_count: usize, body: &'static [u8]) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn spawn_flaky_server(fail_count: usize, body: &'static [u8]) -> (MockHttpServer, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
-                let hits_c = Arc::clone(&hits_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |_req| {
-                        let n = hits_c.fetch_add(1, Ordering::SeqCst);
-                        async move {
-                            if n < fail_count {
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                                        .header("retry-after", "0")
-                                        .body(Full::new(Bytes::from_static(b"busy")))
-                                        .unwrap(),
-                                )
-                            } else {
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::PARTIAL_CONTENT)
-                                        .header("content-range", format!("bytes 0-{}/{}", body.len() - 1, body.len()))
-                                        .body(Full::new(Bytes::from_static(body)))
-                                        .unwrap(),
-                                )
-                            }
-                        }
-                    });
-                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-                });
+        let srv = MockHttpServer::spawn(move |_| {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            if n < fail_count {
+                MockResponse::status(503, b"busy").header("Retry-After", "0")
+            } else {
+                MockResponse::partial(body, 0, body.len() - 1, body.len())
             }
-        });
-        (format!("http://127.0.0.1:{}", addr.port()), hits)
+        })
+        .await;
+        (srv, hits)
     }
 
     /// Pin that `remote_range_requests` counts upstream attempts identically across
@@ -801,7 +771,8 @@ mod tests {
         let payload = b"01234567";
 
         // 1. RemoteHttp
-        let (ep_http, _) = spawn_flaky_server(2, payload).await;
+        let (srv_http, _) = spawn_flaky_server(2, payload).await;
+        let ep_http = srv_http.url();
         let m_http = Arc::new(IoMetrics::default());
         let lim_http = Arc::new(AimdLimiter::new(1, 8));
         let src_http = CogSource::open_remote_limited(
@@ -818,7 +789,8 @@ mod tests {
         assert_eq!(m_http.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
         // 2. S3
-        let (ep_s3, _) = spawn_flaky_server(2, payload).await;
+        let (srv_s3, _) = spawn_flaky_server(2, payload).await;
+        let ep_s3 = srv_s3.url();
         let m_s3 = Arc::new(IoMetrics::default());
         let lim_s3 = Arc::new(AimdLimiter::new(1, 8));
         let mut s3_cfg = S3Config::from_env_full();
@@ -846,7 +818,8 @@ mod tests {
         assert_eq!(m_s3.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
         // 3. GCS
-        let (ep_gcs, _) = spawn_flaky_server(2, payload).await;
+        let (srv_gcs, _) = spawn_flaky_server(2, payload).await;
+        let ep_gcs = srv_gcs.url();
         let m_gcs = Arc::new(IoMetrics::default());
         let lim_gcs = Arc::new(AimdLimiter::new(1, 8));
         let gcs_cfg = GcsConfig {
@@ -879,7 +852,8 @@ mod tests {
         assert_eq!(m_gcs.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
         // 4. Azure
-        let (ep_az, _) = spawn_flaky_server(2, payload).await;
+        let (srv_az, _) = spawn_flaky_server(2, payload).await;
+        let ep_az = srv_az.url();
         let m_az = Arc::new(IoMetrics::default());
         let lim_az = Arc::new(AimdLimiter::new(1, 8));
         let az_cfg = AzureConfig {
@@ -975,71 +949,25 @@ mod tests {
         }));
         let state_srv = Arc::clone(&state);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
-                let st = Arc::clone(&state_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let st = Arc::clone(&st);
-                        async move {
-                            let cur = st.lock().unwrap().clone();
-                            if cur.missing {
-                                return Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::NOT_FOUND)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                );
-                            }
-                            let hdr = |k: &str| {
-                                req.headers()
-                                    .get(k)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_string)
-                            };
-                            if hdr("if-match").as_deref().is_some_and(|v| v != cur.etag) {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::PRECONDITION_FAILED)
-                                    .header("etag", &cur.etag)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            if hdr("if-none-match").as_deref().is_some_and(|v| v == cur.etag) {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::NOT_MODIFIED)
-                                    .header("etag", &cur.etag)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            let total = cur.body.len();
-                            let (s, e_inc) = hdr("range")
-                                .and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
-                                .and_then(|r| {
-                                    let (a, b) = r.split_once('-')?;
-                                    Some((
-                                        a.parse::<usize>().ok()?,
-                                        b.parse::<usize>().ok()?.min(total - 1),
-                                    ))
-                                })
-                                .unwrap_or((0, total - 1));
-                            let slice = Bytes::copy_from_slice(&cur.body[s..=e_inc]);
-                            Ok(Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header("content-range", format!("bytes {s}-{e_inc}/{total}"))
-                                .header("etag", &cur.etag)
-                                .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
-                                .body(Full::new(slice))
-                                .unwrap())
-                        }
-                    });
-                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
-                });
+        let srv = MockHttpServer::spawn(move |req| {
+            let cur = state_srv.lock().unwrap().clone();
+            if cur.missing {
+                return MockResponse::status(404, "");
             }
-        });
-        let ep = format!("http://127.0.0.1:{}", addr.port());
+            if req.header("if-match").is_some_and(|v| v != cur.etag) {
+                return MockResponse::status(412, "").header("ETag", &cur.etag);
+            }
+            if req.header("if-none-match").is_some_and(|v| v == cur.etag) {
+                return MockResponse::status(304, "").header("ETag", &cur.etag);
+            }
+            let total = cur.body.len();
+            let (s, e_inc) = req.range_span(total).unwrap_or((0, total - 1));
+            MockResponse::partial(&cur.body[s..=e_inc], s, e_inc, total)
+                .header("ETag", &cur.etag)
+                .header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+        })
+        .await;
+        let ep = srv.url();
         let client = reqwest::Client::new();
 
         let s3_src = CogSource::RemoteS3 {
@@ -1142,49 +1070,16 @@ mod tests {
     async fn generic_5xx_retries_without_throttling_while_429_and_503_retry_after_shrink_limit() {
         use super::{FetchSpec, IoError, execute_get_with_retry};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
-                        let path = req.uri().path();
-                        let mut resp = Response::new(Full::new(Bytes::from_static(b"err")));
-                        match path {
-                            "/bare-503" => {
-                                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                            }
-                            "/bare-500" => {
-                                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                            }
-                            "/bare-502" => {
-                                *resp.status_mut() = StatusCode::BAD_GATEWAY;
-                            }
-                            "/throttled-503" => {
-                                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                                resp.headers_mut().insert(
-                                    hyper::header::RETRY_AFTER,
-                                    hyper::header::HeaderValue::from_static("0"),
-                                );
-                            }
-                            "/throttled-429" => {
-                                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-                            }
-                            _ => {
-                                *resp.status_mut() = StatusCode::OK;
-                            }
-                        }
-                        Ok::<_, std::convert::Infallible>(resp)
-                    });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
+        let srv = MockHttpServer::spawn(|req| match req.path.as_str() {
+            "/bare-503" => MockResponse::status(503, "err"),
+            "/bare-500" => MockResponse::status(500, "err"),
+            "/bare-502" => MockResponse::status(502, "err"),
+            "/throttled-503" => MockResponse::status(503, "err").header("Retry-After", "0"),
+            "/throttled-429" => MockResponse::status(429, "err"),
+            _ => MockResponse::ok("err"),
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = IoMetrics::default();
@@ -1398,69 +1293,25 @@ mod tests {
         };
         use crate::error::RemoteValidator;
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let h = Arc::clone(&hits_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let h = Arc::clone(&h);
-                        async move {
-                            h.fetch_add(1, Ordering::SeqCst);
-                            let resp = match req.uri().path() {
-                                "/not-found" => Response::builder()
-                                    .status(StatusCode::NOT_FOUND)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                                "/full-200" => Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("etag", "\"e1\"")
-                                    .header("last-modified", "Mon, 01 Jan 2026 00:00:00 GMT")
-                                    .body(Full::new(Bytes::from_static(b"0123456789")))
-                                    .unwrap(),
-                                "/bad-cr" => Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .header("content-range", "bytes 0-3/10")
-                                    .body(Full::new(Bytes::from_static(b"0123")))
-                                    .unwrap(),
-                                "/changed-etag" => Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .header("content-range", "bytes 0-3/10")
-                                    .header("etag", "\"e2\"")
-                                    .body(Full::new(Bytes::from_static(b"0123")))
-                                    .unwrap(),
-                                "/not-modified" => Response::builder()
-                                    .status(StatusCode::NOT_MODIFIED)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                                _ => Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(b"ok")))
-                                    .unwrap(),
-                            };
-                            Ok::<_, std::convert::Infallible>(resp)
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
+        let srv = MockHttpServer::spawn(|req| match req.path.as_str() {
+            "/not-found" => MockResponse::status(404, ""),
+            "/full-200" => MockResponse::ok("0123456789")
+                .header("ETag", "\"e1\"")
+                .header("Last-Modified", "Mon, 01 Jan 2026 00:00:00 GMT"),
+            "/bad-cr" => MockResponse::partial("0123", 0, 3, 10),
+            "/changed-etag" => MockResponse::partial("0123", 0, 3, 10).header("ETag", "\"e2\""),
+            "/not-modified" => MockResponse::status(304, ""),
+            _ => MockResponse::ok("ok"),
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = IoMetrics::default();
         let limiter = AimdLimiter::new(2, 8);
 
         // 1. 404 is non-retryable: fails after exactly 1 attempt even with max_retries = 3.
-        hits.store(0, Ordering::SeqCst);
+        srv.reset_hits();
         let url_404 = format!("http://{addr}/not-found");
         let err = execute_get_with_retry(
             || Ok((client.get(&url_404), url_404.clone())),
@@ -1476,7 +1327,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, IoError::HttpStatus { status: 404, .. }));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv.hits(), 1);
 
         // 2. 200 OK when requesting a non-zero range start -> RangeNotSupported.
         let url_200 = format!("http://{addr}/full-200");
@@ -1583,7 +1434,7 @@ mod tests {
         assert_eq!(res_200.total_size, Some(10));
 
         // 7. Revalidate with empty validator short-circuits to Ok(false) with 0 network calls.
-        hits.store(0, Ordering::SeqCst);
+        srv.reset_hits();
         let empty_v = RemoteValidator::default();
         let reval = execute_revalidate_with_retry(
             || Ok((client.get(&url_200), url_200.clone())),
@@ -1595,9 +1446,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!reval);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        srv.abort();
+        assert_eq!(srv.hits(), 0);
     }
 
     #[tokio::test]
@@ -1674,24 +1523,14 @@ mod tests {
         use super::{FetchSpec, execute_get_with_retry};
         use crate::error::{IoError, IoMetrics, RemoteValidator};
         use crate::limiter::AimdLimiter;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                    ETag: \"v2\"\r\n\
-                    Content-Range: bytes */64\r\n\
-                    Content-Length: 0\r\n\
-                    Connection: close\r\n\r\n";
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
-            }
-        });
+        let srv = MockHttpServer::spawn(|_| {
+            MockResponse::status(416, "")
+                .header("ETag", "\"v2\"")
+                .header("Content-Range", "bytes */64")
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/shrunk.tif");
@@ -1740,7 +1579,7 @@ mod tests {
             "expected HttpStatus 416 on unpinned 416, got {err_unpinned:?}"
         );
 
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 2);
     }
 
     #[tokio::test]

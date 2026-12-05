@@ -342,18 +342,23 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
 }
 
 struct BoundedLruEntry<V> {
-    value: Arc<V>,
+    value: V,
     stamp: AtomicU64,
 }
 
-struct BoundedLruMap<K: Eq + Hash, V> {
+/// Bounded concurrent LRU map backed by [`SyncMap`].
+///
+/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
+/// `DashMap`), and inserts at capacity evict only the least-recently-used entry. `get` returns
+/// a clone of the stored value, so store `Arc<T>` for shared heavyweight values.
+pub(crate) struct BoundedLruMap<K: Eq + Hash, V> {
     map: SyncMap<K, BoundedLruEntry<V>>,
     clock: AtomicU64,
     cap: usize,
 }
 
-impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
-    fn new(cap: usize) -> Self {
+impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             map: SyncMap::new(),
             clock: AtomicU64::new(0),
@@ -362,7 +367,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
     }
 
     #[inline]
-    fn get<Q>(&self, key: &Q) -> Option<Arc<V>>
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -370,11 +375,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
         self.map.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             entry.stamp.store(ts, Ordering::Relaxed);
-            Arc::clone(&entry.value)
+            entry.value.clone()
         })
     }
 
-    fn insert(&self, key: K, value: Arc<V>) {
+    pub(crate) fn insert(&self, key: K, value: V) {
         while self.map.len() >= self.cap && !self.map.contains_key(&key) {
             let Some(oldest) = self
                 .map
@@ -394,7 +399,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
         );
     }
 
-    fn remove<Q>(&self, key: &Q) -> Option<Arc<V>>
+    fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -407,8 +412,17 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(key)
     }
 }
 
@@ -526,8 +540,8 @@ pub struct TilerContext<S: CogBlockStore> {
     pub store: S,
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
-    cog_cache: BoundedLruMap<String, OpenedCog>,
-    crs_cache: BoundedLruMap<u64, CrsModel>,
+    cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
+    crs_cache: BoundedLruMap<u64, Arc<CrsModel>>,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     #[cfg(feature = "zarr")]
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,

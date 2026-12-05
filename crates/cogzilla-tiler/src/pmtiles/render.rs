@@ -6,8 +6,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, TerrainEncoding};
 use cogzilla_kernel::{
-    ColorFormula, CustomColormap, OutputFormat, ResampleMode, apply_continuous_alpha_to_rgba,
-    has_intermediate_alpha,
+    ColorFormula, CustomColormap, OutputFormat, ResampleMode, has_intermediate_alpha,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
@@ -19,8 +18,8 @@ use super::dispatch::{
     dispatch_terrain_n, render_alpha_plane_n,
 };
 use super::general::{
-    PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
-    render_pmtiles_general_raster, render_pmtiles_general_terrain,
+    PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid, render_pmtiles_general_raster,
+    render_pmtiles_general_terrain,
 };
 use super::io::{fetch_and_decode_elevation, fetch_and_decode_raster};
 use super::{
@@ -29,7 +28,6 @@ use super::{
 };
 use crate::cog::BandRequest;
 use crate::engine_stats::EngineStats;
-use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 
@@ -65,6 +63,96 @@ pub(crate) const fn pmtiles_supports_fixed_n_dim(out_dim: u32) -> bool {
 /// Maximum total decoded bytes allowed across a PMTiles center + neighbor grid (up to 3×3 tiles)
 /// before neighbor fetches or render materialization (#1689).
 pub const MAX_PMTILES_GRID_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+struct PmTilesGridPlanSpec {
+    center_w: u32,
+    center_h: u32,
+    needs_neighbors: bool,
+    band_count: u16,
+    sample_type: SampleType,
+}
+
+struct PreparedPmTilesGrid<T> {
+    items: Vec<Option<Arc<T>>>,
+    layout: PmTilesGridLayout,
+    out_dim: u32,
+    bbox_3857: [f64; 4],
+    bands: BandRequest,
+    eff_fmt: OutputFormat,
+}
+
+fn require_center_tile<T>(
+    pmtiles: &PmTilesState,
+    center: Option<Arc<T>>,
+) -> Result<Arc<T>, TilerError> {
+    match center {
+        Some(tile) => Ok(tile),
+        None => {
+            pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
+            Err(TilerError::NoContent)
+        }
+    }
+}
+
+async fn prepare_pmtiles_grid_and_plan<T, Fut, Fetch, Valid, SizeOf, Resolve>(
+    center: Arc<T>,
+    spec: PmTilesGridPlanSpec,
+    params: &PmTilesRenderParams<'_>,
+    fetch_neighbor: Fetch,
+    is_valid_neighbor: Valid,
+    tile_bytes: SizeOf,
+    resolve_plan: Resolve,
+) -> Result<PreparedPmTilesGrid<T>, TilerError>
+where
+    Fetch: FnMut(u32, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Arc<T>>, TilerError>>,
+    Valid: Fn(&T, u32) -> bool,
+    SizeOf: Fn(&T) -> usize,
+    Resolve: FnOnce(u16, SampleType) -> Result<(BandRequest, OutputFormat), TilerError>,
+{
+    let grid = assemble_pmtiles_grid(
+        center,
+        PmTilesGridCenter {
+            center_w: spec.center_w,
+            center_h: spec.center_h,
+            x: params.x,
+            y: params.y,
+            n_tiles: 1u32 << (params.z as u32),
+            needs_neighbors: spec.needs_neighbors,
+        },
+        params,
+        fetch_neighbor,
+        is_valid_neighbor,
+        tile_bytes,
+        MAX_PMTILES_GRID_DECODED_BYTES,
+    )
+    .await?;
+    let (bands, eff_fmt) = resolve_plan(spec.band_count, spec.sample_type)?;
+    let layout = PmTilesGridLayout {
+        tile_px: grid.tile_px,
+        tile_size: grid.tile_size,
+        buffer: params.buffer,
+        ox: grid.gx_center * grid.tile_px,
+        oy: grid.gy_center * grid.tile_px,
+        grid_w: grid.grid_w,
+        grid_h: grid.grid_h,
+    };
+    let bbox_3857 = web_mercator_buffered_3857_bbox(
+        params.z,
+        params.x,
+        params.y,
+        params.buffer,
+        grid.tile_size,
+    );
+    Ok(PreparedPmTilesGrid {
+        items: grid.items,
+        layout,
+        out_dim: grid.out_dim,
+        bbox_3857,
+        bands,
+        eff_fmt,
+    })
+}
 
 async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid, SizeOf>(
     center: Arc<T>,
@@ -213,7 +301,6 @@ where
     let z = params.z;
     let x = params.x;
     let y = params.y;
-    let n_tiles = 1u32 << (z as u32);
     let needs_dem_halo = pmtiles_needs_dem_halo(params.algorithm);
     let needs_expr_halo = pmtiles_needs_expr_halo(params.expr_raw);
     let needs_neighbors = needs_dem_halo
@@ -233,25 +320,27 @@ where
                 "missing terrain encoding for PMTiles terrain decode".into(),
             ));
         };
-        let Some(center_band) =
-            fetch_and_decode_elevation(pmtiles, archive, z, x, y, encoding).await?
-        else {
-            pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
-            return Err(TilerError::NoContent);
+        let center_band = require_center_tile(
+            pmtiles,
+            fetch_and_decode_elevation(pmtiles, archive, z, x, y, encoding).await?,
+        )?;
+        let spec = PmTilesGridPlanSpec {
+            center_w: center_band.width,
+            center_h: center_band.height,
+            needs_neighbors,
+            band_count: 1,
+            sample_type: SampleType::Float32,
         };
-        let (center_w, center_h) = (center_band.width, center_band.height);
-        let PmTilesGrid {
-            tile_px,
-            tile_size,
-            out_dim,
-            grid_w,
-            grid_h,
-            gx_center,
-            gy_center,
+        let PreparedPmTilesGrid {
             items: grid_bands,
-        } = assemble_pmtiles_grid(
+            layout,
+            out_dim,
+            bbox_3857,
+            bands,
+            eff_fmt,
+        } = prepare_pmtiles_grid_and_plan(
             center_band,
-            PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors },
+            spec,
             params,
             |nx, ny| {
                 let arch = Arc::clone(archive);
@@ -261,11 +350,9 @@ where
             },
             |b, px| b.width == px && b.height == px,
             |b| b.data.byte_len(),
-            MAX_PMTILES_GRID_DECODED_BYTES,
+            resolve_plan,
         )
         .await?;
-
-        let (bands, eff_fmt) = resolve_plan(1, SampleType::Float32)?;
 
         let transformed_bands: Option<Vec<Option<DecodedBand>>> = match &bands {
             BandRequest::Dem {
@@ -286,23 +373,10 @@ where
         } else {
             grid_bands.iter().map(|opt| opt.as_deref()).collect()
         };
-        let mut src = cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
-            tile_px,
-            tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            &block_refs,
-        );
-        if let Some(nd) = params.nodata {
-            src = src.with_nodata_override(Some(nd));
-        }
+        let src = layout.band_source(&block_refs, params.nodata);
 
         let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z, x, y });
-        let raw_pixel_size_m = (bx1 - bx0) / (tile_size as f64);
+        let raw_pixel_size_m = (bx1 - bx0) / (layout.tile_size as f64);
         let uses_ground = matches!(
             &bands,
             BandRequest::Dem { algorithm, .. }
@@ -313,7 +387,6 @@ where
         } else {
             raw_pixel_size_m as f32
         };
-        let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, params.buffer, tile_size);
 
         let needs_post_rgba = params.color_formula.is_some()
             || params.custom_cmap.is_some()
@@ -324,15 +397,7 @@ where
             let terrain_params = TerrainDispatchParams {
                 src: &src,
                 bands: &bands,
-                layout: PmTilesGridLayout {
-                    tile_px,
-                    tile_size,
-                    buffer: params.buffer,
-                    ox: gx_center * tile_px,
-                    oy: gy_center * tile_px,
-                    grid_w,
-                    grid_h,
-                },
+                layout,
                 pixel_size_m,
                 resample: params.resample,
                 format: eff_fmt,
@@ -346,14 +411,7 @@ where
             render_pmtiles_general_terrain(
                 &src,
                 &bands,
-                PmTilesGeneralLayout {
-                    tile_px,
-                    tile_size,
-                    out_dim,
-                    buffer: params.buffer,
-                    ox: gx_center * tile_px,
-                    oy: gy_center * tile_px,
-                },
+                layout.general_layout(out_dim),
                 pixel_size_m,
                 PmTilesGeneralOutput {
                     opts: general_opts,
@@ -373,31 +431,33 @@ where
     }
 
     // Plain RGB / RGBA / Grayscale raster PMTiles decode path
-    let Some(center_tile) =
-        fetch_and_decode_raster(pmtiles, archive, z, x, y, params.return_mask).await?
-    else {
-        pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
-        return Err(TilerError::NoContent);
-    };
+    let center_tile = require_center_tile(
+        pmtiles,
+        fetch_and_decode_raster(pmtiles, archive, z, x, y, params.return_mask).await?,
+    )?;
     let n_channels = center_tile.bands.len();
     if n_channels == 0 {
         return Err(TilerError::BadGateway(
             "decoded raster tile has 0 bands".into(),
         ));
     }
-    let (center_w, center_h) = (center_tile.bands[0].width, center_tile.bands[0].height);
-    let PmTilesGrid {
-        tile_px,
-        tile_size,
-        out_dim,
-        grid_w,
-        grid_h,
-        gx_center,
-        gy_center,
+    let spec = PmTilesGridPlanSpec {
+        center_w: center_tile.bands[0].width,
+        center_h: center_tile.bands[0].height,
+        needs_neighbors,
+        band_count: if n_channels == 4 { 3 } else { n_channels as u16 },
+        sample_type: SampleType::Uint8,
+    };
+    let PreparedPmTilesGrid {
         items: grid_tiles,
-    } = assemble_pmtiles_grid(
+        layout,
+        out_dim,
+        bbox_3857,
+        bands,
+        eff_fmt,
+    } = prepare_pmtiles_grid_and_plan(
         center_tile,
-        PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors },
+        spec,
         params,
         |nx, ny| {
             let arch = Arc::clone(archive);
@@ -406,13 +466,9 @@ where
         },
         |t, px| t.bands.len() == n_channels && t.bands[0].width == px && t.bands[0].height == px,
         |t| t.bands.iter().map(|b| b.data.byte_len()).sum(),
-        MAX_PMTILES_GRID_DECODED_BYTES,
+        resolve_plan,
     )
     .await?;
-
-    let data_bands: u16 = if n_channels == 4 { 3 } else { n_channels as u16 };
-    let (bands, eff_fmt) = resolve_plan(data_bands, SampleType::Uint8)?;
-    let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, params.buffer, tile_size);
 
     let has_alpha_band = n_channels == 4 && params.return_mask;
     let alpha_refs: Vec<Option<&DecodedBand>> = if has_alpha_band {
@@ -423,19 +479,7 @@ where
     } else {
         Vec::new()
     };
-    let alpha_src = has_alpha_band.then(|| {
-        cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
-            tile_px,
-            tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            &alpha_refs,
-        )
-    });
+    let alpha_src = has_alpha_band.then(|| layout.band_source(&alpha_refs, None));
     let continuous_alpha = alpha_src
         .as_ref()
         .is_some_and(|a| has_intermediate_alpha(a, 255.0));
@@ -455,15 +499,6 @@ where
         } else {
             eff_fmt
         };
-        let layout = PmTilesGridLayout {
-            tile_px,
-            tile_size,
-            buffer: params.buffer,
-            ox: gx_center * tile_px,
-            oy: gy_center * tile_px,
-            grid_w,
-            grid_h,
-        };
         let raster_params = RasterDispatchParams {
             grid_tiles: &grid_tiles,
             n_channels,
@@ -480,7 +515,7 @@ where
         };
         if needs_post_rgba {
             let mut rgba = rendered.to_vec();
-            if continuous_alpha
+            let alpha_f32 = if continuous_alpha
                 && let Some(ref a_src) = alpha_src
             {
                 let a_plane = if out_dim == 256 {
@@ -488,19 +523,23 @@ where
                 } else {
                     render_alpha_plane_n::<512>(a_src, layout, params.resample)
                 };
-                let alpha_f32: Vec<f32> = a_plane
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                apply_continuous_alpha_to_rgba(&mut rgba, &alpha_f32);
-            }
-            if let Some(cf) = params.color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
-            }
-            encode_rgba_output(
+                Some(
+                    a_plane
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes)
+                        .collect::<Vec<f32>>(),
+                )
+            } else {
+                None
+            };
+            super::general::finalize_pmtiles_rgba(
+                &mut rgba,
+                alpha_f32.as_deref(),
+                params.color_formula,
                 out_dim as usize,
-                out_dim as usize,
-                &rgba,
                 eff_fmt,
                 params.return_mask,
             )
@@ -511,21 +550,14 @@ where
         render_pmtiles_general_raster(
             &PmTilesRasterGrid {
                 grid_tiles: &grid_tiles,
-                grid_w,
-                grid_h,
+                grid_w: layout.grid_w,
+                grid_h: layout.grid_h,
                 n_channels,
                 alpha_src: alpha_src.as_ref(),
                 continuous_alpha,
             },
             &bands,
-            PmTilesGeneralLayout {
-                tile_px,
-                tile_size,
-                out_dim,
-                buffer: params.buffer,
-                ox: gx_center * tile_px,
-                oy: gy_center * tile_px,
-            },
+            layout.general_layout(out_dim),
             PmTilesGeneralOutput {
                 opts: general_opts,
                 format: eff_fmt,
@@ -547,6 +579,8 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    use crate::encode::encode_rgba_output;
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, ExprProgram};
@@ -1034,5 +1068,99 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, TilerError::BadRequest(_)));
         assert_eq!(fetched.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_is_hole() {
+        let tile_rgba = encode_solid_rgba_png(256, [100, 150, 200, 128]);
+        let (pmtiles, archive) = open_memory_archive(
+            "mem://pmtiles_render_alpha_nodata_and_neighbor.pmtiles",
+            vec![(2, 1, 1, tile_rgba)],
+        )
+        .await;
+        let stats = EngineStats::default();
+        let sem = tokio::sync::Semaphore::new(4);
+        let rgb_req = || BandRequest::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        };
+
+        // 1. Fixed 256: nodata=128 matches alpha, not RGB; alpha plane must ignore data nodata override.
+        let mut p = base_params();
+        p.nodata = Some(128.0);
+        let out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p, |_, _| {
+            Ok((rgb_req(), OutputFormat::RawRgba))
+        })
+        .await
+        .unwrap();
+        assert_eq!(&out.raw_bytes[0..4], &[100, 150, 200, 128]);
+        assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 0);
+
+        let raw_f32 = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &base_params(), |_, _| {
+            Ok((rgb_req(), OutputFormat::RawF32))
+        })
+        .await
+        .unwrap();
+        let n_px = 256 * 256;
+        assert_eq!(raw_f32.raw_bytes.len(), 3 * n_px * 4);
+        let plane_at = |band: usize| f32::from_le_bytes(raw_f32.raw_bytes[band * n_px * 4..band * n_px * 4 + 4].try_into().unwrap());
+        assert_eq!((plane_at(0), plane_at(1), plane_at(2)), (100.0, 150.0, 200.0));
+
+        // 2. Buffered general (out_dim=260): missing neighbors are transparent holes, not center tile_holes.
+        p.buffer = 2.0;
+        let out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p, |_, _| {
+            Ok((rgb_req(), OutputFormat::RawRgba))
+        })
+        .await
+        .unwrap();
+        assert_eq!((out.out_dim, pmtiles.metrics.tile_holes.load(Ordering::Relaxed)), (260, 0));
+        assert_eq!(out.raw_bytes[3], 0);
+        let inner = (10 * 260 + 10) * 4;
+        assert_eq!(&out.raw_bytes[inner..inner + 4], &[100, 150, 200, 128]);
+
+        // 3. Buffered NPY with mask (16 + 2*2 = 20): border mask=0.0, interior RGB=(100,150,200) & mask=255.0.
+        let mut p_npy = base_params();
+        p_npy.has_explicit_ts = true;
+        p_npy.requested_tile_size = 16;
+        p_npy.buffer = 2.0;
+        p_npy.return_mask = true;
+        let out_npy = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p_npy, |_, _| {
+            Ok((rgb_req(), OutputFormat::Npy))
+        })
+        .await
+        .unwrap();
+        assert_eq!(&out_npy.raw_bytes[..6], b"\x93NUMPY");
+        let hdr_len = u16::from_le_bytes([out_npy.raw_bytes[8], out_npy.raw_bytes[9]]) as usize;
+        let hdr = std::str::from_utf8(&out_npy.raw_bytes[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("(4, 20, 20)"), "unexpected NPY header {hdr:?}");
+        let body = &out_npy.raw_bytes[10 + hdr_len..];
+        assert_eq!(body.len(), 4 * 20 * 20 * 4);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let (sz, px) = (20 * 20, 5 * 20 + 5);
+        assert!(vals[0].is_nan() && vals[3 * sz] == 0.0);
+        assert_eq!((vals[px], vals[sz + px], vals[2 * sz + px], vals[3 * sz + px]), (100.0, 150.0, 200.0, 255.0));
+
+        // 4. Band 0 rejected consistently on both fixed-256 and general-17 paths (Single + Rgb).
+        let bad_reqs = [
+            BandRequest::Single { band_1based: 0, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+            BandRequest::Rgb { bands_1based: [1, 0, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
+        ];
+        for (explicit_ts, req_ts) in [(false, 256u32), (true, 17u32)] {
+            let mut p0 = base_params();
+            p0.has_explicit_ts = explicit_ts;
+            p0.requested_tile_size = req_ts;
+            for req in &bad_reqs {
+                let err = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p0, |_, _| {
+                    Ok((req.clone(), OutputFormat::RawRgba))
+                })
+                .await
+                .unwrap_err();
+                assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("band 0 out of range")));
+            }
+        }
     }
 }

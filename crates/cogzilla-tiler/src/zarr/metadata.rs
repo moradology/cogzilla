@@ -53,7 +53,7 @@ pub fn resolve_default_multiscale_group(
 pub struct ZarrMultiscaleTileParams<'a, Z: ZarrStore> {
     pub caches: &'a ZarrCaches,
     pub url: Option<&'a str>,
-    pub validator: &'a str,
+    pub revision: &'a crate::zarr::cache::ZarrSourceRevision,
     pub store: &'a Z,
     pub hierarchy: &'a ZarrHierarchy,
     pub explicit_group: Option<&'a str>,
@@ -82,7 +82,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     let ZarrMultiscaleTileParams {
         caches,
         url,
-        validator,
+        revision,
         store,
         hierarchy,
         explicit_group,
@@ -94,7 +94,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     let mut effective_group = explicit_group.map(str::to_string);
     let mut effective_variable = variable.map(str::to_string);
     if effective_group.is_none()
-        && let Some(pyr) = caches.discover_multiscale_cached(url, validator, hierarchy, variable)
+        && let Some(pyr) = caches.discover_multiscale_cached(url, revision, hierarchy, variable)
     {
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
@@ -102,7 +102,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
             && let Ok(base_geo) = caches
                 .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                     url,
-                    validator,
+                    revision,
                     store,
                     group: &base_g,
                     group_path: Some(&base_lvl.group_path),
@@ -371,7 +371,7 @@ pub fn build_zarr_info_geojson(info: Value, wgs84: [f64; 4]) -> Value {
 pub async fn build_zarr_validate_json<Z: ZarrStore>(
     caches: &ZarrCaches,
     url: Option<&str>,
-    validator: &str,
+    revision: &crate::zarr::cache::ZarrSourceRevision,
     store: &Z,
     hierarchy: &ZarrHierarchy,
     group_path: Option<&str>,
@@ -397,7 +397,7 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
     let geo_res = caches
         .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
             url,
-            validator,
+            revision,
             store,
             group,
             group_path,
@@ -589,127 +589,49 @@ mod tests {
         use super::*;
         use crate::zarr::store_open::open_store_and_hierarchy_url;
         use cogzilla_io::MemoryByteStore;
+        use cogzilla_zarr::fixture::ZarrFixtureBuilder;
         use cogzilla_zarr::select_variable;
 
         fn f64_le(vals: &[f64]) -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
 
+        fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder) {
+            for (k, v) in builder.build_files() {
+                mem.insert(format!("{base}/{k}"), v);
+            }
+        }
+
         fn insert_multiscale_store(mem: &MemoryByteStore, base: &str) {
-            let zmeta = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": {
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {
-                        "title": "multiscale demo",
-                        "multiscales": {
-                            "layout": [
-                                { "asset": "0" },
-                                { "asset": "1" }
-                            ]
-                        }
-                    },
-                    "0/.zgroup": { "zarr_format": 2 },
-                    "0/.zattrs": {},
-                    "0/x/.zarray": {
-                        "zarr_format": 2, "shape": [8], "chunks": [8],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "0/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "0/y/.zarray": {
-                        "zarr_format": 2, "shape": [8], "chunks": [8],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "0/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "0/temp/.zarray": {
-                        "zarr_format": 2, "shape": [8, 8], "chunks": [8, 8],
-                        "dtype": "<f4", "compressor": null, "fill_value": -9999.0, "order": "C", "filters": null
-                    },
-                    "0/temp/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["y", "x"],
-                        "valid_min": -50.0,
-                        "valid_max": 60.0
-                    },
-                    "1/.zgroup": { "zarr_format": 2 },
-                    "1/.zattrs": {},
-                    "1/x/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "1/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "1/y/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "1/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "1/temp/.zarray": {
-                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": -9999.0, "order": "C", "filters": null
-                    },
-                    "1/temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-                }
-            });
-            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-            mem.insert(format!("{base}/0/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]));
-            mem.insert(format!("{base}/0/y/0"), f64_le(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5]));
-            mem.insert(format!("{base}/1/x/0"), f64_le(&[1.0, 3.0, 5.0, 7.0]));
-            mem.insert(format!("{base}/1/y/0"), f64_le(&[7.0, 5.0, 3.0, 1.0]));
+            let b = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .group_attrs(json!({
+                    "title": "multiscale demo",
+                    "multiscales": { "layout": [{ "asset": "0" }, { "asset": "1" }] }
+                }))
+                .group("0", json!({}))
+                .coord_f64("0/x", &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+                .coord_f64("0/y", &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+                .array_meta("0/temp", &[8, 8], &[8, 8], "<f4", &["y", "x"], json!(-9999.0), json!({"valid_min": -50.0, "valid_max": 60.0}))
+                .group("1", json!({}))
+                .coord_f64("1/x", &[1.0, 3.0, 5.0, 7.0], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+                .coord_f64("1/y", &[7.0, 5.0, 3.0, 1.0], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+                .array_meta("1/temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!(-9999.0), json!({}));
+            insert_fixture(mem, base, b);
         }
 
         fn insert_3d_and_4d_store(mem: &MemoryByteStore, base: &str) {
-            let zmeta = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": {
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": { "Conventions": "CF-1.8" },
-                    "time/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "time/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["time"],
-                        "units": "days since 2024-01-01"
-                    },
-                    "level/.zarray": {
-                        "zarr_format": 2, "shape": [3], "chunks": [3],
-                        "dtype": "<i8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "level/.zattrs": { "_ARRAY_DIMENSIONS": ["level"] },
-                    "x/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp3d/.zarray": {
-                        "zarr_format": 2, "shape": [4, 4, 4], "chunks": [4, 4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                    },
-                    "temp3d/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["time", "y", "x"],
-                        "valid_min": 0.0,
-                        "valid_max": 100.0
-                    },
-                    "temp4d/.zarray": {
-                        "zarr_format": 2, "shape": [4, 3, 4, 4], "chunks": [4, 3, 4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "temp4d/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "level", "y", "x"] }
-                }
-            });
-            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-            mem.insert(format!("{base}/time/0"), f64_le(&[0.0, 1.0, 2.0, 3.0]));
-            let levels: Vec<u8> = [100_i64, 500, 850]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            mem.insert(format!("{base}/level/0"), levels);
-            mem.insert(format!("{base}/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5]));
-            mem.insert(format!("{base}/y/0"), f64_le(&[3.5, 2.5, 1.5, 0.5]));
+            let levels: Vec<u8> = [100_i64, 500, 850].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .group_attrs(json!({ "Conventions": "CF-1.8" }))
+                .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+                .array_meta("level", &[3], &[3], "<i8", &["level"], json!(null), json!({}))
+                .chunk("level", &[0], levels)
+                .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+                .array_meta("temp3d", &[4, 4, 4], &[4, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({"valid_min": 0.0, "valid_max": 100.0}))
+                .array_meta("temp4d", &[4, 3, 4, 4], &[4, 3, 4, 4], "<f4", &["time", "level", "y", "x"], json!(null), json!({}));
+            insert_fixture(mem, base, b);
         }
 
         #[tokio::test]
@@ -719,7 +641,7 @@ mod tests {
             insert_multiscale_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
 
             // Default multiscale resolves to finest level "0"; explicit group is preserved.
@@ -736,7 +658,7 @@ mod tests {
             let fine_params = ZarrMultiscaleTileParams {
                 caches: &caches,
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 hierarchy: &hierarchy,
                 explicit_group: None,
@@ -774,53 +696,24 @@ mod tests {
         async fn direct_array_ome_multiscale_tile_resolution_hands_off_selected_variable() {
             let mem = MemoryByteStore::new();
             let base = "mem://ome_direct.zarr";
-            let zmeta = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": {
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {
-                        "multiscales": [{
-                            "version": "0.4",
-                            "datasets": [
-                                {
-                                    "path": "0",
-                                    "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]
-                                },
-                                {
-                                    "path": "1",
-                                    "coordinateTransformations": [{"type": "scale", "scale": [2, 2]}]
-                                }
-                            ]
-                        }]
-                    },
-                    "x/.zarray": {
-                        "zarr_format": 2, "shape": [8], "chunks": [8],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": {
-                        "zarr_format": 2, "shape": [8], "chunks": [8],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "0/.zarray": {
-                        "zarr_format": 2, "shape": [8, 8], "chunks": [8, 8],
-                        "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null
-                    },
-                    "0/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
-                    "1/.zarray": {
-                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                        "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null
-                    },
-                    "1/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-                }
-            });
-            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-            mem.insert(format!("{base}/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]));
-            mem.insert(format!("{base}/y/0"), f64_le(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5]));
+            let b = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .group_attrs(json!({
+                    "multiscales": [{
+                        "version": "0.4",
+                        "datasets": [
+                            { "path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}] },
+                            { "path": "1", "coordinateTransformations": [{"type": "scale", "scale": [2, 2]}] }
+                        ]
+                    }]
+                }))
+                .lat_lon_f64(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+                .array_meta("0", &[8, 8], &[8, 8], "<u2", &["y", "x"], json!(0), json!({}))
+                .array_meta("1", &[4, 4], &[4, 4], "<u2", &["y", "x"], json!(0), json!({}));
+            insert_fixture(&mem, base, b);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
 
             // Default multiscale target selects root group "" and finest array "0".
@@ -833,7 +726,7 @@ mod tests {
             let fine_params = ZarrMultiscaleTileParams {
                 caches: &caches,
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 hierarchy: &hierarchy,
                 explicit_group: None,
@@ -864,7 +757,7 @@ mod tests {
             insert_3d_and_4d_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
             let group = hierarchy.group(None).expect("root group");
 
@@ -875,7 +768,7 @@ mod tests {
             let geo3d = caches
                 .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                     url: Some(base),
-                    validator: &validator,
+                    revision: &revision,
                     store: &adapter,
                     group: &group,
                     group_path: None,
@@ -976,14 +869,14 @@ mod tests {
             insert_3d_and_4d_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
             let group = hierarchy.group(None).expect("root group");
             let sel3d = select_variable(&hierarchy, None, Some("temp3d")).expect("temp3d");
 
             // Validate consolidated store.
             let val_json = build_zarr_validate_json(
-                &caches, Some(base), &validator, &adapter, &hierarchy, None, &sel3d, &group,
+                &caches, Some(base), &revision, &adapter, &hierarchy, None, &sel3d, &group,
             )
             .await
             .expect("validate");
@@ -1035,57 +928,15 @@ mod tests {
 
         #[tokio::test]
         async fn build_zarr_validate_warns_on_unconsolidated_and_2d_coord_json() {
-            let mut store = cogzilla_zarr::MemoryStore::new();
             // Unconsolidated v2 store with 2D lon/lat coordinates.
-            store.insert(".zgroup", br#"{"zarr_format":2}"#.to_vec());
-            store.insert(".zattrs", b"{}".to_vec());
-            store.insert(
-                "lon/.zarray",
-                json!({
-                    "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                })
-                .to_string()
-                .into_bytes(),
-            );
-            store.insert(
-                "lon/.zattrs",
-                json!({ "_ARRAY_DIMENSIONS": ["y", "x"], "standard_name": "longitude" })
-                    .to_string()
-                    .into_bytes(),
-            );
-            store.insert(
-                "lat/.zarray",
-                json!({
-                    "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                })
-                .to_string()
-                .into_bytes(),
-            );
-            store.insert(
-                "lat/.zattrs",
-                json!({ "_ARRAY_DIMENSIONS": ["y", "x"], "standard_name": "latitude" })
-                    .to_string()
-                    .into_bytes(),
-            );
-            store.insert(
-                "sst/.zarray",
-                json!({
-                    "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                })
-                .to_string()
-                .into_bytes(),
-            );
-            store.insert(
-                "sst/.zattrs",
-                json!({ "_ARRAY_DIMENSIONS": ["y", "x"], "coordinates": "lat lon" })
-                    .to_string()
-                    .into_bytes(),
-            );
-            store.insert("lon/0.0", f64_le(&[10.0, 11.0, 10.1, 11.1]));
-            store.insert("lat/0.0", f64_le(&[21.0, 21.0, 20.0, 20.0]));
+            let store = ZarrFixtureBuilder::v2()
+                .consolidated(false)
+                .array_meta("lon", &[2, 2], &[2, 2], "<f8", &["y", "x"], json!(null), json!({"standard_name": "longitude"}))
+                .chunk("lon", &[0, 0], f64_le(&[10.0, 11.0, 10.1, 11.1]))
+                .array_meta("lat", &[2, 2], &[2, 2], "<f8", &["y", "x"], json!(null), json!({"standard_name": "latitude"}))
+                .chunk("lat", &[0, 0], f64_le(&[21.0, 21.0, 20.0, 20.0]))
+                .array_meta("sst", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({"coordinates": "lat lon"}))
+                .build_memory();
 
             let caches = Arc::new(ZarrCaches::new());
             let hierarchy = ZarrHierarchy::open(&store).await.expect("open walked v2");
@@ -1093,7 +944,14 @@ mod tests {
             let sel = select_variable(&hierarchy, None, Some("sst")).expect("sst");
 
             let val_json = build_zarr_validate_json(
-                &caches, Some("mem://uncons.zarr"), "v1", &store, &hierarchy, None, &sel, &group,
+                &caches,
+                Some("mem://uncons.zarr"),
+                &crate::zarr::ZarrSourceRevision::Virtual,
+                &store,
+                &hierarchy,
+                None,
+                &sel,
+                &group,
             )
             .await
             .expect("validate unconsolidated");

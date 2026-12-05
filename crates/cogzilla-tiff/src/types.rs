@@ -502,80 +502,21 @@ mod tests {
         tile_offsets: Vec<u64>,
         tile_byte_counts: Vec<u32>,
     ) -> IfdMeta {
-        let identity = Affine2D {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: 1.0,
-            f: 0.0,
-        };
-        IfdMeta {
-            width: 512,
-            height: 512,
-            tile_width: 256,
-            tile_height: 256,
-            tiles_across: 2,
-            tiles_down: 2,
-            sample_type: SampleType::Float32,
-            samples_per_pixel,
-            planar_config,
-            compression: Compression::Deflate,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: 256,
-                tile_height: 256,
-                sample_type: SampleType::Float32,
-                samples_per_pixel,
-                planar_config,
-                compression: Compression::Deflate,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 1,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs: identity,
-            crs_to_pixel: identity,
-            gcp_poly: None,
-            tile_offsets: tile_offsets.into_boxed_slice(),
-            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
-        }
+        crate::fixture::IfdMetaBuilder::new(512, 512)
+            .tile_size(256, 256)
+            .sample_type(SampleType::Float32)
+            .bands(samples_per_pixel)
+            .planar(planar_config)
+            .compression(Compression::Deflate)
+            .photometric(1)
+            .offsets_and_counts(tile_offsets, tile_byte_counts)
+            .build()
     }
 
     fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
-        CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0],
-            offsets: vec![0.0],
-            scales_f64: vec![1.0],
-            offsets_f64: vec![0.0],
-            band_metadata: vec![Vec::new()],
-            band_descriptions: vec![String::new()],
-            color_map: None,
-            geo_keys,
-            ifds: std::sync::Arc::from(Vec::new()),
-        }
+        crate::fixture::CogIndexBuilder::from_ifds(Vec::new())
+            .geo_keys(geo_keys)
+            .build()
     }
 
     #[test]

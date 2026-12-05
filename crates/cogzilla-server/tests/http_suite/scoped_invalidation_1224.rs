@@ -10,7 +10,7 @@ use std::time::Duration;
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{GeoTiffBuilder, MockHttpRangeServer, get};
+use common::{GeoTiffBuilder, MockHttpRangeServer, get, parse_u8_npy_band0};
 use hyper::StatusCode;
 
 fn build_tiled_3857_cog(base_tile: TileCoord, dim: u32, tile_dim: u32, val: u8) -> Vec<u8> {
@@ -24,14 +24,6 @@ fn build_tiled_3857_cog(base_tile: TileCoord, dim: u32, tile_dim: u32, val: u8) 
         .compression(1)
         .tiles_bytes(blocks)
         .build()
-}
-
-fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let body = &npy[10 + hdr_len..];
-    assert_eq!(body.len() % 2, 0, "expected (2, H, W) band+mask body");
-    body[..body.len() / 2].to_vec()
 }
 
 /// Issue #1224:

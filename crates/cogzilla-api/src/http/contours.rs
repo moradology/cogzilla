@@ -25,7 +25,7 @@ use crate::http::ogc::build_style_for_output;
 use crate::http::parsing::resolve_input_bbox;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac_helpers::expand_stac_asset_bidx;
+use crate::http::stac::helpers::expand_stac_asset_bidx;
 
 pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,

@@ -30,7 +30,7 @@ mod tests_icechunk_crs;
 #[cfg(test)]
 mod tests_kerchunk;
 
-pub(crate) use self::bridge::{ZarrOpenOpts, build_zarr_asset_info_value, open_zarr_asset, zarr_zoom_range};
+pub(crate) use self::bridge::{build_zarr_asset_info_value, zarr_zoom_range};
 pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
@@ -97,19 +97,17 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
 pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
     io: &S,
     urls: &[String],
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let caches = zarr_caches_for_store(io);
     cogzilla_tiler::zarr::zarr_validators_hash(io, &caches, urls).await
 }
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388).
 pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
+    use super::HttpErrorClass;
     match err {
-        ZarrError::NotAZarrStore { .. }
-        | ZarrError::GroupNotFound { .. }
+        ZarrError::GroupNotFound { .. }
         | ZarrError::VariableNotFound { .. }
-        | ZarrError::AmbiguousVariable { .. }
-        | ZarrError::InvalidSel { .. }
         | ZarrError::SelOutOfRange { .. }
         | ZarrError::UnsupportedCalendar { .. }
         | ZarrError::UnsupportedRank(_)
@@ -117,30 +115,16 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::UnsupportedVersion(_)
         | ZarrError::IrregularGrid { .. }
         | ZarrError::UnsupportedCrs { .. }
-        | ZarrError::InvalidSelection { .. }
         | ZarrError::CapExceeded { .. }
-        | ZarrError::ChunkTooLarge { .. }
-        | ZarrError::MissingField { .. }
-        | ZarrError::BadField { .. }
-        | ZarrError::Json(_) => super::HttpErrorClass::ClientFault,
-        ZarrError::NotFound { .. } | ZarrError::OutOfBounds { .. } => super::HttpErrorClass::NotFound,
-        ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
-            super::HttpErrorClass::Forbidden
-        }
-        ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
-        ZarrError::UnsupportedCodec { .. }
-        | ZarrError::UnsupportedCodecId { .. }
-        | ZarrError::UnsupportedOperation { .. } => {
-            super::HttpErrorClass::NotImplemented
-        }
+        | ZarrError::ChunkTooLarge { .. } => HttpErrorClass::ClientFault,
         ZarrError::MissingChunk { .. }
         | ZarrError::Codec { .. }
-        | ZarrError::UpstreamError { .. }
-        | ZarrError::Io { .. } => super::HttpErrorClass::UpstreamFault,
-        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }) => {
-            super::HttpErrorClass::PayloadTooLarge
+        | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
+        ZarrError::SourceChanged { .. }
+        | ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }) => {
+            HttpErrorClass::Internal
         }
-        _ => super::HttpErrorClass::Internal,
+        _ => HttpErrorClass::from_kind(err.kind()),
     }
 }
 
@@ -154,32 +138,7 @@ pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
     classify_zarr_error(err).status()
 }
 
-/// Scrub `?query`, `#fragment`, and `user:pass@` credentials from any URL tokens embedded
-/// inside free-form error text.
-fn redact_urls_in_text(text: &str) -> String {
-    if !text.contains("://") {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_pos) = rest.find("://") {
-        let prefix = &rest[..scheme_pos];
-        let scheme_start = prefix
-            .char_indices()
-            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        out.push_str(&rest[..scheme_start]);
-        let url_slice = &rest[scheme_start..];
-        let url_end = url_slice
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
-            .unwrap_or(url_slice.len());
-        let token = &url_slice[..url_end];
-        out.push_str(&cogzilla_tiler::deps::io::redact_http_url(token));
-        rest = &url_slice[url_end..];
-    }
-    out.push_str(rest);
-    out
-}
+use cogzilla_tiler::deps::io::redact_urls_in_text;
 
 /// Format a [`ZarrError`] into a safe HTTP JSON `detail` string, ensuring any external URL in
 /// `key`, `chunk_key`, or embedded detail text has credentials and query strings stripped (#914).
@@ -386,28 +345,6 @@ mod tests_mod {
     }
 
     #[test]
-    fn redact_urls_in_text_handles_plain_single_multi_and_delimiters() {
-        // Fast path without "://" returns text verbatim.
-        assert_eq!(redact_urls_in_text("plain error without urls"), "plain error without urls");
-
-        // Credentials, query strings, and fragments stripped inside various delimiters.
-        let raw = "failed reading \"https://ak:sk@cdn.example/a.zarr?sig=123#top\" and (s3+https://u:p@bucket.example/b.zarr?token=xyz), <http://host.example/c?k=v>";
-        let cleaned = redact_urls_in_text(raw);
-        assert!(!cleaned.contains("ak:sk"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("sig=123"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("#top"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("u:p"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("token=xyz"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("k=v"), "cleaned={cleaned}");
-        assert!(cleaned.contains("https://cdn.example/a.zarr"), "cleaned={cleaned}");
-        assert!(cleaned.contains("bucket.example/b.zarr"), "cleaned={cleaned}");
-        assert!(cleaned.contains("http://host.example/c"), "cleaned={cleaned}");
-        // Surrounding punctuation is preserved.
-        assert!(cleaned.contains("\"https://cdn.example/a.zarr\""));
-        assert!(cleaned.contains("), <http://host.example/c>"));
-    }
-
-    #[test]
     fn redact_zarr_error_detail_scrubs_every_arm() {
         let secret_url = "https://alice:hunter2@storage.example/ds.zarr/c/0/0?token=s3cr3t#sec";
         let secret_msg = "upstream https://bob:pw@proxy.example/x?auth=999 failed";
@@ -460,5 +397,100 @@ mod tests_mod {
             assert_eq!(classify_zarr_error(&err), want_class, "wrong class for {err:?}");
             assert_eq!(zarr_error_status(&err), want_status, "wrong status for {err:?}");
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_fixtures {
+    use super::query::ZarrQuery;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) struct TempDirGuard(pub(super) PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) fn make_temp_dir(tag: &str) -> TempDirGuard {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_zarr_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    pub(super) fn parse_zarr_q(qs: &str) -> ZarrQuery {
+        let parsed = crate::http::query::parse_zarr_request(qs);
+        let crate::http::query::FamilyParams::Zarr(zp) = parsed.family else {
+            unreachable!()
+        };
+        ZarrQuery::from_parts(parsed.common, *zp)
+    }
+
+    pub(super) fn zarr_v3_array_meta(
+        shape: &[usize],
+        dtype: &str,
+        dims: &[&str],
+        fill: Value,
+        attrs: Value,
+    ) -> Value {
+        json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": shape,
+            "data_type": dtype,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": fill,
+            "dimension_names": dims,
+            "attributes": attrs
+        })
+    }
+
+    /// Write a consolidated EPSG:4326 Zarr v3 store on `(xs, ys)` with 2D `band` (`vals`).
+    pub(super) fn write_geo_zarr_v3_grid(dir: &Path, xs: &[f64], ys: &[f64], vals: &[f32]) -> String {
+        use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+        let band_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs": "EPSG:4326"}))
+            .coord_f64("x", xs, json!({}))
+            .coord_f64("y", ys, json!({}))
+            .array_meta("band", &[ys.len() as u64, xs.len() as u64], &[ys.len() as u64, xs.len() as u64], "float32", &["y", "x"], json!("NaN"), json!({}))
+            .chunk("band", &[0, 0], band_bytes)
+            .write_to_dir(dir);
+        dir.to_string_lossy().to_string()
+    }
+
+    /// Write a minimal 4×4 geographic (EPSG:4326) Zarr v3 store covering lon [0, 4], lat [0, 4].
+    pub(super) fn write_geo_zarr_v3(dir: &Path, vals: &[f32; 16]) -> String {
+        write_geo_zarr_v3_grid(dir, &[0.5, 1.5, 2.5, 3.5], &[3.5, 2.5, 1.5, 0.5], vals)
+    }
+
+    /// Write a minimal 2×4×4 (time, y, x) geographic Zarr v3 store for temporal_op tests.
+    pub(super) fn write_temporal_zarr_v3(dir: &Path) -> String {
+        use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+        let t_bytes: Vec<u8> = [0_i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vals: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs": "EPSG:4326"}))
+            .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({"units": "days since 2024-01-01"}))
+            .chunk("time", &[0], t_bytes)
+            .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({}))
+            .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({}))
+            .array_meta("band", &[2, 4, 4], &[2, 4, 4], "float32", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("band", &[0, 0, 0], vals)
+            .write_to_dir(dir);
+        dir.to_string_lossy().to_string()
     }
 }

@@ -18,17 +18,16 @@ use std::sync::Arc;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::pgstac_ops::warp_io::{WarpNearestParams, warp_nearest, warp_nearest_f64};
 use cogzilla_tiler::pgstac_ops::{
     AssetSpec, PartSize, StatsPlanesParams, WarpPath, burn_polygon_counts,
     compute_feature_stats_planes, nodata_fits, sample_mosaic_points,
 };
 use common::{
-    TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json, write_zarr_v3_coord_f64,
-    write_zarr_v3_group,
+    TempDir, get, get_ok_json, parse_npy, post_json, test_engine, write_stac_item_json,
+    write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -40,49 +39,27 @@ const ZERO_VAL: u32 = 0;
 /// Write a 3x1 WGS84 `uint32` GeoTIFF covering `[0.0, 0.0, 3.0, 1.0]` with file nodata `7`
 /// and pixels `[16777217, 7, 0]` at pixel centers `(0.5, 0.5)`, `(1.5, 0.5)`, `(2.5, 0.5)`.
 fn write_u32_fixture_cog(path: &Path) {
-    let pixels = [HIGH_VAL, FILE_NODATA, ZERO_VAL];
-    let spec = GeoTiffSpec {
-        width: 3,
-        height: 1,
-        bands: 1,
-        sample: GeoTiffSample::U32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("7"),
-        bbox: [0.0, 0.0, 3.0, 1.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for v in pixels {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    let bytes = GeoTiffBuilder::new(3, 1)
+        .bounds([0.0, 0.0, 3.0, 1.0])
+        .nodata(Some(7.0))
+        .build_raw(1, GeoTiffSample::U32, GeoTiffLayout::Planar, |buf| {
+            for v in [HIGH_VAL, FILE_NODATA, ZERO_VAL] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
     fs::write(path, bytes).expect("write uint32 fixture COG");
 }
 
 /// Write a 3x1 WGS84 `uint16` GeoTIFF covering `[0.0, 0.0, 3.0, 1.0]` with file nodata `7`.
 fn write_u16_fixture_cog(path: &Path) {
-    let pixels: [u16; 3] = [100, 7, 0];
-    let spec = GeoTiffSpec {
-        width: 3,
-        height: 1,
-        bands: 1,
-        sample: GeoTiffSample::U16,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("7"),
-        bbox: [0.0, 0.0, 3.0, 1.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for v in pixels {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    let bytes = GeoTiffBuilder::new(3, 1)
+        .bounds([0.0, 0.0, 3.0, 1.0])
+        .nodata(Some(7.0))
+        .build_raw(1, GeoTiffSample::U16, GeoTiffLayout::Planar, |buf| {
+            for v in [100u16, 7, 0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
     fs::write(path, bytes).expect("write uint16 fixture COG");
 }
 
@@ -130,31 +107,9 @@ fn parse_point_value(resp: &Value, is_mosaic: bool) -> Option<f64> {
 }
 
 fn parse_npy_u32(bytes: &[u8]) -> (Vec<usize>, Vec<u32>) {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must be valid .npy"
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-    assert!(
-        hdr_str.contains("'descr': '<u4'"),
-        "expected <u4 descr in npy header, got: {hdr_str}"
-    );
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("shape end");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().unwrap())
-        .collect();
-    let body = &bytes[10 + hdr_len..];
-    let vals: Vec<u32> = body
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (shape, vals)
+    let npy = parse_npy(bytes);
+    let vals = npy.as_u32();
+    (npy.shape, vals)
 }
 
 #[tokio::test]

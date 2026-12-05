@@ -3,10 +3,9 @@
 //! 1D time, offset-only, combined scale+offset, and independence from data `unscale`).
 
 use crate::common;
-use common::{TempDir, get, test_engine};
-use hyper::StatusCode;
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get_ok_json as get_json, test_engine};
 use serde_json::{Value, json};
-use std::path::Path;
 
 fn i16_le(vals: &[i16]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -14,30 +13,6 @@ fn i16_le(vals: &[i16]) -> Vec<u8> {
 
 fn f32_le(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn f64_le(vals: &[f64]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn write_zarr_v2_file(dir: &Path, rel: &str, bytes: &[u8]) {
-    let p = dir.join(rel);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(p, bytes).unwrap();
-}
-
-async fn get_json(engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>, uri: &str) -> Value {
-    let r = get(engine, uri).await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "GET {uri} failed ({}): {}",
-        r.status,
-        String::from_utf8_lossy(&r.body)
-    );
-    serde_json::from_slice(&r.body).expect("valid JSON response")
 }
 
 /// Issue #1248 reproduction 1:
@@ -52,53 +27,16 @@ async fn issue_1248_packed_longitude_point_and_unscale_independence() {
     // 2x3 grid: lat = [1.5, 0.5], lon = int16 [0, 2, 4] * 0.4 => [0.0, 0.8, 1.6]
     // Variable `v` has raw values [[11, 44, 77], [22, 55, 88]] and data scale_factor=2.0, add_offset=1.0.
     // Variable `v_raw` has raw values [[11, 44, 77], [22, 55, 88]] without data scaling.
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "lon/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lon/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lon"],
-                "standard_name": "longitude",
-                "units": "degrees_east",
-                "scale_factor": 0.4
-            },
-            "lat/.zarray": {
-                "zarr_format": 2, "shape": [2], "chunks": [2],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lat/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lat"],
-                "standard_name": "latitude",
-                "units": "degrees_north"
-            },
-            "v/.zarray": {
-                "zarr_format": 2, "shape": [2, 3], "chunks": [2, 3],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "v/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lat", "lon"]
-            },
-            "v_packed/.zarray": {
-                "zarr_format": 2, "shape": [2, 3], "chunks": [2, 3],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "v_packed/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lat", "lon"],
-                "scale_factor": 2.0,
-                "add_offset": 1.0
-            }
-        }
-    });
-    write_zarr_v2_file(&zdir, ".zmetadata", zmeta.to_string().as_bytes());
-    write_zarr_v2_file(&zdir, "lon/0", &i16_le(&[0, 2, 4]));
-    write_zarr_v2_file(&zdir, "lat/0", &f64_le(&[1.5, 0.5]));
-    write_zarr_v2_file(&zdir, "v/0.0", &f32_le(&[11.0, 44.0, 77.0, 22.0, 55.0, 88.0]));
-    write_zarr_v2_file(&zdir, "v_packed/0.0", &i16_le(&[11, 44, 77, 22, 55, 88]));
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta("lon", &[3], &[3], "<i2", &["lon"], Value::Null, json!({"standard_name": "longitude", "units": "degrees_east", "scale_factor": 0.4}))
+        .chunk("lon", &[0], i16_le(&[0, 2, 4]))
+        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .array_meta("v", &[2, 3], &[2, 3], "<f4", &["lat", "lon"], json!("NaN"), json!({}))
+        .chunk("v", &[0, 0], f32_le(&[11.0, 44.0, 77.0, 22.0, 55.0, 88.0]))
+        .array_meta("v_packed", &[2, 3], &[2, 3], "<i2", &["lat", "lon"], Value::Null, json!({"scale_factor": 2.0, "add_offset": 1.0}))
+        .chunk("v_packed", &[0, 0], i16_le(&[11, 44, 77, 22, 55, 88]))
+        .write_to_dir(&zdir);
 
     let zurl = zdir.to_string_lossy();
     let engine = test_engine();
@@ -138,56 +76,19 @@ async fn issue_1248_packed_time_point_and_timeseries() {
     let tmp = TempDir::new("zarr_1248_time");
     let zdir = tmp.path().join("packed_time.zarr");
 
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "time/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "time/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["time"],
-                "units": "days since 2000-01-01",
-                "scale_factor": 0.5
-            },
-            "lat/.zarray": {
-                "zarr_format": 2, "shape": [2], "chunks": [2],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lat/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lat"],
-                "standard_name": "latitude",
-                "units": "degrees_north"
-            },
-            "lon/.zarray": {
-                "zarr_format": 2, "shape": [2], "chunks": [2],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lon/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lon"],
-                "standard_name": "longitude",
-                "units": "degrees_east"
-            },
-            "v/.zarray": {
-                "zarr_format": 2, "shape": [3, 2, 2], "chunks": [3, 2, 2],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "v/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["time", "lat", "lon"]
-            }
-        }
-    });
-    write_zarr_v2_file(&zdir, ".zmetadata", zmeta.to_string().as_bytes());
-    write_zarr_v2_file(&zdir, "time/0", &i16_le(&[0, 2, 4]));
-    write_zarr_v2_file(&zdir, "lat/0", &f64_le(&[1.5, 0.5]));
-    write_zarr_v2_file(&zdir, "lon/0", &f64_le(&[0.5, 1.5]));
     let mut data = Vec::with_capacity(12);
     data.extend_from_slice(&[11.0; 4]);
     data.extend_from_slice(&[44.0; 4]);
     data.extend_from_slice(&[77.0; 4]);
-    write_zarr_v2_file(&zdir, "v/0.0.0", &f32_le(&data));
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta("time", &[3], &[3], "<i2", &["time"], Value::Null, json!({"units": "days since 2000-01-01", "scale_factor": 0.5}))
+        .chunk("time", &[0], i16_le(&[0, 2, 4]))
+        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .coord_f64("lon", &[0.5, 1.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta("v", &[3, 2, 2], &[3, 2, 2], "<f4", &["time", "lat", "lon"], json!("NaN"), json!({}))
+        .chunk("v", &[0, 0, 0], f32_le(&data))
+        .write_to_dir(&zdir);
 
     let zurl = zdir.to_string_lossy();
     let engine = test_engine();
@@ -246,55 +147,6 @@ async fn issue_1248_offset_only_and_combined_scale_offset_axes() {
     // lon: int16 [0, 1, 2] with add_offset=10.0 (no scale_factor) -> [10.0, 11.0, 12.0]
     // lat: int16 [4, 2] with scale_factor=0.5, add_offset=20.0 -> [22.0, 21.0]
     // level: int16 [0, 2, 4] with scale_factor=2.5, add_offset=100.0 -> [100.0, 105.0, 110.0]
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "level/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "level/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["level"],
-                "scale_factor": 2.5,
-                "add_offset": 100.0
-            },
-            "lat/.zarray": {
-                "zarr_format": 2, "shape": [2], "chunks": [2],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lat/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lat"],
-                "standard_name": "latitude",
-                "units": "degrees_north",
-                "scale_factor": 0.5,
-                "add_offset": 20.0
-            },
-            "lon/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "lon/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["lon"],
-                "standard_name": "longitude",
-                "units": "degrees_east",
-                "add_offset": 10.0
-            },
-            "v/.zarray": {
-                "zarr_format": 2, "shape": [3, 2, 3], "chunks": [3, 2, 3],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "v/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["level", "lat", "lon"]
-            }
-        }
-    });
-    write_zarr_v2_file(&zdir, ".zmetadata", zmeta.to_string().as_bytes());
-    write_zarr_v2_file(&zdir, "level/0", &i16_le(&[0, 2, 4]));
-    write_zarr_v2_file(&zdir, "lat/0", &i16_le(&[4, 2]));
-    write_zarr_v2_file(&zdir, "lon/0", &i16_le(&[0, 1, 2]));
-
     // Value encoding: 100 * level_idx + 10 * lat_idx + lon_idx
     let mut data = Vec::with_capacity(18);
     for l in 0..3 {
@@ -304,7 +156,17 @@ async fn issue_1248_offset_only_and_combined_scale_offset_axes() {
             }
         }
     }
-    write_zarr_v2_file(&zdir, "v/0.0.0", &f32_le(&data));
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta("level", &[3], &[3], "<i2", &["level"], Value::Null, json!({"scale_factor": 2.5, "add_offset": 100.0}))
+        .chunk("level", &[0], i16_le(&[0, 2, 4]))
+        .array_meta("lat", &[2], &[2], "<i2", &["lat"], Value::Null, json!({"standard_name": "latitude", "units": "degrees_north", "scale_factor": 0.5, "add_offset": 20.0}))
+        .chunk("lat", &[0], i16_le(&[4, 2]))
+        .array_meta("lon", &[3], &[3], "<i2", &["lon"], Value::Null, json!({"standard_name": "longitude", "units": "degrees_east", "add_offset": 10.0}))
+        .chunk("lon", &[0], i16_le(&[0, 1, 2]))
+        .array_meta("v", &[3, 2, 3], &[3, 2, 3], "<f4", &["level", "lat", "lon"], json!("NaN"), json!({}))
+        .chunk("v", &[0, 0, 0], f32_le(&data))
+        .write_to_dir(&zdir);
 
     let zurl = zdir.to_string_lossy();
     let engine = test_engine();

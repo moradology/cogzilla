@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
@@ -96,12 +96,48 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, false)).await?
+    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, dst_affine, None, false))
+        .await?
     {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
+}
+
+/// Guard render features that currently require a north-up or axis-aligned grid when `dst_affine`
+/// is a general (south-up, flipped, rotated, or sheared) affine.
+pub(crate) fn check_general_affine_render(
+    aff: cogzilla_raster::Affine2D,
+    req: &BboxRenderRequest<'_>,
+    has_wide_dtype: bool,
+) -> Result<(), TilerError> {
+    let reason = if req.poly_mask.is_some() {
+        Some("polygon masking requires a north-up axis-aligned GeoBox")
+    } else if matches!(req.style, RenderStyle::Dem { .. }) {
+        Some("DEM derivative algorithms require a north-up axis-aligned GeoBox")
+    } else if matches!(req.style, RenderStyle::Pansharpen { .. }) {
+        Some("pansharpen requires a north-up axis-aligned GeoBox")
+    } else if !aff.is_axis_aligned()
+        && !matches!(
+            req.resample,
+            ResampleMode::Nearest
+                | ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos
+        )
+    {
+        Some("footprint resampling requires an axis-aligned GeoBox")
+    } else if matches!(req.format, OutputFormat::NpyF64) && !req.unscale {
+        Some("typed NpyF64 output requires a north-up axis-aligned GeoBox")
+    } else if matches!(req.format, OutputFormat::RawF64) && !req.unscale && has_wide_dtype {
+        Some("exact f64 wide-dtype output requires a north-up axis-aligned GeoBox")
+    } else {
+        None
+    };
+    reason.map_or(Ok(()), |msg| Err(TilerError::NotImplemented(msg.into())))
 }
 
 /// Reserve aggregate working memory once at the request level for a multi-asset render
@@ -250,43 +286,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
     if let Some(aff) = dst_affine {
-        if matches!(bands, RenderStyle::Dem { .. }) {
-            return Err(TilerError::NotImplemented(
-                "DEM derivative algorithms require a north-up axis-aligned GeoBox".into(),
-            ));
-        }
-        if !aff.is_axis_aligned()
-            && matches!(
-                resample,
-                ResampleMode::Average
-                    | ResampleMode::Mode
-                    | ResampleMode::Rms
-                    | ResampleMode::Min
-                    | ResampleMode::Max
-                    | ResampleMode::Med
-                    | ResampleMode::Q1
-                    | ResampleMode::Q3
-                    | ResampleMode::Sum
-                    | ResampleMode::Gauss
-            )
-        {
-            return Err(TilerError::NotImplemented(
-                "footprint resampling requires an axis-aligned GeoBox".into(),
-            ));
-        }
-        if matches!(format, OutputFormat::NpyF64) && !unscale {
-            return Err(TilerError::NotImplemented(
-                "typed NpyF64 output requires a north-up axis-aligned GeoBox".into(),
-            ));
-        }
-        if matches!(format, OutputFormat::RawF64)
-            && !unscale
-            && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64())
-        {
-            return Err(TilerError::NotImplemented(
-                "exact f64 wide-dtype output requires a north-up axis-aligned GeoBox".into(),
-            ));
-        }
+        let has_wide = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
+        check_general_affine_render(aff, &BboxRenderRequest { bbox: *bbox, ..req }, has_wide)?;
     }
     let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
         && !cogs.is_empty()
@@ -418,12 +419,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 }
             }
             if format == OutputFormat::RawF64 {
-                let mut out = BytesMut::with_capacity(vals.len() * 8);
-                for v in vals {
-                    out.put_slice(&v.to_le_bytes());
-                }
                 return Ok(BboxRenderOutput::Bytes(
-                    out.freeze(),
+                    crate::encode::f64_slice_to_le_bytes(&vals),
                     ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ));
             }
@@ -550,9 +547,7 @@ mod tests {
     };
     use cogzilla_proj::{CrsModel, RpcCoeffs};
     use cogzilla_raster::{ComplexMode, SampleType, WorkingMemoryBudget};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
     use crate::ortho::OrthoOptions;
     use crate::plan::{ContourExtractSpec, VectorExtractMode};
@@ -570,21 +565,12 @@ mod tests {
         options: GeoTiffWriteOptions,
     ) -> Vec<u8> {
         assert_eq!(values.len(), bands * (w as usize) * (h as usize));
-        write_geotiff_typed_f64_with_nodata_and_options(
-            values,
-            bands,
-            kind,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options,
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .nodata(nodata)
+            .options(options)
+            .build_typed_f64(kind, bands, values)
     }
 
     fn ramp_values(w: u32, h: u32) -> Vec<f64> {
@@ -1225,7 +1211,7 @@ mod tests {
         assert!(matches!(err, TilerError::Work(_)), "got {err:?}");
 
         // Preleased skips per-call working-memory reservation and succeeds.
-        let bytes = render_same_grid_bbox_preleased(&ctx, std::slice::from_ref(&cog), &req)
+        let bytes = render_same_grid_bbox_preleased(&ctx, std::slice::from_ref(&cog), &req, None)
             .await
             .unwrap();
         assert_eq!(bytes.len(), 4 * 1024 * 1024 * 4);
@@ -1919,7 +1905,7 @@ mod tests {
             height: 4096,
             ..req
         };
-        let err = render_same_grid_bbox_preleased(&ctx, std::slice::from_ref(&cog), &heavy_req)
+        let err = render_same_grid_bbox_preleased(&ctx, std::slice::from_ref(&cog), &heavy_req, None)
             .await
             .unwrap_err();
         assert!(

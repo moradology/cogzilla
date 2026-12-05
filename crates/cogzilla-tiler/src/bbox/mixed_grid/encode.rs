@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat};
+use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -123,12 +123,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             let p = ev.terrain_plane(*band_1based);
             let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
             put_rgb_f32_iter(&mut out, npix, |i| {
-                if p[i].is_nan() {
-                    missing
-                } else {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, p[i]);
-                    [r as f32, g as f32, b as f32]
-                }
+                cogzilla_kernel::terrain_sample_f32(*algorithm, p[i], 255, missing)
             });
             3
         }
@@ -258,22 +253,6 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
     wrap_raw_or_npy(out.freeze(), nb, w, h, format, return_mask)
 }
 
-fn paint_single_plane(
-    rgba: &mut [u8],
-    plane: &[f32],
-    rmin: f32,
-    rmax: f32,
-    colormap: ColormapName,
-    map_color: &impl Fn(f32, f32, f32, ColormapName) -> [u8; 4],
-) {
-    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-    for (i, &v) in plane.iter().enumerate() {
-        if !v.is_nan() {
-            rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(v, rmin, inv, colormap));
-        }
-    }
-}
-
 fn paint_rgb_planes(
     rgba: &mut [u8],
     planes: [&[f32]; 3],
@@ -326,60 +305,30 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
         return_mask,
     } = *params;
     let npix = w * h;
-    let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Complex { .. }
-                | RenderStyle::ComplexCoherence { .. }
-                | RenderStyle::Dem { .. }
-                | RenderStyle::ExprVm { .. }
-                | RenderStyle::Spectral { .. }
-                | RenderStyle::Speckle { .. }
-        )
-    {
-        color_formula.map(|cf| {
-            let mut t = [0u8; 256];
-            for i in 0..256 {
-                let mut px = [i as u8, i as u8, i as u8, 255];
-                cf.apply_buffer_in_place(&mut px, 4);
-                t[i] = px[0];
-            }
-            t
-        })
-    } else {
-        None
-    };
-
-    let map_color = |v: f32, rmin: f32, inv: f32, default_cmap: ColormapName| -> [u8; 4] {
-        if let Some(cmap) = custom_lut {
-            cmap.lookup(v, rmin, inv)
-        } else {
-            let mut idx = ((v - rmin) * inv).clamp(0.0, 255.0) as usize;
-            if let Some(ref cf_lut) = cf_single_lut {
-                idx = cf_lut[idx] as usize;
-            }
-            let [r, g, b] = default_cmap.lut().rgb[idx];
-            [r, g, b, 255]
-        }
+    let colorizer_for = |rescale, colormap| {
+        cogzilla_kernel::ScalarColorizer::new(rescale, colormap, custom_lut, color_formula)
     };
 
     let mut rgba = vec![0u8; npix * 4];
+    let mut formula_applied = false;
     match bands {
-        RenderStyle::SingleBand { band_1based, rescale: (rmin, rmax), colormap }
-        | RenderStyle::Complex { band_1based, rescale: (rmin, rmax), colormap, .. } => {
-            paint_single_plane(&mut rgba, ev.get_plane(*band_1based), *rmin, *rmax, *colormap, &map_color);
+        RenderStyle::SingleBand { band_1based, rescale, colormap }
+        | RenderStyle::Complex { band_1based, rescale, colormap, .. } => {
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, ev.get_plane(*band_1based));
+            formula_applied = true;
         }
-        RenderStyle::ComplexCoherence { rescale: (rmin, rmax), colormap, .. } => {
+        RenderStyle::ComplexCoherence { rescale, colormap, .. } => {
             let p = ev.speckle_outputs.and_then(|s| s.first()).map(|p| &p[..npix]).unwrap_or(&[]);
-            paint_single_plane(&mut rgba, p, *rmin, *rmax, *colormap, &map_color);
+            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
+            formula_applied = true;
         }
-        RenderStyle::Dem { band_1based, rescale: (rmin, rmax), colormap, .. } => {
+        RenderStyle::Dem { band_1based, rescale, colormap, .. } => {
             if let Some(srgba) = ev.dem_shaded_rgba {
                 rgba.copy_from_slice(srgba);
             } else {
                 let p = ev.dem_derived.unwrap_or_else(|| ev.get_plane(*band_1based));
-                paint_single_plane(&mut rgba, p, *rmin, *rmax, *colormap, &map_color);
+                colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
+                formula_applied = true;
             }
         }
         RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } => {
@@ -391,15 +340,25 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
         }
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
-            rgba = cogzilla_kernel::encode_terrain_plane_rgba(
+            // Defer nodata_height fill until after `color_formula` so formulas cannot corrupt
+            // packed nodata elevations.
+            let missing = if color_formula.is_some() {
+                [0; 4]
+            } else {
+                cogzilla_kernel::terrain_missing_rgba(*algorithm)
+            };
+            cogzilla_kernel::write_terrain_plane_rgba(
+                &mut rgba,
                 ev.terrain_plane(*band_1based),
+                None,
                 *algorithm,
+                missing,
             );
         }
         RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {
             let nb = expr.required_bands();
             let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| ev.get_plane(b)).collect();
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+            let colorizer = colorizer_for(*rescale, *colormap);
             let mut vals = [0.0f32; 4];
             for i in 0..npix {
                 let mut nan = false;
@@ -413,12 +372,10 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
                 if !nan {
                     let out_v = expr.eval_slice(&vals[..nb]);
-                    if !out_v.is_nan() {
-                        rgba[i * 4..i * 4 + 4]
-                            .copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
-                    }
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&colorizer.rgba(out_v));
                 }
             }
+            formula_applied = true;
         }
         RenderStyle::LuptonRgb { bands_1based, params } => {
             let (p0, p1, p2) = (
@@ -469,10 +426,10 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             }
         }
         RenderStyle::ExprVm { prog, rescale, colormap } => {
+            let colorizer = colorizer_for(*rescale, *colormap);
             if let Some(outs) = ev.custom_expr_halo_outs {
-                paint_single_plane(&mut rgba, &outs[0][..npix], rescale.0, rescale.1, *colormap, &map_color);
+                colorizer.colorize_into(&mut rgba, &outs[0][..npix]);
             } else {
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| ev.get_plane(b)).collect();
                 let mut vals = [0.0f32; 16];
                 let k = p_refs.len().min(16);
@@ -484,12 +441,10 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                         vals[j] = p_refs[j][i];
                     }
                     let out_v = prog.eval(&vals[..k]);
-                    if !out_v.is_nan() {
-                        rgba[i * 4..i * 4 + 4]
-                            .copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
-                    }
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&colorizer.rgba(out_v));
                 }
             }
+            formula_applied = true;
         }
         RenderStyle::ExprRgb { progs, rescale_min, rescale_max } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
@@ -537,7 +492,9 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
         RenderStyle::Speckle { rescale_min, rescale_max, colormap, .. } => {
             let outs = ev.speckle_outputs.unwrap_or(&[]);
             if outs.len() == 1 {
-                paint_single_plane(&mut rgba, &outs[0][..npix], rescale_min[0], rescale_max[0], *colormap, &map_color);
+                colorizer_for((rescale_min[0], rescale_max[0]), *colormap)
+                    .colorize_into(&mut rgba, &outs[0][..npix]);
+                formula_applied = true;
             } else if outs.len() >= 3 {
                 paint_rgb_planes(&mut rgba, [&outs[0], &outs[1], &outs[2]], *rescale_min, *rescale_max, npix, false);
             } else {
@@ -549,10 +506,13 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
         }
         RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => unreachable!("handled by render_pansharpen_strips / vector pipeline"),
     }
-    if cf_single_lut.is_none()
+    if !formula_applied
         && let Some(cf) = color_formula
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
+        if let Some(fill) = bands.terrain_nodata_fill() {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
+        }
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }
@@ -989,6 +949,16 @@ mod tests {
             0.0,
         );
         assert_eq!(&t_raw[12..16], &[fr, fg, fb, 255]);
+
+        // Color formula modifies valid pixels without corrupting packed nodata_height fill.
+        let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+        let cf_params = VisualEncodeParams {
+            color_formula: Some(&cf),
+            ..base_params
+        };
+        let t_cf = encode_visual_rgba(&ctx, &terrain, &ev, &cf_params).unwrap();
+        assert_ne!(&t_cf[0..4], &t_raw[0..4]);
+        assert_eq!(&t_cf[12..16], &[fr, fg, fb, 255]);
     }
 
     #[test]

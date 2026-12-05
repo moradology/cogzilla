@@ -86,85 +86,12 @@ fn build_stripped_geotiff(
     compression: u16,
     strips: Vec<Vec<u8>>,
 ) -> Vec<u8> {
-    let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
-    let u32_tag = |v: u32| v.to_le_bytes().to_vec();
-    let u16_tag = |v: u16| v.to_le_bytes().to_vec();
-    let f64_vec = |vs: &[f64]| vs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-    let u16_vec = |vs: &[u16]| vs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-
-    let sx = 10.0 / f64::from(width);
-    let sy = 10.0 / f64::from(height);
-    let nstrips = strips.len() as u32;
-    let counts_bytes: Vec<u8> = strips
-        .iter()
-        .flat_map(|s| (s.len() as u32).to_le_bytes())
-        .collect();
-
-    tags.push((256, 4, 1, u32_tag(width)));
-    tags.push((257, 4, 1, u32_tag(height)));
-    tags.push((258, 3, 1, u16_tag(8)));
-    tags.push((259, 3, 1, u16_tag(compression)));
-    tags.push((262, 3, 1, u16_tag(1)));
-    tags.push((273, 4, nstrips, vec![0u8; (nstrips as usize) * 4]));
-    tags.push((277, 3, 1, u16_tag(1)));
-    tags.push((278, 4, 1, u32_tag(rows_per_strip)));
-    tags.push((279, 4, nstrips, counts_bytes));
-    tags.push((284, 3, 1, u16_tag(1)));
-    tags.push((33550, 12, 3, f64_vec(&[sx, sy, 0.0])));
-    tags.push((33922, 12, 6, f64_vec(&[0.0, 0.0, 0.0, 0.0, 10.0, 0.0])));
-    tags.push((
-        34735,
-        3,
-        12,
-        u16_vec(&[1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326]),
-    ));
-    tags.sort_by_key(|t| t.0);
-
-    let ifd_size = 2 + tags.len() * 12 + 4;
-    let mut out = Vec::new();
-    out.extend_from_slice(b"II");
-    out.extend_from_slice(&42u16.to_le_bytes());
-    out.extend_from_slice(&8u32.to_le_bytes());
-
-    let mut data_off = 8 + ifd_size;
-    let mut extra = Vec::new();
-    let mut offsets_extra_pos: Option<usize> = None;
-
-    out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
-    for (tag, ty, cnt, val) in &tags {
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&cnt.to_le_bytes());
-        if val.len() <= 4 {
-            let mut inline = [0u8; 4];
-            inline[..val.len()].copy_from_slice(val);
-            out.extend_from_slice(&inline);
-        } else {
-            if *tag == 273 {
-                offsets_extra_pos = Some(extra.len());
-            }
-            out.extend_from_slice(&(data_off as u32).to_le_bytes());
-            extra.extend_from_slice(val);
-            data_off += val.len();
-        }
-    }
-    out.extend_from_slice(&0u32.to_le_bytes());
-    let extra_base = out.len();
-    out.extend_from_slice(&extra);
-
-    let mut strip_offsets = Vec::with_capacity(strips.len());
-    for s in &strips {
-        strip_offsets.push(out.len() as u32);
-        out.extend_from_slice(s);
-    }
-
-    if let Some(rel) = offsets_extra_pos {
-        let abs = extra_base + rel;
-        for (i, off) in strip_offsets.iter().enumerate() {
-            out[abs + i * 4..abs + (i + 1) * 4].copy_from_slice(&off.to_le_bytes());
-        }
-    }
-    out
+    GeoTiffBuilder::new(width, height)
+        .rows_per_strip(rows_per_strip)
+        .compression(compression)
+        .geo_4326_bbox([0.0, 0.0, 10.0, 10.0])
+        .tiles_bytes(strips)
+        .build()
 }
 
 fn non_constant_tile_256() -> Vec<u8> {

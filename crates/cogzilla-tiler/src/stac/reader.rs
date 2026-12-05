@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::ExprProgram;
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+#[cfg(test)]
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
@@ -13,7 +14,7 @@ use crate::block_store::CogBlockStore;
 use crate::buffer::RasterBuffer;
 use crate::cog::TilerContext;
 use crate::cog_reader::{
-    CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
+    CogReader, raster_buffer_to_statistics,
 };
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
@@ -30,7 +31,7 @@ use crate::stac::item::{
     AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, load_stac_epochs,
     load_stac_item, plan_multi_epoch_stac,
 };
-use crate::stac::multi_asset::{read_mixed_raster_geobox, render_mixed_raster_bbox_with_ortho};
+use crate::stac::multi_asset::read_mixed_raster_geobox;
 use crate::stac::server_helpers::expression_parts;
 use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
@@ -439,25 +440,8 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 product,
                 ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
             ) {
-                let RenderStyle::Vector {
-                    band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
-                } = plan.style
-                else {
-                    unreachable!();
-                };
-                let bands = match math {
-                    Some(prog) => BandSelection::Expr(prog.clone()),
-                    None => BandSelection::Indices(vec![band_1based]),
-                };
-                let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
-                let read_opts = ReadOpts {
-                    bands,
-                    resample: plan.resample,
-                    unscale: plan.unscale,
-                    nodata_override: plan.nodata_override,
-                    return_mask: true,
-                    ortho: plan.ortho.clone(),
-                };
+                let (sample_geobox, read_opts) =
+                    crate::reader::prepare_vector_read(&target_geobox, &plan)?;
                 let buf = read_mixed_raster_geobox(
                     &ctx,
                     &poly,
@@ -467,33 +451,37 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     &read_opts,
                 )
                 .await?;
-                let plane = buf
-                    .band_to_f32(0)
-                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                return encode_vector_grid(
-                    grid_vals,
-                    &crate::cog_reader::EncodeVectorGridParams {
-                        target_geobox: &target_geobox,
-                        clip_bbox: geobox.bounds(),
-                        grid_w: sample_geobox.width,
-                        grid_h: sample_geobox.height,
-                        mode,
-                        spec: &spec,
-                        mvt_buffer,
-                        corner_lattice,
-                        format: &plan.format,
-                        geojson_crs: None,
-                    },
+                return crate::reader::encode_vector_from_buffer(
+                    &buf,
+                    &target_geobox,
+                    geobox.bounds(),
+                    &sample_geobox,
+                    &plan,
                 );
             }
 
-            // Envelope-only polymorphic multi-asset raster paths require a north-up GeoBox.
-            target_grid.require_north_up("StacReader multi-asset render")?;
+            crate::reader::check_geotiff_render_dims(&target_geobox)?;
+            let dst_affine = target_grid.general_affine();
+            let base_req = crate::bbox::BboxRenderRequest {
+                bbox: target_grid.envelope(),
+                dst_crs: &target_geobox.crs,
+                native_preview: false,
+                width: target_geobox.width,
+                height: target_geobox.height,
+                poly_mask: None,
+                style: &plan.style,
+                resample: plan.resample,
+                format: cogzilla_kernel::OutputFormat::RawF32,
+                nodata_override: plan.nodata_override,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: plan.return_mask,
+                unscale: plan.unscale,
+                ortho: &plan.ortho,
+            };
             let out_fmt = match product {
                 // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
                 ValidatedProduct::GeoTiff(gt_opts) => {
-                    crate::reader::check_geotiff_render_dims(&target_geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
                     let all_cogs = poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
                     let raw_style = matches!(
@@ -504,13 +492,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     );
                     let out_sample_type = if all_cogs && raw_style && !plan.unscale {
                         poly.iter()
-                            .filter_map(|a| match a {
-                                StacRasterAsset::Cog(c) => Some(c.index.full_res().sample_type),
-                                #[cfg(feature = "zarr")]
-                                StacRasterAsset::Zarr(_) => None,
-                                #[cfg(not(feature = "zarr"))]
-                                StacRasterAsset::_Phantom(_, never) => match *never {},
-                            })
+                            .filter_map(|a| a.as_cog().map(|c| c.index.full_res().sample_type))
                             .reduce(crate::array_type::wider_type)
                             .unwrap_or(SampleType::Float32)
                     } else {
@@ -527,31 +509,19 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                                 | SampleType::Int64
                                 | SampleType::Float64
                         );
-                    let raw = render_mixed_raster_bbox_with_ortho(
+                    let raw = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
                         &ctx,
                         &poly,
                         &crate::bbox::BboxRenderRequest {
-                            bbox: target_geobox.bounds(),
-                            dst_crs: &target_geobox.crs,
-                            native_preview: false,
-                            width: target_geobox.width,
-                            height: target_geobox.height,
-                            poly_mask: None,
-                            style: &plan.style,
-                            resample: plan.resample,
                             format: if use_wide_f64 {
                                 cogzilla_kernel::OutputFormat::RawF64
                             } else {
                                 cogzilla_kernel::OutputFormat::RawF32
                             },
-                            nodata_override: plan.nodata_override,
-                            custom_lut: None,
-                            color_formula: None,
-                            return_mask: plan.return_mask,
-                            unscale: plan.unscale,
-                            ortho: &plan.ortho,
+                            ..base_req
                         },
                         slot_bands.as_deref(),
+                        dst_affine,
                     )
                     .await?;
                     let nodata = if plan.unscale {
@@ -569,50 +539,31 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                             })
                         })
                     };
-                    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                        width: target_geobox.width,
-                        height: target_geobox.height,
-                        bbox: target_geobox.bounds(),
-                        epsg,
-                        return_mask: plan.return_mask,
-                        options: gt_opts,
-                    };
-                    let tif_bytes = if use_wide_f64 {
-                        let n_px = (target_geobox.width as usize)
-                            .saturating_mul(target_geobox.height as usize);
-                        let vals: Vec<f64> = raw
-                            .as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|c| f64::from_le_bytes(*c))
-                            .collect();
-                        let bands = if n_px > 0 && vals.len() >= n_px {
-                            vals.len() / n_px
-                        } else {
-                            1
-                        };
-                        cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options(
-                            &vals,
-                            bands,
-                            out_sample_type,
-                            nodata,
-                            grid_spec,
-                        )
-                    } else {
-                        write_geotiff_typed_f32_chw_with_options(
+                    return if use_wide_f64 {
+                        Ok(crate::reader::encode_geotiff_f64_chw_output(
+                            &target_geobox,
+                            target_grid.envelope(),
+                            epsg,
                             &raw,
                             out_sample_type,
-                            None,
                             nodata,
-                            |v| v,
-                            grid_spec,
+                            plan.return_mask,
+                            gt_opts,
+                            RenderPath::FusedCpu,
+                        ))
+                    } else {
+                        crate::reader::encode_geotiff_f32_chw_output(
+                            &target_geobox,
+                            target_grid.envelope(),
+                            epsg,
+                            &raw,
+                            out_sample_type,
+                            nodata,
+                            plan.return_mask,
+                            gt_opts,
+                            RenderPath::FusedCpu,
                         )
                     };
-                    return Ok(EncodedOutput {
-                        bytes: tif_bytes,
-                        content_type: "image/tiff; application=geotiff",
-                        path: RenderPath::FusedCpu,
-                    });
                 }
                 ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
                 ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
@@ -649,27 +600,18 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 s
             });
             let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
-            let bytes = render_mixed_raster_bbox_with_ortho(
+            let bytes = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
                 &ctx,
                 &poly,
                 &crate::bbox::BboxRenderRequest {
-                    bbox: target_geobox.bounds(),
-                    dst_crs: &target_geobox.crs,
-                    native_preview: false,
-                    width: target_geobox.width,
-                    height: target_geobox.height,
-                    poly_mask: None,
                     style: eff_style,
-                    resample: plan.resample,
                     format: out_fmt,
-                    nodata_override: plan.nodata_override,
                     custom_lut: plan.custom_colormap.as_ref(),
                     color_formula: plan.color_formula.as_ref(),
-                    return_mask: plan.return_mask,
-                    unscale: plan.unscale,
-                    ortho: &plan.ortho,
+                    ..base_req
                 },
                 slot_bands.as_deref(),
+                dst_affine,
             )
             .await?;
             Ok(EncodedOutput {
@@ -1100,80 +1042,25 @@ mod tests {
         use crate::plan::{ContourExtractSpec, VectorExtractMode};
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
+        use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions};
         use cogzilla_zonal::StatCount;
 
         fn make_cog_f32(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-            let n = (w * h) as usize;
-            let mut raw = Vec::with_capacity(band_vals.len() * n * 4);
-            for &v in band_vals {
-                for _ in 0..n {
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f32_const(band_vals)
         }
 
         fn make_ramp_cog_f32(w: u32, h: u32, bounds: [f64; 4]) -> Vec<u8> {
-            let mut raw = Vec::with_capacity((w * h) as usize * 4);
-            for y in 0..h {
-                for x in 0..w {
-                    let v = (x + y * 2) as f32;
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f32_fn(1, |_, x, y| (x + y * 2) as f32)
         }
 
         fn make_cog_f64(w: u32, h: u32, bounds: [f64; 4], val: f64) -> Vec<u8> {
-            let vals = vec![val; (w * h) as usize];
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &vals,
-                1,
-                SampleType::Float64,
-                None,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f64_const(&[val])
         }
 
         #[cfg(feature = "zarr")]
@@ -1972,34 +1859,13 @@ mod tests {
             .await
             .unwrap();
 
-            let north_up = GeoBox::new(
-                CrsModel::Geographic,
-                cogzilla_raster::Affine2D { a: 0.125, b: 0.0, c: 2.0, d: 0.0, e: -0.125, f: 4.0 },
-                8,
-                8,
-            )
-            .unwrap();
-            let south_up = GeoBox::new(
-                CrsModel::Geographic,
-                cogzilla_raster::Affine2D { a: 0.125, b: 0.0, c: 2.0, d: 0.0, e: 0.125, f: 3.0 },
-                8,
-                8,
-            )
-            .unwrap();
-            let x_flipped = GeoBox::new(
-                CrsModel::Geographic,
-                cogzilla_raster::Affine2D { a: -0.125, b: 0.0, c: 3.0, d: 0.0, e: -0.125, f: 4.0 },
-                8,
-                8,
-            )
-            .unwrap();
-            let rotated = GeoBox::new(
-                CrsModel::Geographic,
-                cogzilla_raster::Affine2D { a: 0.0, b: 0.125, c: 2.0, d: -0.125, e: 0.0, f: 4.0 },
-                8,
-                8,
-            )
-            .unwrap();
+            let geobox_8x8 = |a, b, c, d, e, f| {
+                GeoBox::new(CrsModel::Geographic, cogzilla_raster::Affine2D { a, b, c, d, e, f }, 8, 8).unwrap()
+            };
+            let north_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, -0.125, 4.0);
+            let south_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, 0.125, 3.0);
+            let x_flipped = geobox_8x8(-0.125, 0.0, 3.0, 0.0, -0.125, 4.0);
+            let rotated = geobox_8x8(0.0, 0.125, 2.0, -0.125, 0.0, 4.0);
 
             for corner_lattice in [false, true] {
                 let plan = RenderPlan::new(
@@ -2034,28 +1900,63 @@ mod tests {
                 );
             }
 
-            // Raster render on south-up still returns NotImplemented.
-            let raster_plan = RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 100.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                TilerOutputFormat::Raster(OutputFormat::Png),
+            // All-COG StacReader (including slot_bands remapping) now renders south-up and rotated GeoBoxes.
+            let single_b1 = RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let raster_plan = RenderPlan::new(single_b1.clone(), TilerOutputFormat::Raster(OutputFormat::Png));
+            assert!(reader.render(&south_up, &raster_plan).await.unwrap().bytes.starts_with(b"\x89PNG"));
+
+            // Remapped GeoTIFF on rotated GeoBox preserves exact affine and remapped band 2 (75.0).
+            let gt_plan = RenderPlan::new(single_b1, TilerOutputFormat::GeoTiff(Default::default()));
+            let mut rot_gt_plan = gt_plan.clone();
+            rot_gt_plan.resample = ResampleMode::Nearest;
+            let rot_gt = reader.render(&rotated, &rot_gt_plan).await.unwrap();
+            let gt_store = MemoryByteStore::new();
+            gt_store.insert("mem://rot_stac_out.tif", rot_gt.bytes.to_vec());
+            let gt_ctx = Arc::new(TilerContext::new(gt_store.clone(), 4 * 1024 * 1024));
+            let reopened = gt_ctx.open_cog("mem://rot_stac_out.tif").await.unwrap();
+            let got_aff = reopened.index.full_res().pixel_to_crs;
+            let diffs = [
+                got_aff.a - rotated.affine.a, got_aff.b - rotated.affine.b, got_aff.c - rotated.affine.c,
+                got_aff.d - rotated.affine.d, got_aff.e - rotated.affine.e, got_aff.f - rotated.affine.f,
+            ];
+            assert!(diffs.iter().all(|d| d.abs() < 1e-6), "rotated STAC GeoTIFF affine mismatch: got {got_aff:?}");
+            let rt = CogReader::from_opened(Arc::clone(&gt_ctx), reopened)
+                .read(&north_up, &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() })
+                .await
+                .unwrap();
+            assert!(
+                rt.band_f32_slice(0).unwrap().iter().all(|&v| (v - 75.0).abs() < 1e-4),
+                "reopened rotated STAC GeoTIFF pixels did not match remapped band 2"
             );
-            let err = reader.render(&south_up, &raster_plan).await.unwrap_err();
-            assert!(matches!(err, TilerError::NotImplemented(_)), "got {err:?}");
+
+            // Wide-dtype (Float64) GeoTIFF on south-up returns NotImplemented rather than quantizing.
+            gt_store.insert(
+                "mem://f64.tif",
+                cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+                    .bounds(bounds)
+                    .build_typed_f64_fn(SampleType::Float64, 1, |_, _, _| 1e12),
+            );
+            let f64_cog = gt_ctx.open_cog("mem://f64.tif").await.unwrap();
+            let f64_reader = StacReader::<MemoryByteStore, MemoryByteStore>::from_opened(
+                gt_ctx,
+                reader.item.clone(),
+                vec!["b1".into()],
+                crate::stac::assets::ResolvedAssets::AllCog(vec![f64_cog]),
+                Some(vec![1]),
+                None,
+            );
+            let f64_err = f64_reader.render(&south_up, &rot_gt_plan).await.unwrap_err();
+            assert!(
+                matches!(f64_err, TilerError::NotImplemented(_)),
+                "expected NotImplemented for south-up wide f64 GeoTIFF, got {f64_err:?}"
+            );
 
             // >4096px GeoTIFF request returns BadRequest instead of clamping to a corrupt TIFF.
             let wide = GeoBox::from_bbox_epsg(bounds, 4326, 4100, 2).unwrap();
-            let gt_plan = RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 100.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                TilerOutputFormat::GeoTiff(Default::default()),
-            );
             let err = reader.render(&wide, &gt_plan).await.unwrap_err();
             assert!(
                 matches!(&err, TilerError::BadRequest(msg) if msg.contains("exceed maximum 4096x4096")),

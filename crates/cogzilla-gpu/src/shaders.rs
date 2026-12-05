@@ -150,13 +150,17 @@ mod tests {
                 && !TERRAIN_WGSL.contains("fn linear_to_srgb_ch("),
             "TERRAIN_WGSL must not duplicate sRGB transfer helpers"
         );
-        assert!(
-            !COLORMAP_WGSL.contains("inv_range_254"),
-            "colormap.wgsl must not retain dead inv_range_254 uniform"
-        );
-        assert!(
-            !BATCH_TILE_WGSL.contains("inv_range_254"),
-            "batch_tile.wgsl must not retain dead inv_range_254 uniform"
-        );
+        for (name, wgsl) in [
+            ("colormap.wgsl", COLORMAP_WGSL),
+            ("batch_tile.wgsl", BATCH_TILE_WGSL),
+            ("mosaic.wgsl", MOSAIC_WGSL),
+            ("expr.wgsl", EXPR_WGSL),
+            ("speckle.wgsl", SPECKLE_WGSL),
+        ] {
+            assert!(
+                !wgsl.contains("inv_range_254"),
+                "{name} must not retain dead inv_range_254 uniform"
+            );
+        }
     }
 }

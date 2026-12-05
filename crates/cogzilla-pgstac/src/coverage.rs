@@ -1,25 +1,54 @@
 //! GeoJSON & shared coverage helpers for `cogzilla-pgstac`.
 
-pub(crate) use cogzilla_catalog::coverage::{Coverage, Polygon, Ring, polygons_from_wkb};
+pub(crate) use cogzilla_catalog::coverage::{Coverage, Polygon, polygons_from_wkb};
 pub use cogzilla_catalog::coverage::SampleGrid;
+use cogzilla_raster::geojson::{
+    GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson_geometry,
+};
 use serde_json::Value;
 
 /// The polygons of a GeoJSON `Polygon` or `MultiPolygon`. `None` for any other geometry:
 /// pgSTAC does no coverage arithmetic for those either.
 pub(crate) fn polygons_from_geojson(geometry: &Value) -> Option<Vec<Polygon>> {
-    let ring = |v: &Value| -> Option<Ring> {
-        v.as_array()?
-            .iter()
-            .map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]))
-            .collect()
-    };
-    let polygon = |v: &Value| -> Option<Polygon> { v.as_array()?.iter().map(ring).collect() };
-    let coordinates = geometry.get("coordinates")?;
-    match geometry.get("type")?.as_str()? {
-        "Polygon" => Some(vec![polygon(coordinates)?]),
-        "MultiPolygon" => coordinates.as_array()?.iter().map(polygon).collect(),
-        _ => None,
+    if !matches!(
+        geometry.get("type").and_then(Value::as_str),
+        Some("Polygon" | "MultiPolygon")
+    ) {
+        return None;
     }
+    struct PolyVisitor(Vec<Polygon>);
+    impl GeoJsonVisitor for PolyVisitor {
+        type Error = GeoJsonError;
+
+        fn begin_geometry(&mut self, kind: GeoJsonKind, _count: usize) -> Result<(), GeoJsonError> {
+            if kind == GeoJsonKind::Polygon {
+                self.0.push(Vec::new());
+            }
+            Ok(())
+        }
+
+        fn begin_ring(&mut self, _len: usize) -> Result<(), GeoJsonError> {
+            if let Some(poly) = self.0.last_mut() {
+                poly.push(Vec::new());
+            }
+            Ok(())
+        }
+
+        fn on_xy(&mut self, xy: [f64; 2]) -> Result<(), GeoJsonError> {
+            if let Some(ring) = self.0.last_mut().and_then(|p| p.last_mut()) {
+                ring.push(xy);
+            }
+            Ok(())
+        }
+    }
+    let mut visitor = PolyVisitor(Vec::new());
+    let limits = GeoJsonLimits {
+        max_node_depth: 0,
+        max_collection_levels: Some(0),
+        max_leaves: None,
+    };
+    walk_geojson_geometry(geometry, GeoJsonMode::Strict, limits, &mut visitor).ok()?;
+    Some(visitor.0)
 }
 
 #[cfg(test)]
@@ -54,12 +83,25 @@ mod tests {
         assert_eq!(polys[0][1][1], [4.0, 2.0]);
 
         // Truncated coordinates, missing fields, and non-polygon geometry types return None.
-        assert_eq!(polygons_from_geojson(&json!({"type": "Polygon", "coordinates": [[[1]]]})), None);
-        assert_eq!(polygons_from_geojson(&json!({"type": "Polygon"})), None);
-        assert_eq!(polygons_from_geojson(&json!({"coordinates": []})), None);
+        for bad in [
+            json!({"type": "Polygon", "coordinates": [[[1]]]}),
+            json!({"type": "Polygon"}),
+            json!({"coordinates": []}),
+            json!({"type": "LineString", "coordinates": [[0, 0], [1, 1]]}),
+            json!({
+                "type": "GeometryCollection",
+                "geometries": [{"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}]
+            }),
+        ] {
+            assert_eq!(polygons_from_geojson(&bad), None, "expected None for {bad}");
+        }
         assert_eq!(
-            polygons_from_geojson(&json!({"type": "LineString", "coordinates": [[0, 0], [1, 1]]})),
-            None
+            polygons_from_geojson(&json!({"type": "Polygon", "coordinates": []})),
+            Some(vec![vec![]])
+        );
+        assert_eq!(
+            polygons_from_geojson(&json!({"type": "MultiPolygon", "coordinates": []})),
+            Some(vec![])
         );
     }
 }

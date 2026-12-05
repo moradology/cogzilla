@@ -14,8 +14,9 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
-    query_catalog_windows_with_assets_wgs84, validate_temporal_assets, validate_window_quality_expr,
+    PointWindowAcc, TemporalWindow, check_windows_availability, eval_temporal_window_point,
+    query_catalog_window_with_assets_wgs84, query_catalog_windows_with_assets_wgs84,
+    validate_temporal_assets, validate_window_quality_expr,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -26,7 +27,6 @@ use crate::profile::{
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
-use crate::stac::server_helpers::expression_parts;
 use crate::stac::server_ops::query_cog_point_json;
 
 /// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`, returning
@@ -64,19 +64,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
     let mut failed_assets = Vec::new();
-    let mut ref_bands = None;
     let default_ortho = OrthoOptions::default();
 
     for (w_idx, win) in windows.iter().enumerate() {
-        let method = win.selection;
         let urls = &window_urls[w_idx][..window_urls[w_idx].len().min(64)];
-        if urls.is_empty() {
-            per_win_vals.push(None);
-            continue;
-        }
-        let mut fold: Option<Fold<f64>> = None;
-        let mut raw_nb_opt: Option<usize> = None;
-        let mut any_hit = false;
+        let mut acc = PointWindowAcc::new(win.selection, quality_expr, nodata);
         let mut tracker = SceneErrorTracker::default();
 
         for u in urls {
@@ -116,91 +108,16 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
                 out
             };
-            let nb = sel_vals.len();
-            if nb == 0 {
-                continue;
-            }
-            let f = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands"
-                                .into(),
-                        ));
-                    }
-                    raw_nb_opt = Some(nb);
-                    let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
-                    let mut nf = Fold::<f64>::try_new(method, nb, 1, win_qe)
-                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-                    if let Some(nd) = nodata {
-                        nf = nf.absent_as(nd);
-                    }
-                    fold.insert(nf)
-                }
-            };
-            if raw_nb_opt == Some(nb) {
-                any_hit = true;
-                used_assets.push(format!("t{}:{u}", w_idx + 1));
-                f.add(sel_vals.into_iter(), false);
-                if f.is_done() {
-                    break;
-                }
+            if acc.push(sel_vals)?.record(&mut used_assets, w_idx, u) {
+                break;
             }
         }
-        if !tracker.rendered_any
-            && let Some(err) = tracker.last_err
-        {
-            return Err(err);
-        }
-        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
-        if !any_hit {
-            per_win_vals.push(None);
-            continue;
-        }
-        let res_vals = match fold.and_then(Fold::finish) {
-            Some(sel) => sel.values,
-            None => vec![f64::NAN; raw_nb_opt.unwrap_or(1)],
-        };
-        ref_bands.get_or_insert(res_vals.len());
-        per_win_vals.push(Some(res_vals));
+        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
+        per_win_vals.push(acc.finish());
     }
 
-    if per_win_vals.iter().all(Option::is_none) {
-        return Err(TilerError::NoContent);
-    }
-    let fallback_nb = ref_bands
-        .unwrap_or(if bidx.is_empty() { 1 } else { bidx.len() })
-        .max(1);
-    let mut window_bands = Vec::with_capacity(windows.len());
-    let mut stacked_row: Vec<f64> = Vec::new();
-    for v_opt in per_win_vals {
-        match v_opt {
-            Some(v) => {
-                window_bands.push(v.len());
-                stacked_row.extend_from_slice(&v);
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                stacked_row.resize(stacked_row.len() + fallback_nb, f64::NAN);
-            }
-        }
-    }
-    let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, None)?;
-    let prog = cogzilla_kernel::point_expr::Program::parse(&rewritten, stacked_row.len())
-        .map_err(TilerError::BadRequest)?;
-    let n_parts = prog.len();
-    let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
-    let mut out_json = Vec::with_capacity(n_parts);
-    let mut band_names = Vec::with_capacity(n_parts);
-    for p in 0..n_parts {
-        let val = prog.eval(p, &stacked_row);
-        out_json.push(if val.is_finite() { Value::from(val) } else { Value::Null });
-        band_names.push(format!("b{}", p + 1));
-    }
-    if out_json.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
-        return Err(TilerError::NoContent);
-    }
+    let (out_json, band_names, orig_parts) =
+        eval_temporal_window_point(per_win_vals, expr_raw, None, mode)?;
     Ok((
         json!({
             "coordinates": [x, y],
@@ -325,12 +242,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             used_assets.push(format!("t{}:{asset_url}", w_idx + 1));
             asset_samples.insert(asset_url, mat);
         }
-        if ref_names.is_none()
-            && let Some(err) = tracker.last_err
-        {
-            return Err(err);
-        }
-        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
+        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
 
         let Some(band_names) = ref_names else {
             per_window_mats.push(None);
@@ -541,9 +453,7 @@ mod tests {
     use cogzilla_catalog::catalog::{DatetimeRange, wgs84_bbox_to_3857};
     use cogzilla_catalog::coverage::SampleGrid;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    
 
     #[derive(Clone)]
     struct TimedScene {
@@ -627,28 +537,10 @@ mod tests {
         band_vals: &[f32],
         nodata: Option<f32>,
     ) -> Vec<u8> {
-        let nodata_str = nodata.map(|v| format!("{v}"));
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands: band_vals.len() as u16,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: nodata_str.as_deref(),
-            bbox,
-            epsg: 4326,
-        };
-        write_geotiff(&spec, |buf| {
-            for _ in 0..(width * height) {
-                for &v in band_vals {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        })
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
+            .bounds(bbox)
+            .nodata(nodata.map(f64::from))
+            .build_f32_const(band_vals)
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_zarr::{
@@ -21,7 +21,9 @@ use cogzilla_kernel::ExprProgram;
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
-use cogzilla_io::{ByteBudget, StampedMapEvictTarget, SyncMap};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use cogzilla_io::BroadcastClaim;
+use cogzilla_io::{BroadcastFlight, ByteBudget, StampedMapEvictTarget, SyncMap};
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
 pub const MAX_SKETCH_SAMPLES: usize = 65_536;
@@ -40,53 +42,21 @@ struct CachedSketch {
     stamp: AtomicU64,
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-type SketchResult = Result<Arc<Vec<f64>>, Arc<TilerError>>;
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct InFlightSlot {
-    notify: tokio::sync::Notify,
-    result: std::sync::Mutex<Option<SketchResult>>,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-type InflightCell = Arc<InFlightSlot>;
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct InflightGuard<'a> {
-    map: &'a SyncMap<String, InflightCell>,
-    key: String,
-    cell: InflightCell,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl InflightGuard<'_> {
-    fn complete(self, res: Result<Arc<Vec<f64>>, Arc<TilerError>>) {
-        *self.cell.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-    }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        self.map
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
-        self.cell.notify.notify_waiters();
-    }
+fn sort_finite_sketch(mut vals: Vec<f64>) -> Arc<Vec<f64>> {
+    vals.retain(|v| v.is_finite());
+    vals.sort_by(f64::total_cmp);
+    Arc::new(vals)
 }
 
 /// Process-wide singleflight cache mapping `(dataset_validator, band_or_expr, unscale, nodata)`
 /// to a sorted finite `f64` sketch (`<= 65,536` values).
 pub struct AutoRescaleCache {
     sketches: SyncMap<String, CachedSketch>,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    inflight: SyncMap<String, InflightCell>,
-    clear_epoch: AtomicU64,
-    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` and
-    /// `evict_sources()` (write lock) without touching the warm `get_cached` hit path (#1663).
-    /// Stores a bounded ring of recently evicted source IDs so an in-flight sample cannot
-    /// publish an orphaned sketch after `evict_sources()` runs.
-    publish_lock: std::sync::RwLock<VecDeque<u64>>,
+    flights: Arc<BroadcastFlight<String, Vec<f64>, TilerError>>,
+    /// Bounded ring of recently evicted source IDs so an in-flight sample cannot publish an
+    /// orphaned sketch after [`Self::evict_sources`] runs. Lock order: `flights` -> `evicted_sources`
+    /// -> `sketches`.
+    evicted_sources: std::sync::Mutex<VecDeque<u64>>,
     budget: ByteBudget,
 }
 
@@ -110,41 +80,58 @@ impl AutoRescaleCache {
     }
 
     fn with_capacity(max_sketches: usize) -> Self {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+        let flights = Arc::new(BroadcastFlight::new());
         Self {
             sketches: SyncMap::new(),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            inflight: SyncMap::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(VecDeque::new()),
+            flights,
+            evicted_sources: std::sync::Mutex::new(VecDeque::new()),
             budget: ByteBudget::new(max_sketches.max(1) as u64),
         }
     }
 
     pub fn clear(&self) {
-        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        evicted.clear();
-        self.sketches.clear();
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        self.inflight.clear();
+        self.flights.clear(false, || {
+            self.evicted_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.sketches.clear();
+        });
     }
 
-    fn insert_if_epoch(
+    fn insert_checked_locked(
         &self,
-        start_epoch: u64,
         key: String,
         sorted: Arc<Vec<f64>>,
         source_ids: &[u64],
     ) -> bool {
-        let evicted = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
-            return false;
+        if !source_ids.is_empty() {
+            let evicted = self
+                .evicted_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if source_ids.iter().any(|id| evicted.contains(id)) {
+                return false;
+            }
         }
-        if !source_ids.is_empty() && source_ids.iter().any(|id| evicted.contains(id)) {
-            return false;
-        }
-        self.insert_bounded(key, sorted, source_ids);
+        let ts = self.budget.touch();
+        self.sketches.insert(
+            key,
+            CachedSketch {
+                sorted,
+                source_ids: source_ids.into(),
+                stamp: AtomicU64::new(ts),
+            },
+        );
         true
+    }
+
+    fn evict_if_over_budget(&self) {
+        if (self.sketches.len() as u64) > self.budget.max_bytes() {
+            let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
+            self.budget.evict_to_budget(&target);
+        }
     }
 
     /// Evict only cached rescale sketches whose key references any URI in `uris` (#1224).
@@ -161,17 +148,22 @@ impl AutoRescaleCache {
         if source_ids.is_empty() {
             return;
         }
-        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        for &id in source_ids {
-            if let Some(pos) = evicted.iter().position(|&existing| existing == id) {
-                evicted.remove(pos);
-            } else if evicted.len() >= MAX_EVICTED_SOURCES {
-                evicted.pop_front();
+        self.flights.exclusive(|| {
+            let mut evicted = self
+                .evicted_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &id in source_ids {
+                if let Some(pos) = evicted.iter().position(|&existing| existing == id) {
+                    evicted.remove(pos);
+                } else if evicted.len() >= MAX_EVICTED_SOURCES {
+                    evicted.pop_front();
+                }
+                evicted.push_back(id);
             }
-            evicted.push_back(id);
-        }
-        self.sketches
-            .retain(|_, v| !v.source_ids.iter().any(|id| source_ids.contains(id)));
+            self.sketches
+                .retain(|_, v| !v.source_ids.iter().any(|id| source_ids.contains(id)));
+        });
     }
 
     /// Number of cached sketches.
@@ -188,22 +180,6 @@ impl AutoRescaleCache {
             self.budget.touch_hit(&entry.stamp);
             Arc::clone(&entry.sorted)
         })
-    }
-
-    fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>, source_ids: &[u64]) {
-        let ts = self.budget.touch();
-        self.sketches.insert(
-            key,
-            CachedSketch {
-                sorted,
-                source_ids: source_ids.into(),
-                stamp: AtomicU64::new(ts),
-            },
-        );
-        if (self.sketches.len() as u64) > self.budget.max_bytes() {
-            let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
-            self.budget.evict_to_budget(&target);
-        }
     }
 
     /// Return cached sketch for `key` or coalesce concurrent callers so `sample_fn` executes once.
@@ -241,80 +217,54 @@ impl AutoRescaleCache {
                 if let Some(hit) = self.get_cached(&key) {
                     return Ok(hit);
                 }
-                // Bind flight admission and `start_epoch` under `publish_lock.read()` so `clear()`
-                // (which holds `publish_lock.write()`) can never intervene between admitting the
-                // flight and snapshotting its epoch (#1663).
-                let (cell, is_owner, start_epoch) = {
-                    let _pub_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-                    let epoch = self.clear_epoch.load(Ordering::Acquire);
-                    let (cell, is_owner) = self.inflight.entry_or_insert_with(
-                        key.clone(),
-                        || {
-                            Arc::new(InFlightSlot {
-                                notify: tokio::sync::Notify::new(),
-                                result: std::sync::Mutex::new(None),
-                            })
-                        },
-                        |cell, inserted| (Arc::clone(cell), inserted),
-                    );
-                    (cell, is_owner, epoch)
+                let cell = match self.flights.claim(key.clone(), || self.get_cached(&key)) {
+                    BroadcastClaim::Hit(hit) => return Ok(hit),
+                    BroadcastClaim::Wait(cell) => {
+                        if let Some(res) = self
+                            .flights
+                            .wait(&key, &cell, cogzilla_io::track_upstream_wait)
+                            .await
+                        {
+                            return res.map_err(TilerError::Shared);
+                        }
+                        continue;
+                    }
+                    BroadcastClaim::Owner(cell) => cell,
                 };
-                if is_owner {
-                    let guard = InflightGuard {
-                        map: &self.inflight,
-                        key: key.clone(),
-                        cell: Arc::clone(&cell),
-                    };
-                    let res = sample_fn().await;
-                    return match res {
-                        Ok(mut vals) => {
-                            vals.retain(|v| v.is_finite());
-                            vals.sort_by(f64::total_cmp);
-                            let arc = Arc::new(vals);
-                            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
-                            guard.complete(Ok(Arc::clone(&arc)));
-                            Ok(arc)
+                let guard = self.flights.guard(key.clone(), cell);
+                return match sample_fn().await {
+                    Ok(vals) => {
+                        let arc = sort_finite_sketch(vals);
+                        let inserted = guard
+                            .finish(Ok(Arc::clone(&arc)), |s| {
+                                self.insert_checked_locked(key, Arc::clone(s), source_ids)
+                            })
+                            .unwrap_or(false);
+                        if inserted {
+                            self.evict_if_over_budget();
                         }
-                        Err(e) => {
-                            let shared = Arc::new(e);
-                            guard.complete(Err(Arc::clone(&shared)));
-                            Err(TilerError::Shared(shared))
-                        }
-                    };
-                } else {
-                    let notified = cell.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-
-                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    {
-                        return res.map_err(TilerError::Shared);
+                        Ok(arc)
                     }
-                    let still_same = self
-                        .inflight
-                        .with_value(&key, |c| Arc::ptr_eq(c, &cell))
-                        .unwrap_or(false);
-                    if still_same {
-                        let _upstream_wait = cogzilla_io::track_upstream_wait();
-                        notified.await;
+                    Err(e) => {
+                        let shared = Arc::new(e);
+                        guard.finish(Err(Arc::clone(&shared)), |_| {});
+                        Err(TilerError::Shared(shared))
                     }
-                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    {
-                        return res.map_err(TilerError::Shared);
-                    }
-                    // Owner cancelled or cache cleared before result: retry.
-                }
+                };
             }
         }
 
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-            let mut vals = sample_fn().await?;
-            vals.retain(|v| v.is_finite());
-            vals.sort_by(f64::total_cmp);
-            let arc = Arc::new(vals);
-            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
+            let start_epoch = self.flights.epoch();
+            let arc = sort_finite_sketch(sample_fn().await?);
+            let mut inserted = false;
+            self.flights.if_epoch(start_epoch, || {
+                inserted = self.insert_checked_locked(key, Arc::clone(&arc), source_ids);
+            });
+            if inserted {
+                self.evict_if_over_budget();
+            }
             Ok(arc)
         }
     }
@@ -686,7 +636,7 @@ mod key_tests {
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
@@ -838,7 +788,8 @@ mod tests {
     fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
         let cache = AutoRescaleCache::with_capacity(4);
         for name in ["s_a", "s_b", "s_c", "s_d"] {
-            cache.insert_bounded(name.into(), Arc::new(vec![1.0, 2.0]), &[]);
+            cache.insert_checked_locked(name.into(), Arc::new(vec![1.0, 2.0]), &[]);
+            cache.evict_if_over_budget();
         }
         assert_eq!(cache.len(), 4);
 
@@ -846,7 +797,8 @@ mod tests {
         assert!(cache.get_cached("s_a").is_some());
 
         // Inserting s_e past capacity evicts cold s_b while preserving hot s_a and new s_e.
-        cache.insert_bounded("s_e".into(), Arc::new(vec![3.0, 4.0]), &[]);
+        cache.insert_checked_locked("s_e".into(), Arc::new(vec![3.0, 4.0]), &[]);
+        cache.evict_if_over_budget();
         assert!(cache.len() <= 4);
         assert!(cache.get_cached("s_b").is_none());
         assert!(cache.get_cached("s_a").is_some());

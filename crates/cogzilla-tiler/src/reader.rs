@@ -294,8 +294,198 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
 /// over a clamped pixel buffer.
 pub(crate) const MAX_GEOTIFF_RENDER_DIM: u32 = 4096;
 
-/// Reject GeoTIFF render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
+/// Classify `plan` into a [`ValidatedProduct`] and validate + pad `geobox` by `plan.buffer_px`.
+pub(crate) fn prepare_render_target(
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<(crate::output::product::ValidatedProduct, GeoBox), TilerError> {
+    let product = crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
+    let padded =
+        crate::plan::grid::ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+    crate::plan::grid::ValidatedGrid::try_new(&padded)?;
+    Ok((product, padded))
+}
+
+/// Encode raw little-endian CHW `f32` bytes into a GeoTIFF [`EncodedOutput`], preserving
+/// affine georeferencing from `geobox.affine`.
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_geotiff_f32_chw_output(
+    geobox: &GeoBox,
+    bbox: [f64; 4],
+    epsg: u16,
+    raw: &[u8],
+    sample_type: cogzilla_raster::SampleType,
+    nodata: Option<f64>,
+    return_mask: bool,
+    options: GeoTiffWriteOptions,
+    path: RenderPath,
+) -> Result<EncodedOutput, TilerError> {
+    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
+        width: geobox.width,
+        height: geobox.height,
+        bbox,
+        epsg,
+        return_mask,
+        options,
+    };
+    let plane_bytes = (geobox.width as usize)
+        .saturating_mul(geobox.height as usize)
+        .saturating_mul(4);
+    if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
+        return Err(TilerError::BadRequest(format!(
+            "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
+            raw.len(),
+            geobox.width,
+            geobox.height
+        )));
+    }
+    let aff = geobox.affine;
+    let bytes = cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options(
+        raw,
+        sample_type,
+        None,
+        nodata,
+        |v| v,
+        grid_spec,
+        [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
+    )
+    .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
+    Ok(EncodedOutput {
+        bytes,
+        content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
+        path,
+    })
+}
+
+/// Encode raw little-endian CHW `f64` bytes into a typed GeoTIFF [`EncodedOutput`].
+#[cfg(feature = "stac")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_geotiff_f64_chw_output(
+    geobox: &GeoBox,
+    bbox: [f64; 4],
+    epsg: u16,
+    raw: &[u8],
+    sample_type: cogzilla_raster::SampleType,
+    nodata: Option<f64>,
+    return_mask: bool,
+    options: GeoTiffWriteOptions,
+    path: RenderPath,
+) -> EncodedOutput {
+    let n_px = (geobox.width as usize).saturating_mul(geobox.height as usize);
+    let vals: Vec<f64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    let bands = if n_px > 0 && vals.len() >= n_px {
+        vals.len() / n_px
+    } else {
+        1
+    };
+    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
+        width: geobox.width,
+        height: geobox.height,
+        bbox,
+        epsg,
+        return_mask,
+        options,
+    };
+    let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options(
+        &vals,
+        bands,
+        sample_type,
+        nodata,
+        grid_spec,
+    );
+    EncodedOutput {
+        bytes,
+        content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
+        path,
+    }
+}
+
+/// Prepare the sampling [`GeoBox`] and [`ReadOpts`] for a `RenderStyle::Vector` request.
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "mosaic"),
+    feature = "stac"
+))]
+pub(crate) fn prepare_vector_read(
+    target_geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<(GeoBox, ReadOpts), TilerError> {
+    let RenderStyle::Vector {
+        band_1based,
+        ref math,
+        mode,
+        corner_lattice,
+        ..
+    } = plan.style
+    else {
+        unreachable!("prepare_vector_read called with non-Vector RenderStyle");
+    };
+    let bands = match math {
+        Some(prog) => BandSelection::Expr(prog.clone()),
+        None => BandSelection::Indices(vec![band_1based]),
+    };
+    let sample_geobox =
+        crate::cog_reader::vector_sample_geobox(target_geobox, mode, corner_lattice)?;
+    let read_opts = ReadOpts {
+        bands,
+        resample: plan.resample,
+        unscale: plan.unscale,
+        nodata_override: plan.nodata_override,
+        return_mask: true,
+        ortho: plan.ortho.clone(),
+    };
+    Ok((sample_geobox, read_opts))
+}
+
+/// Encode a single-band [`RasterBuffer`] into MVT / GeoJSON vector output for `plan`.
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "mosaic"),
+    feature = "stac"
+))]
+pub(crate) fn encode_vector_from_buffer(
+    buf: &RasterBuffer,
+    target_geobox: &GeoBox,
+    clip_bbox: [f64; 4],
+    sample_geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<EncodedOutput, TilerError> {
+    let RenderStyle::Vector {
+        mode,
+        spec,
+        mvt_buffer,
+        corner_lattice,
+        ..
+    } = plan.style
+    else {
+        unreachable!("encode_vector_from_buffer called with non-Vector RenderStyle");
+    };
+    let plane = buf
+        .band_to_f32(0)
+        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+    crate::cog_reader::encode_vector_grid(
+        grid_vals,
+        &crate::cog_reader::EncodeVectorGridParams {
+            target_geobox,
+            clip_bbox,
+            grid_w: sample_geobox.width,
+            grid_h: sample_geobox.height,
+            mode,
+            spec: &spec,
+            mvt_buffer,
+            corner_lattice,
+            format: &plan.format,
+            geojson_crs: None,
+        },
+    )
+}
+
+/// Reject render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
 pub(crate) fn check_geotiff_render_dims(geobox: &GeoBox) -> Result<(), TilerError> {
     if geobox.width > MAX_GEOTIFF_RENDER_DIM || geobox.height > MAX_GEOTIFF_RENDER_DIM {
         return Err(TilerError::BadRequest(format!(
@@ -346,61 +536,11 @@ fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, 
 }
 
 fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, count: usize) {
-    match planes {
-        RasterPlanes::Bool(v) => {
-            for &b in v.iter().take(count) {
-                out.extend_from_slice(&[u8::from(b != 0)]);
-            }
-        }
-        RasterPlanes::U8(v) => out.extend_from_slice(&v[..count.min(v.len())]),
-        RasterPlanes::I8(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U16(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I16(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U32(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I32(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F32(s) => {
-            for &x in s.as_slice().iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F16(_)
-        | RasterPlanes::ComplexF32(_)
-        | RasterPlanes::ComplexF64(_) => {}
+    if !matches!(
+        planes,
+        RasterPlanes::F16(_) | RasterPlanes::ComplexF32(_) | RasterPlanes::ComplexF64(_)
+    ) {
+        planes.write_le_bytes(out, count);
     }
 }
 
@@ -904,8 +1044,7 @@ mod tests {
     use cogzilla_kernel::{ColormapName, ResampleMode};
     use cogzilla_proj::CrsModel;
 
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use crate::buffer::{BandMeta, RasterMask, RasterPlanes, RasterStorage};
     use crate::cog::TilerContext;
     use crate::cog_reader::CogReader;
@@ -913,31 +1052,9 @@ mod tests {
     use crate::plan::TilerOutputFormat;
 
     fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
-        let w = 32u32;
-        let h = 32u32;
-        let mut raw = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v = (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox: [-123.0, 37.0, -122.0, 38.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(32, 32)
+            .bounds([-123.0, 37.0, -122.0, 38.0])
+            .build_f32_fn(1, |_, x, y| (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0)
     }
 
     fn geotiff_single_band_plan() -> RenderPlan {
@@ -1302,10 +1419,6 @@ mod tests {
     async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encode_raster_buffer() {
         use std::sync::Arc;
         use cogzilla_io::MemoryByteStore;
-        use cogzilla_raster::SampleType;
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
         use crate::cog::TilerContext;
         use crate::cog_reader::CogReader;
 
@@ -1313,21 +1426,7 @@ mod tests {
         assert_ne!(f64::from(precise as f32).to_bits(), precise.to_bits());
 
         let vals = vec![precise, precise + 1.0, precise + 2.0, precise + 3.0];
-        let cog_bytes = write_geotiff_typed_f64_with_nodata_and_options(
-            &vals,
-            1,
-            SampleType::Float64,
-            None,
-            GeoTiffGridSpec {
-                width: 2,
-                height: 2,
-                bbox: [0.0, 0.0, 2.0, 2.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+        let cog_bytes = GeoTiffBuilder::new(2, 2).build_f64_planes(std::slice::from_ref(&vals));
 
         let store = MemoryByteStore::new();
         store.insert("mem://precise_f64.tif", cog_bytes);

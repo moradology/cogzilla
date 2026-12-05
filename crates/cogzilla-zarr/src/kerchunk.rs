@@ -280,37 +280,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
 }
 
 impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
-    fn has_decoded_chunk_cache(&self) -> bool {
-        self.inner.has_decoded_chunk_cache()
-    }
-
-    fn decoded_chunk_generation(&self) -> u64 {
-        self.inner.decoded_chunk_generation()
-    }
-
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk(key)
-    }
-
-    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk_at(key, generation)
-    }
-
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        self.inner.put_decoded_chunk(key, bytes);
-    }
-
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        self.inner.put_decoded_chunk_at(key, generation, bytes);
-    }
-
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get(key)
-    }
-
+    crate::impl_store_forwarding!(inner; decoded_cache, resolved_key, external_io);
     crate::impl_resolved_reads!();
 
     fn list_dir<'a>(
@@ -324,30 +294,6 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
-    }
-
-    fn is_remote_store(&self) -> bool {
-        self.inner.is_remote_store()
-    }
-
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        self.inner.check_external_uri(uri)
-    }
-
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.inner.get_external_ranges(uri, ranges)
-    }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get_external_object(uri, max_bytes)
     }
 }
 
@@ -529,51 +475,28 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Za
         return Ok(trimmed.to_string());
     }
 
-    // Separate target query/fragment so normalization touches path only.
+    if let Some(base) = cogzilla_raster::uri::classify_uri_base(manifest_uri)
+        && let Some(resolved) = cogzilla_raster::uri::resolve_against_base(base, trimmed)
+    {
+        return Ok(resolved);
+    }
+
+    // Relative local filesystem manifest path: resolve relative to parent directory.
     let (target_path, target_suffix) = match trimmed.find(['?', '#']) {
         Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
         None => (trimmed, ""),
     };
-
-    // Strip any query/fragment on the manifest URL before deriving its directory base.
     let manifest_base = manifest_uri
         .split(['?', '#'])
         .next()
         .unwrap_or(manifest_uri)
         .trim();
-
-    if let Some(scheme_end) = manifest_base.find("://") {
-        let after_scheme = &manifest_base[scheme_end + 3..];
-        let scheme_and_slash = &manifest_base[..scheme_end + 3];
-        if let Some(first_slash) = after_scheme.find('/') {
-            let authority = &after_scheme[..first_slash];
-            let path_part = &after_scheme[first_slash + 1..];
-            let dir_part = match path_part.rfind('/') {
-                Some(idx) => &path_part[..idx],
-                None => "",
-            };
-            let normalized = normalize_rel_segments(dir_part, target_path, true);
-            return Ok(format!(
-                "{scheme_and_slash}{authority}/{normalized}{target_suffix}"
-            ));
-        } else {
-            let normalized = normalize_rel_segments("", target_path, true);
-            return Ok(format!("{manifest_base}/{normalized}{target_suffix}"));
-        }
-    }
-
-    // Local filesystem manifest path: resolve relative to parent directory.
     let parent = match manifest_base.rfind('/') {
         Some(idx) => &manifest_base[..=idx],
         None => "",
     };
-    let is_abs = parent.starts_with('/');
-    let norm = normalize_rel_segments(parent.trim_matches('/'), target_path, is_abs);
-    if is_abs {
-        Ok(format!("/{norm}{target_suffix}"))
-    } else {
-        Ok(format!("{norm}{target_suffix}"))
-    }
+    let norm = normalize_rel_segments(parent.trim_matches('/'), target_path, false);
+    Ok(format!("{norm}{target_suffix}"))
 }
 
 use cogzilla_raster::text::normalize_path_segments as normalize_rel_segments;

@@ -20,10 +20,13 @@ pub struct GeoTiffBuilder {
     gdal_metadata: Option<String>,
     colormap: Option<Vec<u16>>,
     tiled: Option<(u32, u32)>,
+    rows_per_strip: Option<u32>,
     scale: Option<[f64; 3]>,
     tiepoints: Vec<f64>,
     geokeys: Vec<u16>,
     rpc: Option<Vec<f64>>,
+    new_subfile_type: Option<u32>,
+    overviews: Vec<GeoTiffBuilder>,
     ifd_at_tail: Option<usize>,
     blocks: Vec<Vec<u8>>,
     repeat_block_count: Option<usize>,
@@ -46,10 +49,13 @@ impl GeoTiffBuilder {
             gdal_metadata: None,
             colormap: None,
             tiled: None,
+            rows_per_strip: None,
             scale: None,
             tiepoints: Vec::new(),
             geokeys: Vec::new(),
             rpc: None,
+            new_subfile_type: None,
+            overviews: Vec::new(),
             ifd_at_tail: None,
             blocks: Vec::new(),
             repeat_block_count: None,
@@ -68,6 +74,15 @@ impl GeoTiffBuilder {
     pub fn gdal_metadata(mut self, s: impl Into<String>) -> Self { self.gdal_metadata = Some(s.into()); self }
     pub fn colormap(mut self, cm: Vec<u16>) -> Self { self.photometric = 3; self.colormap = Some(cm); self }
     pub fn tiled(mut self, tw: u32, th: u32) -> Self { self.tiled = Some((tw, th)); self }
+    pub fn rows_per_strip(mut self, rps: u32) -> Self { self.rows_per_strip = Some(rps); self }
+    pub fn new_subfile_type(mut self, ty: u32) -> Self { self.new_subfile_type = Some(ty); self }
+    pub fn overview(mut self, mut ovr: GeoTiffBuilder) -> Self {
+        if ovr.new_subfile_type.is_none() {
+            ovr.new_subfile_type = Some(1);
+        }
+        self.overviews.push(ovr);
+        self
+    }
     pub fn ifd_at_tail(mut self, min_pad: usize) -> Self { self.ifd_at_tail = Some(min_pad); self }
     pub fn rpc(mut self, coeffs: Vec<f64>) -> Self { self.rpc = Some(coeffs); self }
 
@@ -130,7 +145,23 @@ impl GeoTiffBuilder {
         self
     }
 
-    pub fn build(self) -> Vec<u8> {
+    pub fn build(mut self) -> Vec<u8> {
+        let overviews = std::mem::take(&mut self.overviews);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let mut next_ptr = self.write_ifd(&mut buf, 4);
+        for ovr in overviews {
+            next_ptr = ovr.write_ifd(&mut buf, next_ptr);
+        }
+        buf
+    }
+
+    fn write_ifd(self, buf: &mut Vec<u8>, prev_ifd_ptr_pos: usize) -> usize {
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
         // Each tag is (tag_id, tiff_type, count, raw_value_bytes).
         let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
         let u32_tag = |v: u32| v.to_le_bytes().to_vec();
@@ -139,6 +170,9 @@ impl GeoTiffBuilder {
         let f64_vec = |vs: &[f64]| vs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         let u16_vec = |vs: &[u16]| vs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
 
+        if let Some(nst) = self.new_subfile_type {
+            tags.push((254, 4, 1, u32_tag(nst)));
+        }
         tags.push((256, 4, 1, u32_tag(self.width)));
         tags.push((257, 4, 1, u32_tag(self.height)));
         tags.push((258, 3, u32::from(self.bands), u16_rep(self.bps, self.bands)));
@@ -190,7 +224,7 @@ impl GeoTiffBuilder {
             tags.push((323, 4, 1, u32_tag(th)));
             (324u16, 325u16)
         } else {
-            tags.push((278, 4, 1, u32_tag(self.height)));
+            tags.push((278, 4, 1, u32_tag(self.rows_per_strip.unwrap_or(self.height))));
             (273u16, 279u16)
         };
         let counts_bytes: Vec<u8> = if let Some(n) = self.repeat_block_count {
@@ -204,10 +238,6 @@ impl GeoTiffBuilder {
         tags.sort_by_key(|t| t.0);
 
         let ifd_size = 2 + tags.len() * 12 + 4;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
 
         let write_ifd_and_ool = |buf: &mut Vec<u8>, ifd_pos: usize, tags: &[(u16, u16, u32, Vec<u8>)]| {
             let mut ifd = Vec::with_capacity(ifd_size);
@@ -230,7 +260,7 @@ impl GeoTiffBuilder {
             buf[ifd_pos..ifd_pos + ifd_size].copy_from_slice(&ifd);
         };
 
-        if let Some(min_pad) = self.ifd_at_tail {
+        let ifd_pos = if let Some(min_pad) = self.ifd_at_tail {
             let mut block_offs = Vec::with_capacity(self.blocks.len());
             for blk in &self.blocks {
                 block_offs.push(buf.len() as u32);
@@ -242,12 +272,15 @@ impl GeoTiffBuilder {
             let offs_bytes: Vec<u8> = block_offs.iter().flat_map(|o| o.to_le_bytes()).collect();
             tags.iter_mut().find(|t| t.0 == off_tag).unwrap().3 = offs_bytes;
             let ifd_pos = buf.len();
-            buf[4..8].copy_from_slice(&(ifd_pos as u32).to_le_bytes());
+            buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4]
+                .copy_from_slice(&(ifd_pos as u32).to_le_bytes());
             buf.resize(ifd_pos + ifd_size, 0);
-            write_ifd_and_ool(&mut buf, ifd_pos, &tags);
+            write_ifd_and_ool(buf, ifd_pos, &tags);
+            ifd_pos
         } else {
-            let ifd_pos = 8usize;
-            buf[4..8].copy_from_slice(&(ifd_pos as u32).to_le_bytes());
+            let ifd_pos = buf.len();
+            buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4]
+                .copy_from_slice(&(ifd_pos as u32).to_le_bytes());
             buf.resize(ifd_pos + ifd_size, 0);
             // Reserve OOL space first by computing total OOL size so block offsets are exact.
             let ool_size: usize = tags.iter().map(|(_, _, _, r)| if r.len() > 4 { r.len() } else { 0 }).sum();
@@ -259,29 +292,24 @@ impl GeoTiffBuilder {
                 }
             } else {
                 for blk in &self.blocks {
-                    offs_bytes.extend_from_slice(&cur_block_off.to_le_bytes());
+                    let off = if blk.is_empty() { 0u32 } else { cur_block_off };
+                    offs_bytes.extend_from_slice(&off.to_le_bytes());
                     cur_block_off += blk.len() as u32;
                 }
             }
             tags.iter_mut().find(|t| t.0 == off_tag).unwrap().3 = offs_bytes;
-            write_ifd_and_ool(&mut buf, ifd_pos, &tags);
+            write_ifd_and_ool(buf, ifd_pos, &tags);
             for blk in &self.blocks {
                 buf.extend_from_slice(blk);
             }
-        }
-        buf
+            ifd_pos
+        };
+        ifd_pos + ifd_size - 4
     }
 
     pub fn write(self, path: &Path) {
         fs::write(path, self.build()).unwrap();
     }
-}
-
-fn push_tiff_tag(buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32) {
-    buf.extend_from_slice(&tag.to_le_bytes());
-    buf.extend_from_slice(&ty.to_le_bytes());
-    buf.extend_from_slice(&count.to_le_bytes());
-    buf.extend_from_slice(&val.to_le_bytes());
 }
 
 fn epsg_geokeys(epsg: u16) -> [u16; 16] {
@@ -383,134 +411,43 @@ pub fn write_tiled_f32_cog(
     val_at: impl Fn(u32, u32) -> f32,
     ovr: Option<(u32, u32, f32)>,
 ) {
-    let Grid4326 {
-        width,
-        height,
-        origin_lon,
-        origin_lat,
-        px_w,
-        px_h,
-    } = grid;
-    let (tile_w, tile_h) = tile_size;
-    let mut out = Vec::new();
-    out.extend_from_slice(b"II");
-    out.extend_from_slice(&42u16.to_le_bytes());
-    out.extend_from_slice(&8u32.to_le_bytes());
-
-    let append_ifd = |out: &mut Vec<u8>,
-                      w: u32,
-                      h: u32,
-                      tw: u32,
-                      th: u32,
-                      sx: f64,
-                      sy: f64,
-                      is_ovr: bool,
-                      fill_fn: &dyn Fn(u32, u32) -> f32,
-                      patch_pos: Option<usize>| {
-        if let Some(pos) = patch_pos {
-            let cur = out.len() as u32;
-            out[pos..pos + 4].copy_from_slice(&cur.to_le_bytes());
-        }
-        let ntx = w.div_ceil(tw);
-        let nty = h.div_ceil(th);
-        let num_tiles = (ntx * nty) as usize;
-        let tile_bytes = (tw * th * 4) as usize;
-        let ifd_start = out.len() as u32;
-        let num_tags: u16 = if is_ovr { 13 } else { 15 };
-        let extra_start = ifd_start + 2 + u32::from(num_tags) * 12 + 4;
-        let offsets_off = extra_start;
-        let counts_off = offsets_off + (num_tiles as u32) * 4;
-        let (scale_off, tie_off, geokey_off, data_start) = if is_ovr {
-            (0u32, 0u32, 0u32, counts_off + (num_tiles as u32) * 4)
-        } else {
-            let s = counts_off + (num_tiles as u32) * 4;
-            let t = s + 24;
-            let g = t + 48;
-            (s, t, g, g + 32)
-        };
-
-        out.extend_from_slice(&num_tags.to_le_bytes());
-        if is_ovr {
-            push_tiff_tag(out, 254, 4, 1, 1);
-        }
-        push_tiff_tag(out, 256, 4, 1, w);
-        push_tiff_tag(out, 257, 4, 1, h);
-        push_tiff_tag(out, 258, 3, 1, 32);
-        push_tiff_tag(out, 259, 3, 1, 1);
-        push_tiff_tag(out, 262, 3, 1, 1);
-        push_tiff_tag(out, 277, 3, 1, 1);
-        push_tiff_tag(out, 284, 3, 1, 1);
-        push_tiff_tag(out, 322, 4, 1, tw);
-        push_tiff_tag(out, 323, 4, 1, th);
-        push_tiff_tag(out, 324, 4, num_tiles as u32, if num_tiles == 1 { data_start } else { offsets_off });
-        push_tiff_tag(out, 325, 4, num_tiles as u32, if num_tiles == 1 { tile_bytes as u32 } else { counts_off });
-        push_tiff_tag(out, 339, 3, 1, 3);
-        if !is_ovr {
-            push_tiff_tag(out, 33550, 12, 3, scale_off);
-            push_tiff_tag(out, 33922, 12, 6, tie_off);
-            push_tiff_tag(out, 34735, 3, 16, geokey_off);
-        }
-        let next_ifd_pos = out.len();
-        out.extend_from_slice(&0u32.to_le_bytes());
-
-        let mut cur_off = data_start;
-        let mut tile_offsets = Vec::with_capacity(num_tiles);
-        let mut tile_counts = Vec::with_capacity(num_tiles);
-        let mut payloads = Vec::with_capacity(num_tiles * tile_bytes);
+    let build_tiles = |w: u32, h: u32, tw: u32, th: u32, fill: &dyn Fn(u32, u32) -> f32| -> Vec<Vec<u8>> {
+        let (ntx, nty) = (w.div_ceil(tw), h.div_ceil(th));
+        let mut tiles = Vec::with_capacity((ntx * nty) as usize);
         for ty in 0..nty {
             for tx in 0..ntx {
-                tile_offsets.push(cur_off);
-                tile_counts.push(tile_bytes as u32);
-                cur_off += tile_bytes as u32;
+                let mut tile = Vec::with_capacity((tw * th * 4) as usize);
                 for py in 0..th {
                     for px in 0..tw {
-                        let gx = tx * tw + px;
-                        let gy = ty * th + py;
-                        let v = if gx < w && gy < h { fill_fn(gx, gy) } else { f32::NAN };
-                        payloads.extend_from_slice(&v.to_le_bytes());
+                        let (gx, gy) = (tx * tw + px, ty * th + py);
+                        let v = if gx < w && gy < h { fill(gx, gy) } else { f32::NAN };
+                        tile.extend_from_slice(&v.to_le_bytes());
                     }
                 }
+                tiles.push(tile);
             }
         }
-        for o in tile_offsets {
-            out.extend_from_slice(&o.to_le_bytes());
-        }
-        for c in tile_counts {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
-        if !is_ovr {
-            for v in [sx, sy, 0.0_f64] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [0.0, 0.0, 0.0, origin_lon, origin_lat, 0.0_f64] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for g in epsg_geokeys(4326) {
-                out.extend_from_slice(&g.to_le_bytes());
-            }
-        }
-        out.extend_from_slice(&payloads);
-        next_ifd_pos
+        tiles
     };
 
-    let next_patch = append_ifd(
-        &mut out, width, height, tile_w, tile_h, px_w, px_h, false, &val_at, None,
-    );
+    let (tile_w, tile_h) = tile_size;
+    let mut b = GeoTiffBuilder::new(grid.width, grid.height)
+        .bps(32)
+        .sample_format(3)
+        .tiled(tile_w, tile_h)
+        .geo_4326_xy(grid.origin_lon, grid.origin_lat, grid.px_w, grid.px_h)
+        .tiles_bytes(build_tiles(grid.width, grid.height, tile_w, tile_h, &val_at));
     if let Some((ow, oh, ovr_val)) = ovr {
-        let _ = append_ifd(
-            &mut out,
-            ow,
-            oh,
-            (ow / 2).clamp(16, tile_w),
-            (oh / 2).clamp(16, tile_h),
-            px_w * (width as f64 / ow as f64),
-            px_h * (height as f64 / oh as f64),
-            true,
-            &|_, _| ovr_val,
-            Some(next_patch),
+        let (otw, oth) = ((ow / 2).clamp(16, tile_w), (oh / 2).clamp(16, tile_h));
+        b = b.overview(
+            GeoTiffBuilder::new(ow, oh)
+                .bps(32)
+                .sample_format(3)
+                .tiled(otw, oth)
+                .tiles_bytes(build_tiles(ow, oh, otw, oth, &|_, _| ovr_val)),
         );
     }
-    fs::write(path, out).unwrap();
+    b.write(path);
 }
 
 /// Write a tiled Float32 EPSG:4326 GeoTIFF sampled at pixel centers `(lon, lat)`.

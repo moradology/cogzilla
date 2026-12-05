@@ -46,8 +46,15 @@ pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4
             "bounds could not be projected to target CRS".into(),
         ));
     }
+    project_wgs84_bounds(wgs84, dst).ok_or_else(|| {
+        TilerError::BadRequest("bounds could not be projected to target CRS".into())
+    })
+}
+
+/// Shared core of [`reproject_wgs84_bounds`]; `None` when the envelope cannot be projected.
+pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f64; 4]> {
     if dst.is_wgs84_degrees() {
-        return Ok(wgs84);
+        return Some(wgs84);
     }
     let [w, mut s, e, mut n] = wgs84;
     if matches!(dst, CrsModel::TransverseMercator(_)) {
@@ -55,9 +62,7 @@ pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4
         s = s.clamp(-MAX_TM_LAT, MAX_TM_LAT);
         n = n.clamp(-MAX_TM_LAT, MAX_TM_LAT);
         if s >= n {
-            return Err(TilerError::BadRequest(
-                "bounds could not be projected to target CRS".into(),
-            ));
+            return None;
         }
     }
     let antimeridian = e < w;
@@ -100,11 +105,9 @@ pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4
         }
     }
     if !min_x.is_finite() || min_x >= max_x || min_y >= max_y {
-        return Err(TilerError::BadRequest(
-            "bounds could not be projected to target CRS".into(),
-        ));
+        return None;
     }
-    Ok([min_x, min_y, max_x, max_y])
+    Some([min_x, min_y, max_x, max_y])
 }
 
 /// Validate a target rendering bbox and unwrap antimeridian-crossing geographic bboxes (`w > e`)
@@ -225,6 +228,17 @@ pub fn bbox_to_wgs84(
             TilerError::NotFound(format!("bbox {bbox:?} is outside Mollweide projection domain"))
         });
     }
+    unproject_bbox_to_wgs84(bbox, crs).ok_or_else(|| {
+        TilerError::BadRequest("bbox coordinates could not be transformed to WGS84".into())
+    })
+}
+
+/// Shared core of [`bbox_to_wgs84`]: 8-point edge sampling with longitude unwrapping plus pole
+/// containment; `None` when no finite, non-degenerate envelope results.
+pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<[f64; 4]> {
+    if crs.is_wgs84_degrees() {
+        return Some(bbox);
+    }
     let [x0, y0, x1, y1] = bbox;
     let mx = 0.5 * (x0 + x1);
     let my = 0.5 * (y0 + y1);
@@ -300,11 +314,9 @@ pub fn bbox_to_wgs84(
         }
     }
     if !min_lon.is_finite() || min_lon >= max_lon || min_lat >= max_lat {
-        return Err(TilerError::BadRequest(
-            "bbox coordinates could not be transformed to WGS84".into(),
-        ));
+        return None;
     }
-    Ok([min_lon, min_lat, max_lon, max_lat])
+    Some([min_lon, min_lat, max_lon, max_lat])
 }
 
 /// Check whether two WGS84 bounding boxes `[w, s, e, n]` intersect (handling antimeridian-crossing
@@ -823,10 +835,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
-    use cogzilla_raster::{Affine2D, SampleType};
-    use cogzilla_tiff::{
-        ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
-    };
+    use cogzilla_raster::Affine2D;
 
     use super::*;
 
@@ -839,74 +848,14 @@ mod tests {
             e: -10.0,
             f: 4_500_000.0,
         };
-        let crs_to_pixel = pixel_to_crs.invert().unwrap();
-        let ifd = IfdMeta {
-            width: 256,
-            height: 256,
-            tile_width: 256,
-            tile_height: 256,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 2,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: cogzilla_tiff::BlockLayout {
-                tile_width: 256,
-                tile_height: 256,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: 3,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 2,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: vec![0u64].into_boxed_slice(),
-            tile_byte_counts: vec![256 * 256 * 3].into_boxed_slice(),
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; 3],
-            offsets: vec![0.0; 3],
-            scales_f64: vec![1.0; 3],
-            offsets_f64: vec![0.0; 3],
-            band_metadata: Vec::new(),
-            band_descriptions: Vec::new(),
-            color_map: None,
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(32618),
-                ..GeoKeys::default()
-            },
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+            .bands(3)
+            .pixel_to_crs(pixel_to_crs)
+            .offsets_and_counts(vec![0u64], vec![256 * 256 * 3])
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(32618)
+            .build();
         OpenedCog::from_index(id, "mem://utm.tif", index)
     }
 

@@ -6,11 +6,11 @@
 //! non-source values for `mode`/`min`/`max` on integer class variables.
 
 use crate::common;
-use common::{TempDir, get, test_engine, write_zarr_v3_coord_f64, write_zarr_v3_group};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get, parse_npy, test_engine};
 use hyper::StatusCode;
 use serde_json::json;
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 struct V3ArraySpec<'a> {
@@ -40,7 +40,6 @@ fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
         elem_bytes,
     } = *spec;
     assert_eq!(raw_row_major.len(), width * height * elem_bytes);
-    write_zarr_v3_group(dir, json!({}));
 
     let dx = (lon_bounds[1] - lon_bounds[0]) / (width as f64);
     let dy = (lat_bounds[1] - lat_bounds[0]) / (height as f64);
@@ -50,32 +49,22 @@ fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
     let lats: Vec<f64> = (0..height)
         .map(|j| lat_bounds[1] - (j as f64 + 0.5) * dy)
         .collect();
-    write_zarr_v3_coord_f64(dir, "lat", "lat", &lats, Some("degrees_north"));
-    write_zarr_v3_coord_f64(dir, "lon", "lon", &lons, Some("degrees_east"));
-
-    let v_dir = dir.join(var_name);
-    fs::create_dir_all(&v_dir).unwrap();
-    let v_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [height, width],
-        "data_type": dtype,
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_h, chunk_w] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": fill_json,
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["lat", "lon"],
-        "attributes": {
-            "_ARRAY_DIMENSIONS": ["lat", "lon"]
-        }
-    });
-    fs::write(v_dir.join("zarr.json"), serde_json::to_vec(&v_meta).unwrap()).unwrap();
+    let mut b = ZarrFixtureBuilder::v3()
+        .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta(
+            var_name,
+            &[height as u64, width as u64],
+            &[chunk_h as u64, chunk_w as u64],
+            dtype,
+            &["lat", "lon"],
+            fill_json.clone(),
+            json!({"_ARRAY_DIMENSIONS": ["lat", "lon"]}),
+        );
 
     let ncy = height.div_ceil(chunk_h);
     let ncx = width.div_ceil(chunk_w);
     for cy in 0..ncy {
-        let cy_dir = v_dir.join(format!("c/{cy}"));
-        fs::create_dir_all(&cy_dir).unwrap();
         for cx in 0..ncx {
             let mut chunk = vec![0u8; chunk_h * chunk_w * elem_bytes];
             for r in 0..chunk_h {
@@ -94,63 +83,25 @@ fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
                         .copy_from_slice(&raw_row_major[src_off..src_off + elem_bytes]);
                 }
             }
-            fs::write(cy_dir.join(format!("{cx}")), chunk).unwrap();
+            b = b.chunk(var_name, &[cy, cx], chunk);
         }
     }
-}
-
-fn parse_npy(bytes: &[u8]) -> (String, &[u8]) {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
-    let (hdr_len, start) = if bytes[6] == 1 {
-        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        (n, 10 + n)
-    } else {
-        let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        (n, 12 + n)
-    };
-    let hdr = std::str::from_utf8(&bytes[start - hdr_len..start])
-        .unwrap()
-        .to_string();
-    (hdr, &bytes[start..])
+    b.write_to_dir(dir);
 }
 
 fn decode_npy_f32(bytes: &[u8]) -> (String, Vec<f32>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<f4'"),
-        "expected float32 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_f32())
 }
 
 fn decode_npy_i32(bytes: &[u8]) -> (String, Vec<i32>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<i4'"),
-        "expected int32 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_i32())
 }
 
 fn decode_npy_f64(bytes: &[u8]) -> (String, Vec<f64>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<f8'"),
-        "expected float64 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_f64())
 }
 
 async fn get_ok_bytes(

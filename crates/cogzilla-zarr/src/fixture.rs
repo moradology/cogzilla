@@ -1,0 +1,277 @@
+//! Fluent Zarr v2/v3 test-fixture store builder for unit and integration tests.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::MemoryStore;
+
+/// Zarr metadata format for [`ZarrFixtureBuilder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZarrFormat {
+    /// Zarr v2 (`.zgroup`, `.zarray`, `.zattrs`, optional `.zmetadata`).
+    V2,
+    /// Zarr v3 (`zarr.json`, `c/...` chunks, optional inline `consolidated_metadata`).
+    V3,
+}
+
+/// Fluent builder for synthetic Zarr v2/v3 stores in unit and integration tests.
+#[derive(Debug, Clone)]
+pub struct ZarrFixtureBuilder {
+    format: ZarrFormat,
+    consolidated: bool,
+    group_attrs: Value,
+    meta_files: BTreeMap<String, Value>,
+    raw_files: BTreeMap<String, Vec<u8>>,
+}
+
+impl ZarrFixtureBuilder {
+    /// Create a Zarr v3 fixture builder.
+    #[must_use]
+    pub fn v3() -> Self {
+        Self {
+            format: ZarrFormat::V3,
+            consolidated: false,
+            group_attrs: json!({}),
+            meta_files: BTreeMap::new(),
+            raw_files: BTreeMap::new(),
+        }
+    }
+
+    /// Create a Zarr v2 fixture builder.
+    #[must_use]
+    pub fn v2() -> Self {
+        Self {
+            format: ZarrFormat::V2,
+            consolidated: false,
+            group_attrs: json!({}),
+            meta_files: BTreeMap::new(),
+            raw_files: BTreeMap::new(),
+        }
+    }
+
+    /// Toggle consolidated metadata (`.zmetadata` for v2, root `consolidated_metadata` for v3).
+    #[must_use]
+    pub fn consolidated(mut self, consolidated: bool) -> Self {
+        self.consolidated = consolidated;
+        self
+    }
+
+    /// Set root group attributes.
+    #[must_use]
+    pub fn group_attrs(mut self, attrs: Value) -> Self {
+        self.group_attrs = attrs;
+        self
+    }
+
+    /// Add a subgroup at `path` with `attrs`.
+    #[must_use]
+    pub fn group(mut self, path: &str, attrs: Value) -> Self {
+        match self.format {
+            ZarrFormat::V3 => {
+                self.meta_files.insert(
+                    format!("{path}/zarr.json"),
+                    json!({ "zarr_format": 3, "node_type": "group", "attributes": attrs }),
+                );
+            }
+            ZarrFormat::V2 => {
+                self.meta_files
+                    .insert(format!("{path}/.zgroup"), json!({ "zarr_format": 2 }));
+                self.meta_files.insert(format!("{path}/.zattrs"), attrs);
+            }
+        }
+        self
+    }
+
+    /// Add a 1D `float64` coordinate array and write its single chunk.
+    #[must_use]
+    pub fn coord_f64(self, name: &str, values: &[f64], extra_attrs: Value) -> Self {
+        let dtype = match self.format {
+            ZarrFormat::V2 => "<f8",
+            ZarrFormat::V3 => "float64",
+        };
+        let fill = match self.format {
+            ZarrFormat::V2 => Value::Null,
+            ZarrFormat::V3 => json!("NaN"),
+        };
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let len = values.len() as u64;
+        self.array_meta(name, &[len], &[len], dtype, &[name], fill, extra_attrs)
+            .chunk(name, &[0], raw)
+    }
+
+    /// Add standard 1D `y` (latitude, `degrees_north`) and `x` (longitude, `degrees_east`) coords.
+    #[must_use]
+    pub fn lat_lon_f64(self, y: &[f64], x: &[f64]) -> Self {
+        self.coord_f64("y", y, json!({"standard_name": "latitude", "units": "degrees_north"}))
+            .coord_f64("x", x, json!({"standard_name": "longitude", "units": "degrees_east"}))
+    }
+
+    /// Add an array's metadata (`zarr.json` for v3, or `.zarray` + `.zattrs` for v2).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn array_meta(
+        mut self,
+        path: &str,
+        shape: &[u64],
+        chunk_shape: &[u64],
+        dtype: &str,
+        dims: &[&str],
+        fill_value: Value,
+        attrs: Value,
+    ) -> Self {
+        let mut merged_attrs = match attrs {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        match self.format {
+            ZarrFormat::V3 => {
+                let meta = json!({
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": shape,
+                    "data_type": dtype,
+                    "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": chunk_shape } },
+                    "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                    "fill_value": fill_value,
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "dimension_names": dims,
+                    "attributes": Value::Object(merged_attrs),
+                });
+                self.meta_files.insert(format!("{path}/zarr.json"), meta);
+            }
+            ZarrFormat::V2 => {
+                merged_attrs
+                    .entry("_ARRAY_DIMENSIONS".to_string())
+                    .or_insert_with(|| json!(dims));
+                let zarray = json!({
+                    "zarr_format": 2,
+                    "shape": shape,
+                    "chunks": chunk_shape,
+                    "dtype": dtype,
+                    "compressor": Value::Null,
+                    "fill_value": fill_value,
+                    "order": "C",
+                    "filters": Value::Null,
+                });
+                self.meta_files.insert(format!("{path}/.zarray"), zarray);
+                self.meta_files
+                    .insert(format!("{path}/.zattrs"), Value::Object(merged_attrs));
+            }
+        }
+        self
+    }
+
+    /// Add a raw chunk at `coords` under `array_path` (`c/i/j` for v3, `i.j` for v2).
+    #[must_use]
+    pub fn chunk(mut self, array_path: &str, coords: &[usize], bytes: impl Into<Vec<u8>>) -> Self {
+        let key = match self.format {
+            ZarrFormat::V3 => {
+                let suffix = coords
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!("{array_path}/c/{suffix}")
+            }
+            ZarrFormat::V2 => {
+                let suffix = coords
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                format!("{array_path}/{suffix}")
+            }
+        };
+        self.raw_files.insert(key, bytes.into());
+        self
+    }
+
+    /// Insert an arbitrary JSON metadata document (included in consolidated metadata when enabled).
+    #[must_use]
+    pub fn meta_file(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.meta_files.insert(key.into(), value);
+        self
+    }
+
+    /// Insert an arbitrary raw file key/payload into the store.
+    #[must_use]
+    pub fn raw_file(mut self, key: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.raw_files.insert(key.into(), bytes.into());
+        self
+    }
+
+    /// Materialize all files as `(relative_key, bytes)` pairs.
+    #[must_use]
+    pub fn build_files(mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = BTreeMap::new();
+        match self.format {
+            ZarrFormat::V3 => {
+                let mut root = json!({
+                    "zarr_format": 3,
+                    "node_type": "group",
+                    "attributes": self.group_attrs,
+                });
+                if self.consolidated {
+                    let mut meta_map = Map::new();
+                    for (k, v) in &self.meta_files {
+                        if let Some(node) = k.strip_suffix("/zarr.json") {
+                            meta_map.insert(node.to_string(), v.clone());
+                        }
+                    }
+                    root["consolidated_metadata"] = json!({
+                        "kind": "inline",
+                        "must_understand": false,
+                        "metadata": Value::Object(meta_map),
+                    });
+                }
+                out.insert("zarr.json".to_string(), serde_json::to_vec(&root).unwrap());
+                for (k, v) in self.meta_files {
+                    out.insert(k, serde_json::to_vec(&v).unwrap());
+                }
+            }
+            ZarrFormat::V2 => {
+                self.meta_files
+                    .insert(".zgroup".to_string(), json!({ "zarr_format": 2 }));
+                self.meta_files
+                    .insert(".zattrs".to_string(), self.group_attrs);
+                if self.consolidated {
+                    let zmeta = json!({
+                        "zarr_consolidated_format": 1,
+                        "metadata": self.meta_files,
+                    });
+                    out.insert(".zmetadata".to_string(), serde_json::to_vec(&zmeta).unwrap());
+                } else {
+                    for (k, v) in self.meta_files {
+                        out.insert(k, serde_json::to_vec(&v).unwrap());
+                    }
+                }
+            }
+        }
+        out.extend(self.raw_files);
+        out.into_iter().collect()
+    }
+
+    /// Materialize the fixture into an in-memory [`MemoryStore`].
+    #[must_use]
+    pub fn build_memory(self) -> MemoryStore {
+        let mut store = MemoryStore::new();
+        for (k, v) in self.build_files() {
+            store.insert(k, v);
+        }
+        store
+    }
+
+    /// Write the fixture to `dir` on the local filesystem.
+    pub fn write_to_dir(self, dir: &Path) {
+        for (k, v) in self.build_files() {
+            let p = dir.join(k);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, v).unwrap();
+        }
+    }
+}

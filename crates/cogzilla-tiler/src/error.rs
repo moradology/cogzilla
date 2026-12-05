@@ -5,7 +5,7 @@ use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
 #[cfg(feature = "zarr")]
-use cogzilla_zarr::{ZarrError, ZarrErrorKind};
+use cogzilla_zarr::ZarrError;
 use thiserror::Error;
 
 /// Unified error type for `cogzilla-tiler` dataset reads, tile renders, and analytics.
@@ -87,44 +87,6 @@ impl From<cogzilla_kernel::pixel_selection::PixelSelectionError> for TilerError 
     }
 }
 
-fn classify_proj_error(err: &ProjError) -> ErrorKind {
-    match err {
-        ProjError::UnsupportedCrs { .. } => ErrorKind::Unsupported,
-        ProjError::InvalidCrsString { .. } => ErrorKind::InvalidInput,
-        _ => ErrorKind::InvalidInput,
-    }
-}
-
-fn classify_tms_error(err: &TmsError) -> ErrorKind {
-    match err {
-        TmsError::UnknownTileMatrixSet(_) => ErrorKind::NotFound,
-        TmsError::UnsupportedCrs { .. } => ErrorKind::Unsupported,
-        TmsError::InvalidTileCoord { .. } => ErrorKind::OutOfBounds,
-        TmsError::InvalidGeoBox(_)
-        | TmsError::CrsMismatch { .. }
-        | TmsError::InvalidCoord { .. } => ErrorKind::InvalidInput,
-        TmsError::Proj(p) => classify_proj_error(p),
-        _ => ErrorKind::InvalidInput,
-    }
-}
-
-#[cfg(feature = "zarr")]
-fn classify_zarr_error(err: &ZarrError) -> ErrorKind {
-    match err.kind() {
-        ZarrErrorKind::InvalidInput => ErrorKind::InvalidInput,
-        ZarrErrorKind::NotFound => ErrorKind::NotFound,
-        ZarrErrorKind::OutOfBounds => ErrorKind::OutOfBounds,
-        ZarrErrorKind::Forbidden => ErrorKind::Forbidden,
-        ZarrErrorKind::Unsupported => ErrorKind::Unsupported,
-        ZarrErrorKind::LimitExceeded => ErrorKind::LimitExceeded,
-        ZarrErrorKind::Upstream => ErrorKind::Upstream,
-        ZarrErrorKind::Timeout => ErrorKind::Timeout,
-        ZarrErrorKind::Corrupt => ErrorKind::Corrupt,
-        ZarrErrorKind::Io => ErrorKind::Io,
-        ZarrErrorKind::Internal | _ => ErrorKind::Internal,
-    }
-}
-
 impl TilerError {
     /// Construct a [`Self::BadRequest`] for an out-of-range 1-based band index.
     pub fn band_out_of_range(band: usize, band_count: usize) -> Self {
@@ -153,10 +115,10 @@ impl TilerError {
         match self {
             Self::Shared(inner) => inner.kind(),
             Self::Io(io) => io.kind(),
-            Self::Proj(p) => classify_proj_error(p),
-            Self::Tms(t) => classify_tms_error(t),
+            Self::Proj(p) => p.kind(),
+            Self::Tms(t) => t.kind(),
             #[cfg(feature = "zarr")]
-            Self::Zarr(z) => classify_zarr_error(z),
+            Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
             Self::PayloadTooLarge(_) => ErrorKind::LimitExceeded,
             Self::RequestTimeout(_) => ErrorKind::Timeout,

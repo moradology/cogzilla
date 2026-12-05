@@ -10,18 +10,6 @@ use cogzilla_kernel::{BandSource, SpectralExpr};
 use super::*;
 
 impl GpuBackend {
-    /// Deterministic `Auto` minimum pixel cutoff for unmasked / bbox / speckle GPU band
-    /// statistics (`512×1024` on unified memory / Apple GPUs, `512×512` on discrete GPUs) so
-    /// small rasters stay on exact CPU and large rasters never flip non-deterministically.
-    #[inline]
-    pub(super) fn stats_auto_min_pixels(&self) -> usize {
-        if self.ctx.info.unified_memory {
-            512 * 1024
-        } else {
-            512 * 512
-        }
-    }
-
     pub(super) fn submit_fused_stats(
         &self,
         inner: CoalescedJob,
@@ -67,7 +55,7 @@ impl GpuBackend {
                 return None;
             }
         };
-        if !self.allow_deterministic_gpu(pixels.len(), self.stats_auto_min_pixels()) {
+        if !self.decide_deterministic_gpu(GpuOp::Stats, pixels.len(), 1) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.stats)?;
@@ -94,12 +82,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        let min_px = if self.ctx.info.unified_memory {
-            512 * 512
-        } else {
-            256 * 256
-        };
-        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
+        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), 1) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -133,7 +116,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        if raw_bands.is_empty() || raw_bands.len() > 8 || exprs.is_empty() {
+        if GpuEligibility::bands(raw_bands.len()).is_err() || exprs.is_empty() {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
@@ -141,12 +124,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        let min_px = if self.ctx.info.unified_memory && exprs.len() < 2 {
-            512 * 512
-        } else {
-            256 * 256
-        };
-        if !self.allow_deterministic_gpu(cfg.covs.len(), min_px) {
+        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), exprs.len()) {
             return None;
         }
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
@@ -176,14 +154,13 @@ impl GpuBackend {
         src: &BandSource<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = map_resample_on(stats.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
-        {
+        if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
@@ -215,7 +192,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
+        let instrs = GpuEligibility::expr(expr.prog).ok()?;
         self.try_render_bbox_instrs_stats(expr.cache_key, coords, expr.srcs, instrs, stats)
     }
 
@@ -241,9 +218,9 @@ impl GpuBackend {
         instrs: Vec<GpuInstr>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = map_resample_on(stats.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if srcs.is_empty() || srcs.len() > 8 {
+        if GpuEligibility::bands(srcs.len()).is_err() {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
@@ -251,8 +228,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
-        {
+        if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
@@ -279,19 +255,21 @@ impl GpuBackend {
 
     /// 1-pass fused GPU DEM Horn 3×3 (`Hillshade` / `Slope` / `Aspect`) + band statistics/histogram/percentiles
     /// (`CoalescedJob::WithStats` — zero `f32` readback, zero re-upload, 12 KB readback).
-    pub(super) fn try_render_bbox_dem_stats(
+    pub(super) fn try_render_bbox_dem_stats_input(
         &self,
-        cache_key: Option<SlabKey>,
+        input: super::dem_terrain::DemInput<'_>,
         coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
         dem: DemTileParams,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = map_resample_on(stats.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
+            if matches!(input, super::dem_terrain::DemInput::Expr(_)) {
+                self.record_fallback(GpuFallbackReason::Unsupported);
+            }
             return None;
         }
         gpu_alg.gpu_mode()?;
@@ -300,85 +278,67 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
-        {
+        // Validate DEM-expression hard caps and bytecode BEFORE the deterministic policy gate so
+        // unsupported band counts or opcodes are rejected before `Auto`/`Never` policy routing.
+        let compiled_expr = match &input {
+            super::dem_terrain::DemInput::Single { .. } => None,
+            super::dem_terrain::DemInput::Expr(expr) => {
+                if GpuEligibility::bands(expr.srcs.len()).is_err() {
+                    self.record_fallback(GpuFallbackReason::Unsupported);
+                    return None;
+                }
+                Some(GpuEligibility::expr(expr.prog).ok()?)
+            }
+        };
+        if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
-        let (_active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let job = match input {
+            super::dem_terrain::DemInput::Single { cache_key, src } => {
+                let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+                let (_active, _guard) = self.enter_in_flight();
+                let (slab, base_col, base_row) =
+                    self.resolve_source_slab(cache_key, warm_slab, src)?;
+                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                CoalescedJob::Terrain {
+                    slab,
+                    plan,
+                    mode: gpu_mode,
+                    alg: gpu_alg,
+                    pixel_size_x_m: dem.pixel_size_x_m,
+                    pixel_size_y_m: dem.pixel_size_y_m,
+                    rescale_min: 0.0,
+                    rescale_max: 255.0,
+                    lut_u32: [0u32; 256],
+                    formula: None,
+                    output: CoalescedOutput::RawF32,
+                }
+            }
+            super::dem_terrain::DemInput::Expr(expr) => {
+                let instrs = compiled_expr?;
+                let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+                let (_active, _guard) = self.enter_in_flight();
+                let (slab, base_col, base_row) =
+                    self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
+                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                CoalescedJob::TerrainFromExpr {
+                    slab,
+                    plan,
+                    mode: gpu_mode,
+                    instrs,
+                    alg: gpu_alg,
+                    pixel_size_x_m: dem.pixel_size_x_m,
+                    pixel_size_y_m: dem.pixel_size_y_m,
+                    rescale_min: 0.0,
+                    rescale_max: 255.0,
+                    lut_u32: [0u32; 256],
+                    formula: None,
+                    output: CoalescedOutput::RawF32,
+                }
+            }
+        };
         self.submit_fused_stats(
-            CoalescedJob::Terrain {
-                slab,
-                plan,
-                mode: gpu_mode,
-                alg: gpu_alg,
-                pixel_size_x_m: dem.pixel_size_x_m,
-                pixel_size_y_m: dem.pixel_size_y_m,
-                rescale_min: 0.0,
-                rescale_max: 255.0,
-                lut_u32: [0u32; 256],
-                formula: None,
-                output: CoalescedOutput::RawF32,
-            },
-            dst_w * dst_h,
-            stats.num_bins,
-            stats.hist_range,
-            stats.percentiles,
-        )
-    }
-
-    pub(super) fn try_render_bbox_dem_from_expr_stats(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        dem: DemTileParams,
-        stats: BboxStatsSpec<'_>,
-    ) -> Option<GpuBandStats> {
-        let gpu_mode = map_resample_on(stats.resample, &coords)?;
-        let gpu_alg = dem
-            .algorithm
-            .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
-        if gpu_alg.is_pointwise_terrain()
-            || gpu_alg.output_channels() != 1
-            || expr.srcs.is_empty()
-            || expr.srcs.len() > 8
-        {
-            self.record_fallback(GpuFallbackReason::Unsupported);
-            return None;
-        }
-        gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
-        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 {
-            self.record_fallback(GpuFallbackReason::InvalidDimensions);
-            return None;
-        }
-        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
-        {
-            return None;
-        }
-        let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k));
-        let (_active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) =
-            self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
-        self.submit_fused_stats(
-            CoalescedJob::TerrainFromExpr {
-                slab,
-                plan,
-                mode: gpu_mode,
-                instrs,
-                alg: gpu_alg,
-                pixel_size_x_m: dem.pixel_size_x_m,
-                pixel_size_y_m: dem.pixel_size_y_m,
-                rescale_min: 0.0,
-                rescale_max: 255.0,
-                lut_u32: [0u32; 256],
-                formula: None,
-                output: CoalescedOutput::RawF32,
-            },
+            job,
             dst_w * dst_h,
             stats.num_bins,
             stats.hist_range,

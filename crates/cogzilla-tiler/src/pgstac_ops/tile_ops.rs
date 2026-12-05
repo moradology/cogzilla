@@ -12,7 +12,8 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::wider_type;
+use crate::array_type::{SceneRounding, wider_type};
+use crate::mosaic::fold::{add_f32_le_bytes_to_fold, rgba_is_grey};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{
@@ -100,6 +101,38 @@ impl<
         f.debug_struct("WebMercatorTileCallbacks")
             .finish_non_exhaustive()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_npy(
+    mut values: Vec<f32>,
+    bands: usize,
+    dim: usize,
+    kind: SampleType,
+    return_mask: bool,
+    has_rescale: bool,
+    req_bands: &BandRequest,
+    first_numeric_rescale: impl FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
+) -> Result<Bytes, TilerError> {
+    if has_rescale {
+        let fallback = first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+        let range = |band: usize| match req_bands {
+            BandRequest::Rgb { rescale_min, rescale_max, .. } => {
+                (rescale_min[band.min(2)], rescale_max[band.min(2)])
+            }
+            BandRequest::Single { rescale, .. } => *rescale,
+            _ => fallback,
+        };
+        let n_px = dim * dim;
+        for (i, v) in values.iter_mut().enumerate() {
+            if !v.is_nan() {
+                let (min, max) = range(i / n_px);
+                *v = f32::from(rescale_byte(*v, min, max));
+            }
+        }
+        return Ok(npy_array(&values, bands, dim, dim, SampleType::Uint8, return_mask, None));
+    }
+    Ok(npy_array(&values, bands, dim, dim, kind, return_mask, None))
 }
 
 /// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).
@@ -292,28 +325,22 @@ where
                 let kind = (cb.resolve_array_kind)(&reads, is_band_math).unwrap_or(full.sample_type);
                 let whole = !is_band_math
                     && !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
-                let read = raw
+                let values: Vec<f32> = raw
                     .chunks_exact(4)
                     .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                    .map(|v| if whole { v.round() } else { v });
-                if p.has_rescale {
-                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
-                    let range = |band: usize| match &treq.bands {
-                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
-                        BandRequest::Single { rescale, .. } => *rescale,
-                        _ => fallback,
-                    };
-                    let values: Vec<f32> = read
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let (min, max) = range(i / (dim * dim));
-                            if v.is_nan() { v } else { f32::from(rescale_byte(v, min, max)) }
-                        })
-                        .collect();
-                    return Ok((npy_array(&values, bands, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
-                }
-                let values: Vec<f32> = read.collect();
-                return Ok((npy_array(&values, bands, dim, dim, kind, p.return_mask, None), content_type));
+                    .map(|v| if whole { v.round() } else { v })
+                    .collect();
+                let npy = encode_tile_npy(
+                    values,
+                    bands,
+                    dim,
+                    kind,
+                    p.return_mask,
+                    p.has_rescale,
+                    &treq.bands,
+                    cb.first_numeric_rescale,
+                )?;
+                return Ok((npy, content_type));
             }
             treq.format = OutputFormat::Npy;
         }
@@ -348,24 +375,23 @@ where
             if raw_array && !array {
                 return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
             }
-            let integer = (cb.reads_whole_numbers)(&treq.bands, full.sample_type);
             let bands = value_bands(&treq.bands);
             let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
-            if array && integer {
-                let pixels = bands * dim * dim * 4;
-                tiler
-                    .mosaic_scene_values(p.scenes, &treq, |scene| {
-                        if scene.len() == pixels {
-                            fold.add(
-                                scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()),
-                                true,
-                            );
-                        }
-                    })
-                    .await?;
-            } else {
-                tiler.mosaic_scene_values(p.scenes, &treq, |scene| fold.add_le_bytes(scene, integer)).await?;
-            }
+            let pixels = bands * dim * dim * 4;
+            // Rounded in a pass of its own, which vectorises: inside the fold's loop it cost
+            // about 4% of a 512-pixel two-scene tile, this way under 1%.
+            let mut rounded: Vec<f32> = Vec::new();
+            tiler
+                .mosaic_scene_values(p.scenes, &treq, |scene, kind| {
+                    // Each scene rounds into its own type, as GDAL reads it for TiTiler.
+                    let kind = kind.unwrap_or(full.sample_type);
+                    let integer = (cb.reads_whole_numbers)(&treq.bands, kind);
+                    let round = SceneRounding::of(integer, kind, treq.resample);
+                    if round.is_none() || scene.len() == pixels {
+                        add_f32_le_bytes_to_fold(&mut fold, scene, round, None, integer, &mut rounded);
+                    }
+                })
+                .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
             if array {
                 let mut kind = full.sample_type;
@@ -388,24 +414,17 @@ where
                     None => vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
                 };
                 let shown = values.len() / (dim * dim);
-                if p.has_rescale {
-                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
-                    let range = |band: usize| match &treq.bands {
-                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
-                        BandRequest::Single { rescale, .. } => *rescale,
-                        _ => fallback,
-                    };
-                    let bytes: Vec<f32> = values
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let (min, max) = range(i / (dim * dim));
-                            if v.is_nan() { *v } else { f32::from(rescale_byte(*v, min, max)) }
-                        })
-                        .collect();
-                    return Ok((npy_array(&bytes, shown, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
-                }
-                return Ok((npy_array(&values, shown, dim, dim, kind, p.return_mask, None), content_type));
+                let npy = encode_tile_npy(
+                    values,
+                    shown,
+                    dim,
+                    kind,
+                    p.return_mask,
+                    p.has_rescale,
+                    &treq.bands,
+                    cb.first_numeric_rescale,
+                )?;
+                return Ok((npy, content_type));
             }
             match selected {
                 Some(selected) => (cb.paint_selected)(&treq.bands, &selected, dim * dim).unwrap_or_else(|| vec![0u8; dim * dim * 4]),
@@ -423,7 +442,7 @@ where
         let asked = (!p.auto_format).then_some((asked, content_type));
         let one_grey = one_grey_band(&treq.bands)
             && !(cb.has_embedded_palette)(&first, &treq.bands)
-            && rgba.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+            && rgba_is_grey(&rgba);
         let grey = (one_grey || p.selection.is_some_and(|method| method == Selection::Count || value_bands(&treq.bands) == 1))
             && !p.colormap_explicit;
         let formula = match &map_after {
@@ -455,9 +474,7 @@ mod tests {
     use super::*;
 
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
 
     use crate::pgstac_ops::encoding::GEOTIFF_CONTENT_TYPE;
 
@@ -472,29 +489,11 @@ mod tests {
         nodata: Option<f64>,
         pixel_fn: impl Fn(usize, u32, u32) -> f64,
     ) -> Vec<u8> {
-        let mut values = Vec::with_capacity(bands * (w as usize) * (h as usize));
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    values.push(pixel_fn(b, x, y));
-                }
-            }
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            bands,
-            kind,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .nodata(nodata)
+            .build_typed_f64_fn(kind, bands, pixel_fn)
     }
 
     fn base_params<'a>(
@@ -908,6 +907,46 @@ mod tests {
         let hdr_len = u16::from_le_bytes([npy_rs[8], npy_rs[9]]) as usize;
         let hdr = std::str::from_utf8(&npy_rs[10..10 + hdr_len]).unwrap();
         assert!(hdr.contains("|u1"), "expected |u1 dtype in header: {hdr}");
+    }
+
+    /// #2059: each resampled integer scene rounds as read before the pixel selection.
+    #[tokio::test]
+    async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
+        let tile = TileCoord { z: 2, x: 1, y: 1 };
+        let (w, s, e, _) = tile_bounds_3857(tile);
+        let res = (e - w) / 256.0;
+        // 0.3 of a pixel off the tile's grid: columns of 18 and 20 read as 18.6 and 19.4.
+        let bbox = [w - 4.3 * res, s - 4.0 * res, w + 259.7 * res, s + 260.0 * res];
+        let store = MemoryByteStore::new();
+        let uris = ["mem://tile_ops_2059_a.tif", "mem://tile_ops_2059_b.tif"];
+        for (uri, low) in uris.into_iter().zip([18.0, 20.0]) {
+            let column = |_, x: u32, _| low + 2.0 * f64::from(x % 2);
+            store.insert(uri, make_cog(1, 264, 264, bbox, 3857, SampleType::Uint8, None, column));
+        }
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes: Vec<Vec<String>> = uris.iter().map(|u| vec![u.to_string()]).collect();
+        let specs = vec![AssetSpec { name: "data".into(), indexes: None, expression: None }];
+        let mut p = base_params(&scenes, &specs, tile);
+        p.selection = Some(Selection::Mean);
+        p.resampling = ResampleMode::Bilinear;
+        p.return_mask = false;
+        for (explicit, fmt, ct) in [("png", OutputFormat::Png, "image/png"), ("npy", OutputFormat::Npy, "application/x-binary")] {
+            p.explicit = explicit;
+            let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p, make_callbacks(tile, 256, fmt, ct, true))
+                .await
+                .unwrap();
+            let got: Vec<u8> = if fmt == OutputFormat::Png {
+                let (_, _, rgba) = cogzilla_codec::png::decode_png_rgba(&out).unwrap();
+                rgba.iter().step_by(4).copied().collect()
+            } else {
+                let body = 10 + usize::from(u16::from_le_bytes([out[8], out[9]]));
+                assert!(std::str::from_utf8(&out[10..body]).unwrap().contains("'|u1'"));
+                out[body..].to_vec()
+            };
+            // Each scene rounds to 19 and 21: a mean of 20, not 19 from 19.6.
+            let off = got.iter().filter(|&&v| v != 20).count();
+            assert_eq!(off, 0, "{explicit}: {:?}", &got[..4]);
+        }
     }
 
     #[tokio::test]

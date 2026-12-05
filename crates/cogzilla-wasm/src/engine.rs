@@ -70,69 +70,40 @@ impl WasmError {
         Self::new(Self::INTERNAL, message)
     }
 
-    fn classify_io(err: &IoError) -> &'static str {
-        match err.root() {
-            IoError::HttpStatus { status: 404, .. } => Self::NOT_FOUND,
-            IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NOT_FOUND,
-            IoError::Unsupported(_) | IoError::RangeNotSupported { .. } => Self::UNSUPPORTED,
-            IoError::InvalidUri(_)
-            | IoError::InvalidZone(_)
-            | IoError::ResponseTooLarge { .. }
-            | IoError::LimitExceeded { .. } => Self::BAD_REQUEST,
-            _ => Self::IO_ERROR,
+    fn classify_kind(kind: cogzilla_tiler::ErrorKind, default_code: &'static str) -> &'static str {
+        use cogzilla_tiler::ErrorKind;
+        match kind {
+            ErrorKind::NotFound | ErrorKind::OutOfBounds => Self::NOT_FOUND,
+            ErrorKind::Unsupported => Self::UNSUPPORTED,
+            ErrorKind::InvalidInput | ErrorKind::LimitExceeded => Self::BAD_REQUEST,
+            ErrorKind::Forbidden | ErrorKind::Upstream | ErrorKind::Timeout | ErrorKind::Io => {
+                Self::IO_ERROR
+            }
+            _ => default_code,
         }
+    }
+
+    fn classify_io(err: &IoError) -> &'static str {
+        Self::classify_kind(err.kind(), Self::IO_ERROR)
     }
 
     fn classify_zarr(err: &ZarrError) -> &'static str {
         match err {
-            ZarrError::NotFound { .. }
-            | ZarrError::OutOfBounds { .. }
-            | ZarrError::GroupNotFound { .. }
-            | ZarrError::VariableNotFound { .. }
-            | ZarrError::MissingChunk { .. } => Self::NOT_FOUND,
-            ZarrError::UnsupportedVersion(_)
-            | ZarrError::UnsupportedSampleType(_)
-            | ZarrError::UnsupportedRank(_)
-            | ZarrError::UnsupportedCodec { .. }
-            | ZarrError::UnsupportedCodecId { .. }
-            | ZarrError::UnsupportedCrs { .. }
-            | ZarrError::UnsupportedCalendar { .. }
-            | ZarrError::IrregularGrid { .. } => Self::UNSUPPORTED,
-            ZarrError::Io { .. }
-            | ZarrError::Forbidden(_)
-            | ZarrError::UpstreamRefused { .. }
-            | ZarrError::UpstreamTimeout { .. }
-            | ZarrError::UpstreamError { .. } => Self::IO_ERROR,
-            ZarrError::InvalidSelection { .. }
-            | ZarrError::InvalidSel { .. }
-            | ZarrError::SelOutOfRange { .. }
-            | ZarrError::AmbiguousVariable { .. }
-            | ZarrError::ChunkTooLarge { .. }
-            | ZarrError::NotAZarrStore { .. }
+            ZarrError::SelOutOfRange { .. }
             | ZarrError::Json(_)
             | ZarrError::MissingField { .. }
             | ZarrError::BadField { .. } => Self::BAD_REQUEST,
-            _ => Self::INTERNAL,
+            _ => Self::classify_kind(err.kind(), Self::INTERNAL),
         }
     }
 
     fn classify_tiler(err: &TilerError) -> &'static str {
         match err {
             TilerError::Shared(inner) => Self::classify_tiler(inner),
-            TilerError::BadRequest(_)
-            | TilerError::Tms(_)
-            | TilerError::Proj(_)
-            | TilerError::PayloadTooLarge(_) => Self::BAD_REQUEST,
-            TilerError::NotFound(_) | TilerError::NoContent => Self::NOT_FOUND,
-            TilerError::NotImplemented(_) | TilerError::MethodNotAllowed(_) => Self::UNSUPPORTED,
-            TilerError::RequestTimeout(_) | TilerError::BadGateway(_) => Self::IO_ERROR,
-            TilerError::Work(w) => match w {
-                cogzilla_tiler::WorkError::TooLarge { .. }
-                | cogzilla_tiler::WorkError::Busy { .. } => Self::BAD_REQUEST,
-            },
+            TilerError::Proj(_) | TilerError::Tms(_) => Self::BAD_REQUEST,
             TilerError::Io(io) => Self::classify_io(io),
             TilerError::Zarr(z) => Self::classify_zarr(z),
-            _ => Self::INTERNAL,
+            _ => Self::classify_kind(err.kind(), Self::INTERNAL),
         }
     }
 }
@@ -229,182 +200,21 @@ struct ParsedIsoTimestamp {
     has_tz: bool,
 }
 
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant's civil-to-days conversion (days since `1970-01-01`).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(val)
-}
-
 /// Parse an ISO-8601 / RFC-3339 date or datetime string into UTC epoch nanoseconds.
 fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
-    let s = raw.trim();
-    if !s.is_ascii() || s.len() < 10 {
-        return Err(format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"));
+    let trimmed = raw.trim();
+    if trimmed.as_bytes().get(10) == Some(&b'_') {
+        return Err(format!(
+            "invalid date/time separator in timestamp {raw:?}"
+        ));
     }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(format!("invalid ISO-8601/RFC-3339 date {raw:?}"));
-    }
-    let year = i64::from(
-        parse_ascii_digits(&bytes[0..4])
-            .ok_or_else(|| format!("invalid year in timestamp {raw:?}"))?,
-    );
-    let month = parse_ascii_digits(&bytes[5..7])
-        .ok_or_else(|| format!("invalid month in timestamp {raw:?}"))?;
-    let day = parse_ascii_digits(&bytes[8..10])
-        .ok_or_else(|| format!("invalid day in timestamp {raw:?}"))?;
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
-        return Err(format!("out-of-range calendar date in timestamp {raw:?}"));
-    }
-
-    let mut pos = 10usize;
-    let mut hour = 0u32;
-    let mut minute = 0u32;
-    let mut second = 0u32;
-    let mut nanos_frac = 0u32;
-    let mut offset_secs = 0i64;
-    let mut has_tz = false;
-
-    if pos < bytes.len() {
-        if !matches!(bytes[pos], b'T' | b't' | b' ') {
-            return Err(format!(
-                "invalid date/time separator in timestamp {raw:?}"
-            ));
-        }
-        pos += 1;
-        if bytes.len() < pos + 5 || bytes[pos + 2] != b':' {
-            return Err(format!("invalid HH:MM time in timestamp {raw:?}"));
-        }
-        hour = parse_ascii_digits(&bytes[pos..pos + 2])
-            .ok_or_else(|| format!("invalid hour in timestamp {raw:?}"))?;
-        minute = parse_ascii_digits(&bytes[pos + 3..pos + 5])
-            .ok_or_else(|| format!("invalid minute in timestamp {raw:?}"))?;
-        if hour > 23 || minute > 59 {
-            return Err(format!("out-of-range hour/minute in timestamp {raw:?}"));
-        }
-        pos += 5;
-
-        if pos < bytes.len() && bytes[pos] == b':' {
-            pos += 1;
-            if bytes.len() < pos + 2 {
-                return Err(format!("truncated seconds in timestamp {raw:?}"));
-            }
-            second = parse_ascii_digits(&bytes[pos..pos + 2])
-                .ok_or_else(|| format!("invalid second in timestamp {raw:?}"))?;
-            if second > 59 {
-                return Err(format!("out-of-range second in timestamp {raw:?}"));
-            }
-            pos += 2;
-
-            if pos < bytes.len() && bytes[pos] == b'.' {
-                pos += 1;
-                let frac_start = pos;
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                if pos == frac_start {
-                    return Err(format!("empty fractional seconds in timestamp {raw:?}"));
-                }
-                let mut scale = 100_000_000u32;
-                for &b in &bytes[frac_start..pos.min(frac_start + 9)] {
-                    nanos_frac += u32::from(b - b'0') * scale;
-                    scale /= 10;
-                }
-            }
-        }
-
-        if pos < bytes.len() {
-            match bytes[pos] {
-                b'Z' | b'z' => {
-                    has_tz = true;
-                    pos += 1;
-                }
-                b'+' | b'-' => {
-                    let sign = if bytes[pos] == b'+' { 1i64 } else { -1i64 };
-                    pos += 1;
-                    let remaining = bytes.len() - pos;
-                    let (tz_h, tz_m) = if remaining == 5 && bytes[pos + 2] == b':' {
-                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
-                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
-                        let m = parse_ascii_digits(&bytes[pos + 3..pos + 5])
-                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
-                        pos += 5;
-                        (h, m)
-                    } else if remaining == 4 {
-                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
-                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
-                        let m = parse_ascii_digits(&bytes[pos + 2..pos + 4])
-                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
-                        pos += 4;
-                        (h, m)
-                    } else {
-                        return Err(format!("invalid timezone offset in timestamp {raw:?}"));
-                    };
-                    if tz_h > 23 || tz_m > 59 {
-                        return Err(format!(
-                            "out-of-range timezone offset in timestamp {raw:?}"
-                        ));
-                    }
-                    offset_secs = sign * (i64::from(tz_h) * 3_600 + i64::from(tz_m) * 60);
-                    has_tz = true;
-                }
-                _ => {
-                    return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
-                }
-            }
-        }
-    }
-
-    if pos != bytes.len() {
-        return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
-    }
-
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400
-        + i64::from(hour) * 3_600
-        + i64::from(minute) * 60
-        + i64::from(second)
-        - offset_secs;
-    let nanos_utc = i128::from(secs) * 1_000_000_000 + i128::from(nanos_frac);
-    Ok(ParsedIsoTimestamp { nanos_utc, has_tz })
+    let parsed = cogzilla_tiler::datetime::parse_rfc3339_parts(trimmed)
+        .filter(|p| !p.is_leap_second)
+        .ok_or_else(|| format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"))?;
+    Ok(ParsedIsoTimestamp {
+        nanos_utc: parsed.nanos_utc,
+        has_tz: parsed.has_tz,
+    })
 }
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
@@ -1016,6 +826,72 @@ impl WasmEngine {
             .await
     }
 
+    pub(crate) fn resolve_urls(&self, url: &str, extra_urls: &[String]) -> Vec<String> {
+        std::iter::once(url)
+            .chain(extra_urls.iter().map(String::as_str))
+            .map(|u| self.resolve_uri(u))
+            .collect()
+    }
+
+    pub(crate) fn build_mosaic_reader(
+        &self,
+        resolved_urls: &[String],
+        opened_cogs: &[Arc<OpenedCog>],
+        method: cogzilla_tiler::Selection,
+    ) -> MosaicReader<WasmByteStore> {
+        let total = opened_cogs.len();
+        let entries: Vec<SceneEntry> = resolved_urls
+            .iter()
+            .zip(opened_cogs.iter())
+            .enumerate()
+            .map(|(i, (uri, cog))| {
+                let reader = CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog));
+                SceneEntry {
+                    uri: uri.clone(),
+                    bbox_3857: wgs84_bbox_to_3857(reader.info().bounds_wgs84),
+                    priority: (total - i) as i64,
+                }
+            })
+            .collect();
+        MosaicReader::new(
+            Arc::clone(&self.ctx),
+            Arc::new(InMemoryCatalog::new(entries)),
+            MosaicQuery {
+                pixel_selection: method,
+                max_scenes: total.max(1),
+                ..MosaicQuery::default()
+            },
+        )
+    }
+
+    async fn render_with_source_changed_retry<F, Fut>(
+        &self,
+        resolved_urls: &[String],
+        mut render_once: F,
+    ) -> Result<Bytes, WasmError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
+    {
+        for attempt in 0..2 {
+            match render_once().await {
+                Ok(bytes) => {
+                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+                Err(err) if err.is_source_changed() => {
+                    self.invalidate_source_changed_uris(resolved_urls, &err);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(WasmError::from(err));
+                }
+                Err(err) => return Err(WasmError::from(err)),
+            }
+        }
+        unreachable!("SourceChanged retry loop always returns")
+    }
+
     async fn render_geobox_with_format(
         &self,
         url: &str,
@@ -1042,169 +918,56 @@ impl WasmEngine {
                 parsed_cmap_owned.as_ref()
             }
         };
+        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
+            let mut plan =
+                build_render_plan(opts, band_count, asset_count).map_err(WasmError::bad_request)?;
+            attach_custom_colormap(&mut plan, custom_colormap)?;
+            plan.format = TilerOutputFormat::Raster(format);
+            Ok(plan)
+        };
 
-        // 0. Multi-scene mosaic path (`pixel_selection` + `extra_urls`) via `MosaicReader`.
-        if let Some(method) = pixel_selection
-            && !opts.extra_urls.is_empty()
-        {
-            let mut all_urls = Vec::with_capacity(1 + opts.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(opts.extra_urls.iter().cloned());
-
-            let resolved_urls: Vec<String> =
-                all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-            for attempt in 0..2 {
-                let opened_cogs: Vec<Arc<OpenedCog>> = match try_join_all(
-                    resolved_urls.iter().map(|u| self.ctx.open_cog(u)),
-                )
-                .await
-                {
-                    Ok(cogs) => cogs,
-                    Err(err) if attempt == 0 && err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        continue;
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                };
-
-                let band_count = opened_cogs
-                    .first()
-                    .map(|c| c.index.full_res().samples_per_pixel)
-                    .unwrap_or(3);
-                let total = opened_cogs.len();
-                let entries: Vec<SceneEntry> = resolved_urls
-                    .iter()
-                    .zip(opened_cogs.iter())
-                    .enumerate()
-                    .map(|(i, (uri, cog))| {
-                        let reader = CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog));
-                        let bbox_3857 = wgs84_bbox_to_3857(reader.info().bounds_wgs84);
-                        SceneEntry {
-                            uri: uri.clone(),
-                            bbox_3857,
-                            priority: (total - i) as i64,
-                        }
-                    })
-                    .collect();
-
-                let catalog = Arc::new(InMemoryCatalog::new(entries));
-                let query = MosaicQuery {
-                    pixel_selection: method,
-                    max_scenes: total.max(1),
-                    ..MosaicQuery::default()
-                };
-                let mut plan =
-                    build_render_plan(opts, band_count, 1).map_err(WasmError::bad_request)?;
-                attach_custom_colormap(&mut plan, custom_colormap)?;
-                plan.format = TilerOutputFormat::Raster(format);
-                let mosaic = MosaicReader::new(Arc::clone(&self.ctx), catalog, query);
-                match mosaic.render(&geobox, &plan).await {
-                    Ok(out) => {
-                        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                        return Ok(out.bytes);
-                    }
-                    Err(err) if err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Err(WasmError::from(err));
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                }
-            }
-            unreachable!("mosaic SourceChanged retry loop always returns");
-        }
-
-        // 1. Multi-COG expression / `sar_rgb` path (`extra_urls` without `pixel_selection`).
+        // 0 & 1. Multi-URL paths: mosaic (`pixel_selection` + `extra_urls`) or multi-COG expression/SAR.
         if !opts.extra_urls.is_empty() {
-            let mut all_urls = Vec::with_capacity(1 + opts.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(opts.extra_urls.iter().cloned());
-
-            let resolved_urls: Vec<String> =
-                all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-            for attempt in 0..2 {
-                let cogs: Vec<Arc<OpenedCog>> = match try_join_all(
-                    resolved_urls.iter().map(|u| self.ctx.open_cog(u)),
-                )
-                .await
-                {
-                    Ok(cogs) => cogs,
-                    Err(err) if attempt == 0 && err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        continue;
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                };
-
-                let band_count = cogs
-                    .first()
-                    .map(|c| c.index.full_res().samples_per_pixel)
-                    .unwrap_or(1);
-                let mut plan = build_render_plan(opts, band_count, cogs.len())
-                    .map_err(WasmError::bad_request)?;
-                attach_custom_colormap(&mut plan, custom_colormap)?;
-                plan.format = TilerOutputFormat::Raster(format);
-                match MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                    .render(&geobox, &plan)
-                    .await
-                {
-                    Ok(out) => {
-                        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                        return Ok(out.bytes);
-                    }
-                    Err(err) if err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Err(WasmError::from(err));
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                }
-            }
-            unreachable!("multi-COG SourceChanged retry loop always returns");
+            let resolved_urls = self.resolve_urls(url, &opts.extra_urls);
+            return self
+                .render_with_source_changed_retry(&resolved_urls, || async {
+                    let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
+                    let band_count = cogs
+                        .first()
+                        .map(|c| c.index.full_res().samples_per_pixel)
+                        .unwrap_or(if pixel_selection.is_some() { 3 } else { 1 });
+                    let asset_count = if pixel_selection.is_some() { 1 } else { cogs.len() };
+                    let plan = make_plan(band_count, asset_count)
+                        .map_err(|e| TilerError::BadRequest(e.message))?;
+                    let out = if let Some(method) = pixel_selection {
+                        self.build_mosaic_reader(&resolved_urls, &cogs, method)
+                            .render(&geobox, &plan)
+                            .await?
+                    } else {
+                        MultiCogReader::new(Arc::clone(&self.ctx), cogs)
+                            .render(&geobox, &plan)
+                            .await?
+                    };
+                    Ok(out.bytes)
+                })
+                .await;
         }
 
         // 2. Single-COG path via `CogReader::render`.
-        let resolved = self.resolve_uri(url);
-        for attempt in 0..2 {
-            let reader = match CogReader::open(Arc::clone(&self.ctx), &resolved).await {
-                Ok(r) => r,
-                Err(err) if attempt == 0 && err.is_source_changed() => {
-                    self.invalidate_cog_uri(&resolved);
-                    continue;
-                }
-                Err(err) => return Err(WasmError::from(err)),
-            };
-            let info = reader.info();
-            let mut plan =
-                build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
-            attach_custom_colormap(&mut plan, custom_colormap)?;
+        let resolved = [self.resolve_uri(url)];
+        self.render_with_source_changed_retry(&resolved, || async {
+            let reader = CogReader::open(Arc::clone(&self.ctx), &resolved[0]).await?;
+            let mut plan = make_plan(reader.info().band_count, 1)
+                .map_err(|e| TilerError::BadRequest(e.message))?;
             apply_embedded_palette_if_applicable(
                 &mut plan,
                 opts,
                 format,
                 reader.cog.index.color_map.as_deref(),
             );
-            plan.format = TilerOutputFormat::Raster(format);
-            match reader.render(&geobox, &plan).await {
-                Ok(out) => {
-                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                    return Ok(out.bytes);
-                }
-                Err(err) if err.is_source_changed() => {
-                    self.invalidate_cog_uri(&resolved);
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(WasmError::from(err));
-                }
-                Err(err) => return Err(WasmError::from(err)),
-            }
-        }
-        unreachable!("single-COG SourceChanged retry loop always returns")
+            Ok(reader.render(&geobox, &plan).await?.bytes)
+        })
+        .await
     }
 
     async fn get_or_open_zarr(
@@ -1459,8 +1222,7 @@ impl WasmEngine {
             let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
                 Vec::new()
             } else {
-                parse_sel_params(&parsed_sel.explicit_sel)
-                    .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?
+                parse_sel_params(&parsed_sel.explicit_sel)?
             };
             let selectable: Vec<&str> = reader
                 .asset
@@ -1550,8 +1312,7 @@ impl WasmEngine {
                     } else {
                         None
                     };
-                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())
-                        .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?;
+                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
                     if idxs.len() != 1 {
                         return Err(WasmError::bad_request(format!(
                             "dimension {:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
@@ -2128,11 +1889,12 @@ mod tests {
             e_split.ctx.zarr_caches.remote_chunks.get("raw/0").is_none(),
             "raw Zarr chunk cache must decline retention on WASM32"
         );
-        e_split
-            .ctx
-            .zarr_caches
-            .decoded_chunks
-            .put("dec/0".into(), Arc::new(vec![1u8; 1024]));
+        e_split.ctx.zarr_caches.decoded_chunks.put(
+            "dec/0".into(),
+            Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(
+                vec![1u8; 1024],
+            )),
+        );
         assert!(
             e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
             "decoded Zarr chunk cache must retain entries within budget"
@@ -2274,7 +2036,10 @@ mod tests {
         engine.register_local_cog("local://keep.tif".to_string(), Bytes::from_static(b"II*\0"));
 
         // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
-        let big = Arc::new(vec![42u8; 768 * 1024]);
+        let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(vec![
+            42u8;
+            768 * 1024
+        ]));
         engine
             .ctx
             .zarr_caches
@@ -2344,6 +2109,13 @@ mod tests {
             limit: 256,
         }));
         assert_eq!(busy.code, WasmError::BAD_REQUEST);
+
+        let cap = WasmError::from(ZarrError::CapExceeded {
+            kind: "chunks",
+            computed: 1000,
+            cap: 256,
+        });
+        assert_eq!(cap.code, WasmError::BAD_REQUEST);
     }
 
     #[test]

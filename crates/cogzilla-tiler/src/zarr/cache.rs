@@ -121,6 +121,7 @@ pub struct ZarrGeoCache {
     inflight: FlightLockRegistry<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
+    clear_epoch: std::sync::RwLock<u64>,
     budget: ByteBudget,
 }
 
@@ -148,6 +149,7 @@ impl ZarrGeoCache {
             map: SyncMap::new(),
             inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
+            clear_epoch: std::sync::RwLock::new(0),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
     }
@@ -165,10 +167,21 @@ impl ZarrGeoCache {
         self.map.len() == 0
     }
 
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        *self.clear_epoch.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn clear(&self) {
+        let mut epoch = self.clear_epoch.write().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
         self.map.clear();
         self.inflight.clear();
         self.multiscales.clear();
+    }
+
+    fn enroll_with_epoch(&self, key: (String, String)) -> (u64, FlightLockGuard<'_, (String, String)>) {
+        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+        (*epoch, self.inflight.enroll(key))
     }
 
     pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
@@ -178,47 +191,243 @@ impl ZarrGeoCache {
         })
     }
 
-    pub(crate) fn insert(&self, key: (String, String), value: Arc<ZarrGeo>) {
-        let stamp = self.budget.touch();
-        self.map.insert(
-            key,
-            ZarrGeoEntry {
-                value,
-                last_used: AtomicU64::new(stamp),
-            },
-        );
+    pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
+        {
+            let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+            if *epoch != expected_epoch {
+                return false;
+            }
+            let stamp = self.budget.touch();
+            self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
+        }
         if (self.map.len() as u64) > self.budget.max_bytes() {
             let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
             self.budget.evict_to_budget(&target);
         }
+        true
+    }
+
+    pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
+        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+        if *epoch == expected_epoch && self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+            self.multiscales.insert(var_key, value);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, key: (String, String), value: Arc<ZarrGeo>) {
+        self.insert_if_epoch(self.clear_epoch(), key, value);
     }
 }
 
-/// Freshness model for a cached Zarr store hierarchy.
+/// Monotonic generation of a mutable Zarr store's chunk/data namespace.
 ///
-/// Separates genuinely immutable content-addressed snapshots (e.g. a pinned Icechunk snapshot,
-/// where the snapshot ID freezes all manifests and chunks) from ordinary mutable Zarr stores
-/// (where a root `zarr.json`/`.zmetadata` validator only validates hierarchy metadata and does
-/// not freeze individual chunks or shards).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoreFreshness {
-    /// Content-addressed snapshot whose chunks/shards are immutable for the lifetime of the
-    /// snapshot ID.
-    ImmutableSnapshot,
-    /// Ordinary mutable Zarr store where individual chunks/shards may be rewritten independently
-    /// of root metadata.
-    MutableStore,
+/// Advances on cold open and after root-metadata TTL renewal even when root metadata is unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct DataGeneration(pub u64);
+
+/// Monotonic open identifier for unvalidated remote or in-memory Zarr stores.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct OpenId(pub u64);
+
+/// Root metadata object whose validator was probed for a remote Zarr store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RootObject {
+    /// Zarr v3 root `zarr.json`.
+    ZarrJson,
+    /// Zarr v2 consolidated `.zmetadata`.
+    ConsolidatedMetadata,
+    /// Kerchunk JSON manifest file.
+    KerchunkManifest,
 }
 
-/// Cached opened Zarr hierarchy + optional layered virtual store + per-validator [`ZarrGeoCache`].
+/// Root-level metadata revision for a Zarr store, independent of mutable data generations.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ZarrRootRevision {
+    /// Remote store with a probed root object validator (ETag / Last-Modified).
+    Remote {
+        object: RootObject,
+        validator: Arc<str>,
+    },
+    /// Remote store without a root validator; each open gets a distinct [`OpenId`].
+    RemoteUnvalidated(OpenId),
+    /// Non-remote in-memory store; each open gets a distinct [`OpenId`].
+    Memory(OpenId),
+    /// Local filesystem store with a computed metadata/file stamp.
+    Local { validator: Arc<str> },
+}
+
+/// Typed source revision carried from store open through range, shard, decoded, geo, and render
+/// caches.
+///
+/// Separates immutable content-addressed snapshots ([`Self::Icechunk`]) from ordinary mutable Zarr
+/// stores ([`Self::Mutable`], where root metadata and data generation advance independently),
+/// Parquet reference stores ([`Self::ParquetRefs`]), root-only stores ([`Self::Root`]), and bare
+/// virtual stores ([`Self::Virtual`]).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ZarrSourceRevision {
+    /// Content-addressed Icechunk snapshot with optional `config.yaml` digest.
+    Icechunk {
+        snapshot_id: Arc<str>,
+        config_digest: Option<Arc<str>>,
+    },
+    /// Mutable store where root metadata and data generation advance independently.
+    Mutable {
+        root: ZarrRootRevision,
+        data_generation: DataGeneration,
+    },
+    /// Kerchunk Parquet reference store where reference partitions revalidate independently.
+    ParquetRefs {
+        root: ZarrRootRevision,
+        refs_generation: cogzilla_zarr::RefsGeneration,
+    },
+    /// Store identified solely by its root revision (e.g. local filesystem or Kerchunk JSON).
+    Root(ZarrRootRevision),
+    /// Bare virtual store without an underlying byte-store root revision.
+    Virtual,
+}
+
+fn push_len_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{}:{s};", s.len());
+}
+
+fn write_root_revision(out: &mut String, root: &ZarrRootRevision) {
+    use std::fmt::Write as _;
+    match root {
+        ZarrRootRevision::Remote { object, validator } => {
+            let tag = match object {
+                RootObject::ZarrJson => "rem:zj:",
+                RootObject::ConsolidatedMetadata => "rem:zm:",
+                RootObject::KerchunkManifest => "rem:kj:",
+            };
+            out.push_str(tag);
+            push_len_str(out, validator);
+        }
+        ZarrRootRevision::RemoteUnvalidated(OpenId(id)) => {
+            let _ = write!(out, "runv:{id};");
+        }
+        ZarrRootRevision::Memory(OpenId(id)) => {
+            let _ = write!(out, "mem:{id};");
+        }
+        ZarrRootRevision::Local { validator } => {
+            out.push_str("loc:");
+            push_len_str(out, validator);
+        }
+    }
+}
+
+impl ZarrSourceRevision {
+    /// Returns `true` iff this revision proves immutable snapshot / chunk-level freshness
+    /// (currently a resolved Icechunk snapshot with a non-empty snapshot ID).
+    pub fn is_chunk_immutable(&self) -> bool {
+        matches!(self, Self::Icechunk { snapshot_id, .. } if !snapshot_id.is_empty())
+    }
+
+    /// Root-level metadata revision, when this store is backed by a byte-store or local root.
+    pub fn root(&self) -> Option<&ZarrRootRevision> {
+        match self {
+            Self::Mutable { root, .. }
+            | Self::ParquetRefs { root, .. }
+            | Self::Root(root) => Some(root),
+            Self::Icechunk { .. } | Self::Virtual => None,
+        }
+    }
+
+    /// Mutable data generation, when this revision is [`Self::Mutable`].
+    pub fn data_generation(&self) -> Option<DataGeneration> {
+        match self {
+            Self::Mutable {
+                data_generation, ..
+            } => Some(*data_generation),
+            _ => None,
+        }
+    }
+
+    /// Numeric mutable data generation (`0` for non-expiring / non-mutable revisions).
+    pub(crate) fn data_generation_u64(&self) -> u64 {
+        self.data_generation().map_or(0, |g| g.0)
+    }
+
+    /// Returns `true` iff this revision is backed by a local filesystem root (including local
+    /// Parquet or local manifest-backed stores).
+    pub fn is_local_mutable(&self) -> bool {
+        matches!(self.root(), Some(ZarrRootRevision::Local { .. }))
+    }
+
+    /// Deterministic, collision-free cache-scope key encoding the full source revision.
+    pub fn cache_scope_key(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        match self {
+            Self::Icechunk {
+                snapshot_id,
+                config_digest,
+            } => {
+                out.push_str("ice:");
+                push_len_str(&mut out, snapshot_id);
+                match config_digest {
+                    Some(d) => {
+                        out.push('1');
+                        push_len_str(&mut out, d);
+                    }
+                    None => out.push('0'),
+                }
+            }
+            Self::Mutable {
+                root,
+                data_generation: DataGeneration(g),
+            } => {
+                out.push_str("mut:");
+                write_root_revision(&mut out, root);
+                let _ = write!(out, "g:{g};");
+            }
+            Self::ParquetRefs {
+                root,
+                refs_generation: cogzilla_zarr::RefsGeneration(r),
+            } => {
+                out.push_str("prq:");
+                write_root_revision(&mut out, root);
+                let _ = write!(out, "r:{r};");
+            }
+            Self::Root(root) => {
+                out.push_str("root:");
+                write_root_revision(&mut out, root);
+            }
+            Self::Virtual => out.push_str("virt:"),
+        }
+        out
+    }
+
+    /// Deterministic cache-scope key that drops only [`Self::Mutable`]'s `data_generation`.
+    ///
+    /// Preserves all other fields (including Parquet `refs_generation` and Icechunk
+    /// `config_digest`).
+    pub fn root_scope_key(&self) -> String {
+        match self {
+            Self::Mutable { root, .. } => {
+                let mut out = String::from("mutr:");
+                write_root_revision(&mut out, root);
+                out
+            }
+            _ => self.cache_scope_key(),
+        }
+    }
+
+    /// Stable ETag seed token that stays invariant across mutable data-generation TTL renewals
+    /// while remaining sensitive to root metadata, Parquet refs, and Icechunk snapshot/config.
+    pub fn stable_etag_token(&self) -> String {
+        self.root_scope_key()
+    }
+}
+
+/// Cached opened Zarr hierarchy + optional layered virtual store + per-revision [`ZarrGeoCache`].
 pub(crate) struct CachedZarrStore {
     pub(crate) hierarchy: Arc<ZarrHierarchy>,
     pub(crate) virtual_store: Option<Arc<dyn ZarrStore>>,
     pub(crate) parquet_revalidator:
         Option<Arc<dyn super::kerchunk_parquet::ParquetRefsRevalidator>>,
-    pub(crate) base_validator: String,
-    pub(crate) validator: String,
-    pub(crate) freshness: StoreFreshness,
+    pub(crate) revision: ZarrSourceRevision,
     pub(crate) geo_cache: Arc<ZarrGeoCache>,
     pub(crate) fetched_at: Timestamp,
     pub(crate) last_used: AtomicU64,
@@ -227,7 +436,7 @@ pub(crate) struct CachedZarrStore {
 impl std::fmt::Debug for CachedZarrStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedZarrStore")
-            .field("validator", &self.validator)
+            .field("revision", &self.revision)
             .field("has_virtual_store", &self.virtual_store.is_some())
             .field("geo_cache", &self.geo_cache)
             .finish_non_exhaustive()
@@ -486,30 +695,25 @@ impl ZarrHierarchyCache {
         }
     }
 
-    pub fn geo_cache_for(&self, url: &str, validator: &str) -> Option<Arc<ZarrGeoCache>> {
-        if let Some(gc) = self
-            .map
-            .with_value(url, |entry| {
-                (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
-            })
-            .flatten()
-        {
-            return Some(gc);
-        }
-        if let Some(rest) = validator.strip_prefix("icechunk:") {
-            let sid = rest.split('|').next().unwrap_or(rest);
-            let hkey = format!("{url}#snap:{sid}");
-            if let Some(gc) = self
+    pub fn geo_cache_for(
+        &self,
+        url: &str,
+        revision: &ZarrSourceRevision,
+    ) -> Option<Arc<ZarrGeoCache>> {
+        if let ZarrSourceRevision::Icechunk { snapshot_id, .. } = revision {
+            let hkey = format!("{url}#snap:{snapshot_id}");
+            return self
                 .map
                 .with_value(&hkey, |entry| {
-                    (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
+                    (entry.revision == *revision).then(|| Arc::clone(&entry.geo_cache))
                 })
-                .flatten()
-            {
-                return Some(gc);
-            }
+                .flatten();
         }
-        None
+        self.map
+            .with_value(url, |entry| {
+                (entry.revision == *revision).then(|| Arc::clone(&entry.geo_cache))
+            })
+            .flatten()
     }
 }
 
@@ -710,7 +914,6 @@ impl ZarrRemoteChunkCache {
         self.size_cache.put(Arc::from(uri), sz, 1);
     }
 
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn record_size_if_epoch(&self, uri: &str, sz: Option<u64>, expected_epoch: u64) {
         self.size_cache
             .put_if_epoch(Arc::from(uri), sz, 1, expected_epoch);
@@ -1090,7 +1293,7 @@ impl ZarrShardIndexCache {
 /// both sharded inner chunks and unsharded chunks). Prevents repeated gzip/zstd/blosc
 /// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
-    inner: SingleflightLruCache<Arc<Vec<u8>>>,
+    inner: SingleflightLruCache<Arc<cogzilla_zarr::ValidatedChunkEntry>>,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -1124,22 +1327,27 @@ impl ZarrDecodedChunkCache {
         self.inner.set_max_bytes(max_bytes);
     }
 
-    pub fn get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn get(&self, key: &str) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
         self.inner.get(key)
     }
 
-    pub fn put(&self, key: Arc<str>, bytes: Arc<Vec<u8>>) {
-        let len = bytes.len() as u64;
-        self.inner.put(key, bytes, len);
+    pub fn put(&self, key: Arc<str>, entry: Arc<cogzilla_zarr::ValidatedChunkEntry>) {
+        let len = entry.byte_len();
+        self.inner.put(key, entry, len);
     }
 
     pub fn clear_epoch(&self) -> u64 {
         self.inner.clear_epoch()
     }
 
-    pub fn put_if_epoch(&self, key: Arc<str>, bytes: Arc<Vec<u8>>, expected_epoch: u64) {
-        let len = bytes.len() as u64;
-        self.inner.put_if_epoch(key, bytes, len, expected_epoch);
+    pub fn put_if_epoch(
+        &self,
+        key: Arc<str>,
+        entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
+        expected_epoch: u64,
+    ) {
+        let len = entry.byte_len();
+        self.inner.put_if_epoch(key, entry, len, expected_epoch);
     }
 
     pub fn clear(&self) {
@@ -1327,28 +1535,27 @@ impl ZarrCaches {
         self.metrics.cap_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Discover and cache the root [`MultiscalePyramid`] for `(url, validator, variable)`.
+    /// Discover and cache the root [`MultiscalePyramid`] for `(url, revision, variable)`.
     /// Caches negative (`None`) results too so non-multiscale stores skip re-walking root attrs.
     pub(crate) fn discover_multiscale_cached(
         &self,
         url: Option<&str>,
-        validator: &str,
+        revision: &ZarrSourceRevision,
         hierarchy: &ZarrHierarchy,
         variable: Option<&str>,
     ) -> Option<Arc<MultiscalePyramid>> {
         let var_key = variable.unwrap_or("");
-        if let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, validator)) {
+        if let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, revision)) {
             if let Some(hit) = gc.multiscales.with_value(var_key, Clone::clone) {
                 return hit;
             }
+            let start_epoch = gc.clear_epoch();
             let discovered = hierarchy
                 .group(None)
                 .ok()
                 .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
                 .map(Arc::new);
-            if gc.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
-                gc.multiscales.insert(var_key.to_string(), discovered.clone());
-            }
+            gc.insert_multiscale_if_epoch(start_epoch, var_key.to_string(), discovered.clone());
             return discovered;
         }
         hierarchy
@@ -1367,14 +1574,14 @@ impl ZarrCaches {
     ) -> Result<Arc<ZarrGeo>, ZarrError> {
         let ZarrGeoResolveParams {
             url,
-            validator,
+            revision,
             store,
             group,
             group_path,
             variable,
             meta,
         } = *params;
-        let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, validator)) else {
+        let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, revision)) else {
             self.metrics
                 .geo_cache_misses
                 .fetch_add(1, Ordering::Relaxed);
@@ -1388,11 +1595,17 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let _guard = gc.inflight.lock(key.clone()).await;
-        if let Some(hit) = gc.get(&key) {
-            self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(hit);
-        }
+        let (start_epoch, _guard) = loop {
+            let (epoch, mut guard) = gc.enroll_with_epoch(key.clone());
+            guard.acquire().await;
+            if let Some(hit) = gc.get(&key) {
+                self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+            if gc.clear_epoch() == epoch {
+                break (epoch, guard);
+            }
+        };
         self.metrics
             .geo_cache_misses
             .fetch_add(1, Ordering::Relaxed);
@@ -1400,7 +1613,7 @@ impl ZarrCaches {
         match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
-                gc.insert(key, Arc::clone(&arc));
+                gc.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
@@ -1411,7 +1624,7 @@ impl ZarrCaches {
 /// Parameters for [`ZarrCaches::resolve_geo_cached`].
 pub(crate) struct ZarrGeoResolveParams<'a, Z: ZarrStore> {
     pub(crate) url: Option<&'a str>,
-    pub(crate) validator: &'a str,
+    pub(crate) revision: &'a ZarrSourceRevision,
     pub(crate) store: &'a Z,
     pub(crate) group: &'a GroupView<'a>,
     pub(crate) group_path: Option<&'a str>,
@@ -1433,26 +1646,48 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrGeoResolveParams<'_, Z> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
-        let cache = ZarrHierarchyCache::new();
-        let max_open = 3usize;
-        let dummy = Arc::new(ZarrHierarchy {
+    fn empty_v3_hierarchy() -> Arc<ZarrHierarchy> {
+        Arc::new(ZarrHierarchy {
             version: cogzilla_zarr::ZarrVersion::V3,
             open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
             nodes: std::collections::BTreeMap::new(),
             unlistable_groups: std::collections::BTreeSet::new(),
-        });
-        let mk = |stamp: u64| CachedZarrStore {
-            hierarchy: Arc::clone(&dummy),
+        })
+    }
+
+    fn test_cached_store(
+        hierarchy: Arc<ZarrHierarchy>,
+        revision: ZarrSourceRevision,
+        stamp: u64,
+    ) -> CachedZarrStore {
+        CachedZarrStore {
+            hierarchy,
             virtual_store: None,
             parquet_revalidator: None,
-            base_validator: "v1".into(),
-            validator: "v1".into(),
-            freshness: StoreFreshness::MutableStore,
+            revision,
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
+        }
+    }
+
+    #[test]
+    fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
+        let cache = ZarrHierarchyCache::new();
+        let max_open = 3usize;
+        let dummy = empty_v3_hierarchy();
+        let mk = |stamp: u64| {
+            test_cached_store(
+                Arc::clone(&dummy),
+                ZarrSourceRevision::Mutable {
+                    root: ZarrRootRevision::Remote {
+                        object: RootObject::ZarrJson,
+                        validator: Arc::from("v1"),
+                    },
+                    data_generation: DataGeneration(1),
+                },
+                stamp,
+            )
         };
 
         for name in ["store_a", "store_b", "store_c"] {
@@ -1627,23 +1862,37 @@ mod tests {
 
     #[test]
     fn decoded_chunk_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        use cogzilla_zarr::ValidatedChunkEntry;
+
         let cache = ZarrDecodedChunkCache::new(256);
         for name in ["c_a", "c_b", "c_c", "c_d"] {
-            cache.put(Arc::from(name), Arc::new(vec![3u8; 64]));
+            cache.put(
+                Arc::from(name),
+                Arc::new(ValidatedChunkEntry::unvalidated(vec![3u8; 64])),
+            );
         }
         assert_eq!(cache.current_bytes(), 256);
         assert_eq!(cache.len(), 4);
 
-        // Touch c_a so c_b is evicted when c_e is inserted.
+        // Touch c_a so c_b is evicted when c_e (with validator byte weight) is inserted.
         assert!(cache.get("c_a").is_some());
-        cache.put(Arc::from("c_e"), Arc::new(vec![4u8; 64]));
-        assert!(cache.current_bytes() <= 256);
+        cache.put(
+            Arc::from("c_e"),
+            Arc::new(ValidatedChunkEntry::new(vec![4u8; 56], Some("etag-123".into()))),
+        );
+        assert_eq!(cache.current_bytes(), 256);
         assert!(cache.get("c_b").is_none());
         assert!(cache.get("c_a").is_some());
-        assert!(cache.get("c_e").is_some());
+        assert_eq!(
+            cache.get("c_e").as_deref().and_then(|e| e.validator.as_deref()),
+            Some("etag-123")
+        );
 
         // Entries larger than the per-entry cap (16 MiB) are skipped without evicting warm items.
-        cache.put(Arc::from("huge"), Arc::new(vec![0u8; 16 * 1024 * 1024 + 1]));
+        cache.put(
+            Arc::from("huge"),
+            Arc::new(ValidatedChunkEntry::unvalidated(vec![0u8; 16 * 1024 * 1024 + 1])),
+        );
         assert!(cache.get("huge").is_none());
         assert!(cache.get("c_a").is_some());
 
@@ -1738,22 +1987,14 @@ mod tests {
     #[test]
     fn hierarchy_cache_pre_clear_insert_if_epoch_cannot_overwrite_v2_1663() {
         let hc = ZarrHierarchyCache::new();
-        let mk_entry = |val: &str| CachedZarrStore {
-            hierarchy: Arc::new(ZarrHierarchy {
-                version: cogzilla_zarr::ZarrVersion::V3,
-                open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
-                nodes: std::collections::BTreeMap::new(),
-                unlistable_groups: std::collections::BTreeSet::new(),
-            }),
-            virtual_store: None,
-            parquet_revalidator: None,
-            base_validator: val.to_string(),
-            validator: val.to_string(),
-            freshness: StoreFreshness::MutableStore,
-            geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Timestamp::now(),
-            last_used: AtomicU64::new(1),
+        let mk_rev = |val: &str| ZarrSourceRevision::Mutable {
+            root: ZarrRootRevision::Remote {
+                object: RootObject::ZarrJson,
+                validator: Arc::from(val),
+            },
+            data_generation: DataGeneration(1),
         };
+        let mk_entry = |val: &str| test_cached_store(empty_v3_hierarchy(), mk_rev(val), 1);
 
         let epoch_v1 = hc.clear_epoch();
         hc.clear();
@@ -1765,9 +2006,9 @@ mod tests {
         // Late v1 attempts to publish with its stale epoch -> rejected, v2 preserved.
         assert!(!hc.insert_if_epoch(epoch_v1, "https://example.com/a.zarr".into(), mk_entry("v1"), 16));
         let got = hc
-            .get_if("https://example.com/a.zarr", |e| Some(e.validator.clone()))
+            .get_if("https://example.com/a.zarr", |e| Some(e.revision.clone()))
             .unwrap();
-        assert_eq!(got, "v2");
+        assert_eq!(got, mk_rev("v2"));
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1945,5 +2186,81 @@ mod tests {
         leader.put_index_if_fresh(Arc::clone(&key), Bytes::from_static(b"stale"), 64, None);
         assert!(cache.get(&key).is_none());
         leader.finish(Ok(None));
+    }
+
+    #[test]
+    fn source_revision_encoding_and_icechunk_geo_cache_isolation_1986() {
+        let root_with_marker = ZarrRootRevision::Remote {
+            object: RootObject::ZarrJson,
+            validator: Arc::from("\"etag#mgen:1|cfg:0\0\""),
+        };
+        let rev_g1 = ZarrSourceRevision::Mutable {
+            root: root_with_marker.clone(),
+            data_generation: DataGeneration(1),
+        };
+        let rev_g2 = ZarrSourceRevision::Mutable {
+            root: root_with_marker.clone(),
+            data_generation: DataGeneration(2),
+        };
+        assert_eq!(rev_g1.root_scope_key(), rev_g2.root_scope_key());
+        assert_eq!(rev_g1.stable_etag_token(), rev_g2.stable_etag_token());
+        assert_ne!(rev_g1.cache_scope_key(), rev_g2.cache_scope_key());
+        assert_ne!(
+            rev_g1.root_scope_key(),
+            ZarrSourceRevision::Root(root_with_marker).root_scope_key()
+        );
+
+        let hc = ZarrHierarchyCache::new();
+        let ice_cfg1 = ZarrSourceRevision::Icechunk {
+            snapshot_id: Arc::from("snap-1"),
+            config_digest: Some(Arc::from("cfg:1")),
+        };
+        let ice_cfg2 = ZarrSourceRevision::Icechunk {
+            snapshot_id: Arc::from("snap-1"),
+            config_digest: Some(Arc::from("cfg:2")),
+        };
+        let ice_none = ZarrSourceRevision::Icechunk {
+            snapshot_id: Arc::from("snap-1"),
+            config_digest: None,
+        };
+        hc.insert_and_evict(
+            "https://example.com/repo#snap:snap-1".into(),
+            test_cached_store(empty_v3_hierarchy(), ice_cfg1.clone(), 1),
+            8,
+        );
+        assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg1).is_some());
+        assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg2).is_none());
+        assert!(hc.geo_cache_for("https://example.com/repo", &ice_none).is_none());
+    }
+
+    #[test]
+    fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
+        let gc = ZarrGeoCache::new();
+        let start_epoch = gc.clear_epoch();
+        gc.clear();
+        assert_ne!(gc.clear_epoch(), start_epoch);
+
+        let dummy_geo = Arc::new(ZarrGeo {
+            crs: cogzilla_zarr::ZarrCrs {
+                model: cogzilla_proj::CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
+                0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
+            ])),
+            width: 16,
+            height: 16,
+            bounds: [0.0, -16.0, 16.0, 0.0],
+            x_dim: "x".into(),
+            y_dim: "y".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        });
+        assert!(!gc.insert_if_epoch(start_epoch, ("".into(), "var".into()), dummy_geo));
+        assert!(gc.is_empty());
+
+        gc.insert_multiscale_if_epoch(start_epoch, "var".into(), None);
+        assert!(gc.multiscales.is_empty());
     }
 }

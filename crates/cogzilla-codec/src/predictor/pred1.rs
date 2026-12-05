@@ -295,18 +295,26 @@ pub fn reconstruct_predictor1(
             .map(|_| AlignedF32Slab::new_uninit(pixels))
             .collect();
         let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
+        let (chunks, _) = raw.as_chunks::<4>();
+        let w = tile_w as usize;
 
-        for i in 0..pixels {
-            for b in 0..bands_in_tile {
-                let off = (i * bands_in_tile + b) * 4;
-                let bytes = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
-                let v_raw = match byte_order {
-                    ByteOrder::Little => f32::from_le_bytes(bytes),
-                    ByteOrder::Big => f32::from_be_bytes(bytes),
-                };
-                let (v, is_nd) = check_val(v_raw, finite_nodata);
-                slabs[b][i] = v;
-                stats[b].record(v, is_nd);
+        for y in 0..tile_h as usize {
+            let row_off = y * w;
+            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+                let dst = &mut slab[row_off..row_off + w];
+                let mut s = *stat;
+                for (x, out) in dst.iter_mut().enumerate() {
+                    let bytes = chunks[(row_off + x) * bands_in_tile + b];
+                    let v_raw = match byte_order {
+                        ByteOrder::Little => f32::from_le_bytes(bytes),
+                        ByteOrder::Big => f32::from_be_bytes(bytes),
+                    };
+                    let (v, is_nd) = check_val(v_raw, finite_nodata);
+                    *out = v;
+                    s.record(v, is_nd);
+                }
+                *stat = s;
             }
         }
 
@@ -323,7 +331,8 @@ pub fn reconstruct_predictor1(
     }
 }
 
-/// Unpack MSB-first sub-byte (`bits == 1` or `bits == 4`) TIFF tiles into compact `BandData::U8`
+/// Unpack packed unsigned samples (`unpack(row, sample_index)`) from rows of `row_bytes` bytes
+/// into compact per-band buffers with per-band stats.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_packed_uint<T: Copy + Default + PartialEq + Into<f32>>(
@@ -359,13 +368,16 @@ fn reconstruct_packed_uint<T: Copy + Default + PartialEq + Into<f32>>(
 
     for y in 0..h {
         let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        let row_px = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in bufs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[y * w..(y + 1) * w];
+            let mut s = *stat;
+            for (x, out) in dst.iter_mut().enumerate() {
                 let v = unpack(row, x * bands_in_tile + b);
-                bufs[b][row_px + x] = v;
-                stats[b].record(v.into(), nd == Some(v));
+                *out = v;
+                s.record(v.into(), nd == Some(v));
             }
+            *stat = s;
         }
     }
     Ok(bufs
@@ -380,6 +392,7 @@ fn reconstruct_packed_uint<T: Copy + Default + PartialEq + Into<f32>>(
         .collect())
 }
 
+/// Unpack MSB-first sub-byte (`bits == 1` or `bits == 4`) TIFF tiles into compact `BandData::U8`
 /// bands (`0..=1` for 1-bit, `0..=15` for 4-bit), respecting TIFF's per-scanline byte padding.
 pub fn reconstruct_subbyte(
     raw: &[u8],
@@ -577,18 +590,26 @@ pub fn reconstruct_f16_uncompressed(
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
     let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
+    let (chunks, _) = raw.as_chunks::<2>();
+    let w = tile_w as usize;
 
-    for i in 0..pixels {
-        for b in 0..bands_in_tile {
-            let off = (i * bands_in_tile + b) * 2;
-            let bytes = [raw[off], raw[off + 1]];
-            let bits = match byte_order {
-                ByteOrder::Little => u16::from_le_bytes(bytes),
-                ByteOrder::Big => u16::from_be_bytes(bytes),
-            };
-            let (v, is_nd) = check_val(f16_to_f32(bits), finite_nodata);
-            slabs[b].as_mut_slice()[i] = v;
-            stats[b].record(v, is_nd);
+    for y in 0..tile_h as usize {
+        let row_off = y * w;
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_off..row_off + w];
+            let mut s = *stat;
+            for (x, out) in dst.iter_mut().enumerate() {
+                let bytes = chunks[(row_off + x) * bands_in_tile + b];
+                let bits = match byte_order {
+                    ByteOrder::Little => u16::from_le_bytes(bytes),
+                    ByteOrder::Big => u16::from_be_bytes(bytes),
+                };
+                let (v, is_nd) = check_val(f16_to_f32(bits), finite_nodata);
+                *out = v;
+                s.record(v, is_nd);
+            }
+            *stat = s;
         }
     }
 
@@ -621,16 +642,24 @@ pub fn reconstruct_f64_uncompressed(
     let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
 
     let (chunks, _) = raw.as_chunks::<8>();
-    for i in 0..pixels {
-        for b in 0..bands_in_tile {
-            let bytes = chunks[i * bands_in_tile + b];
-            let vf = match byte_order {
-                ByteOrder::Little => f64::from_le_bytes(bytes),
-                ByteOrder::Big => f64::from_be_bytes(bytes),
-            };
-            let (v, is_nd) = check_val_f64(vf, finite_nodata);
-            slabs[b][i] = v;
-            stats[b].record(v, is_nd);
+    let w = tile_w as usize;
+    for y in 0..tile_h as usize {
+        let row_off = y * w;
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_off..row_off + w];
+            let mut s = *stat;
+            for (x, out) in dst.iter_mut().enumerate() {
+                let bytes = chunks[(row_off + x) * bands_in_tile + b];
+                let vf = match byte_order {
+                    ByteOrder::Little => f64::from_le_bytes(bytes),
+                    ByteOrder::Big => f64::from_be_bytes(bytes),
+                };
+                let (v, is_nd) = check_val_f64(vf, finite_nodata);
+                *out = v;
+                s.record(v, is_nd);
+            }
+            *stat = s;
         }
     }
 

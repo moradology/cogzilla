@@ -258,11 +258,9 @@ mod tests {
     use cogzilla_io::{MAX_BLOCKS_PER_REQUEST, MemoryByteStore, OpenedCog};
     use cogzilla_kernel::ResampleMode;
     use cogzilla_proj::CrsModel;
-    use cogzilla_raster::{DecodeMask, SampleType};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-        GeoTiffWriteOptions, write_geotiff, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_raster::DecodeMask;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
     use cogzilla_zonal::PolygonMask;
 
     use crate::bbox::coord_map::BboxCoordMap;
@@ -312,33 +310,15 @@ mod tests {
         overviews: bool,
         base_val: f32,
     ) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let v = base_val + (y * w + x) as f32;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions {
-                    tile_size,
-                    overviews,
-                    ..GeoTiffWriteOptions::default()
-                },
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .options(GeoTiffWriteOptions {
+                tile_size,
+                overviews,
+                ..GeoTiffWriteOptions::default()
+            })
+            .build_f32_fn(1, |_, x, y| base_val + (y * w + x) as f32)
     }
 
     fn make_multiband_f32_cog(
@@ -350,44 +330,26 @@ mod tests {
         band_constants: &[f32],
         extra_samples: &[u16],
     ) -> Vec<u8> {
-        let bands = band_constants.len() as u16;
-        let photometric = if bands >= 3 {
-            GeoTiffPhotometric::Rgb
-        } else {
-            GeoTiffPhotometric::MinIsBlack
-        };
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout,
-            photometric,
-            extra_samples,
-            nodata: None,
-            bbox,
-            epsg,
-        };
-        write_geotiff(&spec, |buf| match layout {
-            GeoTiffLayout::Chunky => {
-                for _y in 0..h {
-                    for _x in 0..w {
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .extra_samples(extra_samples)
+            .build_raw(band_constants.len() as u16, GeoTiffSample::F32, layout, |buf| match layout {
+                GeoTiffLayout::Chunky => {
+                    for _ in 0..(w * h) {
                         for &v in band_constants {
                             buf.extend_from_slice(&v.to_le_bytes());
                         }
                     }
                 }
-            }
-            GeoTiffLayout::Planar => {
-                for &v in band_constants {
-                    for _ in 0..(w * h) {
-                        buf.extend_from_slice(&v.to_le_bytes());
+                GeoTiffLayout::Planar => {
+                    for &v in band_constants {
+                        for _ in 0..(w * h) {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     fn with_scales_offsets(cog: &OpenedCog, scales: Vec<f32>, offsets: Vec<f32>) -> Arc<OpenedCog> {

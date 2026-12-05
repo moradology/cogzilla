@@ -158,6 +158,7 @@ pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, p
         tile_query: &tile_q,
         capabilities_query: raw_query,
         use_epsg: pq.use_epsg,
+        layer_identifier: None,
     };
     let xml = if let Some(tms) = explicit_tms {
         let (dmin, dmax) = cogzilla_tiler::deps::tms::lookup_tms(tms).or_else(|| cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad"))

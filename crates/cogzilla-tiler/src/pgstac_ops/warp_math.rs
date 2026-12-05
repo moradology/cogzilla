@@ -112,11 +112,10 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
 }
 
 impl AssetBands {
-    /// The contribution for whole planes, one per band of the asset.
-    pub fn planes(&self, bands: &[Vec<f32>]) -> Vec<Vec<f64>> {
+    fn planes_typed<T: Copy + Into<f64>>(&self, bands: &[Vec<T>]) -> Vec<Vec<f64>> {
         match self {
             AssetBands::Pick(picked) => {
-                picked.iter().map(|&i| bands[i].iter().map(|v| f64::from(*v)).collect()).collect()
+                picked.iter().map(|&i| bands[i].iter().map(|&v| v.into()).collect()).collect()
             }
             AssetBands::Math(program) => {
                 let len = bands.first().map_or(0, Vec::len);
@@ -125,8 +124,9 @@ impl AssetBands {
                 for i in 0..len {
                     let mut any = false;
                     for (value, band) in pixel.iter_mut().zip(bands) {
-                        *value = f64::from(band[i]);
-                        any |= !band[i].is_nan();
+                        let v: f64 = band[i].into();
+                        *value = v;
+                        any |= !v.is_nan();
                     }
                     for (part, plane) in out.iter_mut().enumerate() {
                         let v = if any { program.eval(part, &pixel) } else { f64::NAN };
@@ -138,28 +138,14 @@ impl AssetBands {
         }
     }
 
+    /// The contribution for whole planes, one per band of the asset.
+    pub fn planes(&self, bands: &[Vec<f32>]) -> Vec<Vec<f64>> {
+        self.planes_typed(bands)
+    }
+
     /// `f64` twin of [`Self::planes`], preserving full precision for wide rasters.
     pub fn planes_f64(&self, bands: &[Vec<f64>]) -> Vec<Vec<f64>> {
-        match self {
-            AssetBands::Pick(picked) => picked.iter().map(|&i| bands[i].clone()).collect(),
-            AssetBands::Math(program) => {
-                let len = bands.first().map_or(0, Vec::len);
-                let mut out = vec![Vec::with_capacity(len); program.len()];
-                let mut pixel = vec![0f64; bands.len()];
-                for i in 0..len {
-                    let mut any = false;
-                    for (value, band) in pixel.iter_mut().zip(bands) {
-                        *value = band[i];
-                        any |= !band[i].is_nan();
-                    }
-                    for (part, plane) in out.iter_mut().enumerate() {
-                        let v = if any { program.eval(part, &pixel) } else { f64::NAN };
-                        plane.push(if v.is_finite() { v } else { f64::NAN });
-                    }
-                }
-                out
-            }
-        }
+        self.planes_typed(bands)
     }
 
     /// The contribution for one pixel, given every band of the asset there.
@@ -174,8 +160,12 @@ impl AssetBands {
     }
 }
 
-/// Band math over whole planes, in double precision; a result that is not a number is no data.
-pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, TilerError> {
+fn band_math_typed<T: Copy + Into<f64>>(
+    expression: &str,
+    bands: &[Vec<T>],
+    nan: T,
+    from_finite: impl Fn(f64) -> T,
+) -> Result<Vec<Vec<T>>, TilerError> {
     let program = Program::parse(expression, bands.len()).map_err(TilerError::BadRequest)?;
     if !program.plain() {
         return Err(TilerError::BadRequest(format!(
@@ -183,13 +173,14 @@ pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, 
         )));
     }
     let len = bands.first().map_or(0, Vec::len);
-    let mut out = vec![vec![f32::NAN; len]; program.len()];
+    let mut out = vec![vec![nan; len]; program.len()];
     let mut pixel = vec![0f64; bands.len()];
     for i in 0..len {
         let mut any = false;
         for (value, band) in pixel.iter_mut().zip(bands) {
-            *value = f64::from(band[i]);
-            any |= !band[i].is_nan();
+            let v: f64 = band[i].into();
+            *value = v;
+            any |= !v.is_nan();
         }
         if !any {
             continue;
@@ -197,41 +188,21 @@ pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, 
         for (part, plane) in out.iter_mut().enumerate() {
             let v = program.eval(part, &pixel);
             if v.is_finite() {
-                plane[i] = cogzilla_kernel::band_math_nan_to_num(v as f32);
+                plane[i] = from_finite(v);
             }
         }
     }
     Ok(out)
 }
 
+/// Band math over whole planes, in double precision; a result that is not a number is no data.
+pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, TilerError> {
+    band_math_typed(expression, bands, f32::NAN, |v| cogzilla_kernel::band_math_nan_to_num(v as f32))
+}
+
 /// `f64` twin of [`band_math`], preserving full double precision for wide rasters.
 pub fn band_math_f64(expression: &str, bands: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TilerError> {
-    let program = Program::parse(expression, bands.len()).map_err(TilerError::BadRequest)?;
-    if !program.plain() {
-        return Err(TilerError::BadRequest(format!(
-            "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
-        )));
-    }
-    let len = bands.first().map_or(0, Vec::len);
-    let mut out = vec![vec![f64::NAN; len]; program.len()];
-    let mut pixel = vec![0f64; bands.len()];
-    for i in 0..len {
-        let mut any = false;
-        for (value, band) in pixel.iter_mut().zip(bands) {
-            *value = band[i];
-            any |= !band[i].is_nan();
-        }
-        if !any {
-            continue;
-        }
-        for (part, plane) in out.iter_mut().enumerate() {
-            let v = program.eval(part, &pixel);
-            if v.is_finite() {
-                plane[i] = v;
-            }
-        }
-    }
-    Ok(out)
+    band_math_typed(expression, bands, f64::NAN, |v| v)
 }
 
 /// A fold for a pixel selection, refused before anything is read when holding every scene
@@ -554,29 +525,30 @@ pub fn f64s(raw: &[u8]) -> Vec<f64> {
     raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect()
 }
 
-/// Planes read with a resampling that makes values between the raster's own, clamped to the raster's type.
-pub fn in_raster_type(mut planes: Vec<Vec<f32>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f32>> {
-    let range = sample_type.storable_range().map(|(lo, hi)| (lo as f32, hi as f32));
-    if let (false, Some((low, high))) = (unscale, range) {
+fn in_raster_type_typed<T: Copy>(
+    mut planes: Vec<Vec<T>>,
+    sample_type: SampleType,
+    unscale: bool,
+    clamp_round: impl Fn(T, f64, f64) -> T,
+) -> Vec<Vec<T>> {
+    if let (false, Some((low, high))) = (unscale, sample_type.storable_range()) {
         for plane in &mut planes {
             for v in plane.iter_mut() {
-                *v = v.round().clamp(low, high);
+                *v = clamp_round(*v, low, high);
             }
         }
     }
     planes
 }
 
+/// Planes read with a resampling that makes values between the raster's own, clamped to the raster's type.
+pub fn in_raster_type(planes: Vec<Vec<f32>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f32>> {
+    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| v.round().clamp(lo as f32, hi as f32))
+}
+
 /// `f64` twin of [`in_raster_type`], preserving full precision for wide integer rasters.
-pub fn in_raster_type_f64(mut planes: Vec<Vec<f64>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f64>> {
-    if let (false, Some((low, high))) = (unscale, sample_type.storable_range()) {
-        for plane in &mut planes {
-            for v in plane.iter_mut() {
-                *v = v.round().clamp(low, high);
-            }
-        }
-    }
-    planes
+pub fn in_raster_type_f64(planes: Vec<Vec<f64>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f64>> {
+    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| v.round().clamp(lo, hi))
 }
 
 /// A plane brought to another size by taking, for each pixel, the one its centre falls in.

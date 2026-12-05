@@ -272,11 +272,11 @@ impl Program {
     ///
     /// # Division-by-zero / non-finite policy
     ///
-    /// Where every band read has a finite value and the arithmetic produces a non-finite
-    /// result (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this evaluator intentionally applies
-    /// NumPy's `nan_to_num` (`0/0` -> `0.0`, `+inf` -> `f64::MAX`, `-inf` -> `f64::MIN`)
-    /// to preserve rio-tiler / TiTiler Differential Oracle parity. By contrast, tile
-    /// rendering (`crate::expr_vm` and `common_expr_vm.wgsl`) returns `NaN` when
+    /// Where every band read is present and non-NaN (including infinite inputs) and the
+    /// arithmetic produces a non-finite result (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this
+    /// evaluator intentionally applies NumPy's `nan_to_num` (`0/0` -> `0.0`, `+inf` -> `f64::MAX`,
+    /// `-inf` -> `f64::MIN`) to preserve rio-tiler / TiTiler Differential Oracle parity. By
+    /// contrast, tile rendering (`crate::expr_vm` and `common_expr_vm.wgsl`) returns `NaN` when
     /// `|denom| < 1e-12` so divide-by-zero pixels render as transparent/nodata.
     pub fn eval(&self, part: usize, bands: &[f64]) -> f64 {
         let (tree, _, reads, _) = &self.parts[part];

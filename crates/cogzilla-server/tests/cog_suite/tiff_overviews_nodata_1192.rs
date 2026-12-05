@@ -5,9 +5,8 @@
 
 use crate::common;
 use bytes::BufMut;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiff::{IfdMeta, PlanarConfig, parse_cog};
 use common::{TempDir, get, test_engine};
 use hyper::StatusCode;
@@ -58,26 +57,17 @@ fn decode_ifd_u8_bands(file: &[u8], ifd: &IfdMeta) -> Vec<Vec<u8>> {
 }
 
 fn write_u8_nodata_cog(path: &std::path::Path, valid_cols: usize, bbox: [f64; 4]) {
-    let spec = GeoTiffSpec {
-        width: 1024,
-        height: 1024,
-        bands: 1,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("0"),
-        bbox,
-        epsg: 3857,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for _y in 0..1024 {
-            for x in 0..1024 {
-                buf.put_u8(if x < valid_cols { 200 } else { 0 });
+    let bytes = GeoTiffBuilder::new(1024, 1024)
+        .epsg(3857)
+        .bounds(bbox)
+        .nodata(Some(0.0))
+        .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+            for _y in 0..1024 {
+                for x in 0..1024 {
+                    buf.put_u8(if x < valid_cols { 200 } else { 0 });
+                }
             }
-        }
-    });
+        });
     std::fs::write(path, bytes).expect("write source u8 cog");
 }
 

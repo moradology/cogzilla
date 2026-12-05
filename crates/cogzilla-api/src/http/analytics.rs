@@ -30,7 +30,7 @@ use super::responses::json_payload_ok as json_ok;
 use crate::http::mosaic_render::prepare_mosaic_pq;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac_helpers::stac_entry_options;
+use crate::http::stac::helpers::stac_entry_options;
 
 pub(super) use cogzilla_tiler::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
@@ -142,7 +142,8 @@ async fn sample_multi_epoch_stac_matrix(
         ordered[idx] = Some(mat);
     }
 
-    let poly_assets = cogs.into_iter().map(crate::stac::StacRasterAsset::Cog).collect();
+    let poly_assets: Vec<crate::stac::StacRasterAsset> =
+        cogs.into_iter().map(crate::stac::StacRasterAsset::Cog).collect();
     let (_, _, rewritten_expr, slot_descriptions) = crate::stac::finalize_multi_epoch_expr(items, &plan, poly_assets, pq.expr_raw.as_deref(), pq.asset_as_band)?;
     let n_pts = lonlat_pts.len();
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
@@ -415,60 +416,29 @@ pub(super) async fn finish_zarr_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    
+    
 
     use cogzilla_tiler::deps::catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
     use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
     use cogzilla_tiler::deps::proj::Affine2D;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    
     use cogzilla_tiler::deps::zarr::{MemoryStore, ZarrCrs, ZarrGrid};
 
     use crate::http::query::parse_query;
     use crate::stac::{StacSource, stac_item_from_json};
 
-    static NEXT_TMP_ID: AtomicUsize = AtomicUsize::new(1);
+    use crate::http::test_support::TempTestFile;
 
-    struct TempFile {
-        path: PathBuf,
-    }
-
+    struct TempFile;
     impl TempFile {
-        fn new_geotiff(bounds: [f64; 4], values: &[f64], bands: usize, w: u32, h: u32) -> Self {
-            let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_analytics_test_{}_{id}.tif",
-                std::process::id()
-            ));
-            let tif = write_geotiff_typed_f64(
-                values,
-                bands,
-                SampleType::Float32,
-                GeoTiffGridSpec::uncompressed(w, h, bounds, 4326, false),
-            );
-            std::fs::write(&path, tif.as_ref()).unwrap();
-            Self { path }
+        fn new_geotiff(bounds: [f64; 4], values: &[f64], bands: usize, w: u32, h: u32) -> TempTestFile {
+            TempTestFile::write_geotiff("analytics", 4326, bounds, bands, SampleType::Float32, values, w, h)
         }
 
-        fn new_json(value: &serde_json::Value) -> Self {
-            let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_analytics_stac_{}_{id}.json",
-                std::process::id()
-            ));
-            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-            Self { path }
-        }
-
-        fn url(&self) -> String {
-            self.path.to_string_lossy().to_string()
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        fn new_json(value: &serde_json::Value) -> TempTestFile {
+            TempTestFile::write_json("analytics_stac", value)
         }
     }
 

@@ -6,6 +6,10 @@
 //! definition in `cogzilla-proj` rather than silently trusting the code alone.
 
 use crate::crs::CrsModel;
+use crate::datum::{
+    DeclaredDatum, ExpectedDatum, classify_datum_epsg, classify_datum_name, classify_geog_epsg,
+    normalize_label,
+};
 use crate::ellipsoid::{Ellipsoid, HelmertTransform, SweepAxis};
 use crate::epsg_def::{Method, unit_metres};
 
@@ -54,6 +58,59 @@ pub struct DeclaredCrsParams {
     pub satellite_height_m: Option<f64>,
     /// Geostationary scan sweep axis (`X` or `Y`), when explicitly declared by method name or `EXTENSION["PROJ4", ...]`.
     pub sweep_axis: Option<SweepAxis>,
+}
+
+impl DeclaredCrsParams {
+    /// Apply a single named WKT/PROJJSON projection parameter to `self`.
+    ///
+    /// `normalized_name` must be lower-case, space-separated (e.g. `"central meridian"`,
+    /// `"false easting"`). Angular values are scaled by `degrees_per_unit`; linear values (false
+    /// easting/northing, satellite height) are scaled by `metres_per_unit`; dimensionless scale
+    /// factors are stored as-is; unrecognized parameter names are ignored.
+    pub fn apply_named_parameter(
+        &mut self,
+        normalized_name: &str,
+        raw: f64,
+        degrees_per_unit: f64,
+        metres_per_unit: f64,
+    ) {
+        match normalized_name {
+            "central meridian"
+            | "longitude of natural origin"
+            | "longitude of false origin"
+            | "longitude of origin"
+            | "longitude of projection centre"
+            | "longitude of projection center"
+            | "longitude of center" => self.lon0_deg = Some(raw * degrees_per_unit),
+            "latitude of origin"
+            | "latitude of natural origin"
+            | "latitude of false origin"
+            | "latitude of projection centre"
+            | "latitude of projection center"
+            | "latitude of center" => self.lat0_deg = Some(raw * degrees_per_unit),
+            "scale factor"
+            | "scale factor at natural origin"
+            | "scale factor on initial line" => self.k0 = Some(raw),
+            "standard parallel 1" | "latitude of 1st standard parallel" => {
+                self.std_parallel_1_deg = Some(raw * degrees_per_unit);
+            }
+            "standard parallel 2" | "latitude of 2nd standard parallel" => {
+                self.std_parallel_2_deg = Some(raw * degrees_per_unit);
+            }
+            "false easting"
+            | "easting at false origin"
+            | "easting at projection centre"
+            | "easting at projection center" => self.false_easting_m = Some(raw * metres_per_unit),
+            "false northing"
+            | "northing at false origin"
+            | "northing at projection centre"
+            | "northing at projection center" => self.false_northing_m = Some(raw * metres_per_unit),
+            "satellite height" | "perspective point height" | "height" => {
+                self.satellite_height_m = Some(raw * metres_per_unit);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against `EPSG:<code>` and
@@ -149,6 +206,14 @@ pub fn validate_crs_params_against_model_with_ellipsoid(
     validate_crs_params_against_expected(label, &expected, params)
 }
 
+fn declared_base_geog_datum(code: u16) -> Option<DeclaredDatum> {
+    if let Ok(geog_model) = CrsModel::from_epsg(code) {
+        Some(DeclaredDatum::Known(datum_from_model(code, &geog_model)))
+    } else {
+        classify_geog_epsg(code)
+    }
+}
+
 fn validate_crs_params_against_expected(
     target: &str,
     expected: &ExpectedEpsgParams,
@@ -197,24 +262,15 @@ fn validate_crs_params_against_expected(
     }
 
     // 3. Base geographic CRS EPSG code (for projected CRSes)
-    if let Some(base_geog) = params.base_geog_epsg {
-        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(
-                base_geog,
-                &geog_model,
-            )))
-        } else {
-            classify_geog_epsg(base_geog)
-        };
-        if let Some(d) = declared_datum
-            && !d.matches(expected.datum)
-        {
-            return Err(format!(
-                "base geographic CRS EPSG:{base_geog} ({}) contradicts {target} ({})",
-                d.label(),
-                expected.datum.label()
-            ));
-        }
+    if let Some(base_geog) = params.base_geog_epsg
+        && let Some(d) = declared_base_geog_datum(base_geog)
+        && !d.matches(expected.datum)
+    {
+        return Err(format!(
+            "base geographic CRS EPSG:{base_geog} ({}) contradicts {target} ({})",
+            d.label(),
+            expected.datum.label()
+        ));
     }
 
     // 4. Ellipsoid / Spheroid semi-major axis and inverse flattening
@@ -410,67 +466,6 @@ fn angular_diff_deg(a: f64, b: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // Expected EPSG parameters derived from CrsModel + EpsgDef
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExpectedDatum {
-    Wgs84Like,
-    Nad27,
-    Osgb36,
-    Amersfoort,
-    Ch1903,
-    Sjtsk,
-    Kertau,
-    Tananarive,
-    /// Any other Helmert-shifted historical datum identified by its EPSG datum code
-    /// (or `0` when no EPSG datum code is recorded).
-    ShiftedEpsg(u16),
-}
-
-impl ExpectedDatum {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Wgs84Like => "WGS84/GRS80-like datum",
-            Self::Nad27 => "NAD27",
-            Self::Osgb36 => "OSGB36",
-            Self::Amersfoort => "Amersfoort",
-            Self::Ch1903 => "CH1903",
-            Self::Sjtsk => "S-JTSK",
-            Self::Kertau => "Kertau",
-            Self::Tananarive => "Tananarive",
-            Self::ShiftedEpsg(_) => "non-WGS84 shifted datum",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeclaredDatum {
-    Known(ExpectedDatum),
-    OtherNonWgs84 { label: String, epsg: Option<u16> },
-}
-
-impl DeclaredDatum {
-    fn from_expected(d: ExpectedDatum) -> Self {
-        Self::Known(d)
-    }
-
-    fn matches(&self, expected: ExpectedDatum) -> bool {
-        match (self, expected) {
-            (Self::Known(d), exp) => *d == exp,
-            (Self::OtherNonWgs84 { epsg: Some(d), .. }, ExpectedDatum::ShiftedEpsg(exp)) => {
-                exp == 0 || *d == exp
-            }
-            (Self::OtherNonWgs84 { epsg: None, .. }, ExpectedDatum::ShiftedEpsg(_)) => true,
-            (Self::OtherNonWgs84 { .. }, _) => false,
-        }
-    }
-
-    fn label(&self) -> &str {
-        match self {
-            Self::Known(d) => d.label(),
-            Self::OtherNonWgs84 { label, .. } => label.as_str(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedMethod {
@@ -817,183 +812,8 @@ impl ExpectedEpsgParams {
 }
 
 // ---------------------------------------------------------------------------
-// Classification helpers (datum, projection method, name normalization)
+// Classification helpers (projection method)
 // ---------------------------------------------------------------------------
-
-fn normalize_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = true;
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn classify_datum_name(name: &str) -> Option<DeclaredDatum> {
-    let norm = normalize_label(name);
-    if norm.is_empty() {
-        return None;
-    }
-
-    // Specific non-WGS84 historical datums (check before generic patterns!)
-    if norm.contains("nad27")
-        || norm.contains("nad 27")
-        || norm.contains("nad 1927")
-        || norm.contains("north american datum 1927")
-    {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Nad27));
-    }
-    if norm.contains("osgb 1936")
-        || norm.contains("osgb36")
-        || norm.contains("ordnance survey of great britain 1936")
-    {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Osgb36));
-    }
-    if norm.contains("amersfoort") {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Amersfoort));
-    }
-    if norm.contains("ch1903") || norm.contains("ch 1903") {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Ch1903));
-    }
-    if norm.contains("s jtsk")
-        || norm.contains("sjtsk")
-        || norm.contains("system of the unified trigonometrical cadastral network")
-    {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Sjtsk));
-    }
-    if norm.contains("kertau") {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Kertau));
-    }
-    if norm.contains("tananarive") {
-        return Some(DeclaredDatum::Known(ExpectedDatum::Tananarive));
-    }
-
-    // Well-known historical non-WGS84 datums not modelled as WGS84-like
-    // More specific vintages must precede generic prefixes (e.g. ED50(1977) before ED50,
-    // Pulkovo 1942(58)/(83) before Pulkovo 1942).
-    for (pat, label, epsg) in [
-        ("european datum 1950 1977", "ED50(1977)", Some(6154)),
-        ("european datum 1950 1987", "ED50(1987)", Some(6231)),
-        ("european datum 1950", "ED50", Some(6230)),
-        ("ed50 1977", "ED50(1977)", Some(6154)),
-        ("ed50 1987", "ED50(1987)", Some(6231)),
-        ("ed50", "ED50", Some(6230)),
-        ("ed 50", "ED50", Some(6230)),
-        ("deutsches hauptdreiecksnetz", "DHDN", Some(6314)),
-        ("dhdn", "DHDN", Some(6314)),
-        ("potsdam", "Potsdam/DHDN", Some(6314)),
-        ("tokyo", "Tokyo", Some(6301)),
-        ("pulkovo 1942 58", "Pulkovo 1942(58)", Some(6179)),
-        ("pulkovo 1942 83", "Pulkovo 1942(83)", Some(6178)),
-        ("pulkovo 1942", "Pulkovo 1942", Some(6284)),
-        ("pulkovo", "Pulkovo", None),
-        ("south american datum 1969", "SAD69", Some(6618)),
-        ("sad69", "SAD69", Some(6618)),
-        ("australian geodetic datum 1966", "AGD66", Some(6202)),
-        ("australian geodetic datum 1984", "AGD84", Some(6203)),
-        ("agd66", "AGD66", Some(6202)),
-        ("agd84", "AGD84", Some(6203)),
-        ("australian geodetic datum", "AGD", None),
-        ("new zealand geodetic datum 1949", "NZGD49", Some(6272)),
-        ("nzgd49", "NZGD49", Some(6272)),
-        ("rt90", "RT90", Some(6124)),
-        ("indian 1975", "Indian 1975", Some(6240)),
-        ("indian 1954", "Indian 1954", Some(6239)),
-        ("nouvelle triangulation francaise", "NTF", Some(6275)),
-        ("monte mario", "Monte Mario", Some(6265)),
-        ("rome 1940", "Rome 1940", Some(6265)),
-        ("militar geographisches institut", "MGI", Some(6312)),
-    ] {
-        if norm.contains(pat) {
-            return Some(DeclaredDatum::OtherNonWgs84 {
-                label: label.to_string(),
-                epsg,
-            });
-        }
-    }
-
-    // Modern geocentric WGS84 / GRS80-like datums
-    for pat in [
-        "wgs 84",
-        "wgs84",
-        "wgs 1984",
-        "world geodetic system 1984",
-        "nad83",
-        "nad 83",
-        "north american datum 1983",
-        "etrs89",
-        "etrs 89",
-        "european terrestrial reference system 1989",
-        "gda94",
-        "gda2020",
-        "geocentric datum of australia",
-        "nzgd2000",
-        "new zealand geodetic datum 2000",
-        "rgf93",
-        "reseau geodesique francais 1993",
-        "itrf",
-        "jgd2000",
-        "jgd2011",
-        "japanese geodetic datum",
-        "sirgas",
-        "cgcs2000",
-        "china geodetic coordinate system 2000",
-        "hartebeesthoek94",
-    ] {
-        if norm.contains(pat) {
-            return Some(DeclaredDatum::Known(ExpectedDatum::Wgs84Like));
-        }
-    }
-
-    None
-}
-
-fn other_non_wgs84_datum(datum_code: u16) -> Option<DeclaredDatum> {
-    let label = match datum_code {
-        6230 => "ED50",
-        6314 => "DHDN",
-        6301 => "Tokyo",
-        6284 => "Pulkovo 1942",
-        6618 => "SAD69",
-        6202 => "AGD66",
-        6203 => "AGD84",
-        6272 => "NZGD49",
-        _ => return None,
-    };
-    Some(DeclaredDatum::OtherNonWgs84 {
-        label: label.into(),
-        epsg: Some(datum_code),
-    })
-}
-
-fn classify_datum_epsg(code: u16) -> Option<DeclaredDatum> {
-    match code {
-        6326 | 6269 | 6258 | 6283 | 6167 | 6171 | 6612 | 6668 | 6674 | 6148 => {
-            Some(DeclaredDatum::Known(ExpectedDatum::Wgs84Like))
-        }
-        6267 => Some(DeclaredDatum::Known(ExpectedDatum::Nad27)),
-        6277 => Some(DeclaredDatum::Known(ExpectedDatum::Osgb36)),
-        6289 => Some(DeclaredDatum::Known(ExpectedDatum::Amersfoort)),
-        6149 | 6150 => Some(DeclaredDatum::Known(ExpectedDatum::Ch1903)),
-        6156 => Some(DeclaredDatum::Known(ExpectedDatum::Sjtsk)),
-        6245 => Some(DeclaredDatum::Known(ExpectedDatum::Kertau)),
-        6297 => Some(DeclaredDatum::Known(ExpectedDatum::Tananarive)),
-        _ => other_non_wgs84_datum(code),
-    }
-}
-
-fn classify_geog_epsg(code: u16) -> Option<DeclaredDatum> {
-    code.checked_add(2000).and_then(other_non_wgs84_datum)
-}
 
 fn classify_projection_method(name: &str) -> Option<ExpectedMethod> {
     let norm = normalize_label(name);
@@ -1350,20 +1170,12 @@ fn validate_wgs84_compatible_wkt_params(
             ));
         }
     }
-    if let Some(base_geog) = params.base_geog_epsg {
-        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(
-                base_geog,
-                &geog_model,
-            )))
-        } else {
-            classify_geog_epsg(base_geog)
-        };
-        if !declared_datum.is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like)) {
-            return Err(format!(
-                "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
-            ));
-        }
+    if let Some(base_geog) = params.base_geog_epsg
+        && !declared_base_geog_datum(base_geog).is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like))
+    {
+        return Err(format!(
+            "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
+        ));
     }
     if let Some((dx, dy, dz)) = params.towgs84_xyz
         && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
@@ -1875,60 +1687,16 @@ fn apply_wkt_parameter(
         return;
     };
     let norm = normalize_label(name);
-
-    let angle_deg = || {
-        let scale = param
-            .find_child(&["ANGLEUNIT", "UNIT"])
-            .and_then(|u| u.arg_f64(1))
-            .map(|r| r.to_degrees())
-            .unwrap_or(default_angle_to_deg);
-        raw_val * scale
-    };
-
-    let len_m = || {
-        let scale = param
-            .find_child(&["LENGTHUNIT", "UNIT"])
-            .and_then(|u| u.arg_f64(1))
-            .unwrap_or(default_len_to_m);
-        raw_val * scale
-    };
-
-    match norm.as_str() {
-        "central meridian"
-        | "longitude of natural origin"
-        | "longitude of false origin"
-        | "longitude of origin"
-        | "longitude of projection centre"
-        | "longitude of projection center"
-        | "longitude of center" => out.lon0_deg = Some(angle_deg()),
-        "latitude of origin"
-        | "latitude of natural origin"
-        | "latitude of false origin"
-        | "latitude of projection centre"
-        | "latitude of projection center"
-        | "latitude of center" => out.lat0_deg = Some(angle_deg()),
-        "scale factor"
-        | "scale factor at natural origin"
-        | "scale factor on initial line" => out.k0 = Some(raw_val),
-        "standard parallel 1" | "latitude of 1st standard parallel" => {
-            out.std_parallel_1_deg = Some(angle_deg());
-        }
-        "standard parallel 2" | "latitude of 2nd standard parallel" => {
-            out.std_parallel_2_deg = Some(angle_deg());
-        }
-        "false easting"
-        | "easting at false origin"
-        | "easting at projection centre"
-        | "easting at projection center" => out.false_easting_m = Some(len_m()),
-        "false northing"
-        | "northing at false origin"
-        | "northing at projection centre"
-        | "northing at projection center" => out.false_northing_m = Some(len_m()),
-        "satellite height" | "perspective point height" | "height" => {
-            out.satellite_height_m = Some(len_m());
-        }
-        _ => {}
-    }
+    let angle_scale = param
+        .find_child(&["ANGLEUNIT", "UNIT"])
+        .and_then(|u| u.arg_f64(1))
+        .map(|r| r.to_degrees())
+        .unwrap_or(default_angle_to_deg);
+    let len_scale = param
+        .find_child(&["LENGTHUNIT", "UNIT"])
+        .and_then(|u| u.arg_f64(1))
+        .unwrap_or(default_len_to_m);
+    out.apply_named_parameter(&norm, raw_val, angle_scale, len_scale);
 }
 
 #[cfg(test)]

@@ -1,17 +1,15 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
-use std::borrow::{Borrow, Cow};
-use std::hash::Hash;
+use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::SyncMap;
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
-use crate::algorithms::{AlgorithmId, AlgorithmKind, DemParams, lookup_algorithm, resolve_dem_spec};
+use crate::algorithms::{AlgorithmDef, AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
+use crate::context::BoundedLruMap;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
@@ -23,111 +21,42 @@ use crate::algorithms::params as algorithm_params;
 /// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
 const MAX_EXPR_CACHE_ENTRIES: usize = 512;
 
-struct CachedExpr {
-    prog: ExprProgram,
-    stamp: AtomicU64,
-}
-
-/// Bounded concurrent LRU cache of compiled [`ExprProgram`]s backed by [`SyncMap`].
-///
-/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
-/// `DashMap`), and inserts at capacity evict only the least-recently-used entry.
-struct BoundedExprCache<K> {
-    map: SyncMap<K, CachedExpr>,
-    clock: AtomicU64,
-    cap: usize,
-}
-
-impl<K: Eq + Hash + Clone> BoundedExprCache<K> {
-    fn new(cap: usize) -> Self {
-        Self {
-            map: SyncMap::new(),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
-        }
-    }
-
-    #[inline]
-    fn get<Q>(&self, key: &Q) -> Option<ExprProgram>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            entry.prog.clone()
-        })
-    }
-
-    fn insert(&self, key: K, prog: ExprProgram) {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let Some(oldest) = self
-                .map
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-            else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedExpr {
-                prog,
-                stamp: AtomicU64::new(ts),
-            },
-        );
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[cfg(test)]
-    fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(key)
-    }
-}
+/// Bounded LRU cache of compiled [`ExprProgram`]s.
+type ExprCache<K> = BoundedLruMap<K, ExprProgram>;
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_DEFAULT_CACHE: OnceLock<BoundedExprCache<String>> = OnceLock::new();
+static EXPR_DEFAULT_CACHE: OnceLock<ExprCache<String>> = OnceLock::new();
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_BUDGET_CACHE: OnceLock<BoundedExprCache<(usize, String)>> = OnceLock::new();
+static EXPR_BUDGET_CACHE: OnceLock<ExprCache<(usize, String)>> = OnceLock::new();
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 thread_local! {
-    static EXPR_DEFAULT_CACHE: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
-    static EXPR_BUDGET_CACHE: BoundedExprCache<(usize, String)> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_DEFAULT_CACHE: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_BUDGET_CACHE: ExprCache<(usize, String)> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
 }
 
 #[inline]
-fn with_default_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<String>) -> R) -> R {
+fn with_default_expr_cache<R>(f: impl FnOnce(&ExprCache<String>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_DEFAULT_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
 
 #[inline]
-fn with_budget_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<(usize, String)>) -> R) -> R {
+fn with_budget_expr_cache<R>(f: impl FnOnce(&ExprCache<(usize, String)>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_BUDGET_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_BUDGET_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
@@ -146,13 +75,24 @@ fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
 
 /// Resolve a spectral preset name (`ndvi`, `ndwi`, `sar_rgb`, `db`, etc.), trimming
 /// surrounding whitespace so all callers match presets consistently.
-fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
+pub(crate) fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
     SpectralExpr::from_str_opt(raw.trim())
+}
+
+/// Lower a single-output [`SpectralExpr`] preset into a compiled [`ExprProgram`].
+/// Returns `None` for multi-output presets (e.g. `SarRgb`).
+pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
+    let ops = preset.to_ops()?;
+    Some(ExprProgram::from_pointwise_ops(
+        ops.to_vec(),
+        (1..=preset.required_bands() as u16).collect(),
+        16,
+    ))
 }
 
 /// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,
 /// rejecting empty inputs or expressions exceeding `max_outputs`.
-fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
+pub(crate) fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
     let parts: Vec<&str> = expression_parts(raw).collect();
     if parts.is_empty() {
         return Err(TilerError::BadRequest("empty expression".into()));
@@ -168,7 +108,7 @@ fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, 
 
 /// Compile `expr` with `max_ops`, reusing a bounded process-wide LRU cache of compiled
 /// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
-fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
+pub(crate) fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
     let effective_max_ops = max_ops.max(ExprProgram::MAX_OPS);
     if effective_max_ops == ExprProgram::MAX_OPS {
         return with_default_expr_cache(|cache| {
@@ -393,6 +333,152 @@ pub fn compose_algorithm_over_expression(
     }))
 }
 
+fn resolve_rgb_rescale(
+    rescale_vals: &[(f32, f32)],
+    default: ([f32; 3], [f32; 3]),
+    err_msg: impl FnOnce(usize) -> String,
+) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    match rescale_vals {
+        [] => Ok(default),
+        &[(lo, hi)] => Ok(([lo; 3], [hi; 3])),
+        &[(l0, h0), (l1, h1), (l2, h2)] => Ok(([l0, l1, l2], [h0, h1, h2])),
+        other => Err(TilerError::BadRequest(err_msg(other.len()))),
+    }
+}
+
+fn sar_rgb_rescale(rescale_vals: &[(f32, f32)]) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    resolve_rgb_rescale(
+        rescale_vals,
+        ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
+        |n| format!("expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"),
+    )
+}
+
+fn dtype_rgb_rescale(
+    rescale_vals: &[(f32, f32)],
+    sample_type: SampleType,
+    band_label: &str,
+) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    let (lo, hi) = default_rescale_for_dtype(sample_type, false);
+    resolve_rgb_rescale(rescale_vals, ([lo; 3], [hi; 3]), |n| {
+        format!("rescale count ({n}) does not match {band_label} (3); expected 1 or 3 rescale ranges")
+    })
+}
+
+fn reject_colormap(pq: &StyleInputs<'_>, msg: &str) -> Result<(), TilerError> {
+    if pq.colormap_explicit || pq.has_custom_colormap {
+        return Err(TilerError::BadRequest(msg.into()));
+    }
+    Ok(())
+}
+
+fn ensure_single_rescale(
+    rescale_vals: &[(f32, f32)],
+    err_msg: impl FnOnce(usize) -> String,
+) -> Result<(), TilerError> {
+    if rescale_vals.len() > 1 {
+        return Err(TilerError::BadRequest(err_msg(rescale_vals.len())));
+    }
+    Ok(())
+}
+
+/// Bind a DEM / terrain [`AlgorithmDef`] and optional pre-DEM math expression into
+/// [`RenderStyle::Terrain`] or [`RenderStyle::Dem`]. Returns `Ok(None)` if `def` is not a DEM algorithm.
+pub(crate) fn resolve_dem_style(
+    def: &AlgorithmDef,
+    dem_params: &DemParams,
+    band_1based: u16,
+    expr_raw: Option<&str>,
+    explicit_rescale: Option<(f32, f32)>,
+    explicit_colormap: Option<ColormapName>,
+    default_colormap: ColormapName,
+) -> Result<Option<RenderStyle>, TilerError> {
+    let Some((algorithm, defaults)) = resolve_dem_spec(def.id, dem_params) else {
+        return Ok(None);
+    };
+    let math = match expr_raw
+        .filter(|expr| resolve_expression_preset(expr).is_none())
+        .and_then(|expr| expression_parts(expr).next())
+    {
+        Some(first) => {
+            let prog = compile_expr_cached(first, ExprProgram::MAX_OPS)?;
+            if prog.used_bands.is_empty() {
+                return Err(TilerError::BadRequest(format!(
+                    "a terrain algorithm's expression must read a band: '{first}'"
+                )));
+            }
+            if prog.halo_pixels() > 0 {
+                return Err(TilerError::BadRequest(format!(
+                    "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
+                    prog.first_spatial_op_name().unwrap_or("focal"),
+                    def.name
+                )));
+            }
+            Some(prog)
+        }
+        None => None,
+    };
+    if let cogzilla_raster::DemAlgorithm::Contours { minz, maxz, .. } = algorithm
+        && (!minz.is_finite() || !maxz.is_finite() || minz >= maxz)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
+        )));
+    }
+    if defaults.is_direct_terrain {
+        return Ok(Some(RenderStyle::Terrain {
+            band_1based,
+            algorithm,
+            math,
+        }));
+    }
+    let rescale = explicit_rescale.unwrap_or(defaults.rescale);
+    let colormap =
+        explicit_colormap.unwrap_or_else(|| defaults.colormap.unwrap_or(default_colormap));
+    Ok(Some(RenderStyle::Dem {
+        band_1based,
+        algorithm,
+        rescale,
+        colormap,
+        math,
+    }))
+}
+
+/// Resolve speckle input bands and optional post-speckle [`SpectralExpr`] preset.
+pub(crate) fn bind_speckle_inputs(
+    def_name: &str,
+    bands: &[u16],
+    expr_raw: Option<&str>,
+) -> Result<(Vec<u16>, Option<SpectralExpr>), TilerError> {
+    let post = match expr_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(resolve_expression_preset(raw).ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "algorithm '{def_name}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'"
+            ))
+        })?),
+        None => None,
+    };
+    let bands_1based = match post {
+        Some(preset) => {
+            let need = preset.required_bands();
+            if bands.is_empty() {
+                (1..=need as u16).collect()
+            } else if bands.len() < need {
+                return Err(TilerError::BadRequest(format!(
+                    "algorithm '{def_name}' with post-expression '{}' requires at least {need} bands, got {}",
+                    expr_raw.unwrap_or("").trim(),
+                    bands.len()
+                )));
+            } else {
+                bands[..need].to_vec()
+            }
+        }
+        None if !bands.is_empty() => bands.to_vec(),
+        None => vec![1],
+    };
+    Ok((bands_1based, post))
+}
+
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
     default_bands: u16,
@@ -428,58 +514,16 @@ pub fn build_render_style(
         .map_err(|e| TilerError::BadRequest(e.as_ref().to_owned()))?;
     if let Some(def) = pq.algorithm.and_then(lookup_algorithm) {
         let band_1based = pq.bidx.first().copied().unwrap_or(1);
-        let dem_math = match pq
-            .expr_raw
-            .filter(|_| def.kind == AlgorithmKind::Dem)
-            .filter(|expr| resolve_expression_preset(expr).is_none())
-            .and_then(|expr| expression_parts(expr).next())
-        {
-            Some(first) => {
-                let prog = compile_expr_cached(first, ExprProgram::MAX_OPS)?;
-                if prog.used_bands.is_empty() {
-                    return Err(TilerError::BadRequest(format!(
-                        "a terrain algorithm's expression must read a band: '{first}'"
-                    )));
-                }
-                if prog.halo_pixels() > 0 {
-                    return Err(TilerError::BadRequest(format!(
-                        "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
-                        prog.first_spatial_op_name().unwrap_or("focal"),
-                        def.name
-                    )));
-                }
-                Some(prog)
-            }
-            None => None,
-        };
-        if let Some((algorithm, defaults)) = resolve_dem_spec(def.id, &pq.dem_params) {
-            if let cogzilla_raster::DemAlgorithm::Contours { minz, maxz, .. } = algorithm
-                && (!minz.is_finite() || !maxz.is_finite() || minz >= maxz)
-            {
-                return Err(TilerError::BadRequest(format!(
-                    "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
-                )));
-            }
-            if defaults.is_direct_terrain {
-                return Ok(RenderStyle::Terrain {
-                    band_1based,
-                    algorithm,
-                    math: dem_math,
-                });
-            }
-            let rescale = rescale_vals.first().copied().unwrap_or(defaults.rescale);
-            let colormap = if pq.colormap_explicit {
-                pq.colormap
-            } else {
-                defaults.colormap.unwrap_or(pq.colormap)
-            };
-            return Ok(RenderStyle::Dem {
-                band_1based,
-                algorithm,
-                rescale,
-                colormap,
-                math: dem_math,
-            });
+        if let Some(style) = resolve_dem_style(
+            def,
+            &pq.dem_params,
+            band_1based,
+            pq.expr_raw,
+            rescale_vals.first().copied(),
+            pq.colormap_explicit.then_some(pq.colormap),
+            pq.colormap,
+        )? {
+            return Ok(style);
         }
         match def.id {
             AlgorithmId::Hillshade
@@ -515,57 +559,9 @@ pub fn build_render_style(
                         def.name
                     )));
                 };
-                let post = match pq.expr_raw {
-                    Some(raw) => {
-                        let Some(preset) = resolve_expression_preset(raw) else {
-                            return Err(TilerError::BadRequest(format!(
-                                "algorithm '{}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'",
-                                def.name
-                            )));
-                        };
-                        Some(preset)
-                    }
-                    None => None,
-                };
-                let bands_1based: Vec<u16> = match post {
-                    Some(SpectralExpr::Db) => vec![pq.bidx.first().copied().unwrap_or(1)],
-                    Some(SpectralExpr::SarRgb) => {
-                        if pq.bidx.len() >= 2 {
-                            vec![pq.bidx[0], pq.bidx[1]]
-                        } else {
-                            vec![1, 2]
-                        }
-                    }
-                    Some(other) => {
-                        let need = other.required_bands();
-                        if pq.bidx.len() >= need {
-                            pq.bidx[..need].to_vec()
-                        } else {
-                            (1..=need as u16).collect()
-                        }
-                    }
-                    None => {
-                        if !pq.bidx.is_empty() {
-                            pq.bidx.to_vec()
-                        } else {
-                            vec![1]
-                        }
-                    }
-                };
+                let (bands_1based, post) = bind_speckle_inputs(def.name, pq.bidx, pq.expr_raw)?;
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
-                    match rescale_vals.len() {
-                        0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                        3 => (
-                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                        ),
-                        n => {
-                            return Err(TilerError::BadRequest(format!(
-                                "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
-                            )));
-                        }
-                    }
+                    sar_rgb_rescale(rescale_vals)?
                 } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
                     let r = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
                     ([r.0; 3], [r.1; 3])
@@ -577,15 +573,8 @@ pub fn build_render_style(
                     ([r.0; 3], [r.1; 3])
                 } else if bands_1based.len() == 3 {
                     let dr = default_rescale_for_dtype(sample_type, true);
-                    match rescale_vals.len() {
-                        0 => ([dr.0; 3], [dr.1; 3]),
-                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                        3 => (
-                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                        ),
-                        _ => ([dr.0; 3], [dr.1; 3]),
-                    }
+                    resolve_rgb_rescale(rescale_vals, ([dr.0; 3], [dr.1; 3]), |_| String::new())
+                        .unwrap_or(([dr.0; 3], [dr.1; 3]))
                 } else {
                     let r = rescale_vals.first().copied().unwrap_or((0.0, 0.5));
                     ([r.0; 3], [r.1; 3])
@@ -661,22 +650,8 @@ pub fn build_render_style(
                 } else {
                     ResampleMode::Bilinear
                 };
-                let (rmin, rmax) = match rescale_vals.len() {
-                    0 => {
-                        let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                        ([lo; 3], [hi; 3])
-                    }
-                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                    3 => (
-                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                    ),
-                    n => {
-                        return Err(TilerError::BadRequest(format!(
-                            "rescale count ({n}) does not match output band count (3); expected 1 or 3 rescale ranges"
-                        )));
-                    }
-                };
+                let (rmin, rmax) =
+                    dtype_rgb_rescale(rescale_vals, sample_type, "output band count")?;
                 return Ok(RenderStyle::Pansharpen {
                     bands_1based,
                     band_count: bands.len() as u8,
@@ -742,19 +717,7 @@ pub fn build_render_style(
                 } else {
                     [1, 2]
                 };
-                let (rmin, rmax) = match rescale_vals.len() {
-                    0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                    3 => (
-                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                    ),
-                    n => {
-                        return Err(TilerError::BadRequest(format!(
-                            "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
-                        )));
-                    }
-                };
+                let (rmin, rmax) = sar_rgb_rescale(rescale_vals)?;
                 return Ok(RenderStyle::SarRgb {
                     bands_1based: bs,
                     rescale_min: rmin,
@@ -791,11 +754,7 @@ pub fn build_render_style(
         }
         let parts = split_expression_outputs(raw_expr, 15)?;
         if parts.len() == 3 {
-            if pq.colormap_explicit || pq.has_custom_colormap {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to 3-band RGB output".into(),
-                ));
-            }
+            reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
             // Direct-band RGB fast path for trivial `bR;bG;bB` expressions.
             // Keep `ExprRgb` for unrescaled, unscaled Uint8 requests so `wants_f32_geotiff`
             // preserves exact GeoTIFF dtype semantics (`RawF32` -> `Int32` retype).
@@ -824,22 +783,7 @@ pub fn build_render_style(
             } else {
                 None
             };
-            let (rmin, rmax) = match rescale_vals.len() {
-                0 => {
-                    let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                    ([lo; 3], [hi; 3])
-                }
-                1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                3 => (
-                    [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                    [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                ),
-                n => {
-                    return Err(TilerError::BadRequest(format!(
-                        "rescale count ({n}) does not match band count (3); expected 1 or 3 rescale ranges"
-                    )));
-                }
-            };
+            let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
             if let Some(bands_1based) = trivial_rgb {
                 return Ok(RenderStyle::Rgb {
                     bands_1based,
@@ -858,23 +802,19 @@ pub fn build_render_style(
                 rescale_max: rmax,
             });
         } else if parts.len() != 1 {
-            if pq.colormap_explicit || pq.has_custom_colormap {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to multi-band expression output".into(),
-                ));
-            }
+            reject_colormap(
+                pq,
+                "colormap cannot be applied to multi-band expression output",
+            )?;
             let mut progs = Vec::with_capacity(parts.len());
             for p in &parts {
                 progs.push(compile_expr_cached(p, pq.expr_op_budget)?);
             }
             return Ok(RenderStyle::ExprMulti { progs });
         }
-        if rescale_vals.len() > 1 {
-            return Err(TilerError::BadRequest(format!(
-                "rescale count ({}) does not match band count (1); expected 1 rescale range",
-                rescale_vals.len()
-            )));
-        }
+        ensure_single_rescale(rescale_vals, |n| {
+            format!("rescale count ({n}) does not match band count (1); expected 1 rescale range")
+        })?;
         let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
         // Direct-band fast path for trivial `bN` expressions.
         // Keep `ExprVm` for unstyled, unscaled Uint8 requests so `wants_f32_geotiff`
@@ -921,12 +861,9 @@ pub fn build_render_style(
                     }
                 )));
             };
-            if rescale_vals.len() > 1 {
-                return Err(TilerError::BadRequest(format!(
-                    "expected 1 rescale pair for complex coherence output, got {}",
-                    rescale_vals.len()
-                )));
-            }
+            ensure_single_rescale(rescale_vals, |n| {
+                format!("expected 1 rescale pair for complex coherence output, got {n}")
+            })?;
             let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
             return Ok(RenderStyle::ComplexCoherence {
                 bands_1based: bs,
@@ -936,12 +873,9 @@ pub fn build_render_style(
             });
         }
         if pq.bidx.len() <= 1 {
-            if rescale_vals.len() > 1 {
-                return Err(TilerError::BadRequest(format!(
-                    "expected 1 rescale pair for complex-band output, got {}",
-                    rescale_vals.len()
-                )));
-            }
+            ensure_single_rescale(rescale_vals, |n| {
+                format!("expected 1 rescale pair for complex-band output, got {n}")
+            })?;
             let band_1based = pq.bidx.first().copied().unwrap_or(1);
             let rescale = rescale_vals
                 .first()
@@ -976,61 +910,38 @@ pub fn build_render_style(
                 pq.bidx.len()
             )));
         }
-        if (pq.colormap_explicit || pq.has_custom_colormap) && pq.bidx.len() != 2 {
-            return Err(TilerError::BadRequest(
-                "colormap cannot be applied to multi-band output".into(),
-            ));
+        if pq.bidx.len() != 2 {
+            reject_colormap(pq, "colormap cannot be applied to multi-band output")?;
         }
         return Ok(RenderStyle::MultiBand {
             bands_1based: pq.bidx.to_vec(),
         });
     }
 
-    if pq.bidx.is_empty() && default_bands == 2 && (pq.colormap_explicit || pq.has_custom_colormap) {
-        return Err(TilerError::BadRequest(
-            "colormap cannot be applied to 2-band output without bidx or expression".into(),
-        ));
+    if pq.bidx.is_empty() && default_bands == 2 {
+        reject_colormap(
+            pq,
+            "colormap cannot be applied to 2-band output without bidx or expression",
+        )?;
     }
 
     if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
-        if pq.colormap_explicit || pq.has_custom_colormap {
-            return Err(TilerError::BadRequest(
-                "colormap cannot be applied to 3-band RGB output".into(),
-            ));
-        }
+        reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
         let bs = if pq.bidx.len() == 3 {
             [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
         } else {
             [1, 2, 3]
         };
-        let (rmin, rmax) = match rescale_vals.len() {
-            0 => {
-                let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                ([lo; 3], [hi; 3])
-            }
-            1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-            3 => (
-                [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-            ),
-            n => {
-                return Err(TilerError::BadRequest(format!(
-                    "rescale count ({n}) does not match band count (3); expected 1 or 3 rescale ranges"
-                )));
-            }
-        };
+        let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
         Ok(RenderStyle::Rgb {
             bands_1based: bs,
             rescale_min: rmin,
             rescale_max: rmax,
         })
     } else {
-        if rescale_vals.len() > 1 {
-            return Err(TilerError::BadRequest(format!(
-                "expected 1 rescale pair for single-band output, got {}",
-                rescale_vals.len()
-            )));
-        }
+        ensure_single_rescale(rescale_vals, |n| {
+            format!("expected 1 rescale pair for single-band output, got {n}")
+        })?;
         let b = pq.bidx.first().copied().unwrap_or(1);
         let default_range = default_rescale_for_dtype(sample_type, true);
         let rescale = rescale_vals.first().copied().unwrap_or(default_range);
@@ -1293,9 +1204,6 @@ mod tests {
         use cogzilla_kernel::OutputFormat;
         use cogzilla_proj::CrsModel;
         use cogzilla_raster::Affine2D;
-        use cogzilla_tiff::{
-            ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
-        };
 
         use crate::bbox::render_crs_bbox_style_with_ortho;
         use crate::cog::TilerContext;
@@ -1312,81 +1220,16 @@ mod tests {
                 }
             }
         }
-        let pixel_to_crs = Affine2D {
-            a: 10.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: -10.0,
-            f: 80.0,
-        };
-        let ifd = IfdMeta {
-            width: w,
-            height: h,
-            tile_width: w,
-            tile_height: h,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: SampleType::Uint16,
-            samples_per_pixel: spp,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: cogzilla_tiff::BlockLayout {
-                tile_width: w,
-                tile_height: h,
-                sample_type: SampleType::Uint16,
-                samples_per_pixel: spp,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 1,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel: pixel_to_crs.invert().unwrap(),
-            gcp_poly: None,
-            tile_offsets: vec![0u64].into_boxed_slice(),
-            tile_byte_counts: vec![raw_bytes.len() as u32].into_boxed_slice(),
-        };
-        let geo_keys = GeoKeys {
-            projected_cs_type: Some(3857),
-            ..GeoKeys::default()
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![0.5, 0.25, 1.0, 2.0],
-            offsets: vec![10.0, -5.0, 0.0, 3.0],
-            scales_f64: vec![0.5, 0.25, 1.0, 2.0],
-            offsets_f64: vec![10.0, -5.0, 0.0, 3.0],
-            band_metadata: vec![Vec::new(); 4],
-            band_descriptions: vec![String::new(); 4],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(w, h)
+            .sample_type(SampleType::Uint16)
+            .bands(spp)
+            .photometric(1)
+            .pixel_to_crs(Affine2D { a: 10.0, b: 0.0, c: 0.0, d: 0.0, e: -10.0, f: 80.0 })
+            .offsets_and_counts(vec![0u64], vec![raw_bytes.len() as u32])
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .scales_offsets(vec![0.5, 0.25, 1.0, 2.0], vec![10.0, -5.0, 0.0, 3.0])
+            .build();
         let store = MemoryByteStore::new();
         store.insert("mem://trivial_expr.tif", raw_bytes);
         let cog = Arc::new(OpenedCog::from_index(1, "mem://trivial_expr.tif", index));
@@ -1554,7 +1397,7 @@ mod tests {
 
     #[test]
     fn expr_cache_evicts_lru_without_clear_all_storm() {
-        let cache: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+        let cache: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
         for i in 0..MAX_EXPR_CACHE_ENTRIES {
             let expr = format!("b1 + {i}");
             let prog = ExprProgram::compile(&expr).unwrap();

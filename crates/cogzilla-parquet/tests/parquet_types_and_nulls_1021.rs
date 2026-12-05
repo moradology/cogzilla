@@ -17,7 +17,7 @@ use cogzilla_parquet::writer::{
     write_parquet,
 };
 use cogzilla_parquet::{
-    ColumnOrder, CompressionCodec, Encoding, LogicalType, PARQUET_MAGIC, ParquetError, ParquetFile,
+    ColumnOrder, CompressionCodec, Encoding, LogicalType, ParquetError, ParquetFile,
     PhysicalType, Repetition, TypedValues,
 };
 
@@ -163,122 +163,59 @@ fn assemble_single_column_parquet(
     codec: CompressionCodec,
     chunks: &[SingleColChunk],
 ) -> Vec<u8> {
-    let mut file = Vec::from(*PARQUET_MAGIC);
-    let mut offsets = Vec::with_capacity(chunks.len());
-    let mut total_rows = 0i64;
+    use cogzilla_parquet::fixture::{
+        FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
+    };
 
+    let mut builder = ParquetFixtureBuilder::new();
+    let logical_type = match logical_int {
+        Some((bit_width, is_signed)) => FixtureLogicalType::Integer {
+            bit_width,
+            is_signed,
+        },
+        None => FixtureLogicalType::None,
+    };
+    builder.set_schema(vec![
+        FixtureSchema::group("schema", Repetition::Required, 1),
+        FixtureSchema::typed_leaf(
+            col_name,
+            physical_type,
+            repetition,
+            None,
+            converted_type,
+            logical_type,
+        ),
+    ]);
     for ch in chunks {
-        let base_off = file.len() as i64;
-        file.extend_from_slice(&ch.chunk_bytes);
-        offsets.push(base_off);
-        total_rows += ch.num_values;
-    }
-
-    let mut fmd = CompactWriter::new();
-    let mut fl = 0i16;
-    fmd.write_i32_field(&mut fl, 1, 2); // version
-
-    // schema: root + 1 leaf
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 2);
-    {
-        let mut r = 0i16;
-        fmd.write_i32_field(&mut r, 3, Repetition::Required as i32);
-        fmd.write_str_field(&mut r, 4, "schema");
-        fmd.write_i32_field(&mut r, 5, 1);
-        fmd.write_stop();
-    }
-    {
-        let mut c = 0i16;
-        fmd.write_i32_field(&mut c, 1, physical_type as i32);
-        fmd.write_i32_field(&mut c, 3, repetition as i32);
-        fmd.write_str_field(&mut c, 4, col_name);
-        if let Some(ct) = converted_type {
-            fmd.write_i32_field(&mut c, 6, ct);
+        let rg_start = builder.len();
+        let base_off = builder.write_page_bytes(&ch.chunk_bytes);
+        builder.push_row_group(
+            rg_start,
+            ch.num_values,
+            ch.uncompressed_size,
+            vec![FixtureChunk {
+                pt: physical_type,
+                path: vec![col_name.to_string()],
+                codec,
+                encoding: ch.encodings[0],
+                offset: base_off + ch.data_page_offset_rel,
+                uncomp: ch.uncompressed_size as usize,
+                comp: ch.compressed_size as usize,
+                num_values: ch.num_values as usize,
+                min_value: ch.stats_min.clone(),
+                max_value: ch.stats_max.clone(),
+                null_count: ch.stats_null_count,
+            }],
+        );
+        if let Some(d_rel) = ch.dict_page_offset {
+            builder.with_last_rg_dict_offsets(vec![Some(base_off + d_rel)]);
         }
-        if let Some((bit_width, is_signed)) = logical_int {
-            fmd.write_field_hdr(&mut c, 10, CompactType::Struct);
-            let mut lt = 0i16;
-            fmd.write_field_hdr(&mut lt, 10, CompactType::Struct); // LogicalType::INTEGER
-            let mut il = 0i16;
-            fmd.write_field_hdr(&mut il, 1, CompactType::Byte);
-            fmd.buf.push(bit_width);
-            fmd.write_bool_field(&mut il, 2, is_signed);
-            fmd.write_stop();
-            fmd.write_stop();
+        if ch.encodings.len() > 1 {
+            builder.with_last_rg_encodings(vec![ch.encodings.clone()]);
         }
-        fmd.write_stop();
     }
-
-    fmd.write_i64_field(&mut fl, 3, total_rows);
-
-    // row_groups
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, chunks.len());
-    for (ch, &base_off) in chunks.iter().zip(&offsets) {
-        let mut rl = 0i16;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        {
-            let mut cc = 0i16;
-            fmd.write_i64_field(&mut cc, 2, base_off);
-            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-            let mut cm = 0i16;
-            fmd.write_i32_field(&mut cm, 1, physical_type as i32);
-            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-            fmd.write_list_header(CompactType::I32, ch.encodings.len());
-            for &enc in &ch.encodings {
-                fmd.write_i32(enc as i32);
-            }
-            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-            fmd.write_list_header(CompactType::Binary, 1);
-            fmd.write_binary(col_name.as_bytes());
-            fmd.write_i32_field(&mut cm, 4, codec as i32);
-            fmd.write_i64_field(&mut cm, 5, ch.num_values);
-            fmd.write_i64_field(&mut cm, 6, ch.uncompressed_size);
-            fmd.write_i64_field(&mut cm, 7, ch.compressed_size);
-            fmd.write_i64_field(&mut cm, 9, base_off + ch.data_page_offset_rel);
-            if let Some(d_rel) = ch.dict_page_offset {
-                fmd.write_i64_field(&mut cm, 11, base_off + d_rel);
-            }
-            if ch.stats_min.is_some() || ch.stats_max.is_some() || ch.stats_null_count.is_some() {
-                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                let mut st = 0i16;
-                if let Some(nc) = ch.stats_null_count {
-                    fmd.write_i64_field(&mut st, 3, nc);
-                }
-                if let Some(ref mx) = ch.stats_max {
-                    fmd.write_binary_field(&mut st, 5, mx);
-                }
-                if let Some(ref mn) = ch.stats_min {
-                    fmd.write_binary_field(&mut st, 6, mn);
-                }
-                fmd.write_stop();
-            }
-            fmd.write_stop(); // ColumnMetaData
-            fmd.write_stop(); // ColumnChunk
-        }
-        fmd.write_i64_field(&mut rl, 2, ch.uncompressed_size);
-        fmd.write_i64_field(&mut rl, 3, ch.num_values);
-        fmd.write_stop();
-    }
-
-    // column_orders: TypeDefinedOrder
-    fmd.write_field_hdr(&mut fl, 7, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    {
-        let mut co = 0i16;
-        fmd.write_field_hdr(&mut co, 1, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_stop();
-
-    let meta_bytes = fmd.buf;
-    file.extend_from_slice(&meta_bytes);
-    file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-    file.extend_from_slice(PARQUET_MAGIC);
-    file
+    builder.set_column_orders(FixtureColumnOrders::TypeDefined(1));
+    builder.finish().0
 }
 
 // ---------------------------------------------------------------------------

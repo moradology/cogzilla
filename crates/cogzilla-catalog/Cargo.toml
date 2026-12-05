@@ -28,7 +28,7 @@ native-io = [
 ]
 
 [dependencies]
-cogzilla-raster.workspace = true
+cogzilla-raster = { workspace = true, features = ["geojson"] }
 cogzilla-proj.workspace = true
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
 cogzilla-parquet.workspace = true
@@ -43,6 +43,9 @@ tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cogzilla-io = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

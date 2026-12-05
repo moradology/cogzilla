@@ -15,7 +15,7 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_or_rgb_tail, fast_floor_i32, for_each_pixel_in_row, plan_separable_conv_scale,
+    encode_rgba_or_rgb_tail_wh, fast_floor_i32, for_each_pixel_in_row, plan_separable_conv_scale,
     render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
     sample_cubic, sample_general_unwidened, sample_val, widened_plane,
     widened_plane_separable_into_with_tables,
@@ -707,62 +707,138 @@ fn encode_single_band_raw_rows<const N: usize>(
     Bytes::from(out)
 }
 
-/// Encode a styled single-band `N x N` tile using caller-provided scratch buffers and a
-/// monomorphized row-producing closure `sample_row(py, &mut row_f32)`.
+/// Encode a pre-filtered opaque `u8` PNG as Grayscale-0 or opaque Indexed-3 depending on `colormap`.
+#[inline]
+pub(super) fn encode_opaque_filtered_png(
+    width: u32,
+    height: u32,
+    colormap: crate::colormap::ColormapName,
+    filtered: &[u8],
+) -> Bytes {
+    if matches!(colormap, crate::colormap::ColormapName::Grayscale) {
+        encode_filtered_png(width, height, 0, filtered)
+    } else {
+        let plte = build_plte_opaque(colormap.lut());
+        encode_indexed_png(width, height, plte, None, filtered)
+    }
+}
+
+/// Encode an opaque `width x height` visual image whose `0..=255` colormap indices are written
+/// per scanline by `fill_u8_row(py, &mut row_idx)`.
 #[inline(always)]
-pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: bool>(
+pub(super) fn encode_opaque_u8_index_rows_wh(
+    width: usize,
+    height: usize,
     style: &SingleBandStyle,
     img_buf: &mut Vec<u8>,
     row_buf: &mut Vec<u8>,
-    mut sample_row: impl FnMut(usize, &mut [f32; N]),
+    mut fill_u8_row: impl FnMut(usize, &mut [u8]),
+) -> Bytes {
+    match style.format {
+        OutputFormat::Png => {
+            let stride = 1 + width;
+            let total = height * stride;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            if row_buf.len() < width {
+                row_buf.resize(width, 0);
+            }
+            for py in 0..height {
+                let row_idx = &mut row_buf[..width];
+                fill_u8_row(py, row_idx);
+                filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
+            }
+            encode_opaque_filtered_png(width as u32, height as u32, style.colormap, &img_buf[..total])
+        }
+        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            let lut: &ColormapLut = style.colormap.lut();
+            let total = width * height * 3;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            if row_buf.len() < width {
+                row_buf.resize(width, 0);
+            }
+            let buf = &mut img_buf[..total];
+            for py in 0..height {
+                let row_idx = &mut row_buf[..width];
+                fill_u8_row(py, row_idx);
+                let row_off = py * width * 3;
+                for px in 0..width {
+                    // SAFETY: `row_idx[px]` is a `u8` and `lut.rgb` has length 256.
+                    let rgb = unsafe { *lut.rgb.get_unchecked(row_idx[px] as usize) };
+                    let off = row_off + px * 3;
+                    buf[off] = rgb[0];
+                    buf[off + 1] = rgb[1];
+                    buf[off + 2] = rgb[2];
+                }
+            }
+            encode_rgba_or_rgb_tail_wh(width as u32, height as u32, buf, true, style.format)
+        }
+        _ => unreachable!("encode_opaque_u8_index_rows_wh only handles visual formats"),
+    }
+}
+
+/// Square `N x N` wrapper over [`encode_opaque_u8_index_rows_wh`] so LLVM constant-folds strides.
+#[inline(always)]
+pub(super) fn encode_opaque_u8_index_rows<const N: usize>(
+    style: &SingleBandStyle,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    fill_u8_row: impl FnMut(usize, &mut [u8]),
+) -> Bytes {
+    encode_opaque_u8_index_rows_wh(N, N, style, img_buf, row_buf, fill_u8_row)
+}
+
+/// Encode a styled single-band `width x height` visual image using caller-provided scratch buffers
+/// and a monomorphized row-producing closure `sample_row(py, &mut row_f32)`.
+#[inline(always)]
+pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
+    width: usize,
+    height: usize,
+    style: &SingleBandStyle,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    row_f32: &mut [f32],
+    mut sample_row: impl FnMut(usize, &mut [f32]),
 ) -> Bytes {
     let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
     let inv_range = 255.0 / range;
     let min_val = style.rescale_min;
 
+    if CLEAN {
+        return encode_opaque_u8_index_rows_wh(
+            width,
+            height,
+            style,
+            img_buf,
+            row_buf,
+            |py, row_idx| {
+                sample_row(py, row_f32);
+                for px in 0..width {
+                    row_idx[px] = rescale_u8(row_f32[px], inv_range, min_val);
+                }
+            },
+        );
+    }
+
+    let lut: &ColormapLut = style.colormap.lut();
     match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            encode_single_band_raw_rows::<N>(sample_row)
-        }
         OutputFormat::Png => {
-            let lut: &ColormapLut = style.colormap.lut();
-            let mut row_f32 = [0.0f32; N];
-            let stride = 1 + N;
-            let total = N * stride;
-            if img_buf.len() < total {
-                img_buf.resize(total, 0);
-            }
-            if row_buf.len() < N {
-                row_buf.resize(N, 0);
-            }
-            if CLEAN {
-                for py in 0..N {
-                    sample_row(py, &mut row_f32);
-                    let row_idx = &mut row_buf[..N];
-                    for px in 0..N {
-                        row_idx[px] = rescale_u8(row_f32[px], inv_range, min_val);
-                    }
-                    filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
-                }
-                if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                    encode_filtered_png(N as u32, N as u32, 0, &img_buf[..total])
-                } else {
-                    let plte = build_plte_opaque(lut);
-                    encode_indexed_png(N as u32, N as u32, plte, None, &img_buf[..total])
-                }
-            } else if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                let ga_stride = 1 + N * 2;
-                let ga_total = N * ga_stride;
+            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
+                let ga_stride = 1 + width * 2;
+                let ga_total = height * ga_stride;
                 if img_buf.len() < ga_total {
                     img_buf.resize(ga_total, 0);
                 }
-                if row_buf.len() < N * 2 {
-                    row_buf.resize(N * 2, 0);
+                if row_buf.len() < width * 2 {
+                    row_buf.resize(width * 2, 0);
                 }
-                for py in 0..N {
-                    sample_row(py, &mut row_f32);
-                    let row_ga = &mut row_buf[..N * 2];
-                    for px in 0..N {
+                for py in 0..height {
+                    sample_row(py, row_f32);
+                    let row_ga = &mut row_buf[..width * 2];
+                    for px in 0..width {
                         let val = row_f32[px];
                         let off = px * 2;
                         if val.is_nan() {
@@ -775,70 +851,95 @@ pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: 
                     }
                     filter_sub_ga_row(row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
                 }
-                encode_filtered_png(N as u32, N as u32, 4, &img_buf[..ga_total])
+                encode_filtered_png(width as u32, height as u32, 4, &img_buf[..ga_total])
             } else {
+                let stride = 1 + width;
+                let total = height * stride;
+                if img_buf.len() < total {
+                    img_buf.resize(total, 0);
+                }
+                if row_buf.len() < width {
+                    row_buf.resize(width, 0);
+                }
                 let (plte, merged) = build_plte_nodata(lut);
-                for py in 0..N {
-                    sample_row(py, &mut row_f32);
-                    let row_idx = &mut row_buf[..N];
-                    for px in 0..N {
+                for py in 0..height {
+                    sample_row(py, row_f32);
+                    let row_idx = &mut row_buf[..width];
+                    for px in 0..width {
                         let val = row_f32[px];
-                        if val.is_nan() {
-                            row_idx[px] = 0;
+                        row_idx[px] = if val.is_nan() {
+                            0
                         } else {
-                            row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
-                        }
+                            nodata_index(rescale_u8(val, inv_range, min_val), merged)
+                        };
                     }
                     filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
                 }
-                encode_indexed_png(N as u32, N as u32, plte, Some(&[0u8]), &img_buf[..total])
+                encode_indexed_png(
+                    width as u32,
+                    height as u32,
+                    plte,
+                    Some(&[0u8]),
+                    &img_buf[..total],
+                )
             }
         }
         OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            let lut: &ColormapLut = style.colormap.lut();
-            let mut row_f32 = [0.0f32; N];
-            if CLEAN {
-                let total = N * N * 3;
-                if img_buf.len() < total {
-                    img_buf.resize(total, 0);
-                }
-                let buf = &mut img_buf[..total];
-                for py in 0..N {
-                    sample_row(py, &mut row_f32);
-                    let row_off = py * N * 3;
-                    for px in 0..N {
-                        let idx = rescale_u8(row_f32[px], inv_range, min_val) as usize;
-                        let rgb = unsafe { *lut.rgb.get_unchecked(idx) };
-                        let off = row_off + px * 3;
-                        buf[off] = rgb[0];
-                        buf[off + 1] = rgb[1];
-                        buf[off + 2] = rgb[2];
-                    }
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
-            } else {
-                let total = N * N * 4;
-                if img_buf.len() < total {
-                    img_buf.resize(total, 0);
-                }
-                let buf = &mut img_buf[..total];
-                for py in 0..N {
-                    sample_row(py, &mut row_f32);
-                    let row_off = py * N * 4;
-                    for px in 0..N {
-                        let val = row_f32[px];
-                        let px_u32 = if val.is_nan() {
-                            0
-                        } else {
-                            let idx = rescale_u8(val, inv_range, min_val) as usize;
-                            unsafe { *lut.rgba_u32.get_unchecked(idx) }
-                        };
-                        let off = row_off + px * 4;
-                        buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
-                    }
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
+            let total = width * height * 4;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
             }
+            let buf = &mut img_buf[..total];
+            for py in 0..height {
+                sample_row(py, row_f32);
+                let row_off = py * width * 4;
+                for px in 0..width {
+                    let val = row_f32[px];
+                    let px_u32 = if val.is_nan() {
+                        0
+                    } else {
+                        let idx = rescale_u8(val, inv_range, min_val) as usize;
+                        // SAFETY: `rescale_u8` returns `u8` and `lut.rgba_u32` has length 256.
+                        unsafe { *lut.rgba_u32.get_unchecked(idx) }
+                    };
+                    let off = row_off + px * 4;
+                    buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
+                }
+            }
+            encode_rgba_or_rgb_tail_wh(width as u32, height as u32, buf, false, style.format)
+        }
+        _ => unreachable!("encode_single_band_f32_rows_wh only handles visual formats"),
+    }
+}
+
+/// Encode a styled single-band `N x N` tile using caller-provided scratch buffers and a
+/// monomorphized row-producing closure `sample_row(py, &mut row_f32)`.
+#[inline(always)]
+pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: bool>(
+    style: &SingleBandStyle,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    mut sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Bytes {
+    match style.format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            encode_single_band_raw_rows::<N>(sample_row)
+        }
+        _ => {
+            let mut row_f32 = [0.0f32; N];
+            encode_single_band_f32_rows_wh::<CLEAN>(
+                N,
+                N,
+                style,
+                img_buf,
+                row_buf,
+                &mut row_f32,
+                |py, row| {
+                    if let Ok(arr) = <&mut [f32; N]>::try_from(row) {
+                        sample_row(py, arr);
+                    }
+                },
+            )
         }
     }
 }
@@ -905,164 +1006,70 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
             let br_f = blk.base_row() as f32;
             match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                    let mut out = Vec::with_capacity(N * N * 4);
-                    let mut row_f32 = [0.0f32; N];
-                    for py in 0..N {
-                        blk.sample_nearest_row_f32(&x_idx, v[py], &mut row_f32);
-                        extend_f32_slice_le(&mut out, &row_f32);
-                    }
-                    return Bytes::from(out);
+                    return encode_single_band_raw_rows::<N>(|py, row_f32| {
+                        blk.sample_nearest_row_f32(&x_idx, v[py], row_f32);
+                    });
                 }
-                OutputFormat::Png => {
-                    let lut: &ColormapLut = style.colormap.lut();
-                    let plte = build_plte_opaque(lut);
+                OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::Jpeg { .. }
+                | OutputFormat::RawRgba => {
                     return SCRATCH.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let sc = &mut *guard;
-                        let stride = 1 + N;
-                        let total = N * stride;
-                        if sc.img_buf.len() < total {
-                            sc.img_buf.resize(total, 0);
-                        }
-                        if sc.row_buf.len() < N {
-                            sc.row_buf.resize(N, 0);
-                        }
+                        let y_row = |py: usize| -> usize {
+                            fast_floor_i32(v[py] + 0.5 - br_f).0.clamp(0, max_y) as usize
+                        };
                         match blk {
                             SingleBlockRef::F32(flat, _, _, row_stride) => {
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_idx = &mut sc.row_buf[..N];
-                                    for px in 0..N {
-                                        row_idx[px] =
-                                            rescale_u8(row[x_idx[px]], inv_range, min_val);
-                                    }
-                                    filter_sub_u8_row(
-                                        row_idx,
-                                        &mut sc.img_buf[py * stride..(py + 1) * stride],
-                                    );
-                                }
+                                encode_opaque_u8_index_rows::<N>(
+                                    style,
+                                    &mut sc.img_buf,
+                                    &mut sc.row_buf,
+                                    |py, row_idx| {
+                                        let row = &flat[y_row(py) * row_stride..];
+                                        for px in 0..N {
+                                            row_idx[px] =
+                                                rescale_u8(row[x_idx[px]], inv_range, min_val);
+                                        }
+                                    },
+                                )
                             }
                             SingleBlockRef::U16(flat, _, _, row_stride) => {
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_idx = &mut sc.row_buf[..N];
-                                    for px in 0..N {
-                                        row_idx[px] =
-                                            rescale_u8(row[x_idx[px]] as f32, inv_range, min_val);
-                                    }
-                                    filter_sub_u8_row(
-                                        row_idx,
-                                        &mut sc.img_buf[py * stride..(py + 1) * stride],
-                                    );
-                                }
+                                encode_opaque_u8_index_rows::<N>(
+                                    style,
+                                    &mut sc.img_buf,
+                                    &mut sc.row_buf,
+                                    |py, row_idx| {
+                                        let row = &flat[y_row(py) * row_stride..];
+                                        for px in 0..N {
+                                            row_idx[px] = rescale_u8(
+                                                row[x_idx[px]] as f32,
+                                                inv_range,
+                                                min_val,
+                                            );
+                                        }
+                                    },
+                                )
                             }
                             SingleBlockRef::U8(flat, _, _, row_stride) => {
                                 let mut u8_lut = [0u8; 256];
                                 for i in 0..256 {
                                     u8_lut[i] = rescale_u8(i as f32, inv_range, min_val);
                                 }
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_idx = &mut sc.row_buf[..N];
-                                    for px in 0..N {
-                                        row_idx[px] = u8_lut[row[x_idx[px]] as usize];
-                                    }
-                                    filter_sub_u8_row(
-                                        row_idx,
-                                        &mut sc.img_buf[py * stride..(py + 1) * stride],
-                                    );
-                                }
+                                encode_opaque_u8_index_rows::<N>(
+                                    style,
+                                    &mut sc.img_buf,
+                                    &mut sc.row_buf,
+                                    |py, row_idx| {
+                                        let row = &flat[y_row(py) * row_stride..];
+                                        for px in 0..N {
+                                            row_idx[px] = u8_lut[row[x_idx[px]] as usize];
+                                        }
+                                    },
+                                )
                             }
                         }
-                        if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                            encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total])
-                        } else {
-                            encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total])
-                        }
-                    });
-                }
-                OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-                    let lut: &ColormapLut = style.colormap.lut();
-                    return SCRATCH.with(|cell| {
-                        let mut guard = cell.borrow_mut();
-                        let sc = &mut *guard;
-                        let total = N * N * 3;
-                        if sc.img_buf.len() < total {
-                            sc.img_buf.resize(total, 0);
-                        }
-                        let buf = &mut sc.img_buf[..total];
-                        match blk {
-                            SingleBlockRef::F32(flat, _, _, row_stride) => {
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_off = py * N * 3;
-                                    for px in 0..N {
-                                        let idx =
-                                            rescale_u8(row[x_idx[px]], inv_range, min_val) as usize;
-                                        let c = lut.rgb[idx];
-                                        let off = row_off + px * 3;
-                                        buf[off] = c[0];
-                                        buf[off + 1] = c[1];
-                                        buf[off + 2] = c[2];
-                                    }
-                                }
-                            }
-                            SingleBlockRef::U16(flat, _, _, row_stride) => {
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_off = py * N * 3;
-                                    for px in 0..N {
-                                        let idx = rescale_u8(
-                                            row[x_idx[px]] as f32,
-                                            inv_range,
-                                            min_val,
-                                        ) as usize;
-                                        let c = lut.rgb[idx];
-                                        let off = row_off + px * 3;
-                                        buf[off] = c[0];
-                                        buf[off + 1] = c[1];
-                                        buf[off + 2] = c[2];
-                                    }
-                                }
-                            }
-                            SingleBlockRef::U8(flat, _, _, row_stride) => {
-                                let mut rgb_lut = [[0u8; 3]; 256];
-                                for i in 0..256 {
-                                    rgb_lut[i] =
-                                        lut.rgb[rescale_u8(i as f32, inv_range, min_val) as usize];
-                                }
-                                for py in 0..N {
-                                    let y0 = fast_floor_i32(v[py] + 0.5 - br_f)
-                                        .0
-                                        .clamp(0, max_y) as usize;
-                                    let row = &flat[y0 * row_stride..];
-                                    let row_off = py * N * 3;
-                                    for px in 0..N {
-                                        let c = rgb_lut[row[x_idx[px]] as usize];
-                                        let off = row_off + px * 3;
-                                        buf[off] = c[0];
-                                        buf[off + 1] = c[1];
-                                        buf[off + 2] = c[2];
-                                    }
-                                }
-                            }
-                        }
-                        encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
                     });
                 }
             }

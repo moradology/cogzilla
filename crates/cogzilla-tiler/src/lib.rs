@@ -253,7 +253,10 @@ pub use serde_json::Value as JsonValue;
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
-pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
+pub use cogzilla_catalog::{
+    GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
+    is_geoparquet_catalog_uri, query_geoparquet_extents,
+};
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
@@ -263,6 +266,7 @@ pub use cogzilla_catalog::{
 pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::FetchByteStore;
+pub use cogzilla_io::{PinnedTailReader, ReadBudget};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::byte_store::{BrowserResponseHeaders, ignored_range_200_cap};
 pub use cogzilla_io::{
@@ -286,6 +290,7 @@ pub use cogzilla_proj::{Crs, CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LA
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    datetime,
 };
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{

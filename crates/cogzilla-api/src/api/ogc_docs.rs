@@ -1,12 +1,94 @@
-//! Shared OGC WMTS 1.0.0 Capabilities XML and TileJSON 3.0.0 document builders.
+//! Shared OGC Tileset, `TileMatrixSetLimits`, WMTS 1.0.0 Capabilities XML, and TileJSON 3.0.0
+//! document builders.
 //!
 //! Centralizes TMS zoom clamping, antimeridian-aware `TileMatrixSetLimits`, tile size
-//! scaling, media types, and XML escaping so downstream metadata producers share one
-//! consistent implementation.
+//! scaling, media types, OGC Tileset serialization, and XML escaping so downstream metadata
+//! producers share one consistent implementation.
 
 use cogzilla_tiler::deps::raster::text::{python_float, xml_escape};
-use cogzilla_tiler::deps::tms::{TmsDef, lookup_tms};
+use cogzilla_tiler::deps::tms::{TileMatrixDef, TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
+
+pub(crate) const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
+pub(crate) const TILING_SCHEME_REL: &str =
+    "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme";
+
+/// Specification for an OGC API Tiles tileset document.
+#[derive(Debug, Clone)]
+pub(crate) struct OgcTilesetSpec<'a> {
+    pub title: String,
+    pub crs: &'a str,
+    pub bounds: [f64; 4],
+    pub bbox_crs: &'a str,
+    pub id: Option<&'a str>,
+    pub tile_matrix_set_id: Option<&'a str>,
+    pub tile_matrix_set_uri: Option<String>,
+    pub access_constraints: Option<&'a str>,
+    pub limits: Option<Vec<Value>>,
+    pub links: Vec<Value>,
+}
+
+/// Serialize one `tileMatrixSetLimits` entry from `(min_col, max_col, min_row, max_row)`.
+pub(crate) fn tile_matrix_limit_json(
+    matrix_id: &str,
+    (min_col, max_col, min_row, max_row): (u64, u64, u64, u64),
+) -> Value {
+    json!({
+        "tileMatrix": matrix_id,
+        "minTileRow": min_row,
+        "maxTileRow": max_row,
+        "minTileCol": min_col,
+        "maxTileCol": max_col,
+    })
+}
+
+/// Compute and serialize one `tileMatrixSetLimits` entry for `matrix` over WGS84 `bounds`.
+pub(crate) fn tile_matrix_limits_json(
+    tms: &TmsDef,
+    matrix: &TileMatrixDef,
+    bounds: [f64; 4],
+) -> Value {
+    tile_matrix_limit_json(matrix.id, tms.tile_limits_for_wgs84_bounds(matrix, bounds))
+}
+
+/// Build an OGC API Tiles tileset JSON object from [`OgcTilesetSpec`].
+pub(crate) fn build_ogc_tileset_doc(spec: OgcTilesetSpec<'_>) -> Value {
+    let mut out = Map::new();
+    out.insert("title".into(), json!(spec.title));
+    if let Some(id) = spec.id {
+        out.insert("id".into(), json!(id));
+    }
+    if let Some(tms_id) = spec.tile_matrix_set_id {
+        out.insert("tileMatrixSetId".into(), json!(tms_id));
+    }
+    if let Some(uri) = spec.tile_matrix_set_uri {
+        out.insert("tileMatrixSetURI".into(), json!(uri));
+    }
+    out.insert("dataType".into(), json!("map"));
+    out.insert("crs".into(), json!(spec.crs));
+    if let Some(ac) = spec.access_constraints {
+        out.insert("accessConstraints".into(), json!(ac));
+    }
+    let [w, s, e, n] = spec.bounds;
+    out.insert(
+        "boundingBox".into(),
+        json!({
+            "lowerLeft": [w, s],
+            "upperRight": [e, n],
+            "crs": spec.bbox_crs,
+        }),
+    );
+    if let Some(limits) = spec.limits {
+        out.insert("tileMatrixSetLimits".into(), Value::Array(limits));
+    }
+    out.insert("links".into(), Value::Array(spec.links));
+    Value::Object(out)
+}
+
+/// Wrap tileset entries in an OGC API Tiles `{"tilesets": [...]}` envelope.
+pub(crate) fn build_ogc_tilesets_list_doc(entries: impl IntoIterator<Item = Value>) -> Value {
+    json!({ "tilesets": entries.into_iter().collect::<Vec<_>>() })
+}
 
 /// Canonical MIME media type for WMTS `<Format>` and `<ResourceURL format="...">`.
 pub fn wmts_media_type(tile_format: &str) -> &'static str {
@@ -403,5 +485,39 @@ mod tests {
             )),
             "inverted-axis TMS must emit (origin_y, origin_x) in TopLeftCorner"
         );
+    }
+
+    #[test]
+    fn ogc_tileset_doc_omits_none_fields_and_preserves_empty_limits() {
+        let minimal = build_ogc_tileset_doc(OgcTilesetSpec {
+            title: "T".into(),
+            crs: "http://example/crs",
+            bounds: [-10.0, 20.0, 30.0, 40.0],
+            bbox_crs: CRS84_URI,
+            id: None,
+            tile_matrix_set_id: None,
+            tile_matrix_set_uri: None,
+            access_constraints: None,
+            limits: None,
+            links: vec![],
+        });
+        for absent in ["id", "tileMatrixSetId", "tileMatrixSetURI", "accessConstraints", "tileMatrixSetLimits"] {
+            assert!(minimal.get(absent).is_none(), "unexpected {absent}");
+        }
+
+        let with_empty_limits = build_ogc_tileset_doc(OgcTilesetSpec {
+            title: "T".into(),
+            crs: "http://example/crs",
+            bounds: [-10.0, 20.0, 30.0, 40.0],
+            bbox_crs: CRS84_URI,
+            id: Some("T"),
+            tile_matrix_set_id: Some("T"),
+            tile_matrix_set_uri: Some("http://example/tms/T".into()),
+            access_constraints: Some("unclassified"),
+            limits: Some(vec![]),
+            links: vec![],
+        });
+        assert_eq!(with_empty_limits["tileMatrixSetLimits"], json!([]));
+        assert_eq!((&with_empty_limits["id"], &with_empty_limits["tileMatrixSetId"]), (&json!("T"), &json!("T")));
     }
 }

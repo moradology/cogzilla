@@ -352,126 +352,40 @@ mod tests {
         initial_etag: &'static str,
         swap_target: Option<(Vec<u8>, &'static str)>,
         delay_first_412_ms: u64,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (String, cogzilla_tiler::deps::io::test_http::MockHttpServer) {
+        use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, RwLock};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let state = Arc::new(RwLock::new((initial_bytes, initial_etag.to_string())));
         let swap_target = Arc::new(swap_target.map(|(b, e)| (b, e.to_string())));
         let swapped = Arc::new(AtomicBool::new(false));
 
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let state = Arc::clone(&state);
-                let swap_target = Arc::clone(&swap_target);
-                let swapped = Arc::clone(&swapped);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    while let Ok(n) = sock.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let mut lines = req.lines();
-                        let mut parts = lines.next().unwrap_or("").split_whitespace();
-                        let method = parts.next().unwrap_or("GET");
-                        let mut range_hdr: Option<String> = None;
-                        let mut if_match_hdr: Option<String> = None;
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("range") {
-                                    range_hdr = Some(v.trim().to_string());
-                                } else if k.trim().eq_ignore_ascii_case("if-match") {
-                                    if_match_hdr = Some(v.trim().to_string());
-                                }
-                            }
-                        }
-
-                        if if_match_hdr.is_some()
-                            && let Some((ref bytes_b, ref etag_b)) = *swap_target
-                            && !swapped.swap(true, Ordering::SeqCst)
-                        {
-                            if delay_first_412_ms > 0 {
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    delay_first_412_ms,
-                                ))
-                                .await;
-                            }
-                            *state.write().unwrap() = (bytes_b.clone(), etag_b.clone());
-                        }
-
-                        let (blob, etag) = {
-                            let g = state.read().unwrap();
-                            (g.0.clone(), g.1.clone())
-                        };
-
-                        if let Some(ref im) = if_match_hdr
-                            && im != &etag
-                        {
-                            let resp = format!(
-                                "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n"
-                            );
-                            if sock.write_all(resp.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        let (hdr, body) = if method == "HEAD" {
-                            (
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
-                                    blob.len()
-                                ),
-                                Vec::new(),
-                            )
-                        } else if let Some(r) = range_hdr {
-                            let spec = r.strip_prefix("bytes=").unwrap_or("0-0");
-                            let (ss, ee) = spec.split_once('-').unwrap_or(("0", "0"));
-                            let s = ss.parse::<usize>().unwrap_or(0);
-                            let e = ee
-                                .parse::<usize>()
-                                .unwrap_or(blob.len().saturating_sub(1))
-                                .min(blob.len().saturating_sub(1));
-                            let slice = if s <= e && s < blob.len() {
-                                blob[s..=e].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            (
-                                format!(
-                                    "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
-                                    blob.len(),
-                                    slice.len()
-                                ),
-                                slice,
-                            )
-                        } else {
-                            (
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
-                                    blob.len()
-                                ),
-                                blob,
-                            )
-                        };
-
-                        if sock.write_all(hdr.as_bytes()).await.is_err()
-                            || (!body.is_empty() && sock.write_all(&body).await.is_err())
-                        {
-                            break;
-                        }
+        let srv = MockHttpServer::spawn_async(move |req| {
+            let state = Arc::clone(&state);
+            let swap_target = Arc::clone(&swap_target);
+            let swapped = Arc::clone(&swapped);
+            async move {
+                let if_match = req.header("if-match").map(str::to_string);
+                if if_match.is_some()
+                    && let Some((ref bytes_b, ref etag_b)) = *swap_target
+                    && !swapped.swap(true, Ordering::SeqCst)
+                {
+                    if delay_first_412_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_first_412_ms))
+                            .await;
                     }
-                });
+                    *state.write().unwrap() = (bytes_b.clone(), etag_b.clone());
+                }
+                let (blob, etag) = state.read().unwrap().clone();
+                if if_match.as_deref().is_some_and(|im| im != etag) {
+                    return MockResponse::status(412, []).header("ETag", etag);
+                }
+                MockResponse::range_bytes(&req, &blob).header("ETag", etag)
             }
-        });
-        (format!("http://{addr}/archive.pmtiles"), handle)
+        })
+        .await;
+        (format!("{}/archive.pmtiles", srv.url()), srv)
     }
 
     fn make_solid_png(dim: usize, rgba: [u8; 4]) -> Vec<u8> {

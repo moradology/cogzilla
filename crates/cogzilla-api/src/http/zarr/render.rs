@@ -18,13 +18,11 @@ use cogzilla_tiler::zarr::{
 };
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
-use cogzilla_tiler::{
-    DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat,
-};
 use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::{DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat};
 use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
-use hyper::Response;
+use hyper::{Response, header::HeaderValue};
 
 use crate::engine::TileEngine;
 
@@ -34,102 +32,67 @@ use super::query::{
     ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
     resolve_zarr_band_selections, zarr_contour_spec, zarr_render_spec_from_query,
 };
-use crate::http::responses::json_full_ok as json_ok;
-use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
+use crate::http::responses::{cached_binary_response, json_full_ok as json_ok};
 use super::ServerZarrReader;
 
-fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
-    let msg = io_e.to_string();
-    match crate::http::responses::classify_io_error(io_e) {
-        crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
-        crate::http::HttpErrorClass::Forbidden => match io_e.root() {
-            cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => {
-                ZarrError::UpstreamRefused {
-                    key: msg,
-                    status: *status,
-                }
-            }
-            _ => ZarrError::Forbidden(msg),
-        },
-        crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
+fn http_class_to_zarr_err(class: crate::http::HttpErrorClass, msg: String) -> ZarrError {
+    use crate::http::HttpErrorClass;
+    match class {
+        HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
+        HttpErrorClass::Forbidden => ZarrError::Forbidden(msg),
+        HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
             key: String::new(),
             detail: msg,
         },
-        crate::http::HttpErrorClass::NotImplemented => {
-            ZarrError::UnsupportedOperation { detail: msg }
+        HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation { detail: msg },
+        HttpErrorClass::UpstreamFault | HttpErrorClass::Internal => ZarrError::UpstreamError {
+            key: String::new(),
+            detail: msg,
+        },
+        HttpErrorClass::ClientFault | HttpErrorClass::PayloadTooLarge => {
+            ZarrError::InvalidSelection { detail: msg }
         }
-        crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
-            ZarrError::UpstreamError {
-                key: String::new(),
-                detail: msg,
-            }
-        }
-        crate::http::HttpErrorClass::ClientFault
-        | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection { detail: msg },
     }
+}
+
+fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
+    let msg = io_e.to_string();
+    if let cogzilla_tiler::deps::io::IoError::HttpStatus { status: status @ (401 | 403), .. } =
+        io_e.root()
+    {
+        return ZarrError::UpstreamRefused { key: msg, status: *status };
+    }
+    http_class_to_zarr_err(crate::http::responses::classify_io_error(io_e), msg)
 }
 
 fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
     match err {
         TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
-        TilerError::Zarr(z) => match crate::http::zarr::classify_zarr_error(z) {
-            crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: z.to_string() },
-            crate::http::HttpErrorClass::Forbidden => match z {
-                ZarrError::UpstreamRefused { key, status } => ZarrError::UpstreamRefused {
-                    key: key.clone(),
-                    status: *status,
-                },
-                _ => ZarrError::Forbidden(z.to_string()),
-            },
-            crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
-                key: String::new(),
-                detail: z.to_string(),
-            },
-            crate::http::HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation {
-                detail: z.to_string(),
-            },
-            crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
-                ZarrError::UpstreamError {
-                    key: String::new(),
-                    detail: z.to_string(),
-                }
-            }
-            crate::http::HttpErrorClass::ClientFault
-            | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection {
-                detail: z.to_string(),
-            },
+        TilerError::Zarr(ZarrError::UpstreamRefused { key, status }) => ZarrError::UpstreamRefused {
+            key: key.clone(),
+            status: *status,
         },
-        TilerError::NotFound(key) => ZarrError::NotFound { key: key.clone() },
-        TilerError::NotImplemented(detail) => ZarrError::UnsupportedOperation {
-            detail: detail.clone(),
-        },
-        TilerError::BadGateway(detail) => ZarrError::UpstreamError {
-            key: String::new(),
-            detail: detail.clone(),
-        },
-        TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
-            key: String::new(),
-            detail: detail.clone(),
-        },
-        TilerError::Io(io_e) => io_err_to_zarr_err(io_e),
-        TilerError::BadRequest(detail) | TilerError::PayloadTooLarge(detail) => {
-            ZarrError::InvalidSelection {
-                detail: detail.clone(),
-            }
+        TilerError::Zarr(z) => {
+            http_class_to_zarr_err(crate::http::zarr::classify_zarr_error(z), z.to_string())
         }
+        TilerError::NotFound(msg)
+        | TilerError::NotImplemented(msg)
+        | TilerError::BadGateway(msg)
+        | TilerError::RequestTimeout(msg)
+        | TilerError::BadRequest(msg)
+        | TilerError::PayloadTooLarge(msg) => {
+            http_class_to_zarr_err(crate::http::HttpErrorClass::from_kind(err.kind()), msg.clone())
+        }
+        TilerError::Io(io_e) => io_err_to_zarr_err(io_e),
         TilerError::Proj(e) => ZarrError::UnsupportedCrs {
             crs: String::new(),
             detail: e.to_string(),
         },
-        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => ZarrError::NotFound {
-            key: e.to_string(),
-        },
-        TilerError::Tms(e) => ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        },
-        other => ZarrError::InvalidSelection {
-            detail: other.to_string(),
-        },
+        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
+            ZarrError::NotFound { key: e.to_string() }
+        }
+        TilerError::Tms(e) => ZarrError::InvalidSelection { detail: e.to_string() },
+        other => ZarrError::InvalidSelection { detail: other.to_string() },
     }
 }
 
@@ -168,7 +131,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                     threshold: q.common.threshold,
                     unscale: q.common.unscale,
                     nodata: q.common.nodata,
-                    validator: &reader.asset.validator,
+                    revision: &reader.asset.revision,
                 },
             )
             .await?
@@ -186,27 +149,6 @@ pub(super) async fn resolve_zarr_auto_rescale(
     Ok((q_res, auto_etag))
 }
 
-fn try_build_zarr_render_plan(
-    reader: &ServerZarrReader,
-    q: &ZarrQuery,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-    dst_epsg: u16,
-) -> Option<RenderPlan> {
-    cogzilla_tiler::zarr::try_build_zarr_render_plan(
-        &q.to_render_opts(),
-        spec,
-        reader.asset.dtype.is_complex() && !reader.selection.is_temporal(),
-        fmt,
-        dst_epsg,
-    )
-}
-
-#[inline]
-fn is_raw_f32_output(fmt: OutputFormat, content_type: &str) -> bool {
-    fmt == OutputFormat::RawF32 && content_type == "application/octet-stream"
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ZarrRenderGrid<'a> {
     pub(super) dst_crs: &'a CrsModel,
@@ -214,19 +156,6 @@ pub(super) struct ZarrRenderGrid<'a> {
     pub(super) dst_epsg: u16,
     pub(super) out_w: u32,
     pub(super) out_h: u32,
-}
-
-async fn render_zarr_raw_f32(
-    reader: &ServerZarrReader,
-    grid: &ZarrRenderGrid<'_>,
-    poly_mask: Option<&crate::stats::PolygonMask>,
-    q: &ZarrQuery,
-    spec: &ZarrRenderSpec,
-) -> Result<Bytes, ZarrError> {
-    let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
-    reader
-        .render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &q.to_render_opts(), spec.clone())
-        .await
 }
 
 pub(super) fn resolve_zarr_tile_size(
@@ -279,6 +208,30 @@ pub(super) fn resolve_zarr_tile_size(
     Ok(tile_size)
 }
 
+fn zarr_binary_ok(
+    body: Bytes,
+    content_type: &'static str,
+    etag: Option<HeaderValue>,
+    etag_key: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Response<Full<Bytes>> {
+    cached_binary_response(
+        body, content_type, etag, etag_key,
+        crate::config::Config::global().zarr_cache_control_header().clone(), if_none_match,
+    )
+}
+
+fn try_zarr_plan(
+    reader: &ServerZarrReader,
+    opts: &cogzilla_tiler::zarr::ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    dst_epsg: u16,
+) -> Option<RenderPlan> {
+    let is_complex = reader.asset.dtype.is_complex() && !reader.selection.is_temporal();
+    cogzilla_tiler::zarr::try_build_zarr_render_plan(opts, spec, is_complex, fmt, dst_epsg)
+}
+
 pub(super) async fn render_zarr_via_reader(
     reader: &ServerZarrReader,
     grid: &ZarrRenderGrid<'_>,
@@ -288,34 +241,16 @@ pub(super) async fn render_zarr_via_reader(
     content_type: &'static str,
 ) -> Result<Bytes, ZarrError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
-    let spec = zarr_render_spec_from_query(q)?;
-    if is_raw_f32_output(fmt, content_type) {
-        return render_zarr_raw_f32(reader, grid, poly_mask, q, &spec).await;
+    let (opts, spec) = (q.to_render_opts(), zarr_render_spec_from_query(q)?);
+    if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
+        return reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, spec).await;
     }
-    let out = if poly_mask.is_none()
-        && let Some(plan) = try_build_zarr_render_plan(reader, q, &spec, fmt, dst_epsg)
-    {
+    let out = if poly_mask.is_none() && let Some(plan) = try_zarr_plan(reader, &opts, &spec, fmt, dst_epsg) {
         let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
             .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-        reader
-            .render(&geobox, &plan)
-            .await
-            .map_err(tiler_err_to_zarr_err)?
+        reader.render(&geobox, &plan).await.map_err(tiler_err_to_zarr_err)?
     } else {
-        reader
-            .render_rect(
-                dst_crs,
-                dst_bounds,
-                dst_epsg,
-                out_w,
-                out_h,
-                poly_mask,
-                &q.to_render_opts(),
-                &spec,
-                fmt,
-                content_type,
-            )
-            .await?
+        reader.render_rect(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, &spec, fmt, content_type).await?
     };
     debug_assert_ne!(out.path, RenderPath::Generic);
     Ok(out.bytes)
@@ -401,11 +336,12 @@ pub(super) async fn handle_tile(
     })?;
 
     let reader = open_zarr_reader_for_tile(engine, q, &dst_crs, tile_bounds, out_dim).await?;
-    let validator = reader.asset.validator.clone();
+    let revision = reader.asset.revision.clone();
     // Bypass Tier-0 encoded-tile retention for local filesystem Zarr stores so in-place
     // chunk-only writes (`to_zarr(region=...)`) take effect immediately without stale ETags.
-    let cache_ready = !validator.starts_with("fs:");
-    let cache_key = format!("{path}?{raw_query}#{validator}");
+    let cache_ready = !revision.is_local_mutable();
+    let rev_key = revision.cache_scope_key();
+    let cache_key = format!("{path}?{raw_query}#{rev_key}");
 
     if let Some(vfmt) = vector_fmt {
         let spec = zarr_contour_spec(q)?;
@@ -430,11 +366,7 @@ pub(super) async fn handle_tile(
             mode_rs, q.buffer_explicit(), q.common.buffer, vfmt,
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-        let cache_policy = if cache_ready {
-            crate::tile_cache::CachePolicy::CacheAndCoalesce
-        } else {
-            crate::tile_cache::CachePolicy::CoalesceOnly
-        };
+        let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
         let rendered = engine
             .tile_cache
             .get_or_render_with_policy(cache_key, cache_policy, || async {
@@ -456,7 +388,7 @@ pub(super) async fn handle_tile(
             .await;
         engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         return Ok(match rendered {
-            Ok(cached) => binary_ok_from_cached_tile(cached, if_none_match),
+            Ok(cached) => zarr_binary_ok(cached.bytes, cached.content_type, cached.etag, None, if_none_match),
             Err(e) => crate::http::responses::error_to_full_http_response(&e),
         });
     }
@@ -465,82 +397,45 @@ pub(super) async fn handle_tile(
         Some(pair) => pair,
         None => parse_output_format(ext_opt, q)?,
     };
-    let cache_policy = if cache_ready {
-        crate::tile_cache::CachePolicy::CacheAndCoalesce
-    } else {
-        crate::tile_cache::CachePolicy::CoalesceOnly
-    };
+    let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag_policy(cache_key, cache_policy, || async {
             let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let opts = q_res.to_render_opts();
             let spec = zarr_render_spec_from_query(&q_res)?;
-            if is_raw_f32_output(fmt, content_type) {
-                let bytes = render_zarr_raw_f32(
-                    &reader,
-                    &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds: tile_bounds, dst_epsg: tms.epsg, out_w: out_dim, out_h: out_dim },
-                    None,
-                    &q_res,
-                    &spec,
-                )
-                .await?;
-                return Ok((bytes, content_type, auto_etag));
-            }
-            let out = if tile_size != 256
-                && let Some(plan) =
-                    try_build_zarr_render_plan(&reader, &q_res, &spec, fmt, tms.epsg)
-            {
-                let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
-                    .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-                reader
-                    .render(&geobox, &plan)
-                    .await
-                    .map_err(tiler_err_to_zarr_err)?
+            let bytes = if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
+                reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, spec).await?
             } else {
-                reader
-                    .render_tile_raster(
-                        tms_id,
-                        tms.epsg,
-                        TileCoord { z, x, y },
-                        &dst_crs,
-                        tile_bounds,
-                        tile_size,
-                        out_dim,
-                        q_res.common.buffer,
-                        &opts,
-                        &spec,
-                        fmt,
-                        content_type,
-                    )
-                    .await?
+                let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &spec, fmt, tms.epsg) {
+                    let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
+                        .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+                    reader.render(&geobox, &plan).await.map_err(tiler_err_to_zarr_err)?
+                } else {
+                    reader.render_tile_raster(
+                        tms_id, tms.epsg, TileCoord { z, x, y }, &dst_crs, tile_bounds,
+                        tile_size, out_dim, q_res.common.buffer, &opts, &spec, fmt, content_type,
+                    ).await?
+                };
+                debug_assert_ne!(out.path, RenderPath::Generic);
+                out.bytes
             };
-            debug_assert_ne!(out.path, RenderPath::Generic);
-            Ok((out.bytes, content_type, auto_etag))
+            Ok((bytes, content_type, auto_etag))
         })
         .await;
 
     engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
     match rendered {
         Ok(mut cached) => {
-            if validator.starts_with("icechunk:") {
-                cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&validator), &cached.bytes));
+            if revision.is_chunk_immutable() {
+                cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&rev_key), &cached.bytes));
             }
-            let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
+            let mut resp = zarr_binary_ok(cached.bytes, cached.content_type, cached.etag, None, if_none_match);
             crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
             Ok(resp)
         }
         Err(e) => Ok(crate::http::responses::error_to_full_http_response(&e)),
     }
-}
-
-/// Strip any internal mutable-store `#mgen:<seq>` cache-namespace suffix when building HTTP
-/// response ETags so an unchanged mutable Zarr store keeps a stable ETag across TTL renewals
-/// (while `compute_tile_etag` still hashes the rendered response bytes, so any chunk/pixel change
-/// immediately produces a new ETag).
-#[inline]
-fn stable_etag_validator(validator: &str) -> &str {
-    validator.split("#mgen:").next().unwrap_or(validator)
 }
 
 pub(super) async fn handle_get_contours(
@@ -589,17 +484,6 @@ pub(super) async fn handle_get_contours(
     } else {
         ResampleMode::Bilinear
     };
-    let plan_mode = match mode_extract {
-        cogzilla_tiler::vector::VectorExtractMode::Contours => {
-            cogzilla_tiler::VectorExtractMode::Contours
-        }
-        cogzilla_tiler::vector::VectorExtractMode::Isobands => {
-            cogzilla_tiler::VectorExtractMode::Isobands
-        }
-        cogzilla_tiler::vector::VectorExtractMode::Polygonize => {
-            cogzilla_tiler::VectorExtractMode::Polygonize
-        }
-    };
     let plan_fmt = match vfmt {
         cogzilla_tiler::vector::VectorTileFormat::GeoJson => TilerOutputFormat::GeoJson,
         cogzilla_tiler::vector::VectorTileFormat::Mvt => TilerOutputFormat::Mvt,
@@ -608,40 +492,24 @@ pub(super) async fn handle_get_contours(
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
     let plan = RenderPlan {
         style: RenderStyle::Vector {
-            band_1based: 1,
-            math: render_spec.expr,
-            mode: plan_mode,
+            band_1based: 1, math: render_spec.expr, mode: mode_extract,
             spec: cogzilla_tiler::ContourExtractSpec {
                 increment: contour_spec.increment as f32,
                 minz: contour_spec.minz.map(|v| v as f32),
                 maxz: contour_spec.maxz.map(|v| v as f32),
                 max_levels: cogzilla_tiler::MAX_CONTOUR_LEVELS,
             },
-            mvt_extent: 4096,
-            mvt_buffer: 0,
-            corner_lattice: false,
+            mvt_extent: 4096, mvt_buffer: 0, corner_lattice: false,
         },
-        format: plan_fmt,
-        resample,
-        unscale: q.common.unscale,
-        nodata_override: q.common.nodata,
-        return_mask: q.common.return_mask,
-        buffer_px: 0,
-        custom_colormap: None,
-        color_formula: None,
+        format: plan_fmt, resample, unscale: q.common.unscale, nodata_override: q.common.nodata,
+        return_mask: q.common.return_mask, buffer_px: 0, custom_colormap: None, color_formula: None,
         ortho: Default::default(),
     };
-    let out = reader
-        .render_vector_in_crs(&geobox, &plan, &geobox.crs)
-        .await
-        .map_err(tiler_err_to_zarr_err)?;
+    let out = reader.render_vector_in_crs(&geobox, &plan, &geobox.crs).await.map_err(tiler_err_to_zarr_err)?;
     debug_assert_ne!(out.path, RenderPath::Generic);
 
-    let etag_key = format!(
-        "zarr:contours:{out_w}x{out_h}?{raw_query}#{}",
-        stable_etag_validator(&reader.asset.validator)
-    );
-    let mut resp = binary_ok_with_etag(out.bytes, vfmt.content_type(), &etag_key, if_none_match);
+    let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{}", reader.asset.revision.stable_etag_token());
+    let mut resp = zarr_binary_ok(out.bytes, vfmt.content_type(), None, Some(&etag_key), if_none_match);
     crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }
@@ -753,7 +621,7 @@ async fn handle_rect_common(
             )
         }
     };
-    let stable_val = stable_etag_validator(&reader.asset.validator);
+    let stable_val = reader.asset.revision.stable_etag_token();
     let etag_key = match auto_etag {
         Some(tag) => {
             format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{stable_val}|{tag}")
@@ -766,7 +634,7 @@ async fn handle_rect_common(
         None, &q_res, fmt, content_type,
     )
     .await?;
-    let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
+    let mut resp = zarr_binary_ok(body, content_type, None, Some(&etag_key), if_none_match);
     crate::http::responses::attach_geo_headers(
         &mut resp,
         dst_bounds,
@@ -803,97 +671,13 @@ pub(super) async fn handle_bbox(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_fixtures::{make_temp_dir, parse_zarr_q, write_geo_zarr_v3};
     use super::*;
     use cogzilla_tiler::deps::io::IoError;
     use cogzilla_tiler::deps::proj::ProjError;
     use cogzilla_tiler::deps::tms::TmsError;
     use http_body_util::BodyExt;
     use hyper::StatusCode;
-    use serde_json::json;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_temp_dir(tag: &str) -> TempDirGuard {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cogzilla_zarr_render_test_{}_{}_{}",
-            std::process::id(),
-            tag,
-            id
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDirGuard(dir)
-    }
-
-    /// Write a minimal 4×4 geographic (EPSG:4326) Zarr v3 store covering lon [0, 4], lat [0, 4].
-    fn write_geo_zarr_v3(dir: &std::path::Path, vals: &[f32; 16]) -> String {
-        std::fs::create_dir_all(dir.join("x/c")).unwrap();
-        std::fs::create_dir_all(dir.join("y/c")).unwrap();
-        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
-        let xs: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
-        let ys: [f64; 4] = [3.5, 2.5, 1.5, 0.5];
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"crs": "EPSG:4326"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "x": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["x"],
-                        "attributes": {}
-                    },
-                    "y": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y"],
-                        "attributes": {}
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y", "x"],
-                        "attributes": {}
-                    }
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        let f64_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("x/c/0"), f64_bytes).unwrap();
-        let f64_bytes_y: Vec<u8> = ys.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("y/c/0"), f64_bytes_y).unwrap();
-        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("band/c/0/0"), f32_bytes).unwrap();
-        dir.to_string_lossy().to_string()
-    }
-
-    fn parse_zarr_q(qs: &str) -> ZarrQuery {
-        let parsed = crate::http::query::parse_zarr_request(qs);
-        let crate::http::query::FamilyParams::Zarr(zp) = parsed.family else {
-            unreachable!()
-        };
-        ZarrQuery::from_parts(parsed.common, *zp)
-    }
 
     #[test]
     fn io_err_to_zarr_err_maps_every_http_class() {
@@ -1029,20 +813,45 @@ mod tests {
             ZarrError::NotFound { .. }
         ));
         assert!(matches!(
+            tiler_err_to_zarr_err(TilerError::Tms(TmsError::InvalidGeoBox("bad".into()))),
+            ZarrError::InvalidSelection { ref detail }
+                if detail == &TmsError::InvalidGeoBox("bad".into()).to_string()
+        ));
+        assert!(matches!(
             tiler_err_to_zarr_err(TilerError::Io(IoError::HttpStatus {
                 url: "https://example.invalid/missing".into(),
                 status: 404,
             })),
             ZarrError::NotFound { .. }
         ));
-    }
 
-    #[test]
-    fn is_raw_f32_output_only_matches_raw_octet_stream() {
-        assert!(is_raw_f32_output(OutputFormat::RawF32, "application/octet-stream"));
-        assert!(!is_raw_f32_output(OutputFormat::RawF32, "image/tiff; application=geotiff"));
-        assert!(!is_raw_f32_output(OutputFormat::Png, "application/octet-stream"));
-        assert!(!is_raw_f32_output(OutputFormat::Npy, "application/x-binary"));
+        // WorkError::Busy ownership contrast: owned preserves 503 + Retry-After,
+        // multiply-owned Shared collapses through Internal -> 502 without Retry-After.
+        let busy = || cogzilla_tiler::deps::raster::WorkError::Busy {
+            needed: 128,
+            available: 64,
+            limit: 256,
+        };
+        let owned_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
+            TilerError::Zarr(ZarrError::Work(busy())),
+        ));
+        assert_eq!(owned_resp.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(owned_resp.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
+
+        let shared_busy = Arc::new(TilerError::Zarr(ZarrError::Work(busy())));
+        let _keep_alive = Arc::clone(&shared_busy);
+        let shared_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
+            TilerError::Shared(shared_busy),
+        ));
+        assert_eq!(shared_resp.status(), hyper::StatusCode::BAD_GATEWAY);
+        assert!(shared_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
+
+        let direct_work_resp =
+            crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(TilerError::Work(
+                busy(),
+            )));
+        assert_eq!(direct_work_resp.status(), hyper::StatusCode::BAD_REQUEST);
+        assert!(direct_work_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
     }
 
     #[test]
@@ -1082,6 +891,16 @@ mod tests {
 
     #[tokio::test]
     async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_and_epsg() {
+        use cogzilla_tiler::RenderStyle;
+        let try_build_zarr_render_plan = |reader: &ServerZarrReader, q: &ZarrQuery, spec: &ZarrRenderSpec, fmt: OutputFormat, epsg: u16| {
+            cogzilla_tiler::zarr::try_build_zarr_render_plan(
+                &q.to_render_opts(),
+                spec,
+                reader.asset.dtype.is_complex() && !reader.selection.is_temporal(),
+                fmt,
+                epsg,
+            )
+        };
         let tmp = make_temp_dir("render_plan");
         let vals: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32);
         let url = write_geo_zarr_v3(&tmp.0, &vals);
@@ -1303,25 +1122,23 @@ mod tests {
         let first_val = f32::from_le_bytes(f32_bytes[0..4].try_into().unwrap());
         assert!((first_val - 20.0).abs() < 1e-3, "expected ~20.0, got {first_val}");
 
-        // 4. render_zarr_raw_f32 rejects vector algorithms with InvalidSelection.
+        // 4. render_raw_f32 rejects vector algorithms with InvalidSelection.
         let q_vec = parse_zarr_q(&format!("url={url}&variable=band&algorithm=isobands"));
         let reader = open_zarr_reader(&engine, &q_vec, true, false).await.unwrap();
         let spec_vec = zarr_render_spec_from_query(&q_vec).unwrap();
-        let err_vec = render_zarr_raw_f32(
-            &reader,
-            &ZarrRenderGrid {
-                dst_crs: &CrsModel::Geographic,
-                dst_bounds: [0.0, 0.0, 4.0, 4.0],
-                dst_epsg: 4326,
-                out_w: 4,
-                out_h: 4,
-            },
-            None,
-            &q_vec,
-            &spec_vec,
-        )
-        .await
-        .unwrap_err();
+        let err_vec = reader
+            .render_raw_f32(
+                &CrsModel::Geographic,
+                [0.0, 0.0, 4.0, 4.0],
+                4326,
+                4,
+                4,
+                None,
+                &q_vec.to_render_opts(),
+                spec_vec,
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(err_vec, ZarrError::InvalidSelection { .. }));
 
         // 5. handle_get_contours returns valid GeoJSON FeatureCollection.

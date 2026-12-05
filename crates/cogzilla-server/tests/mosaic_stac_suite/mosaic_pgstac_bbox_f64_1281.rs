@@ -12,10 +12,8 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-    write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 use cogzilla_tiler::cog::BandRequest;
 use cogzilla_tiler::pgstac_ops::{
     AssetSpec, CrsMosaicCallbacks, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
@@ -23,7 +21,7 @@ use cogzilla_tiler::pgstac_ops::{
     compute_feature_stats_planes, render_crs_bbox_mosaic, rings_on_grid,
 };
 use cogzilla_zonal::PolygonMask;
-use common::{TempDir, get, post_json, post_json_raw, test_engine};
+use common::{TempDir, get, parse_npy, post_json, post_json_raw, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -33,20 +31,9 @@ const BBOX: [f64; 4] = [0.0, 0.0, 9.6, 6.4];
 
 fn write_wgs84_cog<T>(path: &Path, sample: GeoTiffSample, values: &[T], encode: impl Fn(&T, &mut BytesMut)) {
     assert_eq!(values.len(), (W * H) as usize);
-    let spec = GeoTiffSpec {
-        width: W,
-        height: H,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None,
-        bbox: BBOX,
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
+    let bytes = GeoTiffBuilder::new(W, H)
+        .bounds(BBOX)
+        .build_raw(1, sample, GeoTiffLayout::Planar, |buf| {
         for v in values {
             encode(v, buf);
         }
@@ -74,44 +61,6 @@ fn two_scene_mosaicjson(s1: &Path, s2: &Path) -> Value {
         "bounds": BBOX,
         "tiles": { "": [s1.to_string_lossy(), s2.to_string_lossy()] }
     })
-}
-
-struct ParsedNpy<'a> {
-    descr: String,
-    shape: Vec<usize>,
-    body: &'a [u8],
-}
-
-fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must start with \\x93NUMPY header (len={}, first16={:?})",
-        bytes.len(),
-        &bytes[..bytes.len().min(16)]
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-
-    let descr_key = "'descr': '";
-    let d_start = hdr_str.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start + hdr_str[d_start..].find('\'').expect("closing quote for descr");
-    let descr = hdr_str[d_start..d_end].to_string();
-
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("closing paren for shape");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("shape dim"))
-        .collect();
-
-    ParsedNpy {
-        descr,
-        shape,
-        body: &bytes[10 + hdr_len..],
-    }
 }
 
 fn npy_band0_u32(bytes: &[u8]) -> Vec<u32> {

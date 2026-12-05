@@ -20,6 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["native-io", "full-codecs"]
 full-codecs = ["cogzilla-codec/all-pure"]
+test-util = ["native-io"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",
@@ -72,9 +73,15 @@ web-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-codec = { workspace = true, default-features = true, features = ["c-codecs"] }
-hyper.workspace = true
-hyper-util.workspace = true
-http-body-util.workspace = true
+cogzilla-io = { path = ".", features = ["test-util"] }
+
+[[test]]
+name = "s3_robustness"
+required-features = ["test-util"]
+
+[[test]]
+name = "xml_responses"
+required-features = ["test-util"]
 
 [lints]
 workspace = true

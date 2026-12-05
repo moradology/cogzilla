@@ -571,289 +571,7 @@ pub enum SparseParseResult {
 
 /// Multi-range sans-IO sparse TIFF/BigTIFF parser.
 pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseResult, TiffError> {
-    let backing = Backing::Sparse(chunks);
-    let TiffHeader {
-        reader,
-        is_bigtiff,
-        first_ifd,
-    } = match parse_tiff_header(backing) {
-        Ok(h) => h,
-        Err(TiffError::NeedRange { offset, end }) => {
-            return Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]));
-        }
-        Err(e) => return Err(e),
-    };
-
-    let mut visited_ifds: Vec<u64> = Vec::with_capacity(16);
-    let mut next_ifd = first_ifd;
-    let mut missing: Vec<(u64, u64)> = Vec::new();
-    let mut is_first_image_ifd = true;
-    let mut parsed_tag_bytes = 0usize;
-
-    while next_ifd != 0 {
-        if visited_ifds.contains(&next_ifd) {
-            return Err(TiffError::Corrupt("cyclic IFD chain"));
-        }
-        if visited_ifds.len() >= 64 {
-            return Err(TiffError::Corrupt("IFD chain exceeds 64 entries"));
-        }
-        visited_ifds.push(next_ifd);
-        let (entries, following) = match parse_ifd_entries(&reader, next_ifd, is_bigtiff) {
-            Ok(pair) => pair,
-            Err(TiffError::NeedRange { offset, end }) => {
-                missing.push((offset, end));
-                break;
-            }
-            Err(e) => return Err(e),
-        };
-        let is_mask = collect_missing_ifd_tag_ranges(
-            &reader,
-            &entries,
-            is_first_image_ifd,
-            &mut parsed_tag_bytes,
-            &mut missing,
-        )?;
-        if !is_mask {
-            is_first_image_ifd = false;
-        }
-        next_ifd = following;
-    }
-
-    if !missing.is_empty() {
-        missing.sort_unstable();
-        missing.dedup();
-        return Ok(SparseParseResult::NeedsRanges(missing));
-    }
-
-    // All resident IFD bodies and recognized out-of-line tag arrays are present; materialize once.
-    match parse_cog_with_backing(backing) {
-        Ok(idx) => Ok(SparseParseResult::Complete(Box::new(idx))),
-        Err(TiffError::NeedRange { offset, end }) => {
-            Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Probe all recognized tags in `entries`, enforcing the same pre-fetch structural validation as
-/// `decode_ifd_tags` (duplicate recognized tags, scalar/array types, byte/count caps, supported
-/// compression/planar/predictor codes, and IFD-0-only geo/metadata/ColorMap/RPC tags) BEFORE
-/// queuing any out-of-line range fetch. Returns `Ok(true)` if the IFD is a mask IFD
-/// (`NewSubfileType & 4 != 0`).
-fn collect_missing_ifd_tag_ranges(
-    r: &Reader<'_>,
-    entries: &[TagEntry],
-    is_first_image_ifd: bool,
-    parsed_tag_bytes: &mut usize,
-    missing: &mut Vec<(u64, u64)>,
-) -> Result<bool, TiffError> {
-    let mut seen_tags: Vec<u16> = Vec::with_capacity(entries.len().min(32));
-    let mut is_mask = false;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut has_tile_offsets = false;
-    let mut has_tile_counts = false;
-    let mut has_strip_offsets = false;
-    let mut has_strip_counts = false;
-
-    let mut probe_typed_array = |entry: &TagEntry,
-                                 wire_sz: u64,
-                                 out_elem_sz: u64,
-                                 missing: &mut Vec<(u64, u64)>|
-     -> Result<(), TiffError> {
-        let out_bytes = entry
-            .count
-            .checked_mul(out_elem_sz)
-            .and_then(|b| usize::try_from(b).ok())
-            .ok_or(TiffError::Corrupt("TIFF metadata tag budget exceeded"))?;
-        let next = parsed_tag_bytes
-            .checked_add(out_bytes)
-            .ok_or(TiffError::Corrupt("TIFF metadata tag budget exceeded"))?;
-        if next > MAX_COG_METADATA_BYTES {
-            return Err(TiffError::Corrupt(
-                "cumulative TIFF tag parsing exceeds 64 MiB limit",
-            ));
-        }
-        *parsed_tag_bytes = next;
-        let wire_bytes = entry
-            .count
-            .checked_mul(wire_sz)
-            .filter(|&b| b <= MAX_TAG_ARRAY_BYTES)
-            .ok_or(TiffError::Corrupt("TIFF array size overflow"))?;
-        if (out_bytes as u64) > MAX_TAG_ARRAY_BYTES {
-            return Err(TiffError::Corrupt("TIFF array output size overflow"));
-        }
-        if wire_bytes > 0
-            && let Err(TiffError::NeedRange { offset, end }) = r.need(entry.value_offset, wire_bytes)
-        {
-            missing.push((offset, end));
-        }
-        Ok(())
-    };
-    let probe_bytes = |entry: &TagEntry, missing: &mut Vec<(u64, u64)>| {
-        if entry.count > 0
-            && let Err(TiffError::NeedRange { offset, end }) =
-                r.need(entry.value_offset, entry.count)
-        {
-            missing.push((offset, end));
-        }
-    };
-
-    for entry in entries {
-        if is_recognized_tag(entry.tag) {
-            if seen_tags.contains(&entry.tag) {
-                return Err(TiffError::Corrupt("duplicate TIFF tag in IFD"));
-            }
-            seen_tags.push(entry.tag);
-        }
-        match entry.tag {
-            TAG_NEW_SUBFILE_TYPE
-            | TAG_IMAGE_WIDTH
-            | TAG_IMAGE_LENGTH
-            | TAG_COMPRESSION
-            | TAG_PHOTOMETRIC
-            | TAG_SAMPLES_PER_PIXEL
-            | TAG_ROWS_PER_STRIP
-            | TAG_PLANAR_CONFIG
-            | TAG_PREDICTOR
-            | TAG_TILE_WIDTH
-            | TAG_TILE_LENGTH => match entry.read_u64_scalar(r) {
-                Ok(val) => match entry.tag {
-                    TAG_NEW_SUBFILE_TYPE => {
-                        let sub = to_u32(val)?;
-                        is_mask = (sub & 4) != 0;
-                    }
-                    TAG_IMAGE_WIDTH => width = to_u32(val)?,
-                    TAG_IMAGE_LENGTH => height = to_u32(val)?,
-                    TAG_COMPRESSION => {
-                        let code = to_u16(val)?;
-                        if !matches!(
-                            code,
-                            1 | 5 | 7 | 8 | 32946 | 32773 | 34887 | 50000 | 50001 | 50002 | 52546
-                        ) {
-                            return Err(TiffError::UnsupportedCompression(code));
-                        }
-                    }
-                    TAG_PLANAR_CONFIG => {
-                        if !matches!(val, 1 | 2) {
-                            return Err(TiffError::Corrupt("invalid PlanarConfiguration"));
-                        }
-                    }
-                    TAG_PREDICTOR => {
-                        let code = to_u16(val)?;
-                        if !matches!(code, 1..=3) {
-                            return Err(TiffError::UnsupportedPredictor(code));
-                        }
-                    }
-                    _ => {}
-                },
-                Err(TiffError::NeedRange { offset, end }) => missing.push((offset, end)),
-                Err(e) => return Err(e),
-            },
-            TAG_BITS_PER_SAMPLE | TAG_EXTRA_SAMPLES | TAG_SAMPLE_FORMAT => {
-                let wire_sz = u16::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 2, missing)?;
-            }
-            TAG_TILE_OFFSETS => {
-                has_tile_offsets = true;
-                let wire_sz = u64::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 8, missing)?;
-            }
-            TAG_STRIP_OFFSETS => {
-                has_strip_offsets = true;
-                let wire_sz = u64::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 8, missing)?;
-            }
-            TAG_TILE_BYTE_COUNTS => {
-                has_tile_counts = true;
-                let wire_sz = u32::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 4, missing)?;
-            }
-            TAG_STRIP_BYTE_COUNTS => {
-                has_strip_counts = true;
-                let wire_sz = u32::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 4, missing)?;
-            }
-            TAG_JPEG_TABLES => {
-                if !matches!(entry.ty, TYPE_UNDEFINED | TYPE_BYTE)
-                    || entry.count > MAX_JPEG_TABLES_BYTES as u64
-                {
-                    return Err(TiffError::Corrupt("JPEGTables exceeds 64 KiB limit"));
-                }
-                probe_bytes(entry, missing);
-            }
-            TAG_YCBCR_COEFFICIENTS if entry.ty == TYPE_RATIONAL && entry.count == 3 => {
-                probe_typed_array(entry, 8, 8, missing)?;
-            }
-            TAG_REFERENCE_BLACK_WHITE if entry.ty == TYPE_RATIONAL && entry.count == 6 => {
-                probe_typed_array(entry, 8, 8, missing)?;
-            }
-            TAG_LERC_PARAMETERS if entry.count >= 2 && entry.count <= 16 => {
-                if let Ok(wire_sz) = u64::wire_size(entry.ty) {
-                    let _ = probe_typed_array(entry, wire_sz, 8, missing);
-                }
-            }
-            TAG_COLOR_MAP
-                if is_first_image_ifd
-                    && entry.count > 0
-                    && entry.count % 3 == 0
-                    && entry.count <= 3 * 65_536 =>
-            {
-                let wire_sz = u16::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 2, missing)?;
-            }
-            TAG_RPC_COEFFICIENT if is_first_image_ifd => {
-                if entry.ty == TYPE_DOUBLE && entry.count == 92 {
-                    probe_typed_array(entry, 8, 8, missing)?;
-                }
-            }
-            TAG_MODEL_PIXEL_SCALE
-            | TAG_MODEL_TIEPOINT
-            | TAG_MODEL_TRANSFORMATION
-            | TAG_GEO_DOUBLE_PARAMS
-                if is_first_image_ifd =>
-            {
-                let wire_sz = f64::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 8, missing)?;
-            }
-            TAG_GEO_KEY_DIRECTORY if is_first_image_ifd => {
-                let wire_sz = u16::wire_size(entry.ty)?;
-                probe_typed_array(entry, wire_sz, 2, missing)?;
-            }
-            TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
-                if entry.ty != TYPE_ASCII {
-                    return Err(TiffError::Corrupt(
-                        "unexpected TIFF field type for GeoAsciiParamsTag",
-                    ));
-                }
-                if entry.count > MAX_TAG_ARRAY_BYTES {
-                    return Err(TiffError::Corrupt("GeoAsciiParamsTag exceeds max size"));
-                }
-                probe_bytes(entry, missing);
-            }
-            TAG_GDAL_METADATA | TAG_GDAL_NODATA if is_first_image_ifd => {
-                if !matches!(entry.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
-                    return Err(TiffError::Corrupt(
-                        "unexpected TIFF field type for ASCII tag",
-                    ));
-                }
-                if entry.count > MAX_TAG_ARRAY_BYTES {
-                    return Err(TiffError::Corrupt("ASCII tag exceeds max size"));
-                }
-                probe_bytes(entry, missing);
-            }
-            _ => {}
-        }
-    }
-    if is_first_image_ifd && !is_mask {
-        let has_data = (has_tile_offsets && has_tile_counts) || (has_strip_offsets && has_strip_counts);
-        if width == 0 || height == 0 || !has_data {
-            return Err(TiffError::Corrupt(
-                "IFD 0 missing required image dimensions or tile/strip tables",
-            ));
-        }
-    }
-    Ok(is_mask)
+    parse_cog_inner(Backing::Sparse(chunks), true)
 }
 
 pub fn parse_cog_sparse(chunks: &[(u64, Vec<u8>)]) -> Result<CogIndex, TiffError> {
@@ -1157,9 +875,30 @@ fn decode_ifd_tags(
     r: &Reader<'_>,
     entries: &[TagEntry],
     state: &mut CogParseState,
+    is_first_image_ifd: bool,
+    mut missing: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<RawIfdTags, TiffError> {
     let mut raw = RawIfdTags::default();
-    let is_first_image_ifd = state.ifds.is_empty();
+    let mut has_tile_offsets = false;
+    let mut has_tile_counts = false;
+    let mut has_strip_offsets = false;
+    let mut has_strip_counts = false;
+
+    macro_rules! try_read {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(TiffError::NeedRange { offset, end }) => {
+                    if let Some(ref mut m) = missing {
+                        m.push((offset, end));
+                        continue;
+                    }
+                    return Err(TiffError::NeedRange { offset, end });
+                }
+                Err(e) => return Err(e),
+            }
+        };
+    }
 
     // Reject duplicate array/metadata tags within the same IFD (disallowed by TIFF 6.0 §2,
     // prevents transient CPU & allocation amplification from repeated value_offset=0 reads).
@@ -1172,15 +911,15 @@ fn decode_ifd_tags(
             seen_tags.push(entry.tag);
         }
         match entry.tag {
-            TAG_NEW_SUBFILE_TYPE => raw.subfile_type = to_u32(entry.read_u64_scalar(r)?)?,
-            TAG_IMAGE_WIDTH => raw.width = to_u32(entry.read_u64_scalar(r)?)?,
-            TAG_IMAGE_LENGTH => raw.height = to_u32(entry.read_u64_scalar(r)?)?,
+            TAG_NEW_SUBFILE_TYPE => raw.subfile_type = to_u32(try_read!(entry.read_u64_scalar(r)))?,
+            TAG_IMAGE_WIDTH => raw.width = to_u32(try_read!(entry.read_u64_scalar(r)))?,
+            TAG_IMAGE_LENGTH => raw.height = to_u32(try_read!(entry.read_u64_scalar(r)))?,
             TAG_BITS_PER_SAMPLE => {
                 state.charge_tag(entry.count, 2)?;
-                raw.bits_per_sample = Some(entry.read_typed_vec::<u16>(r)?);
+                raw.bits_per_sample = Some(try_read!(entry.read_typed_vec::<u16>(r)));
             }
             TAG_COMPRESSION => {
-                let code = to_u16(entry.read_u64_scalar(r)?)?;
+                let code = to_u16(try_read!(entry.read_u64_scalar(r)))?;
                 raw.compression = match code {
                     1 => Compression::None,
                     5 => Compression::Lzw,
@@ -1194,24 +933,24 @@ fn decode_ifd_tags(
                     other => return Err(TiffError::UnsupportedCompression(other)),
                 };
             }
-            TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
+            TAG_PHOTOMETRIC => raw.photometric = to_u16(try_read!(entry.read_u64_scalar(r)))?,
             TAG_YCBCR_COEFFICIENTS => {
                 if entry.ty == TYPE_RATIONAL && entry.count == 3 {
-                    let vals = entry.read_rationals(r)?;
+                    let vals = try_read!(entry.read_rationals(r));
                     raw.ycbcr_coefficients = Some([vals[0], vals[1], vals[2]]);
                 } else {
                     raw.ycbcr_tags_invalid = true;
                 }
             }
             TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
-                let vals = entry.read_typed_vec::<u16>(r)?;
+                let vals = try_read!(entry.read_typed_vec::<u16>(r));
                 if vals.len() == 2 {
                     raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
                 }
             }
             TAG_REFERENCE_BLACK_WHITE => {
                 if entry.ty == TYPE_RATIONAL && entry.count == 6 {
-                    let vals = entry.read_rationals(r)?;
+                    let vals = try_read!(entry.read_rationals(r));
                     raw.reference_black_white =
                         Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
                 } else {
@@ -1227,7 +966,7 @@ fn decode_ifd_tags(
                     && entry.count <= 3 * 65_536 =>
             {
                 state.charge_tag(entry.count, 2)?;
-                let vals = entry.read_typed_vec::<u16>(r)?;
+                let vals = try_read!(entry.read_typed_vec::<u16>(r));
                 let n = vals.len() / 3;
                 let mut lut = Vec::with_capacity(n);
                 for i in 0..n {
@@ -1241,26 +980,31 @@ fn decode_ifd_tags(
                 }
             }
             TAG_STRIP_OFFSETS => {
+                has_strip_offsets = true;
                 state.charge_tag(entry.count, 8)?;
-                raw.strip_offsets = Some(entry.read_typed_vec::<u64>(r)?.into_boxed_slice());
+                raw.strip_offsets = Some(try_read!(entry.read_typed_vec::<u64>(r)).into_boxed_slice());
             }
-            TAG_SAMPLES_PER_PIXEL => raw.samples_per_pixel = to_u16(entry.read_u64_scalar(r)?)?,
+            TAG_SAMPLES_PER_PIXEL => {
+                raw.samples_per_pixel = to_u16(try_read!(entry.read_u64_scalar(r)))?;
+            }
             TAG_ROWS_PER_STRIP => {
-                raw.rows_per_strip = entry.read_u64_scalar(r)?.min(u32::MAX as u64) as u32;
+                raw.rows_per_strip = try_read!(entry.read_u64_scalar(r)).min(u32::MAX as u64) as u32;
             }
             TAG_STRIP_BYTE_COUNTS => {
+                has_strip_counts = true;
                 state.charge_tag(entry.count, 4)?;
-                raw.strip_byte_counts = Some(entry.read_typed_vec::<u32>(r)?.into_boxed_slice());
+                raw.strip_byte_counts =
+                    Some(try_read!(entry.read_typed_vec::<u32>(r)).into_boxed_slice());
             }
             TAG_PLANAR_CONFIG => {
-                raw.planar_config = match entry.read_u64_scalar(r)? {
+                raw.planar_config = match try_read!(entry.read_u64_scalar(r)) {
                     1 => PlanarConfig::Chunky,
                     2 => PlanarConfig::Planar,
                     _ => return Err(TiffError::Corrupt("invalid PlanarConfiguration")),
                 };
             }
             TAG_PREDICTOR => {
-                let code = to_u16(entry.read_u64_scalar(r)?)?;
+                let code = to_u16(try_read!(entry.read_u64_scalar(r)))?;
                 raw.predictor = match code {
                     1 => Predictor::None,
                     2 => Predictor::HorizontalInt,
@@ -1268,23 +1012,26 @@ fn decode_ifd_tags(
                     other => return Err(TiffError::UnsupportedPredictor(other)),
                 };
             }
-            TAG_TILE_WIDTH => raw.tile_width = to_u32(entry.read_u64_scalar(r)?)?,
-            TAG_TILE_LENGTH => raw.tile_height = to_u32(entry.read_u64_scalar(r)?)?,
+            TAG_TILE_WIDTH => raw.tile_width = to_u32(try_read!(entry.read_u64_scalar(r)))?,
+            TAG_TILE_LENGTH => raw.tile_height = to_u32(try_read!(entry.read_u64_scalar(r)))?,
             TAG_TILE_OFFSETS => {
+                has_tile_offsets = true;
                 state.charge_tag(entry.count, 8)?;
-                raw.tile_offsets = Some(entry.read_typed_vec::<u64>(r)?.into_boxed_slice());
+                raw.tile_offsets = Some(try_read!(entry.read_typed_vec::<u64>(r)).into_boxed_slice());
             }
             TAG_TILE_BYTE_COUNTS => {
+                has_tile_counts = true;
                 state.charge_tag(entry.count, 4)?;
-                raw.tile_byte_counts = Some(entry.read_typed_vec::<u32>(r)?.into_boxed_slice());
+                raw.tile_byte_counts =
+                    Some(try_read!(entry.read_typed_vec::<u32>(r)).into_boxed_slice());
             }
             TAG_EXTRA_SAMPLES => {
                 state.charge_tag(entry.count, 2)?;
-                raw.extra_samples = entry.read_typed_vec::<u16>(r)?;
+                raw.extra_samples = try_read!(entry.read_typed_vec::<u16>(r));
             }
             TAG_SAMPLE_FORMAT => {
                 state.charge_tag(entry.count, 2)?;
-                raw.sample_format = Some(entry.read_typed_vec::<u16>(r)?);
+                raw.sample_format = Some(try_read!(entry.read_typed_vec::<u16>(r)));
             }
             TAG_JPEG_TABLES => {
                 if !matches!(entry.ty, TYPE_UNDEFINED | TYPE_BYTE)
@@ -1293,7 +1040,7 @@ fn decode_ifd_tags(
                     return Err(TiffError::Corrupt("JPEGTables exceeds 64 KiB limit"));
                 }
                 state.charge_tag(entry.count, 1)?;
-                raw.jpeg_tables = Some(entry.read_bytes(r)?);
+                raw.jpeg_tables = Some(try_read!(entry.read_bytes(r)));
             }
             TAG_LERC_PARAMETERS if entry.count >= 2 && entry.count <= 16 => {
                 state.charge_tag(entry.count, 8)?;
@@ -1303,9 +1050,14 @@ fn decode_ifd_tags(
                             raw.lerc_additional = vals[1] as u32;
                         }
                     }
-                    Err(e @ (TiffError::NeedRange { .. } | TiffError::NeedMoreBytes { .. })) => {
-                        return Err(e);
+                    Err(TiffError::NeedRange { offset, end }) => {
+                        if let Some(ref mut m) = missing {
+                            m.push((offset, end));
+                        } else {
+                            return Err(TiffError::NeedRange { offset, end });
+                        }
                     }
+                    Err(e @ TiffError::NeedMoreBytes { .. }) => return Err(e),
                     Err(_) => {}
                 }
             }
@@ -1313,28 +1065,28 @@ fn decode_ifd_tags(
                 state.has_rpc = true;
                 if entry.ty == TYPE_DOUBLE && entry.count == 92 {
                     state.charge_tag(entry.count, 8)?;
-                    state.rpc_tag_doubles = Some(entry.read_typed_vec::<f64>(r)?);
+                    state.rpc_tag_doubles = Some(try_read!(entry.read_typed_vec::<f64>(r)));
                 }
             }
             TAG_MODEL_PIXEL_SCALE if is_first_image_ifd => {
                 state.charge_tag(entry.count, 8)?;
-                raw.georef.pixel_scale = Some(entry.read_typed_vec::<f64>(r)?);
+                raw.georef.pixel_scale = Some(try_read!(entry.read_typed_vec::<f64>(r)));
             }
             TAG_MODEL_TIEPOINT if is_first_image_ifd => {
                 state.charge_tag(entry.count, 8)?;
-                raw.georef.tiepoint = Some(entry.read_typed_vec::<f64>(r)?);
+                raw.georef.tiepoint = Some(try_read!(entry.read_typed_vec::<f64>(r)));
             }
             TAG_MODEL_TRANSFORMATION if is_first_image_ifd => {
                 state.charge_tag(entry.count, 8)?;
-                raw.georef.model_transform = Some(entry.read_typed_vec::<f64>(r)?);
+                raw.georef.model_transform = Some(try_read!(entry.read_typed_vec::<f64>(r)));
             }
             TAG_GEO_KEY_DIRECTORY if is_first_image_ifd => {
                 state.charge_tag(entry.count, 2)?;
-                raw.georef.raw_geo_keys = Some(entry.read_typed_vec::<u16>(r)?);
+                raw.georef.raw_geo_keys = Some(try_read!(entry.read_typed_vec::<u16>(r)));
             }
             TAG_GEO_DOUBLE_PARAMS if is_first_image_ifd => {
                 state.charge_tag(entry.count, 8)?;
-                raw.georef.double_params = entry.read_typed_vec::<f64>(r)?;
+                raw.georef.double_params = try_read!(entry.read_typed_vec::<f64>(r));
             }
             TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
                 if entry.ty != TYPE_ASCII {
@@ -1343,15 +1095,15 @@ fn decode_ifd_tags(
                     ));
                 }
                 state.charge_tag(entry.count, 1)?;
-                raw.georef.ascii_params = Some(entry.read_bytes(r)?);
+                raw.georef.ascii_params = Some(try_read!(entry.read_bytes(r)));
             }
             TAG_GDAL_METADATA if is_first_image_ifd => {
                 state.charge_tag(entry.count, 1)?;
-                raw.gdal_metadata_xml = Some(entry.read_ascii(r)?);
+                raw.gdal_metadata_xml = Some(try_read!(entry.read_ascii(r)));
             }
             TAG_GDAL_NODATA if is_first_image_ifd => {
                 state.charge_tag(entry.count, 1)?;
-                let s = entry.read_ascii(r)?;
+                let s = try_read!(entry.read_ascii(r));
                 let clean = s.split('\0').next().unwrap_or("").trim();
                 if let Ok(v) = clean.parse::<i64>() {
                     raw.nodata_i64 = Some(v);
@@ -1367,6 +1119,15 @@ fn decode_ifd_tags(
                 }
             }
             _ => {}
+        }
+    }
+    if missing.is_some() && is_first_image_ifd && (raw.subfile_type & 4) == 0 {
+        let has_data =
+            (has_tile_offsets && has_tile_counts) || (has_strip_offsets && has_strip_counts);
+        if raw.width == 0 || raw.height == 0 || !has_data {
+            return Err(TiffError::Corrupt(
+                "IFD 0 missing required image dimensions or tile/strip tables",
+            ));
         }
     }
     Ok(raw)
@@ -1650,13 +1411,23 @@ fn extract_ifd_georef(
     Ok((pixel_to_crs, crs_to_pixel, gcp_poly))
 }
 
+#[cfg(test)]
 fn parse_single_ifd(
     r: &Reader<'_>,
     current_ifd_offset: u64,
     entries: &[TagEntry],
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
-    let raw = decode_ifd_tags(r, entries, state)?;
+    let raw = decode_ifd_tags(r, entries, state, state.ifds.is_empty(), None)?;
+    finalize_single_ifd(r.bo, current_ifd_offset, raw, state)
+}
+
+fn finalize_single_ifd(
+    byte_order: ByteOrder,
+    current_ifd_offset: u64,
+    raw: RawIfdTags,
+    state: &mut CogParseState,
+) -> Result<(), TiffError> {
 
     // Capture internal transparency mask IFDs (bit 2 of NewSubfileType == 4).
     if (raw.subfile_type & 4) != 0 {
@@ -1939,7 +1710,7 @@ fn parse_single_ifd(
         planar_config: raw.planar_config,
         compression,
         predictor: raw.predictor,
-        byte_order: r.bo,
+        byte_order,
         photometric: raw.photometric,
         extra_samples: raw.extra_samples.clone(),
         jpeg_tables: jpeg_tables.clone(),
@@ -2052,17 +1823,28 @@ fn finalize_cog_index(
     })
 }
 
-fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
+fn parse_cog_inner(
+    backing: Backing<'_>,
+    collect_missing: bool,
+) -> Result<SparseParseResult, TiffError> {
     let TiffHeader {
         reader,
         is_bigtiff,
         first_ifd,
-    } = parse_tiff_header(backing)?;
+    } = match parse_tiff_header(backing) {
+        Ok(h) => h,
+        Err(TiffError::NeedRange { offset, end }) if collect_missing => {
+            return Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]));
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut state = CogParseState::new();
     // Guard against cyclic IFD chains and runaway IFD counts.
     let mut visited_ifds: Vec<u64> = Vec::with_capacity(16);
     let mut next_ifd = first_ifd;
+    let mut missing: Option<Vec<(u64, u64)>> = collect_missing.then(Vec::new);
+    let mut is_first_image_ifd = true;
 
     while next_ifd != 0 {
         if visited_ifds.contains(&next_ifd) {
@@ -2073,13 +1855,56 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
         }
         visited_ifds.push(next_ifd);
         let current_ifd_offset = next_ifd;
-        let (entries, following) = parse_ifd_entries(&reader, next_ifd, is_bigtiff)?;
+        let (entries, following) = match parse_ifd_entries(&reader, next_ifd, is_bigtiff) {
+            Ok(pair) => pair,
+            Err(TiffError::NeedRange { offset, end }) => {
+                if let Some(ref mut m) = missing {
+                    m.push((offset, end));
+                    break;
+                }
+                return Err(TiffError::NeedRange { offset, end });
+            }
+            Err(e) => return Err(e),
+        };
         next_ifd = following;
 
-        parse_single_ifd(&reader, current_ifd_offset, &entries, &mut state)?;
+        let raw = decode_ifd_tags(
+            &reader,
+            &entries,
+            &mut state,
+            is_first_image_ifd,
+            missing.as_mut(),
+        )?;
+        let is_mask = (raw.subfile_type & 4) != 0;
+        if missing.as_ref().is_none_or(Vec::is_empty) {
+            finalize_single_ifd(reader.bo, current_ifd_offset, raw, &mut state)?;
+        }
+        if !is_mask {
+            is_first_image_ifd = false;
+        }
     }
 
-    finalize_cog_index(reader.bo, is_bigtiff, first_ifd, state)
+    if let Some(mut m) = missing
+        && !m.is_empty()
+    {
+        m.sort_unstable();
+        m.dedup();
+        return Ok(SparseParseResult::NeedsRanges(m));
+    }
+
+    Ok(SparseParseResult::Complete(Box::new(finalize_cog_index(
+        reader.bo,
+        is_bigtiff,
+        first_ifd,
+        state,
+    )?)))
+}
+
+fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
+    match parse_cog_inner(backing, false)? {
+        SparseParseResult::Complete(idx) => Ok(*idx),
+        SparseParseResult::NeedsRanges(_) => unreachable!("collect_missing=false never returns NeedsRanges"),
+    }
 }
 
 #[cfg(test)]

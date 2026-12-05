@@ -31,9 +31,9 @@ use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selecte
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
 use crate::http::query::ParsedQuery;
-use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
+use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
-use crate::tile_cache::{TileHeaders, attach_cached_headers};
+use crate::tile_cache::TileHeaders;
 
 use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
@@ -46,7 +46,7 @@ use super::validation::{
     resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
 };
 use super::{
-    Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail,
+    Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bbox_polygon, db_error, detail,
     engine_error, invalid_param, item_name, json_resp, no_content, parse_bbox4,
     per_window_scene_cap, placed, placed_as, query_value,
 };
@@ -78,27 +78,21 @@ async fn resolve_pg_windows(
     if pq.algorithm.is_some() {
         return Err(detail(StatusCode::BAD_REQUEST, "algorithm is not supported on dual-window mosaic differencing"));
     }
-    let windows = pq.temporal_windows().map_err(|e| engine_error(&e))?;
-    let query = check_temporal_mosaic_query(pq, pairs, windows.len())?;
-    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
-        bad_request("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into())
-    })?;
-    let (mode, referenced_epochs) =
-        crate::stac::inspect_temporal_window_expr(expr_raw, windows.len()).map_err(|e| engine_error(&e))?;
+    let parsed = pq.temporal_windows().map_err(|e| engine_error(&e))?;
+    let query = check_temporal_mosaic_query(pq, pairs, parsed.len())?;
+    let expr_raw = pq.expr_raw.as_deref()
+        .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)"))?;
+    let raw: Vec<_> = parsed.iter().map(|w| (w.datetime.clone(), w.pixel_selection)).collect();
+    let windows = cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(false, true, raw, pq.pixel_selection)
+        .map_err(|e| engine_error(&e))?;
+    let (mode, referenced_epochs) = cogzilla_tiler::stac::inspect_temporal_window_expr(expr_raw, windows.len())
+        .map_err(|e| engine_error(&e))?;
     let asset_names: Vec<String> = query.assets.iter().map(|a| a.name.clone()).collect();
-    let dts: Vec<&str> = windows.iter().map(|w| w.datetime.as_str()).collect();
+    let dts: Vec<&str> = parsed.iter().map(|w| w.datetime.as_str()).collect();
     let records = register_temporal_windows(pg, rec, &dts).await.map_err(|e| db_error(&e))?;
-    let plans = windows
-        .into_iter()
-        .zip(records)
-        .map(|(w, search)| {
-            Ok(WindowPlan {
-                range: DatetimeRange::parse(&w.datetime).map_err(|e| bad_request(e.to_string()))?,
-                selection: w.pixel_selection.unwrap_or(pq.pixel_selection),
-                search,
-            })
-        })
-        .collect::<Result<Vec<_>, Resp>>()?;
+    let plans = windows.into_iter().zip(records)
+        .map(|(w, search)| WindowPlan { range: w.range, selection: w.selection, search })
+        .collect();
     Ok(ResolvedWindows { plans, expr_raw: expr_raw.to_string(), mode, referenced_epochs, asset_names, query })
 }
 
@@ -287,19 +281,14 @@ async fn handle_temporal_tile(
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
-    let mut resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
-    if tms_def.id == "WebMercatorQuad" {
-        attach_tile_geo_headers(&mut resp, tms, tg.z, tg.x, tg.y, scale, &pq);
+    let resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
+    let (bounds, epsg) = if tms_def.id == "WebMercatorQuad" {
         let (w, s, e, n) = tile_bounds_3857(TileCoord { z: tg.z, x: tg.x, y: tg.y });
-        resp = placed(resp, [w, s, e, n], 3857);
+        ([w, s, e, n], 3857)
     } else {
-        resp = placed_as(resp, tg.buf_bbox, tms_def.epsg, None);
-    }
-    if let Some((extra, has_failed)) = extra_headers {
-        attach_cached_headers(&mut resp, &extra, has_failed);
-    }
-    Ok(resp)
+        (tg.buf_bbox, tms_def.epsg)
+    };
+    Ok(placed(resp, bounds, epsg))
 }
 
 async fn handle_temporal_part(
@@ -563,18 +552,19 @@ mod tests {
             let raw_owned = raw_query.to_string();
             let body_owned = body.cloned();
             async move {
+                let pairs = super::super::query_pairs(&raw_owned);
                 let ctx = Ctx {
                     engine: &engine,
                     host: "http://localhost:8080",
                     forwarded_prefix: "",
                     path: "/searches/abc123",
                     raw_query: &raw_owned,
+                    query_pairs: &pairs,
                     if_none_match: None,
                     only: None,
                 };
                 let rest_refs: Vec<&str> = rest_owned.iter().map(String::as_str).collect();
                 let pq = crate::http::query::parse_query(Some(&raw_owned));
-                let pairs = super::super::query_pairs(&raw_owned);
                 handle_pgstac_temporal_mosaic(
                     &ctx,
                     &pg,
@@ -657,17 +647,18 @@ mod tests {
         let pg = lazy_pgstac();
         let rec = dummy_search_record("abc123");
         let raw_query = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t2_b1-t1_b1&algorithm=hillshade";
+        let pairs = super::super::query_pairs(raw_query);
         let ctx = Ctx {
             engine: &engine,
             host: "http://localhost:8080",
             forwarded_prefix: "",
             path: "/searches/abc123",
             raw_query,
+            query_pairs: &pairs,
             if_none_match: None,
             only: None,
         };
         let pq = crate::http::query::parse_query(Some(raw_query));
-        let pairs = super::super::query_pairs(raw_query);
         let resp = handle_pgstac_temporal_mosaic(
             &ctx,
             &pg,

@@ -138,6 +138,10 @@ impl<S> std::fmt::Debug for ParquetRefStore<S> {
     }
 }
 
+/// Process-global monotonic sequence for Parquet reference generations so reopening after a
+/// hierarchy eviction can never collide with an earlier `ParquetRefStore` instance's revision.
+static PARQUET_REFS_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
 impl<S: ZarrStore> ParquetRefStore<S> {
     /// Construct a [`ParquetRefStore`] from an already-fetched `.zmetadata` JSON payload.
     pub fn from_zmetadata_bytes(
@@ -198,7 +202,9 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             footers: Mutex::new(BoundedCache::new(MAX_CACHED_FOOTERS)),
             row_groups: Mutex::new(BoundedCache::new(MAX_CACHED_ROW_GROUPS)),
             key_validator: None,
-            generation: AtomicU64::new(0),
+            generation: AtomicU64::new(
+                PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed),
+            ),
             publish_lock: RwLock::new(()),
         })
     }
@@ -260,7 +266,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain_keys(|(k, _, _)| !stale.contains(k));
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let next_gen = PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.generation.store(next_gen, Ordering::Release);
         true
     }
 
@@ -726,83 +733,56 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
         self.inner.has_decoded_chunk_cache()
     }
 
-    fn decoded_chunk_generation(&self) -> u64 {
-        self.refs_generation()
+    fn decoded_chunk_token(&self) -> cogzilla_zarr::DecodedChunkToken {
+        let mut tok = self.inner.decoded_chunk_token();
+        tok.refs_generation = Some(cogzilla_zarr::RefsGeneration(self.refs_generation()));
+        tok
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.get_decoded_chunk_at(key, self.refs_generation())
-    }
-
-    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: cogzilla_zarr::DecodedChunkToken,
+    ) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
+        let cogzilla_zarr::RefsGeneration(generation) = token.refs_generation?;
+        if self.refs_generation() != generation {
+            return None;
+        }
         let scoped = format!("parqgen/{generation}/{key}");
-        self.inner.get_decoded_chunk(&scoped)
+        let inner_token = cogzilla_zarr::DecodedChunkToken {
+            clear_epoch: token.clear_epoch,
+            refs_generation: None,
+        };
+        self.inner.get_decoded_chunk_at(&scoped, inner_token)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        let generation = self.refs_generation();
-        self.put_decoded_chunk_at(key, generation, bytes);
-    }
-
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: cogzilla_zarr::DecodedChunkToken,
+        entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
+    ) {
+        let Some(cogzilla_zarr::RefsGeneration(generation)) = token.refs_generation else {
+            return;
+        };
         let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
         if self.refs_generation() != generation {
             return;
         }
         let scoped = format!("parqgen/{generation}/{key}");
-        self.inner.put_decoded_chunk(&scoped, bytes);
+        let inner_token = cogzilla_zarr::DecodedChunkToken {
+            clear_epoch: token.clear_epoch,
+            refs_generation: None,
+        };
+        self.inner
+            .put_decoded_chunk_at(&scoped, inner_token, entry);
     }
 
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get(key)
-    }
-
+    cogzilla_zarr::impl_store_forwarding!(inner; resolved_key, listing, external_io);
     cogzilla_zarr::impl_resolved_reads!();
-
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_dir(prefix)
-    }
-
-    fn list_prefix_objects<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_prefix_objects(prefix, max_keys)
-    }
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
-    }
-
-    fn is_remote_store(&self) -> bool {
-        self.inner.is_remote_store()
-    }
-
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        self.inner.check_external_uri(uri)
-    }
-
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.inner.get_external_ranges(uri, ranges)
-    }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get_external_object(uri, max_bytes)
     }
 }
 
@@ -1320,16 +1300,17 @@ mod tests {
         .unwrap()
         .with_key_validator(kv);
 
+        let gen0 = pstore.refs_generation();
         let meta = pstore.hierarchy().array("v").unwrap();
         let wb1 = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
         assert_eq!(wb1.blocks[0].as_ref().unwrap().data.get_f32(0), 10.0);
         assert_eq!(backing.suffix_calls.load(Ordering::Relaxed), 1);
         assert_eq!(backing.range_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(pstore.refs_generation(), 0);
+        assert_eq!(pstore.refs_generation(), gen0);
 
         // Unchanged validator keeps cached footer and row groups with zero extra reads.
         assert!(!run_async(pstore.revalidate_refs()));
-        assert_eq!(pstore.refs_generation(), 0);
+        assert_eq!(pstore.refs_generation(), gen0);
         let wb1_cached = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
         assert_eq!(wb1_cached.blocks[0].as_ref().unwrap().data.get_f32(0), 10.0);
         assert_eq!(backing.suffix_calls.load(Ordering::Relaxed), 1);
@@ -1338,7 +1319,8 @@ mod tests {
         // Replace v/refs.0.parq in place without touching .zmetadata.
         backing.put("v/refs.0.parq", parq_v2.clone(), Some("refs-v2"));
         assert!(run_async(pstore.revalidate_refs()));
-        assert_eq!(pstore.refs_generation(), 1);
+        let gen1 = pstore.refs_generation();
+        assert!(gen1 > gen0);
 
         let wb2 = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
         assert_eq!(wb2.blocks[0].as_ref().unwrap().data.get_f32(0), 200.0);
@@ -1348,7 +1330,7 @@ mod tests {
         // Missing validator on a loaded partition conservatively invalidates it on revalidate.
         backing.put("v/refs.0.parq", parq_v2, None);
         assert!(run_async(pstore.revalidate_refs()));
-        assert_eq!(pstore.refs_generation(), 2);
+        assert!(pstore.refs_generation() > gen1);
     }
 
     #[tokio::test]
@@ -1359,7 +1341,7 @@ mod tests {
 
         struct DecodedCachingStore {
             inner: Arc<MutableCountingStore>,
-            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            decoded: Mutex<HashMap<String, Arc<cogzilla_zarr::ValidatedChunkEntry>>>,
             pause_range: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         }
 
@@ -1368,12 +1350,21 @@ mod tests {
                 true
             }
 
-            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+            fn get_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: cogzilla_zarr::DecodedChunkToken,
+            ) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
-            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+            fn put_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: cogzilla_zarr::DecodedChunkToken,
+                entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
+            ) {
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
             }
 
             fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
@@ -1486,30 +1477,38 @@ mod tests {
             .with_key_validator(kv),
         );
 
-        // 1. Capture gen-0 before lookup; start gen-0 resolution which pauses inside row-group load.
-        let gen0 = pstore.decoded_chunk_generation();
-        assert_eq!(gen0, 0);
-        assert!(pstore.get_decoded_chunk_at("v/0.0", gen0).is_none());
+        // 1. Capture gen-0 token before lookup; start gen-0 resolution which pauses inside row-group load.
+        let tok0 = pstore.decoded_chunk_token();
+        let gen0 = pstore.refs_generation();
+        assert_eq!(tok0.refs_generation, Some(cogzilla_zarr::RefsGeneration(gen0)));
+        assert!(pstore.get_decoded_chunk_at("v/0.0", tok0).is_none());
 
         let p_task = Arc::clone(&pstore);
         let resolve_v1 = tokio::spawn(async move { p_task.resolve_chunk("v/0.0").await.unwrap() });
         entered.notified().await;
 
-        // 2. While gen-0 row-group load is paused, replace partition and advance generation to 1.
+        // 2. While gen-0 row-group load is paused, replace partition and advance generation.
         backing.put("v/refs.0.parq", parq_v2, Some("refs-v2"));
         assert!(pstore.revalidate_refs().await);
-        assert_eq!(pstore.refs_generation(), 1);
+        let gen1 = pstore.refs_generation();
+        assert!(gen1 > gen0);
+        let tok1 = pstore.decoded_chunk_token();
+        assert_eq!(tok1.refs_generation, Some(cogzilla_zarr::RefsGeneration(gen1)));
 
         // 3. Release paused gen-0 row-group load and attempt stale gen-0 decoded-chunk insert.
         release.notify_one();
         let loc_v1 = resolve_v1.await.unwrap().expect("gen-0 location");
         assert!(matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c1.bin"));
-        pstore.put_decoded_chunk_at("v/0.0", gen0, Arc::new(chunk_v1));
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            tok0,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(chunk_v1)),
+        );
 
         // 4. Generation-1 decoded cache MUST NOT be poisoned by gen-0 data, and row-group cache
         //    MUST NOT have cached the stale gen-0 row group!
         assert!(
-            pstore.get_decoded_chunk_at("v/0.0", 1).is_none(),
+            pstore.get_decoded_chunk_at("v/0.0", tok1).is_none(),
             "gen-0 insert must not poison gen-1 decoded chunk cache"
         );
         assert!(pstore.get_decoded_chunk("v/0.0").is_none());
@@ -1624,12 +1623,13 @@ mod tests {
 
         // First resolve reads v1 footer, then v1->v2 swap happens right before row-group I/O:
         // must detect revision change cleanly via `ZarrError::SourceChanged`!
+        let gen0 = pstore.refs_generation();
         let err = pstore
             .resolve_chunk("v/0.0")
             .await
             .expect_err("replacement between footer and row-group I/O must return SourceChanged");
         assert!(matches!(err, ZarrError::SourceChanged { .. }), "got {err:?}");
-        assert_eq!(pstore.refs_generation(), 1);
+        assert!(pstore.refs_generation() > gen0);
 
         // Next resolve re-reads v2 footer + v2 row-group cleanly.
         let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
@@ -1773,8 +1773,9 @@ mod tests {
 
         // Because the 206 suffix response omitted a validator, the cached footer is unversioned
         // (never stitched to a separate HEAD ETag), so revalidate_refs conservatively evicts it.
+        let gen0 = pstore.refs_generation();
         assert!(pstore.revalidate_refs().await);
-        assert_eq!(pstore.refs_generation(), 1);
+        assert!(pstore.refs_generation() > gen0);
 
         // Replace partition + HEAD validator -> next resolve fetches v2 cleanly.
         *backing.state.lock().unwrap() = ("e:\"v2\"".to_string(), parq_v2);
@@ -1849,6 +1850,71 @@ mod tests {
         assert_eq!(
             pstore.get("v/1.0").await.unwrap().as_deref(),
             Some(b"missing-partition-fallback".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_ref_store_clear_during_decode_cannot_refill_cleared_cache_1986() {
+        let mem = cogzilla_io::MemoryByteStore::new();
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
+                    "dtype": "<f4", "compressor": null, "fill_value": 0.0,
+                    "order": "C", "filters": null
+                },
+                "v/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+            },
+            "record_size": 4
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+        let caches = Arc::new(crate::zarr::ZarrCaches::default());
+        let adapter = crate::zarr::store_adapter::ByteStoreZarrAdapter::from_url(
+            "https://example.test/parq",
+            mem,
+            Arc::clone(&caches),
+        )
+        .unwrap();
+        let pstore = ParquetRefStore::from_zmetadata_bytes(
+            adapter,
+            "https://example.test/parq",
+            &zmeta_bytes,
+        )
+        .unwrap();
+
+        // Capture token before clear; clear decoded cache with unchanged refs_generation.
+        let pre_clear_tok = pstore.decoded_chunk_token();
+        caches.decoded_chunks.clear();
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            pre_clear_tok,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(
+                b"STALE_PARQ".to_vec(),
+            )),
+        );
+        assert!(
+            pstore.get_decoded_chunk("v/0.0").is_none(),
+            "ParquetRefStore must respect inner decoded_chunks clear_epoch even when refs_generation is unchanged"
+        );
+
+        // Post-clear token publishes normally.
+        let post_clear_tok = pstore.decoded_chunk_token();
+        assert_ne!(pre_clear_tok.clear_epoch, post_clear_tok.clear_epoch);
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            post_clear_tok,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(
+                b"FRESH_PARQ".to_vec(),
+            )),
+        );
+        assert_eq!(
+            pstore
+                .get_decoded_chunk("v/0.0")
+                .as_deref()
+                .map(|e| e.payload.as_slice()),
+            Some(b"FRESH_PARQ".as_slice())
         );
     }
 }

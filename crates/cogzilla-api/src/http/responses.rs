@@ -41,10 +41,25 @@ pub(super) fn attach_geo_headers<B>(
     epsg: Option<u16>,
     is_crs84: bool,
 ) {
+    attach_geo_headers_formatted(resp, bbox, epsg, is_crs84, false);
+}
+
+pub(in crate::http) fn attach_geo_headers_formatted<B>(
+    resp: &mut Response<B>,
+    bbox: [f64; 4],
+    epsg: Option<u16>,
+    is_crs84: bool,
+    use_python_float: bool,
+) {
     if resp.status() != StatusCode::OK {
         return;
     }
-    if let Ok(hv) = HeaderValue::from_str(&format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])) {
+    let bbox_str = if use_python_float {
+        bbox.map(cogzilla_tiler::deps::raster::text::python_float).join(",")
+    } else {
+        format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])
+    };
+    if let Ok(hv) = HeaderValue::from_str(&bbox_str) {
         resp.headers_mut().insert(HeaderName::from_static("content-bbox"), hv);
     }
     let crs_hv = if is_crs84 {
@@ -67,11 +82,17 @@ pub(super) struct TileGeoOpts {
     buffer: f32,
     tile_size: u32,
     has_explicit_ts: bool,
+    pub(super) use_python_float: bool,
 }
 
 impl TileGeoOpts {
     pub(super) fn from_pq(pq: &ParsedQuery) -> Self {
-        Self { buffer: pq.buffer, tile_size: pq.tile_size, has_explicit_ts: pq.has_explicit_tile_size() }
+        Self {
+            buffer: pq.buffer,
+            tile_size: pq.tile_size,
+            has_explicit_ts: pq.has_explicit_tile_size(),
+            use_python_float: false,
+        }
     }
 }
 
@@ -104,12 +125,18 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
     };
     if tms == "WebMercatorQuad" {
         let bbox = web_mercator_buffered_3857_bbox(z, x, y, opts.buffer, eff_ts(256));
-        attach_geo_headers(resp, bbox, Some(3857), false);
+        attach_geo_headers_formatted(resp, bbox, Some(3857), false, opts.use_python_float);
     } else if let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms)
         && let Some(m) = tms_def.matrix(z)
         && let Some(bbox) = tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
     {
-        attach_geo_headers(resp, bbox, Some(tms_def.epsg), tms == "WorldCRS84Quad");
+        attach_geo_headers_formatted(
+            resp,
+            bbox,
+            Some(tms_def.epsg),
+            !opts.use_python_float && tms == "WorldCRS84Quad",
+            opts.use_python_float,
+        );
     }
 }
 
@@ -170,6 +197,18 @@ pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'stati
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
+pub(in crate::http) fn cached_binary_response(
+    body: Bytes,
+    content_type: &'static str,
+    etag: Option<HeaderValue>,
+    etag_key: Option<&str>,
+    cache_control: HeaderValue,
+    if_none_match: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let etag_hv = etag.unwrap_or_else(|| crate::tile_cache::compute_tile_etag(etag_key, &body));
+    tagged_binary_response(body, content_type, etag_hv, cache_control, if_none_match)
+}
+
 pub(in crate::http) fn tagged_binary_response(
     body: Bytes,
     content_type: &'static str,
@@ -209,7 +248,6 @@ pub(super) fn to_http_response(
                 .then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
             binary_or_plain_response(bytes, content_type, etag, if_none_match)
         }
-        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
     }
 }
@@ -221,15 +259,15 @@ pub(super) fn to_http_response_cached(
 ) -> Resp {
     match res {
         Ok(tile) => {
-            if tile.has_failed_assets() {
-                let mut resp = plain_resp(StatusCode::OK, tile.bytes, tile.content_type);
-                resp.headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                return resp;
-            }
-            binary_or_plain_response(tile.bytes, tile.content_type, tile.etag, if_none_match)
+            let has_failed = tile.has_failed_assets();
+            let mut resp = if has_failed {
+                plain_resp(StatusCode::OK, tile.bytes, tile.content_type)
+            } else {
+                binary_or_plain_response(tile.bytes, tile.content_type, tile.etag, if_none_match)
+            };
+            crate::tile_cache::attach_cached_headers(&mut resp, &tile.extra_headers, has_failed);
+            resp
         }
-        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
     }
 }
@@ -277,6 +315,20 @@ pub(crate) enum HttpErrorClass {
 }
 
 impl HttpErrorClass {
+    pub(crate) fn from_kind(kind: cogzilla_tiler::ErrorKind) -> Self {
+        use cogzilla_tiler::ErrorKind;
+        match kind {
+            ErrorKind::InvalidInput | ErrorKind::Corrupt => Self::ClientFault,
+            ErrorKind::NotFound | ErrorKind::OutOfBounds => Self::NotFound,
+            ErrorKind::Forbidden => Self::Forbidden,
+            ErrorKind::Unsupported => Self::NotImplemented,
+            ErrorKind::LimitExceeded => Self::PayloadTooLarge,
+            ErrorKind::Upstream => Self::UpstreamFault,
+            ErrorKind::Timeout => Self::UpstreamTimeout,
+            ErrorKind::Io | ErrorKind::Internal | _ => Self::Internal,
+        }
+    }
+
     pub(crate) const fn status(self) -> StatusCode {
         match self {
             Self::ClientFault => StatusCode::BAD_REQUEST,
@@ -298,55 +350,19 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -
         | TiffError::UnsupportedPredictor(_)
         | TiffError::UnsupportedSampleFormat { .. }
         | TiffError::UnsupportedGcpGeoreferencing(_) => HttpErrorClass::NotImplemented,
-        TiffError::UnsupportedPhotometric { .. }
-        | TiffError::UnsupportedPredictorForSampleType { .. } => HttpErrorClass::ClientFault,
         _ => HttpErrorClass::ClientFault,
     }
 }
 
-fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a cogzilla_tiler::deps::io::IoError> {
-    let mut src = err.source();
-    while let Some(s) = src {
-        if let Some(io_e @ cogzilla_tiler::deps::io::IoError::Forbidden(_)) = s.downcast_ref::<cogzilla_tiler::deps::io::IoError>() {
-            return Some(io_e);
-        }
-        src = s.source();
-    }
-    None
-}
-
 pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> HttpErrorClass {
+    use cogzilla_tiler::deps::codec::CodecError;
     use cogzilla_tiler::deps::io::IoError;
     match io_e.root() {
-        IoError::InvalidUri(_) | IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
-        IoError::LimitExceeded { .. } => HttpErrorClass::PayloadTooLarge,
-        IoError::Unsupported(_) | IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported(_)) => {
-            HttpErrorClass::NotImplemented
-        }
         IoError::Tiff(e) => classify_tiff_error(e),
-        IoError::Forbidden(_) | IoError::HttpStatus { status: 401 | 403, .. } => HttpErrorClass::Forbidden,
-        IoError::HttpStatus { status: 404, .. } => HttpErrorClass::NotFound,
-        IoError::UpstreamTimeout(_) | IoError::HttpStatus { status: 408 | 504, .. } => {
-            HttpErrorClass::UpstreamTimeout
-        }
-        IoError::Codec(_)
-        | IoError::Transport(_)
-        | IoError::HttpStatus { .. }
-        | IoError::RangeNotSupported { .. }
-        | IoError::SourceChanged { .. }
-        | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
-        IoError::Http(req_err) => {
-            if find_forbidden_source(req_err).is_some() {
-                HttpErrorClass::Forbidden
-            } else if req_err.is_timeout() {
-                HttpErrorClass::UpstreamTimeout
-            } else {
-                HttpErrorClass::UpstreamFault
-            }
-        }
-        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => HttpErrorClass::NotFound,
-        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => HttpErrorClass::UpstreamTimeout,
-        _ => HttpErrorClass::Internal,
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => HttpErrorClass::Internal,
+        IoError::RangeNotSupported { .. } | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
+        IoError::Codec(e) if !matches!(e, CodecError::Unsupported(_)) => HttpErrorClass::UpstreamFault,
+        other => HttpErrorClass::from_kind(other.kind()),
     }
 }
 
@@ -363,11 +379,13 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
             RespBody::Full(f) => f,
             RespBody::Stream(_) => Full::new(Bytes::new()),
         }),
-        EngineError::NotFound(msg) => json_error_full_resp(HttpErrorClass::NotFound.status(), msg),
-        EngineError::NotImplemented(msg) => json_error_full_resp(HttpErrorClass::NotImplemented.status(), msg),
-        EngineError::BadGateway(msg) => json_error_full_resp(HttpErrorClass::UpstreamFault.status(), msg),
-        EngineError::BadRequest(msg) => json_error_full_resp(HttpErrorClass::ClientFault.status(), msg),
-        EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        EngineError::NotFound(msg)
+        | EngineError::NotImplemented(msg)
+        | EngineError::BadGateway(msg)
+        | EngineError::BadRequest(msg)
+        | EngineError::PayloadTooLarge(msg) => {
+            json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), msg)
+        }
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         EngineError::Work(work_err) => match work_err {
             cogzilla_tiler::deps::raster::WorkError::TooLarge { .. } => {
@@ -402,7 +420,7 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
                     r
                 }
                 e @ cogzilla_tiler::deps::io::IoError::Http(req_err) => {
-                    if let Some(forb) = find_forbidden_source(req_err) {
+                    if let Some(forb) = cogzilla_tiler::deps::io::find_forbidden_source(req_err) {
                         json_error_full_resp(status, &forb.to_string())
                     } else if req_err.is_timeout() {
                         json_error_full_resp(status, &format!("upstream timeout: {e}"))
@@ -638,5 +656,94 @@ mod tests {
         );
         assert_eq!(resp_wild_png.status(), StatusCode::NOT_MODIFIED);
         assert!(resp_wild_png.headers().get(hyper::header::VARY).is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_tile_and_binary_responses_unify_etag_304_geo_and_partial_headers() {
+        use crate::tile_cache::{CachedTile, TileHeaders};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        let engine = TileEngine::new(1024 * 1024);
+        let mut hdrs = TileHeaders::new();
+        hdrs.push_assets(&["https://example.com/a.tif".to_string()]);
+        let tile = CachedTile {
+            bytes: Bytes::from_static(b"png-tile"),
+            content_type: "image/png",
+            etag: Some(HeaderValue::from_static("\"tile-etag\"")),
+            has_failed_assets: hdrs.has_failed_assets,
+            extra_headers: Arc::from(hdrs.headers),
+        };
+
+        // 200 OK gets python_float content-bbox, content-crs, X-Assets, and ETag.
+        let mut ok = to_http_response_cached(&engine, Ok(tile.clone()), None);
+        attach_geo_headers_formatted(&mut ok, [0.0, 10.0, 20.0, 30.0], Some(4326), false, true);
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get("content-bbox").unwrap(), "0.0,10.0,20.0,30.0");
+        assert_eq!(ok.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/EPSG/0/4326>");
+        assert_eq!(ok.headers().get("x-assets").unwrap(), "https://example.com/a.tif");
+        assert_eq!(ok.headers().get(ETAG).unwrap(), "\"tile-etag\"");
+
+        // Matching weak/list If-None-Match -> 304 without content-bbox/content-crs.
+        let mut r304 = to_http_response_cached(&engine, Ok(tile), Some("W/\"tile-etag\", \"other\""));
+        attach_geo_headers_formatted(&mut r304, [0.0, 10.0, 20.0, 30.0], Some(4326), false, true);
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+        assert!(r304.headers().get("content-bbox").is_none());
+
+        // Partial tile with failed assets bypasses 304, strips ETag, and sets Cache-Control: no-store.
+        let mut partial_hdrs = TileHeaders::new();
+        partial_hdrs.push_failed_assets(&["https://example.com/bad.tif".to_string()]);
+        let partial = to_http_response_cached(
+            &engine,
+            Ok(CachedTile {
+                bytes: Bytes::from_static(b"partial"),
+                content_type: "image/png",
+                etag: Some(HeaderValue::from_static("\"p\"")),
+                has_failed_assets: partial_hdrs.has_failed_assets,
+                extra_headers: Arc::from(partial_hdrs.headers),
+            }),
+            Some("\"p\""),
+        );
+        assert_eq!(partial.status(), StatusCode::OK);
+        assert_eq!(partial.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert!(partial.headers().get(ETAG).is_none());
+        assert_eq!(partial.headers().get("x-failed-assets").unwrap(), "https://example.com/bad.tif");
+
+        // cached_binary_response respects custom cache-control, distinct keys, stored validator, and 304.
+        let cc = HeaderValue::from_static("public, max-age=120");
+        let bin_v1 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), None);
+        let bin_v2 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v2"), cc.clone(), None);
+        assert_eq!(bin_v1.status(), StatusCode::OK);
+        assert_eq!(bin_v1.headers().get(CACHE_CONTROL).unwrap(), &cc);
+        let etag_v1 = bin_v1.headers().get(ETAG).unwrap().to_str().unwrap().to_owned();
+        let etag_v2 = bin_v2.headers().get(ETAG).unwrap().to_str().unwrap().to_owned();
+        assert_ne!(etag_v1, etag_v2);
+        let bin_miss = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), Some(&etag_v2));
+        assert_eq!(bin_miss.status(), StatusCode::OK);
+        let bin_304 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), Some(&etag_v1));
+        assert_eq!(bin_304.status(), StatusCode::NOT_MODIFIED);
+        assert!(bin_304.into_body().collect().await.unwrap().to_bytes().is_empty());
+        let stored = HeaderValue::from_static("\"stored-etag\"");
+        let bin_stored = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", Some(stored), Some("v1"), cc, Some("\"stored-etag\""));
+        assert_eq!(bin_stored.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(bin_stored.headers().get(ETAG).unwrap(), "\"stored-etag\"");
+
+        // WorldCRS84Quad emits OGC:CRS84 for plain STAC and EPSG:4326 for pgSTAC python-float tiles.
+        let pq_empty = crate::http::query::parse_query(None);
+        let mk_tile = |etag| CachedTile {
+            bytes: Bytes::from_static(b"p"),
+            content_type: "image/png",
+            etag: Some(HeaderValue::from_static(etag)),
+            has_failed_assets: false,
+            extra_headers: Arc::from([]),
+        };
+        let mut stac_crs84 = to_http_response_cached(&engine, Ok(mk_tile("\"e1\"")), None);
+        attach_tile_geo_headers_opts(&mut stac_crs84, "WorldCRS84Quad", 0, 0, 0, None, TileGeoOpts::from_pq(&pq_empty));
+        assert_eq!(stac_crs84.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/OGC/0/CRS84>");
+        let mut pg_crs84 = to_http_response_cached(&engine, Ok(mk_tile("\"e2\"")), None);
+        let mut pg_opts = TileGeoOpts::from_pq(&pq_empty);
+        pg_opts.use_python_float = true;
+        attach_tile_geo_headers_opts(&mut pg_crs84, "WorldCRS84Quad", 0, 0, 0, None, pg_opts);
+        assert_eq!(pg_crs84.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/EPSG/0/4326>");
     }
 }

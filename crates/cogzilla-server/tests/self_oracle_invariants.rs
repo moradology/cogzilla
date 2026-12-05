@@ -28,10 +28,10 @@ use bytes::BufMut;
 use cogzilla_codec::BandData;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::fixture::GeoTiffBuilder as FixtureGeoTiffBuilder;
 use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    GeoTiffWriteOptions, write_geotiff, write_geotiff_typed_f64_with_nodata_and_options,
-    write_geotiff_with_options,
+    GeoTiffGridSpec, GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions,
+    write_geotiff_typed_f64_with_nodata_and_options,
 };
 use cogzilla_tiff::{MaskIfdMeta, PlanarConfig, parse_cog};
 use common::{GeoTiffBuilder, TempDir, decode_png_rgba, get, post_json, test_engine, write_stac_item_json};
@@ -638,13 +638,10 @@ fn invariant_1_cross_format_value_and_mask_parity() {
         ];
         let valid: Vec<bool> = vals.iter().map(|&v| v != -9999).collect();
         let p = tmp.join("i16_nd.tif");
-        let spec = GeoTiffSpec {
-            width: w as u32, height: h as u32, bands: 1, sample: GeoTiffSample::I16,
-            sample_format_tag: true, layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-            nodata: Some("-9999"), bbox, epsg: 4326,
-        };
-        fs::write(&p, write_geotiff(&spec, |b| for &v in &vals { b.put_i16_le(v); })).unwrap();
+        let bytes = FixtureGeoTiffBuilder::new(w as u32, h as u32)
+            .bounds(bbox).nodata(Some(-9999.0))
+            .build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |b| for &v in &vals { b.put_i16_le(v); });
+        fs::write(&p, bytes).unwrap();
         fixtures.push(FormatFixture {
             name: "i16_nodata_neg9999", path: p, expected: TypedArray::I16(vals),
             expected_valid: valid, expected_nodata_str: Some("-9999"),
@@ -702,13 +699,10 @@ fn invariant_1_cross_format_value_and_mask_parity() {
         ];
         let valid: Vec<bool> = vals.iter().map(|&v| v != 0).collect();
         let p = tmp.join("u32_wide.tif");
-        let spec = GeoTiffSpec {
-            width: w as u32, height: h as u32, bands: 1, sample: GeoTiffSample::U32,
-            sample_format_tag: true, layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-            nodata: Some("0"), bbox, epsg: 4326,
-        };
-        fs::write(&p, write_geotiff(&spec, |b| for &v in &vals { b.put_u32_le(v); })).unwrap();
+        let bytes = FixtureGeoTiffBuilder::new(w as u32, h as u32)
+            .bounds(bbox).nodata(Some(0.0))
+            .build_raw(1, GeoTiffSample::U32, GeoTiffLayout::Chunky, |b| for &v in &vals { b.put_u32_le(v); });
+        fs::write(&p, bytes).unwrap();
         fixtures.push(FormatFixture {
             name: "u32_wide", path: p, expected: TypedArray::U32(vals),
             expected_valid: valid, expected_nodata_str: Some("0"),
@@ -728,15 +722,10 @@ fn invariant_1_cross_format_value_and_mask_parity() {
         ];
         let valid: Vec<bool> = vals.iter().map(|&v| v != nd).collect();
         let p = tmp.join("i64_exact.tif");
-        let spec = GeoTiffSpec {
-            width: w as u32, height: h as u32, bands: 1, sample: GeoTiffSample::I64,
-            sample_format_tag: true, layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-            nodata: Some("9007199254740997"), bbox, epsg: 4326,
-        };
-        fs::write(&p, write_geotiff_with_options(&spec, GeoTiffWriteOptions::default(), |b| {
-            for &v in &vals { b.put_i64_le(v); }
-        })).unwrap();
+        let bytes = FixtureGeoTiffBuilder::new(w as u32, h as u32)
+            .bounds(bbox).nodata_str("9007199254740997")
+            .build_raw(1, GeoTiffSample::I64, GeoTiffLayout::Planar, |b| for &v in &vals { b.put_i64_le(v); });
+        fs::write(&p, bytes).unwrap();
         fixtures.push(FormatFixture {
             name: "i64_exact_gt_2p53", path: p, expected: TypedArray::I64(vals),
             expected_valid: valid, expected_nodata_str: Some("9007199254740997"),
@@ -756,15 +745,10 @@ fn invariant_1_cross_format_value_and_mask_parity() {
         ];
         let valid: Vec<bool> = vals.iter().map(|&v| v != nd).collect();
         let p = tmp.join("u64_exact.tif");
-        let spec = GeoTiffSpec {
-            width: w as u32, height: h as u32, bands: 1, sample: GeoTiffSample::U64,
-            sample_format_tag: true, layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-            nodata: Some("9007199254740997"), bbox, epsg: 4326,
-        };
-        fs::write(&p, write_geotiff_with_options(&spec, GeoTiffWriteOptions::default(), |b| {
-            for &v in &vals { b.put_u64_le(v); }
-        })).unwrap();
+        let bytes = FixtureGeoTiffBuilder::new(w as u32, h as u32)
+            .bounds(bbox).nodata_str("9007199254740997")
+            .build_raw(1, GeoTiffSample::U64, GeoTiffLayout::Planar, |b| for &v in &vals { b.put_u64_le(v); });
+        fs::write(&p, bytes).unwrap();
         fixtures.push(FormatFixture {
             name: "u64_exact_gt_2p53", path: p, expected: TypedArray::U64(vals),
             expected_valid: valid, expected_nodata_str: Some("9007199254740997"),
@@ -1204,15 +1188,10 @@ fn invariant_3_mosaic_scene_order_commutativity_and_dtype_widening() {
         .write(&p_u16);
 
     let p_u32 = tmp.join("c_u32.tif");
-    let spec_u32 = GeoTiffSpec {
-        width: w, height: h, bands: 1, sample: GeoTiffSample::U32,
-        sample_format_tag: true, layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-        nodata: Some("0"), bbox, epsg: 3857,
-    };
-    fs::write(&p_u32, write_geotiff(&spec_u32, |buf| {
-        for v in [200_000_002u32, 0, 200_000_010, 0] { buf.put_u32_le(v); }
-    })).unwrap();
+    let bytes_u32 = FixtureGeoTiffBuilder::new(w, h)
+        .epsg(3857).bounds(bbox).nodata(Some(0.0))
+        .build_raw(1, GeoTiffSample::U32, GeoTiffLayout::Chunky, |buf| for v in [200_000_002u32, 0, 200_000_010, 0] { buf.put_u32_le(v); });
+    fs::write(&p_u32, bytes_u32).unwrap();
 
     // Pair 2: Int32 + UInt32 -> widens to Int64!
     let p_i32 = tmp.join("c_i32.tif");
@@ -1223,15 +1202,10 @@ fn invariant_3_mosaic_scene_order_commutativity_and_dtype_widening() {
 
     // Pair 3: Int16 + Float64 > 1e9 -> widens to Float64
     let p_i16 = tmp.join("c_i16.tif");
-    let spec_i16 = GeoTiffSpec {
-        width: w, height: h, bands: 1, sample: GeoTiffSample::I16,
-        sample_format_tag: true, layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[],
-        nodata: Some("-9999"), bbox, epsg: 3857,
-    };
-    fs::write(&p_i16, write_geotiff(&spec_i16, |buf| {
-        for v in [100i16, -200, -9999, -9999] { buf.put_i16_le(v); }
-    })).unwrap();
+    let bytes_i16 = FixtureGeoTiffBuilder::new(w, h)
+        .epsg(3857).bounds(bbox).nodata(Some(-9999.0))
+        .build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| for v in [100i16, -200, -9999, -9999] { buf.put_i16_le(v); });
+    fs::write(&p_i16, bytes_i16).unwrap();
 
     let p_f64 = tmp.join("c_f64.tif");
     GeoTiffBuilder::new(w, h)

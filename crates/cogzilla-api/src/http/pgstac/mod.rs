@@ -7,8 +7,7 @@ use crate::pgstac_http::query_params::{ParamError, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, item_name};
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord};
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile, python_float};
-use hyper::header::HeaderValue;
+use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -59,7 +58,10 @@ pub(super) use self::items::{
 };
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};
-pub(super) use self::validation::{plain_numbers, query_pairs};
+#[cfg(test)]
+pub(super) fn query_pairs(raw_query: &str) -> Vec<(String, String)> {
+    crate::http::query::parse_searches_request(raw_query).pairs
+}
 pub(super) use crate::pgstac_http::item_meta::{asset_math_asked, item_preview_route};
 
 const MAX_SCENES_PER_TILE: usize = 256;
@@ -79,6 +81,7 @@ pub(super) struct Ctx<'a> {
     pub forwarded_prefix: &'a str,
     pub path: &'a str,
     pub raw_query: &'a str,
+    pub query_pairs: &'a [(String, String)],
     pub if_none_match: Option<&'a str>,
     pub only: Option<&'a Arc<Vec<MosaicItem>>>,
 }
@@ -87,7 +90,8 @@ impl<'a> Ctx<'a> {
     pub(super) fn from_request(req: super::RequestCtx<'a>) -> Self {
         Self {
             engine: req.engine, host: req.host, forwarded_prefix: req.forwarded_prefix,
-            path: req.path, raw_query: req.raw_query, if_none_match: req.if_none_match, only: None,
+            path: req.path, raw_query: req.raw_query, query_pairs: req.query_pairs,
+            if_none_match: req.if_none_match, only: None,
         }
     }
 }
@@ -225,15 +229,8 @@ impl BandAlgorithmParseExt for BandAlgorithm {
 pub(super) fn placed(resp: Resp, bounds: [f64; 4], epsg: u16) -> Resp { placed_as(resp, bounds, epsg, None) }
 
 pub(super) fn placed_as(mut resp: Resp, bounds: [f64; 4], epsg: u16, spelled: Option<&str>) -> Resp {
-    if resp.status() == StatusCode::OK {
-        let bbox = bounds.map(python_float).join(",");
-        let crs84 = epsg == 4326 && spelled.is_some_and(|s| s.to_ascii_lowercase().contains("crs84"));
-        let crs = if crs84 { "<http://www.opengis.net/def/crs/OGC/0/CRS84>".into() } else { format!("<http://www.opengis.net/def/crs/EPSG/0/{epsg}>") };
-        if let (Ok(bbox), Ok(crs)) = (HeaderValue::from_str(&bbox), HeaderValue::from_str(&crs)) {
-            resp.headers_mut().insert("content-bbox", bbox);
-            resp.headers_mut().insert("content-crs", crs);
-        }
-    }
+    let crs84 = epsg == 4326 && spelled.is_some_and(|s| s.to_ascii_lowercase().contains("crs84"));
+    crate::http::responses::attach_geo_headers_formatted(&mut resp, bounds, Some(epsg), crs84, true);
     resp
 }
 

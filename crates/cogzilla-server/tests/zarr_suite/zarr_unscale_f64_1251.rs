@@ -4,83 +4,38 @@
 //! `/zarr/tiles` (`.npy` and `.tif`), and `/zarr/timeseries`.
 
 use crate::common;
-use common::{
-    TempDir, get, post_json, test_engine, write_zarr_v3_coord_f64, write_zarr_v3_group,
-};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get, get_ok_json, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
-use serde_json::{Value, json};
-use std::fs;
+use serde_json::json;
 use std::path::Path;
 
-fn write_v3_int16_cube(
-    dir: &Path,
-    scale_factor: f64,
-    add_offset: f64,
-) {
-    write_zarr_v3_group(dir, json!({}));
-    write_zarr_v3_coord_f64(dir, "time", "time", &[0.0, 1.0], Some("days since 2020-01-01"));
-    write_zarr_v3_coord_f64(dir, "lat", "lat", &[1.5, 0.5], Some("degrees_north"));
-    write_zarr_v3_coord_f64(dir, "lon", "lon", &[0.5, 1.5, 2.5], Some("degrees_east"));
-
-    let v_dir = dir.join("v");
-    fs::create_dir_all(v_dir.join("c/0/0")).unwrap();
-    let v_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [2, 2, 3],
-        "data_type": "int16",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2, 3] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": -32768,
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["time", "lat", "lon"],
-        "attributes": {
-            "_ARRAY_DIMENSIONS": ["time", "lat", "lon"],
-            "scale_factor": scale_factor,
-            "add_offset": add_offset
-        }
-    });
-    fs::write(v_dir.join("zarr.json"), serde_json::to_vec(&v_meta).unwrap()).unwrap();
+fn write_v3_int16_cube(dir: &Path, scale_factor: f64, add_offset: f64) {
     let raw: Vec<u8> = (1i16..=12i16).flat_map(i16::to_le_bytes).collect();
-    fs::write(v_dir.join("c/0/0/0"), raw).unwrap();
+    ZarrFixtureBuilder::v3()
+        .coord_f64("time", &[0.0, 1.0], json!({"units": "days since 2020-01-01"}))
+        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .coord_f64("lon", &[0.5, 1.5, 2.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta(
+            "v",
+            &[2, 2, 3],
+            &[2, 2, 3],
+            "int16",
+            &["time", "lat", "lon"],
+            json!(-32768),
+            json!({
+                "_ARRAY_DIMENSIONS": ["time", "lat", "lon"],
+                "scale_factor": scale_factor,
+                "add_offset": add_offset
+            }),
+        )
+        .chunk("v", &[0, 0, 0], raw)
+        .write_to_dir(dir);
 }
 
 fn decode_npy_f64(bytes: &[u8]) -> (String, Vec<f64>) {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
-    let (hdr_len, start) = if bytes[6] == 1 {
-        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        (n, 10 + n)
-    } else {
-        let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        (n, 12 + n)
-    };
-    let hdr = std::str::from_utf8(&bytes[start - hdr_len..start])
-        .unwrap()
-        .to_string();
-    assert!(
-        hdr.contains("'<f8'") || hdr.contains("'float64'"),
-        "expected float64 NPY header, got {hdr}"
-    );
-    let vals = bytes[start..]
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
-}
-
-async fn get_ok_json(
-    engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>,
-    uri: &str,
-) -> Value {
-    let r = get(engine, uri).await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "GET {uri} failed ({}): {}",
-        r.status,
-        String::from_utf8_lossy(&r.body)
-    );
-    serde_json::from_slice(&r.body).expect("valid JSON response")
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_f64())
 }
 
 async fn get_ok_bytes(

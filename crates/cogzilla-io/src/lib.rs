@@ -152,6 +152,9 @@ pub mod s3;
 pub mod store;
 pub mod sync_map;
 #[forbid(unsafe_code)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), any(test, feature = "test-util")))]
+pub mod test_http;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod upstream_wait;
 #[forbid(unsafe_code)]
@@ -173,7 +176,9 @@ pub use backend::{
     coalesce_ranges, parse_content_range_total_str, redact_http_url,
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
-pub use error::UriFreshness;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use error::find_forbidden_source;
+pub use error::{UriFreshness, redact_urls_in_text};
 pub use range_classify::{
     PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
     matches_revalidation,
@@ -186,10 +191,14 @@ pub use budget::{
 pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
-pub use byte_store::{ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore};
+pub use byte_store::{
+    ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
+    ReadBudget,
+};
 pub use cache::{
-    BlockKey, InFlightBlock, InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache,
-    SingleflightNotified, SingleflightNotify,
+    BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
+    InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,
+    SingleflightNotify,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cloud::{

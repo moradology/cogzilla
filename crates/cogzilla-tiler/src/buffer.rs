@@ -191,6 +191,7 @@ impl RawChw {
 /// Single contiguous `(C, H, W)` typed allocation for homogeneous multi-band reads,
 /// guaranteeing zero-copy handoff to `cogzilla-py` (`PyArray3`, `__dlpack__`; #859)
 /// and SafeTensors (#858).
+#[derive(Clone)]
 pub enum RasterPlanes {
     Bool(Vec<u8>),
     U8(Vec<u8>),
@@ -250,6 +251,48 @@ impl RasterPlanes {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// View the contiguous native-endian byte representation of all stored samples.
+    pub fn as_raw_bytes(&self) -> &[u8] {
+        use cogzilla_raster::slab::pod_slice_as_bytes;
+        use half::slice::HalfFloatSliceExt;
+        match self {
+            Self::Bool(v) | Self::U8(v) => v.as_slice(),
+            Self::I8(v) => pod_slice_as_bytes(v),
+            Self::U16(v) => pod_slice_as_bytes(v),
+            Self::I16(v) => pod_slice_as_bytes(v),
+            Self::U32(v) => pod_slice_as_bytes(v),
+            Self::I32(v) => pod_slice_as_bytes(v),
+            Self::U64(v) => pod_slice_as_bytes(v),
+            Self::I64(v) => pod_slice_as_bytes(v),
+            Self::F16(v) => pod_slice_as_bytes(v.reinterpret_cast()),
+            Self::F32(s) => pod_slice_as_bytes(s.as_slice()),
+            Self::F64(v) => pod_slice_as_bytes(v),
+            Self::ComplexF32(v) => pod_slice_as_bytes(v),
+            Self::ComplexF64(v) => pod_slice_as_bytes(v),
+        }
+    }
+
+    /// View the mutable contiguous native-endian byte representation of all stored samples.
+    pub fn as_mut_raw_bytes(&mut self) -> &mut [u8] {
+        use cogzilla_raster::slab::pod_slice_as_bytes_mut;
+        use half::slice::HalfFloatSliceExt;
+        match self {
+            Self::Bool(v) | Self::U8(v) => v.as_mut_slice(),
+            Self::I8(v) => pod_slice_as_bytes_mut(v),
+            Self::U16(v) => pod_slice_as_bytes_mut(v),
+            Self::I16(v) => pod_slice_as_bytes_mut(v),
+            Self::U32(v) => pod_slice_as_bytes_mut(v),
+            Self::I32(v) => pod_slice_as_bytes_mut(v),
+            Self::U64(v) => pod_slice_as_bytes_mut(v),
+            Self::I64(v) => pod_slice_as_bytes_mut(v),
+            Self::F16(v) => pod_slice_as_bytes_mut(v.reinterpret_cast_mut()),
+            Self::F32(s) => pod_slice_as_bytes_mut(s.as_mut_slice()),
+            Self::F64(v) => pod_slice_as_bytes_mut(v),
+            Self::ComplexF32(v) => pod_slice_as_bytes_mut(v),
+            Self::ComplexF64(v) => pod_slice_as_bytes_mut(v),
+        }
     }
 
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
@@ -340,6 +383,82 @@ impl RasterPlanes {
         let start = band.checked_mul(pixels)?;
         let end = start.checked_add(pixels)?;
         s.as_slice().get(start..end)
+    }
+
+    /// Append up to `count` samples as little-endian bytes into `out` (`Bool` normalized to `0`/`1`).
+    pub fn write_le_bytes(&self, out: &mut bytes::BytesMut, count: usize) {
+        let n = count.min(self.len());
+        if let Self::Bool(v) = self {
+            out.reserve(n);
+            for &b in &v[..n] {
+                out.extend_from_slice(&[u8::from(b != 0)]);
+            }
+            return;
+        }
+        let st = self.sample_type();
+        let nbytes = n * st.bytes_per_sample();
+        let start = out.len();
+        out.extend_from_slice(&self.as_raw_bytes()[..nbytes]);
+        #[cfg(target_endian = "big")]
+        {
+            let cb = st.component_bytes();
+            if cb > 1 {
+                for chunk in out[start..].chunks_exact_mut(cb) {
+                    chunk.reverse();
+                }
+            }
+        }
+        #[cfg(target_endian = "little")]
+        let _ = start;
+    }
+
+    /// Construct [`RasterPlanes`] from tightly-packed little-endian `raw` bytes for `sample_type`.
+    pub fn from_le_bytes(
+        raw: &[u8],
+        sample_type: SampleType,
+        expected_samples: usize,
+    ) -> Result<Self, crate::TilerError> {
+        let expected_bytes = expected_samples
+            .checked_mul(sample_type.bytes_per_sample())
+            .ok_or_else(|| crate::TilerError::BadRequest("raster buffer byte size overflow".into()))?;
+        if raw.len() != expected_bytes {
+            return Err(crate::TilerError::BadRequest(format!(
+                "buffer byte length mismatch: expected {expected_bytes} bytes for {expected_samples} {sample_type:?} samples, got {}",
+                raw.len()
+            )));
+        }
+        let mut planes = match sample_type {
+            SampleType::Bool => Self::Bool(vec![0u8; expected_samples]),
+            SampleType::Uint8 => Self::U8(vec![0u8; expected_samples]),
+            SampleType::Int8 => Self::I8(vec![0i8; expected_samples]),
+            SampleType::Uint16 => Self::U16(vec![0u16; expected_samples]),
+            SampleType::Int16 => Self::I16(vec![0i16; expected_samples]),
+            SampleType::Uint32 => Self::U32(vec![0u32; expected_samples]),
+            SampleType::Int32 => Self::I32(vec![0i32; expected_samples]),
+            SampleType::Uint64 => Self::U64(vec![0u64; expected_samples]),
+            SampleType::Int64 => Self::I64(vec![0i64; expected_samples]),
+            SampleType::Float16 => Self::F16(vec![half::f16::ZERO; expected_samples]),
+            SampleType::Float32 => Self::F32(AlignedF32Slab::new_uninit(expected_samples)),
+            SampleType::Float64 => Self::F64(vec![0.0f64; expected_samples]),
+            SampleType::CFloat32 => Self::ComplexF32(vec![[0.0f32; 2]; expected_samples]),
+            SampleType::CFloat64 => Self::ComplexF64(vec![[0.0f64; 2]; expected_samples]),
+            other => {
+                return Err(crate::TilerError::BadRequest(format!(
+                    "unsupported RasterPlanes dtype {other:?}"
+                )));
+            }
+        };
+        planes.as_mut_raw_bytes().copy_from_slice(raw);
+        #[cfg(target_endian = "big")]
+        {
+            let cb = sample_type.component_bytes();
+            if cb > 1 {
+                for chunk in planes.as_mut_raw_bytes().chunks_exact_mut(cb) {
+                    chunk.reverse();
+                }
+            }
+        }
+        Ok(planes)
     }
 
     /// Construct a contiguous `(C, H, W)` `RasterPlanes::F32` slab from planar `f32` slices.

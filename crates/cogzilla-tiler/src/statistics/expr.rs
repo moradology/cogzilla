@@ -153,7 +153,7 @@ pub(super) fn compute_expression_statistics_cpu(
             };
             let hist_bins = opts.histogram_bins.clamp(1, 1000);
             let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
-            let eval_expr = |i: usize, expr_str: &str, prog: &cogzilla_kernel::ExprProgram| -> Option<(String, serde_json::Value)> {
+            if let Some(gpu_val) = super::cpu::run_parallel_gpu_stats(exprs, |i, (expr_str, prog)| {
                 type BandBlocksWithScale<'a> = (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f64, f64));
                 let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
                     .used_bands
@@ -161,10 +161,7 @@ pub(super) fn compute_expression_statistics_cpu(
                     .map(|&b1| {
                         let bi = b1.saturating_sub(1) as usize;
                         let so = if unscale {
-                            (
-                                cog.index.band_scale_f64(bi),
-                                cog.index.band_offset_f64(bi),
-                            )
+                            (cog.index.band_scale_f64(bi), cog.index.band_offset_f64(bi))
                         } else {
                             (1.0, 0.0)
                         };
@@ -174,19 +171,7 @@ pub(super) fn compute_expression_statistics_cpu(
                 let srcs: Vec<BandSource<'_>> = ref_vecs
                     .iter()
                     .map(|(blocks, (sc, off))| {
-                        BandSource::new(
-                            ifd.width,
-                            ifd.height,
-                            ifd.tile_width,
-                            ifd.tile_height,
-                            0,
-                            0,
-                            ifd.tiles_across,
-                            ifd.tiles_down,
-                            blocks,
-                        )
-                        .with_nodata_override(nodata_override)
-                        .with_scale_offset_f64(*sc, *off)
+                        super::cpu::build_full_ifd_band_source(ifd, blocks, nodata_override, *sc, *off)
                     })
                     .collect();
                 let cache_key = crate::gpu::GpuBackend::multiband_key(
@@ -226,52 +211,8 @@ pub(super) fn compute_expression_statistics_cpu(
                         None,
                     ),
                 ))
-            };
-            let results: Vec<Option<(String, serde_json::Value)>> = if exprs.len() <= 1 {
-                exprs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (expr_str, prog))| eval_expr(i, expr_str, prog))
-                    .collect()
-            } else {
-                let max_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(exprs.len());
-                let chunk_size = exprs.len().div_ceil(max_threads);
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = exprs
-                        .chunks(chunk_size)
-                        .enumerate()
-                        .map(|(ci, chunk)| {
-                            let base = ci * chunk_size;
-                            let len = chunk.len();
-                            (
-                                len,
-                                s.spawn(move || {
-                                    chunk
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(j, (expr_str, prog))| {
-                                            eval_expr(base + j, expr_str, prog)
-                                        })
-                                        .collect::<Vec<_>>()
-                                }),
-                            )
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
-                        .collect()
-                })
-            };
-            if results.iter().all(Option::is_some) {
-                let mut gpu_out = serde_json::Map::new();
-                for item in results.into_iter().flatten() {
-                    gpu_out.insert(item.0, item.1);
-                }
-                return serde_json::Value::Object(gpu_out);
+            }) {
+                return gpu_val;
             }
         }
     }
@@ -442,49 +383,24 @@ pub(super) fn compute_expression_statistics_cpu(
 
     let mut out = serde_json::Map::new();
     for (i, ((expr_str, _), vals)) in exprs.iter().zip(accs).enumerate() {
-        if !opts.categorical
-            && opts.histogram_edges.is_none()
-            && let Some(gpu_ref) = gpu
-            && let Some(gs) = gpu_ref.try_reduce_f32_stats(
-                &vals,
-                None,
-                opts.histogram_bins.clamp(1, 1000),
-                opts.histogram_range,
-                &opts.percentiles,
-            )
-        {
-            out.insert(
-                format!("b{}", i + 1),
-                gpu_band_stats_to_json(
-                    &gs,
-                    denom_pixels,
-                    expr_str,
-                    opts,
-                    opts.hist_dtype.unwrap_or_else(|| {
-                        HistDtype::for_expression(
-                            expr_str,
-                            HistDtype::for_sample_type(ifd.sample_type, unscale),
-                        )
-                    }),
-                    Some(&vals),
-                ),
-            );
-            continue;
-        }
-        let acc = BandStatsAcc::Floats(vals);
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
             HistDtype::for_expression(expr_str, HistDtype::for_sample_type(ifd.sample_type, unscale))
         });
-        let val = acc.finalize(&BandStatsFinalize {
-            denom_pixels,
-            unscale: false,
-            scale: 1.0,
-            offset: 0.0,
-            nodata_override: None,
-            description: expr_str,
-            opts,
-            dtype: Some(dtype),
-        });
+        let val = super::cpu::finalize_acc_with_optional_gpu(
+            BandStatsAcc::Floats(vals),
+            gpu,
+            dtype,
+            &BandStatsFinalize {
+                denom_pixels,
+                unscale: false,
+                scale: 1.0,
+                offset: 0.0,
+                nodata_override: None,
+                description: expr_str,
+                opts,
+                dtype: Some(dtype),
+            },
+        );
         out.insert(format!("b{}", i + 1), val);
     }
     serde_json::Value::Object(out)
@@ -494,13 +410,9 @@ pub(super) fn compute_expression_statistics_cpu(
 mod tests {
     use std::sync::Arc;
 
-    use cogzilla_codec::{
-        AlignedF32Slab, BandData, BlockLayout, BlockStats, ByteOrder, Compression, DecodedBand,
-        DecodedTile, PlanarConfig, Predictor,
-    };
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_raster::{Affine2D, GeoKeys, SampleType};
-    use cogzilla_tiff::{CogIndex, IfdMeta};
+    use cogzilla_raster::{GeoKeys, SampleType};
 
     use super::*;
 
@@ -541,79 +453,18 @@ mod tests {
         scales: Vec<f32>,
         offsets: Vec<f32>,
     ) -> OpenedCog {
-        let tiles_across = width.div_ceil(tile_w);
-        let tiles_down = height.div_ceil(tile_h);
-        let n_entries = match planar {
-            PlanarConfig::Chunky => (tiles_across * tiles_down) as usize,
-            PlanarConfig::Planar => (bands as usize) * (tiles_across * tiles_down) as usize,
-        };
-        let layout = BlockLayout {
-            tile_width: tile_w,
-            tile_height: tile_h,
-            sample_type: SampleType::Float32,
-            samples_per_pixel: bands,
-            planar_config: planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            byte_order: ByteOrder::Little,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: Default::default(),
-        };
-        let identity = Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-        let ifd = IfdMeta {
-            width,
-            height,
-            tile_width: tile_w,
-            tile_height: tile_h,
-            tiles_across,
-            tiles_down,
-            sample_type: SampleType::Float32,
-            samples_per_pixel: bands,
-            planar_config: planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout,
-            pixel_to_crs: identity,
-            crs_to_pixel: identity,
-            gcp_poly: None,
-            tile_offsets: vec![0u64; n_entries].into_boxed_slice(),
-            tile_byte_counts: vec![1u32; n_entries].into_boxed_slice(),
-        };
-        let scales_f64 = scales.iter().map(|&v| f64::from(v)).collect();
-        let offsets_f64 = offsets.iter().map(|&v| f64::from(v)).collect();
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales,
-            offsets,
-            scales_f64,
-            offsets_f64,
-            band_metadata: vec![Vec::new(); bands as usize],
-            band_descriptions: Vec::new(),
-            color_map: None,
-            geo_keys: GeoKeys::default(),
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+            .tile_size(tile_w, tile_h)
+            .sample_type(SampleType::Float32)
+            .bands(bands)
+            .planar(planar)
+            .photometric(1)
+            .default_tile_byte_count(1)
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .geo_keys(GeoKeys::default())
+            .scales_offsets(scales, offsets)
+            .build();
         OpenedCog::from_index(id, format!("mem://stats_expr_{id}.tif"), index)
     }
 

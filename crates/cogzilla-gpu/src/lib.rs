@@ -122,8 +122,8 @@ pub use mosaic::{
     MosaicUpload,
 };
 pub use policy::{
-    DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GPU_POLICY_ENV, GpuOp,
-    GpuProfile, PolicyOverride,
+    DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GPU_POLICY_ENV, GpuDemAlg,
+    GpuOp, GpuProfile, PolicyOverride,
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};
@@ -134,33 +134,7 @@ pub use cogzilla_raster::{
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};
 
-/// High-level cause classification for [`GpuError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (e.g. zero, mismatched, or overflowing dimensions).
-    InvalidInput,
-    /// Requested GPU adapter or resource was not found.
-    NotFound,
-    /// Coordinate or index falls outside the valid range.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// GPU mode, shader operation, or algorithm is not supported.
-    Unsupported,
-    /// Request or allocation exceeded a configured limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or operation timed out.
-    Timeout,
-    /// Input data is structurally corrupt or truncated.
-    Corrupt,
-    /// Underlying I/O failure.
-    Io,
-    /// Unexpected internal GPU device, driver, or readback failure.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 impl GpuError {
     /// Classify this error into a high-level [`ErrorKind`] cause.

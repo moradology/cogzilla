@@ -33,6 +33,7 @@ pub(crate) mod composite_ops;
 pub mod engine;
 pub(crate) mod fold;
 pub mod gpu;
+pub(crate) mod loader;
 pub mod reader;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32"), feature = "server-compat"))]

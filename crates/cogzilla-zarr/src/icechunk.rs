@@ -228,11 +228,7 @@ pub fn unwrap_icechunk_file(
 // Minimal, safe, zero-unsafe FlatBuffers reader for Icechunk tables
 // ============================================================================
 
-#[derive(Clone, Copy)]
-struct FbTable<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
+use cogzilla_raster::flatbuffers::{FbError, FbTable, read_u32_le, read_u64_le};
 
 fn fb_err(detail: impl Into<String>) -> ZarrError {
     ZarrError::BadField {
@@ -241,197 +237,9 @@ fn fb_err(detail: impl Into<String>) -> ZarrError {
     }
 }
 
-fn rd_u16(buf: &[u8], off: usize) -> Result<u16, ZarrError> {
-    let b = buf
-        .get(off..)
-        .and_then(|s| s.first_chunk::<2>())
-        .ok_or_else(|| fb_err("unexpected EOF reading u16"))?;
-    Ok(u16::from_le_bytes(*b))
-}
-
-fn rd_i32(buf: &[u8], off: usize) -> Result<i32, ZarrError> {
-    let b = buf
-        .get(off..)
-        .and_then(|s| s.first_chunk::<4>())
-        .ok_or_else(|| fb_err("unexpected EOF reading i32"))?;
-    Ok(i32::from_le_bytes(*b))
-}
-
-fn rd_u32(buf: &[u8], off: usize) -> Result<u32, ZarrError> {
-    let b = buf
-        .get(off..)
-        .and_then(|s| s.first_chunk::<4>())
-        .ok_or_else(|| fb_err("unexpected EOF reading u32"))?;
-    Ok(u32::from_le_bytes(*b))
-}
-
-fn rd_u64(buf: &[u8], off: usize) -> Result<u64, ZarrError> {
-    let b = buf
-        .get(off..)
-        .and_then(|s| s.first_chunk::<8>())
-        .ok_or_else(|| fb_err("unexpected EOF reading u64"))?;
-    Ok(u64::from_le_bytes(*b))
-}
-
-impl<'a> FbTable<'a> {
-    fn root(buf: &'a [u8]) -> Result<Self, ZarrError> {
-        let root_off = rd_u32(buf, 0)? as usize;
-        if root_off >= buf.len() {
-            return Err(fb_err("root offset out of bounds"));
-        }
-        Ok(Self { buf, pos: root_off })
-    }
-
-    fn field_loc(&self, vt: usize) -> Result<Option<usize>, ZarrError> {
-        let vtable_rel = rd_i32(self.buf, self.pos)? as isize;
-        let vt_pos = (self.pos as isize)
-            .checked_sub(vtable_rel)
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| fb_err("invalid vtable offset"))?;
-        let vt_len = rd_u16(self.buf, vt_pos)? as usize;
-        if vt + 2 > vt_len {
-            return Ok(None);
-        }
-        let f_off = rd_u16(self.buf, vt_pos + vt)? as usize;
-        if f_off == 0 {
-            return Ok(None);
-        }
-        let loc = self
-            .pos
-            .checked_add(f_off)
-            .filter(|&p| p < self.buf.len())
-            .ok_or_else(|| fb_err("field offset out of bounds"))?;
-        Ok(Some(loc))
-    }
-
-    fn u8_field(&self, vt: usize, default: u8) -> Result<u8, ZarrError> {
-        Ok(match self.field_loc(vt)? {
-            Some(loc) => *self.buf.get(loc).ok_or_else(|| fb_err("u8 EOF"))?,
-            None => default,
-        })
-    }
-
-    fn u32_field(&self, vt: usize, default: u32) -> Result<u32, ZarrError> {
-        match self.field_loc(vt)? {
-            Some(loc) => rd_u32(self.buf, loc),
-            None => Ok(default),
-        }
-    }
-
-    fn u64_field(&self, vt: usize, default: u64) -> Result<u64, ZarrError> {
-        match self.field_loc(vt)? {
-            Some(loc) => rd_u64(self.buf, loc),
-            None => Ok(default),
-        }
-    }
-
-    fn bytes_inline<const N: usize>(&self, vt: usize) -> Result<Option<[u8; N]>, ZarrError> {
-        let Some(loc) = self.field_loc(vt)? else {
-            return Ok(None);
-        };
-        let arr = *self
-            .buf
-            .get(loc..)
-            .and_then(|s| s.first_chunk::<N>())
-            .ok_or_else(|| fb_err("inline struct EOF"))?;
-        Ok(Some(arr))
-    }
-
-    fn indirect(&self, vt: usize) -> Result<Option<usize>, ZarrError> {
-        let Some(loc) = self.field_loc(vt)? else {
-            return Ok(None);
-        };
-        let rel = rd_u32(self.buf, loc)? as usize;
-        let target = loc
-            .checked_add(rel)
-            .filter(|&t| t < self.buf.len())
-            .ok_or_else(|| fb_err("indirect target out of bounds"))?;
-        Ok(Some(target))
-    }
-
-    fn str_field(&self, vt: usize) -> Result<Option<&'a str>, ZarrError> {
-        let Some(s_pos) = self.indirect(vt)? else {
-            return Ok(None);
-        };
-        let len = rd_u32(self.buf, s_pos)? as usize;
-        let raw = self
-            .buf
-            .get(s_pos + 4..s_pos + 4 + len)
-            .ok_or_else(|| fb_err("string out of bounds"))?;
-        std::str::from_utf8(raw)
-            .map(Some)
-            .map_err(|e| fb_err(format!("invalid UTF-8 string: {e}")))
-    }
-
-    fn byte_vec_field(&self, vt: usize) -> Result<Option<&'a [u8]>, ZarrError> {
-        let Some(v_pos) = self.indirect(vt)? else {
-            return Ok(None);
-        };
-        let len = rd_u32(self.buf, v_pos)? as usize;
-        let raw = self
-            .buf
-            .get(v_pos + 4..v_pos + 4 + len)
-            .ok_or_else(|| fb_err("byte vector out of bounds"))?;
-        Ok(Some(raw))
-    }
-
-    fn u32_vec_field(&self, vt: usize) -> Result<Vec<u32>, ZarrError> {
-        let Some(v_pos) = self.indirect(vt)? else {
-            return Ok(Vec::new());
-        };
-        let len = rd_u32(self.buf, v_pos)? as usize;
-        if v_pos + 4 + len.saturating_mul(4) > self.buf.len() {
-            return Err(fb_err("u32 vector out of bounds"));
-        }
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(rd_u32(self.buf, v_pos + 4 + i * 4)?);
-        }
-        Ok(out)
-    }
-
-    fn table_field(&self, vt: usize) -> Result<Option<FbTable<'a>>, ZarrError> {
-        Ok(self.indirect(vt)?.map(|pos| FbTable {
-            buf: self.buf,
-            pos,
-        }))
-    }
-
-    fn table_vec_field(&self, vt: usize) -> Result<Vec<FbTable<'a>>, ZarrError> {
-        let Some(v_pos) = self.indirect(vt)? else {
-            return Ok(Vec::new());
-        };
-        let len = rd_u32(self.buf, v_pos)? as usize;
-        if v_pos + 4 + len.saturating_mul(4) > self.buf.len() {
-            return Err(fb_err("table vector out of bounds"));
-        }
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let slot = v_pos + 4 + i * 4;
-            let rel = rd_u32(self.buf, slot)? as usize;
-            let target = slot
-                .checked_add(rel)
-                .filter(|&t| t < self.buf.len())
-                .ok_or_else(|| fb_err("table vector elem out of bounds"))?;
-            out.push(FbTable {
-                buf: self.buf,
-                pos: target,
-            });
-        }
-        Ok(out)
-    }
-
-    fn struct_vec_slice(&self, vt: usize, elem_size: usize) -> Result<Vec<&'a [u8]>, ZarrError> {
-        let Some(v_pos) = self.indirect(vt)? else {
-            return Ok(Vec::new());
-        };
-        let len = rd_u32(self.buf, v_pos)? as usize;
-        let total = len
-            .checked_mul(elem_size)
-            .and_then(|n| (v_pos + 4 + n <= self.buf.len()).then_some(n))
-            .ok_or_else(|| fb_err("struct vector out of bounds"))?;
-        let base = &self.buf[v_pos + 4..v_pos + 4 + total];
-        Ok(base.chunks_exact(elem_size).collect())
+impl From<FbError> for ZarrError {
+    fn from(err: FbError) -> Self {
+        fb_err(err.into_detail())
     }
 }
 
@@ -560,7 +368,7 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_SNAPSHOT)?;
     let root = FbTable::root(&decoded)?;
     let id_bytes = root
-        .bytes_inline::<12>(4)?
+        .get_bytes_inline::<12>(0)?
         .ok_or_else(|| fb_err("Snapshot missing id"))?;
     let snapshot_id = encode_crockford(&id_bytes);
 
@@ -569,57 +377,57 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let mut array_node_ids = HashMap::new();
     let mut array_manifests = HashMap::new();
 
-    for node_tab in root.table_vec_field(8)? {
+    for node_tab in root.get_table_vec(2)? {
         let node_id = node_tab
-            .bytes_inline::<8>(4)?
+            .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("NodeSnapshot missing id"))?;
         let raw_path = node_tab
-            .str_field(6)?
+            .get_str(1)?
             .ok_or_else(|| fb_err("NodeSnapshot missing path"))?;
         let path = normalize_icechunk_node_path(raw_path);
-        let user_data = node_tab.byte_vec_field(8)?.unwrap_or(&[]);
-        let node_data_type = node_tab.u8_field(10, 0)?;
+        let user_data = node_tab.get_bytes_vec(2)?.unwrap_or(&[]);
+        let node_data_type = node_tab.get_u8(3, 0)?;
 
         match node_data_type {
             1 => {
                 // NodeData::Array
                 let arr_tab = node_tab
-                    .table_field(12)?
+                    .get_table(4)?
                     .ok_or_else(|| fb_err("Array node missing node_data"))?;
                 let mut shape = Vec::new();
                 let mut chunk_counts = Vec::new();
-                let shape_v2 = arr_tab.table_vec_field(10)?;
+                let shape_v2 = arr_tab.get_table_vec(3)?;
                 if !shape_v2.is_empty() {
                     for ds in shape_v2 {
-                        shape.push(ds.u64_field(4, 0)?);
-                        chunk_counts.push(ds.u32_field(6, 0)?);
+                        shape.push(ds.get_u64(0, 0)?);
+                        chunk_counts.push(ds.get_u32(1, 0)?);
                     }
                 } else {
-                    for s_bytes in arr_tab.struct_vec_slice(4, 16)? {
-                        shape.push(rd_u64(s_bytes, 0)?);
-                        chunk_counts.push(rd_u32(s_bytes, 8)?);
+                    for s_bytes in arr_tab.get_struct_vec_slice(0, 16)? {
+                        shape.push(read_u64_le(s_bytes, 0)?);
+                        chunk_counts.push(read_u32_le(s_bytes, 8)?);
                     }
                 }
-                let dim_names_tabs = arr_tab.table_vec_field(6)?;
+                let dim_names_tabs = arr_tab.get_table_vec(1)?;
                 let dim_names = if dim_names_tabs.is_empty() {
                     None
                 } else {
                     let mut names = Vec::with_capacity(dim_names_tabs.len());
                     for dn in dim_names_tabs {
-                        names.push(dn.str_field(4)?.unwrap_or("").to_string());
+                        names.push(dn.get_str(0)?.unwrap_or("").to_string());
                     }
                     Some(names)
                 };
 
                 let mut mrefs = Vec::new();
-                for mr in arr_tab.table_vec_field(8)? {
+                for mr in arr_tab.get_table_vec(2)? {
                     let mid_bytes = mr
-                        .bytes_inline::<12>(4)?
+                        .get_bytes_inline::<12>(0)?
                         .ok_or_else(|| fb_err("ManifestRef missing object_id"))?;
                     let manifest_id = encode_crockford(&mid_bytes);
                     let mut extents = Vec::new();
-                    for ex_bytes in mr.struct_vec_slice(6, 8)? {
-                        extents.push((rd_u32(ex_bytes, 0)?, rd_u32(ex_bytes, 4)?));
+                    for ex_bytes in mr.get_struct_vec_slice(1, 8)? {
+                        extents.push((read_u32_le(ex_bytes, 0)?, read_u32_le(ex_bytes, 4)?));
                     }
                     mrefs.push(ManifestRefEntry {
                         manifest_id,
@@ -658,28 +466,28 @@ fn parse_manifest_bytes(raw: &[u8]) -> Result<NodeChunkMap, ZarrError> {
     let root = FbTable::root(&decoded)?;
     let mut out: NodeChunkMap = HashMap::new();
 
-    for arr_tab in root.table_vec_field(6)? {
+    for arr_tab in root.get_table_vec(1)? {
         let node_id = arr_tab
-            .bytes_inline::<8>(4)?
+            .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
         let mut chunks = HashMap::new();
-        for cref in arr_tab.table_vec_field(6)? {
-            let coords = cref.u32_vec_field(4)?;
-            let payload = if let Some(inline) = cref.byte_vec_field(6)? {
+        for cref in arr_tab.get_table_vec(1)? {
+            let coords = cref.get_u32_vec(0)?;
+            let payload = if let Some(inline) = cref.get_bytes_vec(1)? {
                 DecodedChunkRef::Inline(inline.to_vec())
-            } else if let Some(cid) = cref.bytes_inline::<12>(12)? {
+            } else if let Some(cid) = cref.get_bytes_inline::<12>(4)? {
                 DecodedChunkRef::Native {
                     chunk_id: encode_crockford(&cid),
-                    offset: cref.u64_field(8, 0)?,
-                    length: cref.u64_field(10, 0)?,
+                    offset: cref.get_u64(2, 0)?,
+                    length: cref.get_u64(3, 0)?,
                 }
-            } else if let Some(loc) = cref.str_field(14)? {
+            } else if let Some(loc) = cref.get_str(5)? {
                 DecodedChunkRef::Virtual {
                     location: loc.to_string(),
-                    offset: cref.u64_field(8, 0)?,
-                    length: cref.u64_field(10, 0)?,
+                    offset: cref.get_u64(2, 0)?,
+                    length: cref.get_u64(3, 0)?,
                 }
-            } else if cref.byte_vec_field(20)?.is_some() {
+            } else if cref.get_bytes_vec(8)?.is_some() {
                 return Err(ZarrError::UnsupportedCodec {
                     codec: "icechunk_compressed_location_dict".into(),
                     chunk_key: format!("{coords:?}"),
@@ -698,15 +506,15 @@ fn parse_manifest_bytes(raw: &[u8]) -> Result<NodeChunkMap, ZarrError> {
 fn parse_repo_info_ref(raw: &[u8], ref_spec: &IcechunkRef) -> Result<Option<String>, ZarrError> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_REPO)?;
     let root = FbTable::root(&decoded)?;
-    let snap_tabs = root.table_vec_field(12)?;
-    let lookup = |vec_vt: usize, name: &str| -> Result<Option<String>, ZarrError> {
-        for r in root.table_vec_field(vec_vt)? {
-            if r.str_field(4)? == Some(name) {
-                let idx = r.u32_field(6, u32::MAX)? as usize;
+    let snap_tabs = root.get_table_vec(4)?;
+    let lookup = |vec_slot: usize, name: &str| -> Result<Option<String>, ZarrError> {
+        for r in root.get_table_vec(vec_slot)? {
+            if r.get_str(0)? == Some(name) {
+                let idx = r.get_u32(1, u32::MAX)? as usize;
                 let Some(s) = snap_tabs.get(idx) else {
                     return Err(fb_err("Repo Ref snapshot_index out of bounds"));
                 };
-                if let Some(id_bytes) = s.bytes_inline::<12>(4)? {
+                if let Some(id_bytes) = s.get_bytes_inline::<12>(0)? {
                     return Ok(Some(encode_crockford(&id_bytes)));
                 }
             }
@@ -714,9 +522,9 @@ fn parse_repo_info_ref(raw: &[u8], ref_spec: &IcechunkRef) -> Result<Option<Stri
         Ok(None)
     };
     match ref_spec {
-        IcechunkRef::Default => lookup(8, "main"),
-        IcechunkRef::Branch(name) => lookup(8, name),
-        IcechunkRef::Tag(name) => lookup(6, name),
+        IcechunkRef::Default => lookup(2, "main"),
+        IcechunkRef::Branch(name) => lookup(2, name),
+        IcechunkRef::Tag(name) => lookup(1, name),
         IcechunkRef::Snapshot(s) => Ok(Some(s.clone())),
     }
 }
@@ -1298,27 +1106,27 @@ impl ZarrStore for IcechunkStore {
         self.backing.has_decoded_chunk_cache()
     }
 
-    fn decoded_chunk_generation(&self) -> u64 {
-        self.backing.decoded_chunk_generation()
+    fn decoded_chunk_token(&self) -> crate::DecodedChunkToken {
+        self.backing.decoded_chunk_token()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.backing.get_decoded_chunk(&self.decoded_cache_key(key))
-    }
-
-    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
         self.backing
-            .get_decoded_chunk_at(&self.decoded_cache_key(key), generation)
+            .get_decoded_chunk_at(&self.decoded_cache_key(key), token)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+        entry: Arc<crate::ValidatedChunkEntry>,
+    ) {
         self.backing
-            .put_decoded_chunk(&self.decoded_cache_key(key), bytes);
-    }
-
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        self.backing
-            .put_decoded_chunk_at(&self.decoded_cache_key(key), generation, bytes);
+            .put_decoded_chunk_at(&self.decoded_cache_key(key), token, entry);
     }
 
     fn get_resolved_store_key<'a>(
@@ -1405,154 +1213,26 @@ pub mod tests {
     use crate::hierarchy::MemoryStore;
     use crate::store::RangeWithValidator;
 
-    // Minimal back-to-front spec FlatBuffers builder for Icechunk test fixtures.
-    // Every `FbOff` stores byte distance from the buffer end (`buf.len() - pos`).
-    #[derive(Debug)]
-    pub struct FbBuilder {
-        buf: Vec<u8>,
-        head: usize,
-    }
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
 
-    impl Default for FbBuilder {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl FbBuilder {
-        pub fn new() -> Self {
-            let cap = 128 * 1024;
-            Self {
-                buf: vec![0u8; cap],
-                head: cap,
-            }
-        }
-
-        #[inline]
-        fn cur_dist(&self) -> usize {
-            self.buf.len() - self.head
-        }
-
-        pub fn align(&mut self, a: usize) {
-            while !self.cur_dist().is_multiple_of(a) {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-        }
-
-        fn push_raw(&mut self, bytes: &[u8]) -> usize {
-            self.head -= bytes.len();
-            self.buf[self.head..self.head + bytes.len()].copy_from_slice(bytes);
-            self.cur_dist()
-        }
-
-        pub fn finish(mut self, root_dist: usize) -> Vec<u8> {
-            self.align(4);
-            let root_slot = self.cur_dist() + 4;
-            let rel = (root_slot - root_dist) as u32;
-            self.push_raw(&rel.to_le_bytes());
-            self.buf[self.head..].to_vec()
-        }
-
-        pub fn push_str(&mut self, s: &str) -> usize {
-            self.align(4);
-            let pad = (4 - ((s.len() + 1) % 4)) % 4;
-            for _ in 0..pad {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-            self.push_raw(&[0u8]);
-            self.push_raw(s.as_bytes());
-            self.push_raw(&(s.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_bytes(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pad = (4 - (bytes.len() % 4)) % 4;
-            for _ in 0..pad {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-            self.push_raw(bytes);
-            self.push_raw(&(bytes.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            for &v in vals.iter().rev() {
-                self.push_raw(&v.to_le_bytes());
-            }
-            self.push_raw(&(vals.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
-            self.align(4);
-            for it in items.iter().rev() {
-                self.push_raw(it);
-            }
-            self.push_raw(&(items.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_table_vec(&mut self, targets: &[usize]) -> usize {
-            self.align(4);
-            for &target_dist in targets.iter().rev() {
-                let slot_dist = self.cur_dist() + 4;
-                let rel = (slot_dist - target_dist) as u32;
-                self.push_raw(&rel.to_le_bytes());
-            }
-            self.push_raw(&(targets.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_table(&mut self, max_vt: usize, fields: &[(usize, Vec<u8>, Option<usize>)]) -> usize {
-            let mut field_offsets: HashMap<usize, usize> = HashMap::new();
-            let mut cursor = 4usize;
-            for (vt, data, indirect) in fields {
-                if indirect.is_some() {
-                    cursor = cursor.div_ceil(4) * 4;
-                    field_offsets.insert(*vt, cursor);
-                    cursor += 4;
-                } else {
-                    if data.len() >= 8 {
-                        cursor = cursor.div_ceil(8) * 8;
-                    } else if data.len() >= 4 {
-                        cursor = cursor.div_ceil(4) * 4;
-                    }
-                    field_offsets.insert(*vt, cursor);
-                    cursor += data.len();
-                }
-            }
-            let table_len = cursor.div_ceil(8) * 8;
-            self.align(8);
-            self.head -= table_len;
-            let table_pos = self.head;
-            let table_dist = self.cur_dist();
-            self.buf[table_pos..table_pos + table_len].fill(0);
-
-            for (vt, data, indirect) in fields {
-                let off = field_offsets[vt];
-                if let Some(target_dist) = indirect {
-                    let slot_dist = table_dist - off;
-                    let rel = (slot_dist - *target_dist) as u32;
-                    self.buf[table_pos + off..table_pos + off + 4].copy_from_slice(&rel.to_le_bytes());
-                } else {
-                    self.buf[table_pos + off..table_pos + off + data.len()].copy_from_slice(data);
-                }
-            }
-
-            let vt_len = max_vt + 2;
-            self.align(4);
-            let mut vt_bytes = Vec::with_capacity(vt_len);
-            vt_bytes.extend_from_slice(&(vt_len as u16).to_le_bytes());
-            vt_bytes.extend_from_slice(&(table_len as u16).to_le_bytes());
-            for vt in (4..vt_len).step_by(2) {
-                let off = field_offsets.get(&vt).copied().unwrap_or(0) as u16;
-                vt_bytes.extend_from_slice(&off.to_le_bytes());
-            }
-            let vt_dist = self.push_raw(&vt_bytes);
-            let rel_vt = (vt_dist as isize - table_dist as isize) as i32;
-            self.buf[table_pos..table_pos + 4].copy_from_slice(&rel_vt.to_le_bytes());
-            table_dist
-        }
+    fn push_vt_table(
+        fb: &mut FbBuilder,
+        max_vt: usize,
+        fields: &[(usize, Vec<u8>, Option<usize>)],
+    ) -> usize {
+        let num_slots = (max_vt.saturating_sub(2)) / 2;
+        let mapped: Vec<(usize, FbField<'_>)> = fields
+            .iter()
+            .map(|(vt, data, indirect)| {
+                let slot = (vt - 4) / 2;
+                let f = match *indirect {
+                    Some(t) => FbField::Offset(t),
+                    None => FbField::Inline(data.as_slice()),
+                };
+                (slot, f)
+            })
+            .collect();
+        fb.push_table(num_slots, &mapped)
     }
 
     pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
@@ -1590,11 +1270,12 @@ pub mod tests {
                 TestChunk::Inline(idx, data) => {
                     let ip = fb.push_u32_vec(idx);
                     let dp = fb.push_bytes(data);
-                    fb.push_table(6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
+                    push_vt_table(&mut fb, 6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
                 }
                 TestChunk::Native(idx, cid, off, len) => {
                     let ip = fb.push_u32_vec(idx);
-                    fb.push_table(
+                    push_vt_table(
+                        &mut fb,
                         12,
                         &[
                             (4, vec![], Some(ip)),
@@ -1607,7 +1288,8 @@ pub mod tests {
                 TestChunk::Virtual(idx, loc, off, len) => {
                     let ip = fb.push_u32_vec(idx);
                     let lp = fb.push_str(loc);
-                    fb.push_table(
+                    push_vt_table(
+                        &mut fb,
                         14,
                         &[
                             (4, vec![], Some(ip)),
@@ -1620,10 +1302,10 @@ pub mod tests {
             };
             cref_tabs.push(tab);
         }
-        let crefs_vec = fb.push_table_vec(&cref_tabs);
-        let arr_man = fb.push_table(6, &[(4, node_id.to_vec(), None), (6, vec![], Some(crefs_vec))]);
-        let arrs_vec = fb.push_table_vec(&[arr_man]);
-        let root = fb.push_table(6, &[(4, id.to_vec(), None), (6, vec![], Some(arrs_vec))]);
+        let crefs_vec = fb.push_offset_vec(&cref_tabs);
+        let arr_man = push_vt_table(&mut fb, 6, &[(4, node_id.to_vec(), None), (6, vec![], Some(crefs_vec))]);
+        let arrs_vec = fb.push_offset_vec(&[arr_man]);
+        let root = push_vt_table(&mut fb, 6, &[(4, id.to_vec(), None), (6, vec![], Some(arrs_vec))]);
         wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
     }
 
@@ -1651,8 +1333,9 @@ pub mod tests {
         // Root group node
         let root_path = fb.push_str("/");
         let root_ud = fb.push_bytes(root_attrs_json);
-        let g_tab = fb.push_table(4, &[]);
-        node_tabs.push(fb.push_table(
+        let g_tab = push_vt_table(&mut fb, 4, &[]);
+        node_tabs.push(push_vt_table(
+            &mut fb,
             12,
             &[
                 (4, vec![0u8; 8], None),
@@ -1677,9 +1360,9 @@ pub mod tests {
             let mut dn_tabs = Vec::with_capacity(arr.dim_names.len());
             for name in &arr.dim_names {
                 let np = fb.push_str(name);
-                dn_tabs.push(fb.push_table(4, &[(4, vec![], Some(np))]));
+                dn_tabs.push(push_vt_table(&mut fb, 4, &[(4, vec![], Some(np))]));
             }
-            let dn_vec = fb.push_table_vec(&dn_tabs);
+            let dn_vec = fb.push_offset_vec(&dn_tabs);
 
             let mut mr_tabs = Vec::with_capacity(arr.manifests.len());
             for (mid, extents) in &arr.manifests {
@@ -1692,11 +1375,12 @@ pub mod tests {
                 }
                 let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
                 let ex_vec = fb.push_struct_vec(&ex_slices);
-                mr_tabs.push(fb.push_table(6, &[(4, mid.to_vec(), None), (6, vec![], Some(ex_vec))]));
+                mr_tabs.push(push_vt_table(&mut fb, 6, &[(4, mid.to_vec(), None), (6, vec![], Some(ex_vec))]));
             }
-            let mr_vec = fb.push_table_vec(&mr_tabs);
+            let mr_vec = fb.push_offset_vec(&mr_tabs);
 
-            let arr_data = fb.push_table(
+            let arr_data = push_vt_table(
+                &mut fb,
                 8,
                 &[
                     (4, vec![], Some(shape_vec)),
@@ -1706,7 +1390,8 @@ pub mod tests {
             );
             let p_str = fb.push_str(&arr.path);
             let ud = fb.push_bytes(&arr.zarr_json);
-            node_tabs.push(fb.push_table(
+            node_tabs.push(push_vt_table(
+                &mut fb,
                 12,
                 &[
                     (4, arr.node_id.to_vec(), None),
@@ -1718,8 +1403,8 @@ pub mod tests {
             ));
         }
 
-        let nodes_vec = fb.push_table_vec(&node_tabs);
-        let snap_tab = fb.push_table(8, &[(4, snap_id.to_vec(), None), (8, vec![], Some(nodes_vec))]);
+        let nodes_vec = fb.push_offset_vec(&node_tabs);
+        let snap_tab = push_vt_table(&mut fb, 8, &[(4, snap_id.to_vec(), None), (8, vec![], Some(nodes_vec))]);
         wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
     }
 

@@ -10,7 +10,7 @@ use futures_util::future::try_join_all;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho};
+use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
 use crate::stac::item::{
     AssetFormat, EpochAssetSelection, EpochToken, MAX_STAC_EXPR_SLOTS, MultiEpochPlan,
     StacAssetMeta, StacItem, StacZarrSlotOpts, rewrite_stac_expr,
@@ -18,7 +18,11 @@ use crate::stac::item::{
 };
 use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
-use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset};
+use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset, zarr_zoom_range};
+
+/// Asset CRS, dimensions, WGS84 bounds, overview factor, optional EPSG, and optional native bounds.
+pub type AssetCrsAndBounds =
+    (cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>);
 
 /// Format-polymorphic raster handle resolved for STAC items (#715, #856).
 #[derive(Clone)]
@@ -111,6 +115,68 @@ impl<S: ByteStore> StacRasterAsset<S> {
             Self::_Phantom(_, never) => match *never {},
         }
     }
+
+    pub fn crs_and_bounds_with_ortho<C: CogBlockStore>(
+        &self,
+        ctx: &TilerContext<C>,
+        ortho: &OrthoOptions,
+    ) -> Result<AssetCrsAndBounds, TilerError> {
+        match self {
+            Self::Cog(cog) => {
+                let crs = ctx.get_or_build_crs(cog)?;
+                let full = cog.index.full_res();
+                let wgs84 = cog_wgs84_bounds_with_ortho(ctx, cog, ortho)?;
+                let coarsest = cog.index.ifds.last().unwrap_or(full);
+                let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
+                    .max(full.height as f64 / coarsest.height.max(1) as f64);
+                let (x0, y0) = full.pixel_to_crs.forward(0.0, 0.0);
+                let (x1, y1) = full.pixel_to_crs.forward(full.width as f64, full.height as f64);
+                let (x2, y2) = full.pixel_to_crs.forward(full.width as f64, 0.0);
+                let (x3, y3) = full.pixel_to_crs.forward(0.0, full.height as f64);
+                let nat_bbox = [
+                    x0.min(x1).min(x2).min(x3),
+                    y0.min(y1).min(y2).min(y3),
+                    x0.max(x1).max(x2).max(x3),
+                    y0.max(y1).max(y2).max(y3),
+                ];
+                let gk = &cog.index.geo_keys;
+                let nat_epsg = if let Some(epsg) = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767) {
+                    Some(epsg)
+                } else if gk.model_type == Some(1)
+                    || gk.projected_cs_type == Some(32767)
+                    || gk.proj_coord_trans.is_some()
+                {
+                    None
+                } else {
+                    Some(gk.geographic_type.filter(|&c| c > 0 && c != 32767).unwrap_or(4326))
+                };
+                Ok((crs, full.width, full.height, wgs84, ov_factor, nat_epsg, Some(nat_bbox)))
+            }
+            #[cfg(feature = "zarr")]
+            Self::Zarr(z) => {
+                let w = z.meta.shape[z.dims.x_axis] as u32;
+                let h = z.meta.shape[z.dims.y_axis] as u32;
+                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg, Some(z.geo.bounds)))
+            }
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
+        }
+    }
+
+    pub fn zoom_range<C: CogBlockStore>(
+        &self,
+        ctx: &TilerContext<C>,
+        tms: &cogzilla_tms::TmsDef,
+        ortho: &OrthoOptions,
+    ) -> Result<(u8, u8), TilerError> {
+        match self {
+            Self::Cog(cog) => cog_tms_zoom_range_with_ortho(ctx, cog, tms.id, ortho),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(z) => Ok(zarr_zoom_range(tms, z)),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
+        }
+    }
 }
 
 /// Result of opening requested STAC assets: pure-COG preserves the zero-overhead fast path,
@@ -131,7 +197,7 @@ impl<S: ByteStore> std::fmt::Debug for ResolvedAssets<S> {
 }
 
 impl<S: ByteStore> ResolvedAssets<S> {
-    pub(crate) fn from_vec(vec: Vec<StacRasterAsset<S>>) -> Self {
+    pub fn from_vec(vec: Vec<StacRasterAsset<S>>) -> Self {
         if vec.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
             Self::AllCog(
                 vec.into_iter()

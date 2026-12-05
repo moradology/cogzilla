@@ -343,6 +343,14 @@ impl DerefMut for AlignedF32Slab {
     }
 }
 
+impl Clone for AlignedF32Slab {
+    fn clone(&self) -> Self {
+        let mut out = Self::new_uninit(self.len);
+        out.as_mut_slice().copy_from_slice(self.as_slice());
+        out
+    }
+}
+
 impl Drop for AlignedF32Slab {
     fn drop(&mut self) {
         if self.len > 0 {
@@ -353,6 +361,47 @@ impl Drop for AlignedF32Slab {
             // SAFETY: `self.ptr` was allocated via the global allocator with `slab_layout(self.len)` and `self.len > 0`.
             unsafe { dealloc(self.ptr.as_ptr() as *mut u8, layout) };
         }
+    }
+}
+
+mod sealed_pod {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for i8 {}
+    impl Sealed for u16 {}
+    impl Sealed for i16 {}
+    impl Sealed for u32 {}
+    impl Sealed for i32 {}
+    impl Sealed for u64 {}
+    impl Sealed for i64 {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+    impl Sealed for [f32; 2] {}
+    impl Sealed for [f64; 2] {}
+}
+
+/// Sealed marker trait for tightly-packed, zero-padding POD raster sample types that can be
+/// viewed safely as contiguous native-endian byte slices.
+pub trait PodSample: Copy + sealed_pod::Sealed {}
+impl<T: Copy + sealed_pod::Sealed> PodSample for T {}
+
+/// View a contiguous slice of [`PodSample`] elements as its native-endian byte representation.
+#[inline]
+#[must_use]
+pub fn pod_slice_as_bytes<T: PodSample>(slice: &[T]) -> &[u8] {
+    // SAFETY: `PodSample` is sealed to tightly-packed, zero-padding primitive/array types;
+    // `slice` is valid for `size_of_val(slice)` readable bytes.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
+}
+
+/// View a mutable contiguous slice of [`PodSample`] elements as its native-endian byte representation.
+#[inline]
+#[must_use]
+pub fn pod_slice_as_bytes_mut<T: PodSample>(slice: &mut [T]) -> &mut [u8] {
+    // SAFETY: `PodSample` is sealed to tightly-packed, zero-padding primitive/array types;
+    // `slice` is uniquely borrowed and valid for `size_of_val(slice)` writable bytes.
+    unsafe {
+        std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(slice))
     }
 }
 
@@ -1403,10 +1452,10 @@ mod tests {
         let mut empty = AlignedF32Slab::new_uninit(0);
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
-        assert_eq!(empty.as_slice(), &[]);
-        assert_eq!(empty.as_mut_slice(), &mut []);
-        assert_eq!(&*empty, &[]);
-        assert_eq!(&mut *empty, &mut []);
+        assert_eq!(empty.as_slice(), &[0.0_f32; 0]);
+        assert_eq!(empty.as_mut_slice(), &mut [0.0_f32; 0]);
+        assert_eq!(&*empty, &[0.0_f32; 0]);
+        assert_eq!(&mut *empty, &mut [0.0_f32; 0]);
 
         let empty_filled = AlignedF32Slab::filled(0, 7.0);
         assert!(empty_filled.is_empty());

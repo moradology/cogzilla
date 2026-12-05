@@ -183,33 +183,7 @@ pub enum Lookup {
     Reference,
 }
 
-/// High-level cause classification for [`PgStacError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (bad connection configuration, invalid SQL filter/queryable).
-    InvalidInput,
-    /// Requested search, collection, or item does not exist.
-    NotFound,
-    /// Query falls outside the spatial, temporal, or zoom extent.
-    OutOfBounds,
-    /// Access refused by read-only mode, local-asset policy, or PostgreSQL authorization.
-    Forbidden,
-    /// Requested operation or feature is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// PostgreSQL backend or connection pool failed or is unavailable.
-    Upstream,
-    /// Database query or operation timed out (e.g. `QUERY_CANCELED`).
-    Timeout,
-    /// PostgreSQL returned an unexpected or malformed result shape.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -323,126 +297,11 @@ pub struct MosaicItem {
     pub self_href: Option<String>,
 }
 
-/// Case-insensitive URI scheme classification shared by [`is_remote_uri`], [`href_is_absolute`],
-/// [`SelfHrefState`], base resolution, and remote SSRF policy checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UriSchemeClass {
-    /// `http://` or `https://` (case-insensitive).
-    Http,
-    /// Remote object-store scheme (`s3://`, `gs://`, `az://`, `abfs://`, `abfss://`, case-insensitive).
-    ObjectStore,
-    /// GDAL remote virtual filesystem (`/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
-    VsiRemote,
-    /// `file://` (case-insensitive).
-    File,
-    /// Any other syntactically valid `<scheme>://` (e.g. `ftp://`).
-    Other,
-}
-
-impl UriSchemeClass {
-    fn is_remote(self) -> bool {
-        matches!(self, Self::Http | Self::ObjectStore | Self::VsiRemote)
-    }
-}
-
-fn is_valid_uri_scheme(scheme: &str) -> bool {
-    let mut bytes = scheme.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
-        return None;
-    }
-    let (head, tail) = s.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
-}
-
-fn classify_uri_scheme(uri: &str) -> Option<UriSchemeClass> {
-    let trimmed = uri.trim();
-    if let Some(rest) = trimmed.strip_prefix("/vsicurl/") {
-        return (strip_prefix_ignore_ascii_case(rest, "http://").is_some()
-            || strip_prefix_ignore_ascii_case(rest, "https://").is_some())
-        .then_some(UriSchemeClass::VsiRemote);
-    }
-    if trimmed.starts_with("/vsis3/")
-        || trimmed.starts_with("/vsigs/")
-        || trimmed.starts_with("/vsiaz/")
-    {
-        return Some(UriSchemeClass::VsiRemote);
-    }
-    let scheme_end = trimmed.find("://")?;
-    let scheme = &trimmed[..scheme_end];
-    if !is_valid_uri_scheme(scheme) {
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        Some(UriSchemeClass::Http)
-    } else if scheme.eq_ignore_ascii_case("s3")
-        || scheme.eq_ignore_ascii_case("gs")
-        || scheme.eq_ignore_ascii_case("az")
-        || scheme.eq_ignore_ascii_case("abfs")
-        || scheme.eq_ignore_ascii_case("abfss")
-    {
-        Some(UriSchemeClass::ObjectStore)
-    } else if scheme.eq_ignore_ascii_case("file") {
-        Some(UriSchemeClass::File)
-    } else {
-        Some(UriSchemeClass::Other)
-    }
-}
-
-/// Whether an href says where it is by itself: a URL or a GDAL `/vsi` path.
-pub(crate) fn href_is_absolute(href: &str) -> bool {
-    let trimmed = href.trim();
-    classify_uri_scheme(trimmed).is_some() || trimmed.starts_with("/vsi")
-}
-
-/// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
-/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`),
-/// matching URI schemes case-insensitively per RFC 3986.
-pub fn is_remote_uri(uri: &str) -> bool {
-    classify_uri_scheme(uri).is_some_and(UriSchemeClass::is_remote)
-}
-
-/// Classification of a valid `self_href` base for relative asset resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AssetBase<'a> {
-    /// `http://host[:port][/path]` or `https://host[:port][/path]` (case-insensitive scheme).
-    Http {
-        scheme: &'a str,
-        origin: &'a str,
-        path: &'a str,
-        query: Option<&'a str>,
-    },
-    /// Object-store or other scheme-with-authority URI (`s3://bucket[/key]`, `gs://...`,
-    /// `az://...`, `abfs://...`, `abfss://...`, `file://[host]/path`, etc.).
-    AuthorityUri {
-        origin: &'a str,
-        path: &'a str,
-        query: Option<&'a str>,
-        is_remote: bool,
-    },
-    /// Local filesystem path (`/dir/item.json`).
-    Filesystem {
-        path: &'a str,
-        query: Option<&'a str>,
-    },
-}
-
-impl AssetBase<'_> {
-    fn is_remote(&self) -> bool {
-        match self {
-            Self::Http { .. } => true,
-            Self::AuthorityUri { is_remote, .. } => *is_remote,
-            Self::Filesystem { .. } => false,
-        }
-    }
-}
+pub use cogzilla_raster::uri::is_remote_uri;
+pub(crate) use cogzilla_raster::uri::{
+    UriBase as AssetBase, classify_uri_base as classify_asset_base, href_is_absolute,
+    resolve_against_base,
+};
 
 /// Explicit state of an item's `self` link so absent `self` links are never confused with
 /// malformed remote `self` links (which must fail closed on relative/root-relative assets
@@ -457,68 +316,6 @@ pub(crate) enum SelfHrefState<'a> {
     InvalidRemote(&'a str),
     /// A non-remote `self` link that is not a valid base (e.g. `./relative.json`).
     InvalidLocal,
-}
-
-fn split_base_query_and_fragment(base: &str) -> (&str, Option<&str>) {
-    let without_frag = base.split('#').next().unwrap_or(base);
-    match without_frag.find('?') {
-        Some(at) => (&without_frag[..at], Some(&without_frag[at..])),
-        None => (without_frag, None),
-    }
-}
-
-fn classify_asset_base(raw: &str) -> Option<AssetBase<'_>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (base, query) = split_base_query_and_fragment(trimmed);
-    match classify_uri_scheme(trimmed) {
-        Some(UriSchemeClass::VsiRemote) => None,
-        Some(scheme_class) => {
-            let scheme_end = base.find("://")?;
-            let scheme = &base[..scheme_end];
-            let after_scheme = scheme_end + 3;
-            let rest = &base[after_scheme..];
-            let (origin, path) = match rest.find('/') {
-                Some(at) => (&base[..after_scheme + at], &rest[at..]),
-                None => (base, ""),
-            };
-            match scheme_class {
-                UriSchemeClass::Http => {
-                    if origin.len() == after_scheme {
-                        return None;
-                    }
-                    Some(AssetBase::Http { scheme, origin, path, query })
-                }
-                UriSchemeClass::ObjectStore | UriSchemeClass::Other => {
-                    if origin.len() == after_scheme {
-                        return None;
-                    }
-                    Some(AssetBase::AuthorityUri {
-                        origin,
-                        path,
-                        query,
-                        is_remote: scheme_class.is_remote(),
-                    })
-                }
-                UriSchemeClass::File => Some(AssetBase::AuthorityUri {
-                    origin,
-                    path,
-                    query,
-                    is_remote: false,
-                }),
-                UriSchemeClass::VsiRemote => unreachable!(),
-            }
-        }
-        None => {
-            if base.starts_with('/') && !base.starts_with("//") {
-                Some(AssetBase::Filesystem { path: base, query })
-            } else {
-                None
-            }
-        }
-    }
 }
 
 pub(crate) fn classify_self_href(self_href: Option<&str>) -> SelfHrefState<'_> {
@@ -542,66 +339,6 @@ pub(crate) fn parse_self_href(raw: Option<&str>) -> Option<String> {
         SelfHrefState::Valid(_) | SelfHrefState::InvalidRemote(_) => Some(raw.to_string()),
         SelfHrefState::Absent | SelfHrefState::InvalidLocal => None,
     }
-}
-
-/// RFC 3986 Section 5.2.4 `remove_dot_segments`, preserving significant empty path segments
-/// (e.g. `qa//mask.tif`).
-fn remove_dot_segments(mut input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    while !input.is_empty() {
-        if let Some(rest) = input.strip_prefix("../") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("./") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("/./") {
-            // Replace "/./" with "/" by slicing from the second slash.
-            input = &input[2..];
-            let _ = rest;
-        } else if input == "/." {
-            input = "/";
-        } else if input.starts_with("/../") {
-            input = &input[3..];
-            if let Some(idx) = output.rfind('/') {
-                output.truncate(idx);
-            } else {
-                output.clear();
-            }
-        } else if input == "/.." {
-            input = "/";
-            if let Some(idx) = output.rfind('/') {
-                output.truncate(idx);
-            } else {
-                output.clear();
-            }
-        } else if input == "." || input == ".." {
-            input = "";
-        } else {
-            let seg_end = if let Some(rest) = input.strip_prefix('/') {
-                rest.find('/').map(|i| i + 1).unwrap_or(input.len())
-            } else {
-                input.find('/').unwrap_or(input.len())
-            };
-            output.push_str(&input[..seg_end]);
-            input = &input[seg_end..];
-        }
-    }
-    output
-}
-
-/// Merge a non-empty relative or root-relative URI path against `base_path` and remove dot
-/// segments per RFC 3986 Sections 5.2.3 and 5.2.4, preserving empty path segments.
-fn resolve_uri_path(base_has_authority: bool, base_path: &str, href_path: &str) -> String {
-    if href_path.starts_with('/') {
-        return remove_dot_segments(href_path);
-    }
-    let merged = if base_has_authority && base_path.is_empty() {
-        format!("/{href_path}")
-    } else if let Some(idx) = base_path.rfind('/') {
-        format!("{}{href_path}", &base_path[..=idx])
-    } else {
-        href_path.to_string()
-    };
-    remove_dot_segments(&merged)
 }
 
 impl MosaicItem {
@@ -670,51 +407,7 @@ impl MosaicItem {
             SelfHrefState::Valid(base) => base,
             SelfHrefState::InvalidRemote(_) | SelfHrefState::InvalidLocal => return None,
         };
-        if href.starts_with("//") {
-            return match base_kind {
-                AssetBase::Http { scheme, .. } => Some(format!("{scheme}:{href}").into()),
-                AssetBase::AuthorityUri { .. } | AssetBase::Filesystem { .. } => None,
-            };
-        }
-        let (href_path, href_suffix) = match href.find(['?', '#']) {
-            Some(at) => (&href[..at], &href[at..]),
-            None => (href, ""),
-        };
-        if href_path.is_empty() {
-            // RFC 3986 Section 5.2.2: empty path (query-only `?q`, fragment-only `#f`, or `""`)
-            // resolves against the base resource itself, not its enclosing directory.
-            let suffix_with_base_query = |base_query: Option<&str>| {
-                if href_suffix.starts_with('?') {
-                    href_suffix.to_string()
-                } else if let Some(q) = base_query {
-                    format!("{q}{href_suffix}")
-                } else {
-                    href_suffix.to_string()
-                }
-            };
-            return match base_kind {
-                AssetBase::Http { origin, path, query, .. }
-                | AssetBase::AuthorityUri { origin, path, query, .. } => {
-                    let tail = suffix_with_base_query(query);
-                    Some(format!("{origin}{path}{tail}").into())
-                }
-                AssetBase::Filesystem { path, query } => {
-                    let tail = suffix_with_base_query(query);
-                    Some(format!("{path}{tail}").into())
-                }
-            };
-        }
-        match base_kind {
-            AssetBase::Http { origin, path, .. }
-            | AssetBase::AuthorityUri { origin, path, .. } => {
-                let normalized = resolve_uri_path(true, path, href_path);
-                Some(format!("{origin}{normalized}{href_suffix}").into())
-            }
-            AssetBase::Filesystem { path, .. } => {
-                let normalized = resolve_uri_path(false, path, href_path);
-                Some(format!("{normalized}{href_suffix}").into())
-            }
-        }
+        resolve_against_base(base_kind, href).map(Into::into)
     }
 
     /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote
@@ -1587,19 +1280,8 @@ impl PgStac {
     /// One item's full JSON, as pgSTAC's `get_item` returns it, or `None` when the collection
     /// has no item with that id.
     pub async fn get_item(&self, collection: &str, id: &str) -> Result<Option<Value>, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<Option<Value>, PgStacError> = async {
-            let stmt = client
-                .prepare_cached("SELECT get_item($1::text, $2::text)")
-                .await?;
-            let row = client.query_one(&stmt, &[&id, &collection]).await?;
-            let value: Option<Value> =
-                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-            Ok(value.filter(|v| !v.is_null()))
-        }
-        .await;
-        client.mark_clean();
-        res
+        self.query_json_opt("SELECT get_item($1::text, $2::text)", &[&id, &collection])
+            .await
     }
 
     /// [`Self::get_item`] behind the time-limited cache. Only items that exist are remembered.
@@ -1621,12 +1303,20 @@ impl PgStac {
 
     /// A collection's JSON, or `None` when pgSTAC has no collection with that id.
     pub async fn get_collection(&self, id: &str) -> Result<Option<Value>, PgStacError> {
+        self.query_json_opt("SELECT get_collection($1::text)", &[&id])
+            .await
+    }
+
+    /// The JSON in the one row `sql` answers, or `None` when it is SQL `NULL` or JSON `null`.
+    async fn query_json_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<Value>, PgStacError> {
         let mut client = self.client().await?;
         let res: Result<Option<Value>, PgStacError> = async {
-            let stmt = client
-                .prepare_cached("SELECT get_collection($1::text)")
-                .await?;
-            let row = client.query_one(&stmt, &[&id]).await?;
+            let stmt = client.prepare_cached(sql).await?;
+            let row = client.query_one(&stmt, params).await?;
             let value: Option<Value> =
                 row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
             Ok(value.filter(|v| !v.is_null()))
@@ -1634,6 +1324,19 @@ impl PgStac {
         .await;
         client.mark_clean();
         res
+    }
+
+    /// Whether `lookup` resolves to the lean lookup under this client's configured mode.
+    async fn use_lean(&self, lookup: Lookup) -> bool {
+        match lookup {
+            Lookup::Lean => true,
+            Lookup::Reference => false,
+            Lookup::Configured => match self.lean_mode {
+                LeanMode::On => true,
+                LeanMode::Off => false,
+                LeanMode::Auto => self.lean_checked().await,
+            },
+        }
     }
 
     /// Look a registered search up by its hash.
@@ -1851,16 +1554,7 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let lean = match lookup {
-            Lookup::Lean => true,
-            Lookup::Reference => false,
-            Lookup::Configured => match self.lean_mode {
-                LeanMode::On => true,
-                LeanMode::Off => false,
-                LeanMode::Auto => self.lean_checked().await,
-            },
-        };
-        if !lean {
+        if !self.use_lean(lookup).await {
             return self.items_for_search_geometry(geometry, search, limits).await;
         }
         let load = || async {
@@ -1917,16 +1611,7 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let lean = match lookup {
-            Lookup::Lean => true,
-            Lookup::Reference => false,
-            Lookup::Configured => match self.lean_mode {
-                LeanMode::On => true,
-                LeanMode::Off => false,
-                LeanMode::Auto => self.lean_checked().await,
-            },
-        };
-        if !lean {
+        if !self.use_lean(lookup).await {
             return self.items_for_geometry(geometry, search_hash, limits).await;
         }
         let load = || async {

@@ -22,7 +22,8 @@ use crate::gpu::GpuBackend;
 use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
 use crate::reader::json_to_band_stats;
 
-use super::cache::ZarrCaches;
+use super::cache::{ZarrCaches, ZarrSourceRevision};
+use super::ctx::ZarrVarCtx;
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{
@@ -30,11 +31,12 @@ use super::grid_plan::{
     zoom_range_for_zarr_geo,
 };
 use super::render::{
-    ZarrNonSpatialSliceParams, effective_zarr_nodata, resolve_non_spatial_slices_parts,
+    ZarrBandSelection, ZarrNonSpatialSliceParams, effective_zarr_nodata,
+    resolve_non_spatial_slices_parts,
 };
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
-use super::zonal::{ZarrAssetMaskStatsParams, compute_zarr_mask_stats_for_asset};
+use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
 #[derive(Debug, Clone)]
@@ -151,8 +153,8 @@ pub struct OpenedZarrAsset<S: ByteStore> {
     pub caches: Arc<ZarrCaches>,
     /// Original store URL or URI passed at open time.
     pub store_url: String,
-    /// Cache validator key (e.g. Icechunk snapshot ID or store ETag/version) for cache invalidation.
-    pub validator: String,
+    /// Typed source revision (Icechunk snapshot, mutable root + generation, etc.) for cache invalidation.
+    pub revision: ZarrSourceRevision,
     /// Relative path prefix of the selected array inside the Zarr store.
     pub store_prefix: String,
     /// Optional Zarr group path within the store hierarchy (`None` for the root group).
@@ -183,7 +185,7 @@ impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenedZarrAsset")
             .field("store_url", &self.store_url)
-            .field("validator", &self.validator)
+            .field("revision", &self.revision)
             .field("store_prefix", &self.store_prefix)
             .field("group_path", &self.group_path)
             .field("variable", &self.variable)
@@ -260,7 +262,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         cube_vars_hint,
         require_pinned,
     } = *opts;
-    let (adapter, mut hierarchy, validator) = open_store_and_hierarchy_url(store, caches, href)
+    let (adapter, mut hierarchy, revision) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;
     if hierarchy.is_unlistable()
@@ -306,7 +308,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
     let geo = caches
         .resolve_geo_cached(&super::cache::ZarrGeoResolveParams {
             url: Some(href),
-            validator: &validator,
+            revision: &revision,
             store: &adapter,
             group: &group,
             group_path: group_hint,
@@ -342,7 +344,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         store: adapter,
         caches: Arc::clone(caches),
         store_url: href.to_string(),
-        validator,
+        revision,
         store_prefix: sel_var.store_prefix,
         group_path: group_hint.map(str::to_string),
         variable: sel_var.name,
@@ -731,23 +733,26 @@ pub async fn compute_zarr_polygon_stats<S: ZarrByteStore>(
     nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
-    compute_zarr_mask_stats_for_asset(&ZarrAssetMaskStatsParams {
-        gpu_backend: gpu,
-        stats,
-        caches: &z.caches,
-        store: &z.store,
-        store_prefix: &z.store_prefix,
-        var_name: &z.variable,
-        meta: &z.meta,
-        dims: &z.dims,
-        geo: &z.geo,
-        pinned: &z.pinned,
-        mask,
-        area_weighted,
-        unscale,
-        nodata: nodata_override,
-        opts,
-    })
+    let sel_var = z.selected_variable();
+    let single = [("b1".to_string(), ZarrBandSelection::Single(z.pinned.clone()))];
+    compute_zarr_mask_stats_bands_with_ctx(
+        ZarrVarCtx::new(&z.store, &z.caches, &sel_var),
+        &ZarrMaskStatsRequest {
+            gpu_backend: gpu,
+            stats,
+            geo: &z.geo,
+            mask,
+            area_weighted,
+            unscale,
+            nodata: nodata_override,
+            opts,
+            empty_if_outside: false,
+            temporal_gpu: gpu.and_then(GpuBackend::temporal_cube_gpu),
+        },
+        &z.caps,
+        &single,
+        None,
+    )
     .await
     .map_err(zarr_err_to_tiler_err)
 }
@@ -802,96 +807,40 @@ mod tests {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
 
-        fn f64_le(vals: &[f64]) -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        fn insert_fixture(
+            mem: &MemoryByteStore,
+            base: &str,
+            builder: cogzilla_zarr::fixture::ZarrFixtureBuilder,
+        ) {
+            for (k, v) in builder.build_files() {
+                mem.insert(format!("{base}/{k}"), v);
+            }
         }
 
         fn insert_2d_multi_var_store(mem: &MemoryByteStore, base: &str) {
-            let zmeta = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": {
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "x/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": {
-                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                    },
-                    "temp/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["y", "x"],
-                        "valid_min": 0.0,
-                        "valid_max": 200.0
-                    },
-                    "scaled/.zarray": {
-                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "scaled/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["y", "x"],
-                        "scale_factor": 0.5,
-                        "add_offset": 100.0
-                    }
-                }
-            });
-            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-            mem.insert(format!("{base}/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5]));
-            mem.insert(format!("{base}/y/0"), f64_le(&[3.5, 2.5, 1.5, 0.5]));
             let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 10.0).collect();
-            mem.insert(format!("{base}/temp/0.0"), f32_le(&grid));
-            mem.insert(format!("{base}/scaled/0.0"), f32_le(&grid));
+            let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+                .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"valid_min": 0.0, "valid_max": 200.0}))
+                .chunk("temp", &[0, 0], f32_le(&grid))
+                .array_meta("scaled", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!(null), json!({"scale_factor": 0.5, "add_offset": 100.0}))
+                .chunk("scaled", &[0, 0], f32_le(&grid));
+            insert_fixture(mem, base, b);
         }
 
         fn insert_3d_single_var_store(mem: &MemoryByteStore, base: &str) {
-            let zmeta = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": {
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "time/.zarray": {
-                        "zarr_format": 2, "shape": [3], "chunks": [3],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "time/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["time"],
-                        "units": "days since 2024-01-01"
-                    },
-                    "x/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": {
-                        "zarr_format": 2, "shape": [4], "chunks": [4],
-                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                    },
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": {
-                        "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
-                        "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                    },
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-                }
-            });
-            mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-            mem.insert(format!("{base}/time/0"), f64_le(&[0.0, 1.0, 2.0]));
-            mem.insert(format!("{base}/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5]));
-            mem.insert(format!("{base}/y/0"), f64_le(&[3.5, 2.5, 1.5, 0.5]));
             let mut vals = Vec::with_capacity(48);
             for t in 0..3 {
-                for _ in 0..16 {
-                    vals.push(100.0 * (t as f32 + 1.0));
-                }
+                vals.extend(std::iter::repeat_n(100.0 * (t as f32 + 1.0), 16));
             }
-            mem.insert(format!("{base}/temp/0.0.0"), f32_le(&vals));
+            let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .coord_f64("time", &[0.0, 1.0, 2.0], json!({"units": "days since 2024-01-01"}))
+                .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+                .array_meta("temp", &[3, 4, 4], &[3, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+                .chunk("temp", &[0, 0, 0], f32_le(&vals));
+            insert_fixture(mem, base, b);
         }
 
         #[tokio::test]

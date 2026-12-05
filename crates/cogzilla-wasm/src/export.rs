@@ -17,10 +17,9 @@ use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
-    DatasetReader, GeoBox, InMemoryCatalog, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog,
-    OutputFormat, Predictor, RasterBuffer, RasterMask, RasterPlanes, RasterStorage, ReadOpts,
-    RenderPlan, RenderStyle, SampleType, SceneEntry, TilerOutputFormat, encode_raster_buffer,
-    wgs84_bbox_to_3857,
+    DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, Predictor, RasterBuffer,
+    RasterMask, RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
+    SampleType, TilerOutputFormat, encode_raster_buffer,
 };
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -383,68 +382,23 @@ fn parse_sample_type(dtype: &str) -> Result<SampleType, WasmError> {
 }
 
 fn bytes_to_raster_planes(raw: &[u8], sample_type: SampleType, expected_samples: usize) -> Result<RasterPlanes, WasmError> {
-    let elem_bytes = match sample_type {
-        SampleType::Uint8 | SampleType::Int8 => 1,
-        SampleType::Uint16 | SampleType::Int16 => 2,
-        SampleType::Uint32 | SampleType::Int32 | SampleType::Float32 => 4,
-        SampleType::Float64 => 8,
-        other => {
-            return Err(WasmError::unsupported(format!(
-                "unsupported GeoTIFF encode dtype {other:?}"
-            )));
-        }
-    };
-    let expected_bytes = expected_samples
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| WasmError::bad_request("raster buffer byte size overflow"))?;
-    if raw.len() != expected_bytes {
-        return Err(WasmError::bad_request(format!(
-            "buffer byte length mismatch: expected {expected_bytes} bytes for {expected_samples} {:?} samples, got {}",
-            sample_type,
-            raw.len()
+    if !matches!(
+        sample_type,
+        SampleType::Uint8
+            | SampleType::Int8
+            | SampleType::Uint16
+            | SampleType::Int16
+            | SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Float32
+            | SampleType::Float64
+    ) {
+        return Err(WasmError::unsupported(format!(
+            "unsupported GeoTIFF encode dtype {sample_type:?}"
         )));
     }
-    Ok(match sample_type {
-        SampleType::Uint8 => RasterPlanes::U8(raw.to_vec()),
-        SampleType::Int8 => RasterPlanes::I8(raw.iter().map(|&b| b as i8).collect()),
-        SampleType::Uint16 => RasterPlanes::U16(
-            raw.chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        ),
-        SampleType::Int16 => RasterPlanes::I16(
-            raw.chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        ),
-        SampleType::Uint32 => RasterPlanes::U32(
-            raw.chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
-        SampleType::Int32 => RasterPlanes::I32(
-            raw.chunks_exact(4)
-                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
-        SampleType::Float32 => {
-            let mut slab = AlignedF32Slab::new_uninit(expected_samples);
-            for (dst, chunk) in slab.as_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
-                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            RasterPlanes::F32(slab)
-        }
-        SampleType::Float64 => RasterPlanes::F64(
-            raw.chunks_exact(8)
-                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect(),
-        ),
-        other => {
-            return Err(WasmError::unsupported(format!(
-                "unsupported GeoTIFF encode dtype {other:?}"
-            )));
-        }
-    })
+    RasterPlanes::from_le_bytes(raw, sample_type, expected_samples)
+        .map_err(|e| WasmError::bad_request(e.to_string()))
 }
 
 /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes) into a lossless,
@@ -545,31 +499,72 @@ pub fn encode_cog_buffer(
         band_meta,
     };
 
+    encode_geotiff_buffer(&buf, gt_opts, return_mask)
+}
+
+fn encode_geotiff_buffer(
+    buf: &RasterBuffer,
+    gt_opts: GeoTiffWriteOptions,
+    return_mask: bool,
+) -> Result<Bytes, WasmError> {
     let mut plan = RenderPlan::new(
         RenderStyle::MultiBand {
-            bands_1based: (1..=spec.bands).collect(),
+            bands_1based: (1..=buf.bands().max(1) as u16).collect(),
         },
         TilerOutputFormat::GeoTiff(gt_opts),
     );
     plan.return_mask = return_mask;
-    let encoded = encode_raster_buffer(&buf, &plan).map_err(WasmError::from)?;
-    Ok(encoded.bytes)
+    Ok(encode_raster_buffer(buf, &plan).map_err(WasmError::from)?.bytes)
+}
+
+fn build_derived_raw_f32_plan(
+    render: &RenderOptions,
+    band_count: u16,
+    asset_count: usize,
+) -> Result<RenderPlan, WasmError> {
+    let mut plan =
+        build_render_plan(render, band_count, asset_count).map_err(WasmError::bad_request)?;
+    plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
+    plan.return_mask = false;
+    Ok(plan)
+}
+
+fn build_crop_read_opts(req: &CogExportRequest, cog: &OpenedCog, resample: ResampleMode) -> ReadOpts {
+    ReadOpts {
+        bands: BandSelection::Indices(resolve_export_bands(req, cog)),
+        resample,
+        nodata_override: req.render.nodata,
+        unscale: req.render.unscale,
+        return_mask: true,
+        ..ReadOpts::default()
+    }
+}
+
+fn finish_crop_export(
+    mut buf: RasterBuffer,
+    req: &CogExportRequest,
+    gt_opts: GeoTiffWriteOptions,
+    retype_to: Option<SampleType>,
+    on_progress: &mut impl FnMut(&'static str, f32),
+) -> Result<Bytes, WasmError> {
+    reconcile_crop_nodata(&mut buf, req.render.nodata, req.render.unscale);
+    let buf = match retype_to {
+        Some(target) => retype_buffer_to_sample_type(buf, target),
+        None => buf,
+    };
+    on_progress("encoding", 0.85);
+    let return_mask = req.include_mask.unwrap_or(!buf.mask.is_all_valid());
+    let bytes = encode_geotiff_buffer(&buf, gt_opts, return_mask)?;
+    on_progress("done", 1.0);
+    Ok(bytes)
 }
 
 /// Convert a resampled `RasterBuffer` (typically `F32` from `CogReader::read`) back to the
 /// source's native `SampleType` for plain crops (`#1872`), preserving `nodata` on masked pixels.
 fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> RasterBuffer {
-    if matches!(
-        (&buf.storage, target),
-        (RasterStorage::ContiguousChw { data: RasterPlanes::U8(_), .. }, SampleType::Uint8)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I8(_), .. }, SampleType::Int8)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::U16(_), .. }, SampleType::Uint16)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I16(_), .. }, SampleType::Int16)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::U32(_), .. }, SampleType::Uint32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I32(_), .. }, SampleType::Int32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::F32(_), .. }, SampleType::Float32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::F64(_), .. }, SampleType::Float64)
-    ) {
+    if let RasterStorage::ContiguousChw { ref data, .. } = buf.storage
+        && data.sample_type() == target
+    {
         return buf;
     }
 
@@ -718,18 +713,35 @@ fn encode_derived_raw_f32_cog(
         mask,
         band_meta,
     };
-    let mut plan = RenderPlan::new(
-        RenderStyle::MultiBand {
-            bands_1based: (1..=bands as u16).collect(),
-        },
-        TilerOutputFormat::GeoTiff(gt_opts),
-    );
-    plan.return_mask = include_mask.unwrap_or(has_masked);
-    let encoded = encode_raster_buffer(&buf, &plan).map_err(WasmError::from)?;
-    Ok(encoded.bytes)
+    encode_geotiff_buffer(&buf, gt_opts, include_mask.unwrap_or(has_masked))
+}
+
+fn finish_derived_export(
+    raw_f32: &[u8],
+    geobox: GeoBox,
+    include_mask: Option<bool>,
+    gt_opts: GeoTiffWriteOptions,
+    on_progress: &mut impl FnMut(&'static str, f32),
+) -> Result<Bytes, WasmError> {
+    on_progress("encoding", 0.85);
+    let bytes = encode_derived_raw_f32_cog(raw_f32, geobox, include_mask, gt_opts)?;
+    on_progress("done", 1.0);
+    Ok(bytes)
 }
 
 impl WasmEngine {
+    async fn open_export_cogs(
+        &self,
+        url: &str,
+        extra_urls: &[String],
+    ) -> Result<(Vec<String>, Vec<Arc<OpenedCog>>), WasmError> {
+        let resolved_urls = self.resolve_urls(url, extra_urls);
+        let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u)))
+            .await
+            .map_err(WasmError::from)?;
+        Ok((resolved_urls, cogs))
+    }
+
     /// Export a selected area of a local or remote COG (plain crop preserving native dtype,
     /// derived expression/DEM/SAR product, or multi-scene mosaic) as a lossless, tiled Cloud
     /// Optimized GeoTIFF with internal overviews (`#1872`).
@@ -762,135 +774,56 @@ impl WasmEngine {
         if let Some(method) = pixel_selection
             && !req.render.extra_urls.is_empty()
         {
-            let mut all_urls = Vec::with_capacity(1 + req.render.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(req.render.extra_urls.iter().cloned());
-            let resolved_urls: Vec<String> = all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-
-            let opened_cogs: Vec<Arc<OpenedCog>> =
-                try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u)))
-                    .await
-                    .map_err(WasmError::from)?;
+            let (resolved_urls, opened_cogs) =
+                self.open_export_cogs(url, &req.render.extra_urls).await?;
             let primary = opened_cogs
                 .first()
                 .ok_or_else(|| WasmError::bad_request("mosaic export requires at least one URL"))?;
             let geobox = resolve_export_geobox(primary, req)?;
 
             on_progress("reading", 0.45);
-            let total = opened_cogs.len();
-            let entries: Vec<SceneEntry> = resolved_urls
-                .iter()
-                .zip(opened_cogs.iter())
-                .enumerate()
-                .map(|(i, (uri, cog))| {
-                    let reader = CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog));
-                    let bbox_3857 = wgs84_bbox_to_3857(reader.info().bounds_wgs84);
-                    SceneEntry {
-                        uri: uri.clone(),
-                        bbox_3857,
-                        priority: (total - i) as i64,
-                    }
-                })
-                .collect();
-
-            let catalog = Arc::new(InMemoryCatalog::new(entries));
-            let query = MosaicQuery {
-                pixel_selection: method,
-                max_scenes: total.max(1),
-                ..MosaicQuery::default()
-            };
-            let mosaic = MosaicReader::new(Arc::clone(&self.ctx), catalog, query);
+            let mosaic = self.build_mosaic_reader(&resolved_urls, &opened_cogs, method);
             if is_derived_product(&req.render) {
-                let band_count = primary.index.full_res().samples_per_pixel;
-                let mut plan =
-                    build_render_plan(&req.render, band_count, 1).map_err(WasmError::bad_request)?;
-                plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
-                plan.return_mask = false;
-                let raw = mosaic.render(&geobox, &plan).await.map_err(WasmError::from)?;
-                on_progress("encoding", 0.85);
-                let bytes = encode_derived_raw_f32_cog(
-                    &raw.bytes,
-                    geobox,
-                    req.include_mask,
-                    gt_opts,
+                let plan = build_derived_raw_f32_plan(
+                    &req.render,
+                    primary.index.full_res().samples_per_pixel,
+                    1,
                 )?;
-                on_progress("done", 1.0);
-                return Ok(bytes);
+                let raw = mosaic.render(&geobox, &plan).await.map_err(WasmError::from)?;
+                return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
             }
 
-            let bands = BandSelection::Indices(resolve_export_bands(req, primary));
-            let read_opts = ReadOpts {
-                bands,
-                resample,
-                nodata_override: req.render.nodata,
-                unscale: req.render.unscale,
-                return_mask: true,
-                ..ReadOpts::default()
-            };
-            let mut buf = mosaic.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
-            reconcile_crop_nodata(&mut buf, req.render.nodata, req.render.unscale);
+            let read_opts = build_crop_read_opts(req, primary, resample);
+            let buf = mosaic.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
             let primary_st = primary.index.full_res().sample_type;
             let uniform_int_dtype = !req.render.unscale
-                && opened_cogs
-                    .iter()
-                    .all(|c| c.index.full_res().sample_type == primary_st)
+                && opened_cogs.iter().all(|c| c.index.full_res().sample_type == primary_st)
                 && matches!(
                     req.render.pixel_selection.as_deref().map(str::to_ascii_lowercase).as_deref(),
                     Some("first" | "last" | "lowest" | "highest")
                 );
-            let buf = if uniform_int_dtype {
-                retype_buffer_to_sample_type(buf, primary_st)
-            } else {
-                buf
-            };
-            on_progress("encoding", 0.85);
-            let mut plan = RenderPlan::new(
-                RenderStyle::MultiBand {
-                    bands_1based: (1..=buf.bands().max(1) as u16).collect(),
-                },
-                TilerOutputFormat::GeoTiff(gt_opts),
-            );
-            plan.return_mask = req.include_mask.unwrap_or(!buf.mask.is_all_valid());
-            let encoded = encode_raster_buffer(&buf, &plan).map_err(WasmError::from)?;
-            on_progress("done", 1.0);
-            return Ok(encoded.bytes);
+            return finish_crop_export(buf, req, gt_opts, uniform_int_dtype.then_some(primary_st), &mut on_progress);
         }
 
         // 2. Multi-COG derived expression / `sar_rgb` export (`extra_urls` without `pixel_selection`).
         if !req.render.extra_urls.is_empty() {
-            let mut all_urls = Vec::with_capacity(1 + req.render.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(req.render.extra_urls.iter().cloned());
-            let resolved_urls: Vec<String> = all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-
-            let cogs: Vec<Arc<OpenedCog>> =
-                try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u)))
-                    .await
-                    .map_err(WasmError::from)?;
+            let (_, cogs) = self.open_export_cogs(url, &req.render.extra_urls).await?;
             let primary = cogs
                 .first()
                 .ok_or_else(|| WasmError::bad_request("multi-COG export requires at least one URL"))?;
             let geobox = resolve_export_geobox(primary, req)?;
 
             on_progress("reading", 0.45);
-            let band_count = primary.index.full_res().samples_per_pixel;
-            let mut plan = build_render_plan(&req.render, band_count, cogs.len())
-                .map_err(WasmError::bad_request)?;
-            plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
-            plan.return_mask = false;
+            let plan = build_derived_raw_f32_plan(
+                &req.render,
+                primary.index.full_res().samples_per_pixel,
+                cogs.len(),
+            )?;
             let raw = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
                 .render(&geobox, &plan)
                 .await
                 .map_err(WasmError::from)?;
-            on_progress("encoding", 0.85);
-            let bytes = encode_derived_raw_f32_cog(
-                &raw.bytes,
-                geobox,
-                req.include_mask,
-                gt_opts,
-            )?;
-            on_progress("done", 1.0);
-            return Ok(bytes);
+            return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
         }
 
         // 3. Single-COG path: plain crop (preserving native dtype) vs derived calculation.
@@ -902,51 +835,16 @@ impl WasmEngine {
 
         on_progress("reading", 0.45);
         if is_derived_product(&req.render) {
-            let info = reader.info();
-            let mut plan =
-                build_render_plan(&req.render, info.band_count, 1).map_err(WasmError::bad_request)?;
-            plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
-            plan.return_mask = false;
+            let plan = build_derived_raw_f32_plan(&req.render, reader.info().band_count, 1)?;
             let raw = reader.render(&geobox, &plan).await.map_err(WasmError::from)?;
-            on_progress("encoding", 0.85);
-            let bytes = encode_derived_raw_f32_cog(
-                &raw.bytes,
-                geobox,
-                req.include_mask,
-                gt_opts,
-            )?;
-            on_progress("done", 1.0);
-            return Ok(bytes);
+            return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
         }
 
         // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).
-        let bands = BandSelection::Indices(resolve_export_bands(req, &reader.cog));
-        let read_opts = ReadOpts {
-            bands,
-            resample,
-            nodata_override: req.render.nodata,
-            unscale: req.render.unscale,
-            return_mask: true,
-            ..ReadOpts::default()
-        };
-        let mut buf = reader.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
-        reconcile_crop_nodata(&mut buf, req.render.nodata, req.render.unscale);
-        let buf = if !req.render.unscale {
-            retype_buffer_to_sample_type(buf, reader.cog.index.full_res().sample_type)
-        } else {
-            buf
-        };
-        on_progress("encoding", 0.85);
-        let mut plan = RenderPlan::new(
-            RenderStyle::MultiBand {
-                bands_1based: (1..=buf.bands().max(1) as u16).collect(),
-            },
-            TilerOutputFormat::GeoTiff(gt_opts),
-        );
-        plan.return_mask = req.include_mask.unwrap_or(!buf.mask.is_all_valid());
-        let encoded = encode_raster_buffer(&buf, &plan).map_err(WasmError::from)?;
-        on_progress("done", 1.0);
-        Ok(encoded.bytes)
+        let read_opts = build_crop_read_opts(req, &reader.cog, resample);
+        let buf = reader.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
+        let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
+        finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress)
     }
 }
 

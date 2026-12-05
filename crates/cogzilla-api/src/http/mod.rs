@@ -36,10 +36,11 @@ mod request_helpers;
 mod responses;
 mod router;
 mod stac;
-mod stac_helpers;
 mod statistics;
 mod wms;
 pub(crate) mod zarr;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -185,6 +186,8 @@ pub(super) struct RequestCtx<'a> {
     pub(super) engine: &'a Arc<TileEngine>,
     pub(super) path: &'a str,
     pub(super) raw_query: &'a str,
+    #[cfg(feature = "pgstac")]
+    pub(super) query_pairs: &'a [(String, String)],
     pub(super) host: &'a str,
     pub(super) forwarded_prefix: &'a str,
     pub(super) if_none_match: Option<&'a str>,

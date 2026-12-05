@@ -5,13 +5,15 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::png_fast::{encode_filtered_png, encode_indexed_png, filter_sub_u8_row};
+use crate::png_fast::{encode_indexed_png, filter_sub_u8_row};
 use crate::source::BandSource;
 
-use super::single_band::encode_single_band_rows_with_scratch;
+use super::single_band::{
+    encode_opaque_filtered_png, encode_opaque_u8_index_rows, encode_single_band_rows_with_scratch,
+};
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
-    bilinear_row_flat_dispatch, build_plte_nodata, build_plte_opaque, coord_plan_scale,
+    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale,
     empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row,
     for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic,
     sample_general_unwidened, sample_kernel_widened, sample_nearest,
@@ -306,12 +308,7 @@ pub fn render_terrain_tile<const N: usize>(
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             super::rgb::encode_rgb_f32_planes(plan, |u, v| {
-                let elev = sample_px(u, v);
-                if elev.is_nan() {
-                    missing_planes
-                } else {
-                    encode_px(elev).map(f32::from)
-                }
+                terrain_sample_f32(algorithm, sample_px(u, v), 255, missing_planes)
             })
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
@@ -385,17 +382,13 @@ pub fn render_terrain_tile<const N: usize>(
                     });
                 } else {
                     for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let elev = sample_px(u, v);
                         let off = px * 4;
-                        if elev.is_nan() {
-                            row_rgba[off..off + 4].copy_from_slice(&missing);
-                        } else {
-                            let [r, g, b] = encode_px(elev);
-                            row_rgba[off] = r;
-                            row_rgba[off + 1] = g;
-                            row_rgba[off + 2] = b;
-                            row_rgba[off + 3] = 255;
-                        }
+                        row_rgba[off..off + 4].copy_from_slice(&terrain_sample_rgba(
+                            algorithm,
+                            sample_px(u, v),
+                            255,
+                            missing,
+                        ));
                     });
                 }
             })
@@ -1086,12 +1079,17 @@ pub fn eval_dem_stencil(
     let gy = dem_gradient(n, z_c, s);
 
     match alg {
+        // Plain hillshade keeps an arm of its own with a literal `multidirectional = false`: in
+        // the shared arm, the runtime flag cost hillshade over DEMs with nodata 5-15% (#2061).
         DemAlgorithm::Hillshade {
+            azimuth_deg,
             altitude_deg,
             z_factor,
-            ..
+        } => {
+            let (dot, _) = hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
+            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
-        | DemAlgorithm::MultidirectionalHillshade {
+        DemAlgorithm::MultidirectionalHillshade {
             altitude_deg,
             z_factor,
         }
@@ -1101,12 +1099,10 @@ pub fn eval_dem_stencil(
             ..
         } => {
             let (az, multi) = match alg {
-                DemAlgorithm::Hillshade { azimuth_deg, .. } => (azimuth_deg, false),
-                DemAlgorithm::MultidirectionalHillshade { .. } => (0.0, true),
                 DemAlgorithm::ShadedRelief { azimuth_deg, multidirectional, .. } => {
                     (azimuth_deg, multidirectional)
                 }
-                _ => unreachable!(),
+                _ => (0.0, true),
             };
             let (dot, _) = hillshade_dot_from_grad(gx, gy, az, altitude_deg, z_factor, multi);
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
@@ -1819,8 +1815,9 @@ pub struct DemPlaneGrid {
 /// Evaluate any scalar [`DemAlgorithm`] (horizon, windowed TPI + optional normalization, or 3x3
 /// stencil) over a padded `(w + 2*halo) x (h + 2*halo)` elevation plane.
 ///
-/// Uses unchecked ring indexing when `grid.halo >= 1` and bounds-checked edge clamping when
-/// `grid.halo == 0` (automatically NaN-padding for windowed TPI `radius > 1`).
+/// Uses unchecked ring indexing when `grid.halo >= 1` and treats out-of-bounds neighbors as `NaN`
+/// when `grid.halo == 0` (automatically re-padding with `NaN` as needed for windowed TPI
+/// `radius > 1` while preserving up to `min(halo, radius)` existing border rings).
 pub fn eval_dem_scalar_plane(
     padded: &[f32],
     grid: DemPlaneGrid,
@@ -1850,11 +1847,15 @@ pub fn eval_dem_scalar_plane(
             let rw = w + 2 * halo;
             let (pad_w, pad_h) = (w + 2 * r, h + 2 * r);
             let mut re_padded = vec![f32::NAN; pad_w * pad_h];
-            for row in 0..h {
-                for col in 0..w {
-                    re_padded[(row + r) * pad_w + (col + r)] =
-                        padded[(row + halo) * rw + (col + halo)];
-                }
+            let k = halo.min(r);
+            let copy_w = w + 2 * k;
+            let copy_h = h + 2 * k;
+            let src_off = halo - k;
+            let dst_off = r - k;
+            for row in 0..copy_h {
+                let s = (row + src_off) * rw + src_off;
+                let d = (row + dst_off) * pad_w + dst_off;
+                re_padded[d..d + copy_w].copy_from_slice(&padded[s..s + copy_w]);
             }
             eval_tpi_windowed(&re_padded, w, h, r)
         };
@@ -1984,27 +1985,84 @@ pub fn eval_shaded_relief_plane_rgba(
     grid: DemPlaneGrid,
     style: ShadedReliefStyle<'_>,
 ) -> Vec<u8> {
-    let pixels = eval_shaded_relief_plane(padded, grid, style);
-    let mut rgba = Vec::with_capacity(pixels.len() * 4);
-    for px in pixels {
-        rgba.extend_from_slice(&px);
+    eval_shaded_relief_plane(padded, grid, style).into_flattened()
+}
+
+/// Encode one elevation sample as `[r, g, b, a]` for Terrain-RGB / Terrarium / Contours,
+/// returning `missing` when `alpha == 0` or `elevation` is non-finite.
+#[inline(always)]
+pub fn terrain_sample_rgba(
+    alg: DemAlgorithm,
+    elevation: f32,
+    alpha: u8,
+    missing: [u8; 4],
+) -> [u8; 4] {
+    if alpha != 0 && elevation.is_finite() {
+        let [r, g, b] = encode_terrain_pixel(alg, elevation);
+        [r, g, b, alpha]
+    } else {
+        missing
     }
-    rgba
+}
+
+/// Encode one elevation sample as three `f32` channel values for Terrain-RGB / Terrarium /
+/// Contours, returning `missing` when `alpha == 0` or `elevation` is non-finite.
+#[inline(always)]
+pub fn terrain_sample_f32(
+    alg: DemAlgorithm,
+    elevation: f32,
+    alpha: u8,
+    missing: [f32; 3],
+) -> [f32; 3] {
+    if alpha != 0 && elevation.is_finite() {
+        encode_terrain_pixel(alg, elevation).map(f32::from)
+    } else {
+        missing
+    }
+}
+
+/// Encode a scalar elevation plane into an existing packed `plane.len() * 4` RGBA byte buffer.
+///
+/// When `alpha` is `Some`, each pixel preserves its input alpha and `alpha == 0` is treated as
+/// missing; when `None`, valid pixels are written with alpha `255`. Missing pixels are written
+/// verbatim as `missing`.
+pub fn write_terrain_plane_rgba(
+    dst: &mut [u8],
+    plane: &[f32],
+    alpha: Option<&[u8]>,
+    alg: DemAlgorithm,
+    missing: [u8; 4],
+) {
+    assert_eq!(
+        dst.len(),
+        plane.len() * 4,
+        "write_terrain_plane_rgba: dst len {} != plane.len() * 4 ({})",
+        dst.len(),
+        plane.len() * 4,
+    );
+    if let Some(a) = alpha {
+        assert_eq!(
+            a.len(),
+            plane.len(),
+            "write_terrain_plane_rgba: alpha len {} != plane len {}",
+            a.len(),
+            plane.len(),
+        );
+        for ((out, &val), &al) in dst.chunks_exact_mut(4).zip(plane).zip(a) {
+            out.copy_from_slice(&terrain_sample_rgba(alg, val, al, missing));
+        }
+    } else {
+        for (out, &val) in dst.chunks_exact_mut(4).zip(plane) {
+            out.copy_from_slice(&terrain_sample_rgba(alg, val, 255, missing));
+        }
+    }
 }
 
 /// Encode a scalar elevation plane into a packed `plane.len() * 4` Terrain-RGB / Terrarium RGBA
 /// byte buffer, applying [`terrain_missing_rgba`] for non-finite samples when configured.
 pub fn encode_terrain_plane_rgba(plane: &[f32], alg: DemAlgorithm) -> Vec<u8> {
-    let fill = terrain_missing_rgba(alg);
-    let mut rgba = Vec::with_capacity(plane.len() * 4);
-    for &val in plane {
-        if val.is_finite() {
-            let [r, g, b] = encode_terrain_pixel(alg, val);
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        } else {
-            rgba.extend_from_slice(&fill);
-        }
-    }
+    let mut rgba = vec![0u8; plane.len() * 4];
+    write_terrain_plane_rgba(&mut rgba, plane, None, alg, terrain_missing_rgba(alg));
     rgba
 }
 
@@ -2066,12 +2124,7 @@ where
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
     }
     if !has_nodata && is_opaque_dem {
-        if is_gray {
-            encode_filtered_png(N as u32, N as u32, 0, &img_buf[..total])
-        } else {
-            let plte = build_plte_opaque(lut);
-            encode_indexed_png(N as u32, N as u32, plte, None, &img_buf[..total])
-        }
+        encode_opaque_filtered_png(N as u32, N as u32, style.colormap, &img_buf[..total])
     } else if is_opaque_dem && has_nodata {
         encode_single_band_rows_with_scratch::<N, false>(style, img_buf, row_buf, |py, row_f32| {
             for px in 0..N {
@@ -2311,38 +2364,28 @@ pub fn render_dem_algorithm<const N: usize>(
         {
             let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
             let min_val = style.rescale_min;
-            let lut = style.colormap.lut();
-            let stride = 1 + N;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N {
-                sc.row_buf.resize(N, 0);
-            }
-            for py in 0..N {
-                let r0 = py * pad;
-                let r1 = (py + 1) * pad;
-                let r2 = (py + 2) * pad;
-                let row_idx = &mut sc.row_buf[..N];
-                eval_hillshade_row_clean::<N>(
-                    [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
-                    HillshadeRowParams {
-                        azimuth_deg,
-                        altitude_deg,
-                        z_factor,
-                        inv_range,
-                        min_val,
-                    },
-                    row_idx,
-                );
-                filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                return encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total]);
-            }
-            let plte = build_plte_opaque(lut);
-            return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
+            let params = HillshadeRowParams {
+                azimuth_deg,
+                altitude_deg,
+                z_factor,
+                inv_range,
+                min_val,
+            };
+            return encode_opaque_u8_index_rows::<N>(
+                style,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                |py, row_idx| {
+                    let r0 = py * pad;
+                    let r1 = (py + 1) * pad;
+                    let r2 = (py + 2) * pad;
+                    eval_hillshade_row_clean::<N>(
+                        [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
+                        params,
+                        row_idx,
+                    );
+                },
+            );
         }
 
         if alg.is_horizon() {
@@ -2527,6 +2570,253 @@ mod oklab_lut_tests {
                     "multidirectional={multidirectional} blend={blend}: max channel diff {max_err} > 1 LSB"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dem_plane_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_plane_halo_edges() {
+        let alg = DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: None,
+            normalize: false,
+        };
+        let g0 = DemPlaneGrid { w: 2, h: 1, halo: 0, dx_m: 1.0, dy_m: 1.0 };
+        let out_h0 = eval_dem_scalar_plane(&[2.0, 8.0], g0, alg);
+        assert_eq!(out_h0, vec![-6.0, 6.0]);
+
+        let g1 = DemPlaneGrid { w: 2, h: 1, halo: 1, dx_m: 1.0, dy_m: 1.0 };
+        let nan_border = [
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            f32::NAN, 2.0,      8.0,      f32::NAN,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        ];
+        assert_eq!(eval_dem_scalar_plane(&nan_border, g1, alg), out_h0);
+
+        let zero_border = [
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 2.0, 8.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        assert_eq!(eval_dem_scalar_plane(&zero_border, g1, alg), vec![1.0, 7.75]);
+    }
+
+    #[test]
+    fn windowed_tpi_resolves_radius_and_preserves_halo() {
+        let make_rings = |halo: usize| -> Vec<f32> {
+            let side = 1 + 2 * halo;
+            let mut buf = vec![0.0f32; side * side];
+            for r in 0..side {
+                for c in 0..side {
+                    let ring = r.abs_diff(halo).max(c.abs_diff(halo));
+                    buf[r * side + c] = match ring {
+                        0 => 30.0,
+                        1 => 0.0,
+                        2 => 15.0,
+                        _ => 9999.0,
+                    };
+                }
+            }
+            buf
+        };
+        // dx=2, dy=6 -> mean_dxy=4; radius_m=8 resolves radius=2 (overriding fallback radius=1).
+        for (normalize, expected) in [
+            (false, [0.0f32, 30.0, 20.0, 20.0]),
+            (true, [0.0f32, 3.75, 2.5, 2.5]),
+        ] {
+            let alg = DemAlgorithm::Tpi {
+                radius: 1,
+                radius_m: Some(8.0),
+                normalize,
+            };
+            for (halo, want) in expected.into_iter().enumerate() {
+                let grid = DemPlaneGrid { w: 1, h: 1, halo, dx_m: 2.0, dy_m: 6.0 };
+                let got = eval_dem_scalar_plane(&make_rings(halo), grid, alg);
+                assert!(
+                    (got[0] - want).abs() < 1e-5,
+                    "normalize={normalize} halo={halo}: got {} want {want}",
+                    got[0],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shaded_relief_plane_dispatch() {
+        let (w, h, halo) = (3usize, 3usize, 8usize);
+        let (rw, rh) = (w + 2 * halo, h + 2 * halo);
+        let mut padded = vec![100.0f32; rw * rh];
+        // Tall ridge east of center (1, 1) (padded (9, 9)): outside the 5-tap cross, within shadow_radius = 8.
+        for pr in 4..=14 {
+            for pc in 13..=16 {
+                padded[pr * rw + pc] = 500.0;
+            }
+        }
+        let grid = DemPlaneGrid { w, h, halo, dx_m: 10.0, dy_m: 10.0 };
+        let lut_rgb = &crate::colormap::ColormapName::Terrain.lut().rgb;
+        let make_sr = |cast_shadows| DemAlgorithm::ShadedRelief {
+            azimuth_deg: 90.0,
+            altitude_deg: 25.0,
+            z_factor: 1.0,
+            blend_intensity: 0.75,
+            multidirectional: false,
+            cast_shadows,
+            ambient_svf: 0.0,
+            shadow_radius: 8,
+            penumbra_deg: 0.0,
+        };
+        let style_cross = ShadedReliefStyle {
+            min_val: 0.0,
+            inv_range: 255.0 / 600.0,
+            lut_rgb,
+            custom: None,
+            alg: make_sr(false),
+        };
+        let cross_px = eval_shaded_relief_plane(&padded, grid, style_cross);
+        let cross_rgba = eval_shaded_relief_plane_rgba(&padded, grid, style_cross);
+        assert_eq!(cross_rgba, cross_px.iter().flatten().copied().collect::<Vec<u8>>());
+
+        let (cr, cc) = (1usize, 1usize);
+        let (r0, r1, r2, c) = ((cr + halo - 1) * rw, (cr + halo) * rw, (cr + halo + 1) * rw, cc + halo);
+        let want_center = eval_shaded_relief_pixel(
+            [padded[r0 + c], padded[r1 + c - 1], padded[r1 + c], padded[r1 + c + 1], padded[r2 + c]],
+            style_cross,
+        );
+        assert_eq!(cross_px[cr * w + cc], want_center);
+
+        let horizon_alg = make_sr(true);
+        let style_horizon = ShadedReliefStyle { alg: horizon_alg, ..style_cross };
+        let horiz_px = eval_shaded_relief_plane(&padded, grid, style_horizon);
+        let horiz_rgba = eval_shaded_relief_plane_rgba(&padded, grid, style_horizon);
+        assert_eq!(horiz_rgba, horiz_px.iter().flatten().copied().collect::<Vec<u8>>());
+        let want_horiz = super::super::horizon::eval_shaded_relief_horizon_plane(
+            &padded,
+            super::super::horizon::HorizonPlaneGrid { w, h, halo, dx_m: 10.0, dy_m: 10.0 },
+            style_horizon,
+            true,
+        );
+        assert_eq!(horiz_px, want_horiz);
+        assert_ne!(horiz_px[cr * w + cc], cross_px[cr * w + cc], "ridge should cast shadow on center");
+
+        let shadow_alg = DemAlgorithm::Shadows {
+            azimuth_deg: 90.0,
+            altitude_deg: 25.0,
+            radius: 8,
+            z_factor: 1.0,
+            penumbra_deg: 0.0,
+        };
+        let scalar_shadows = eval_dem_scalar_plane(&padded, grid, shadow_alg);
+        let direct_shadows = super::super::horizon::eval_horizon_plane(
+            &padded, w, h, halo, 10.0, 10.0, shadow_alg,
+        );
+        assert_eq!(scalar_shadows, direct_shadows);
+    }
+
+    #[test]
+    fn terrain_plane_alpha_and_nodata() {
+        let elev = [0.0f32, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let alpha = [73u8, 0, 255, 255, 255];
+
+        let alg_clear = DemAlgorithm::TerrainRgb { nodata_height: None };
+        let mut rgba = vec![0xAAu8; elev.len() * 4];
+        write_terrain_plane_rgba(&mut rgba, &elev, Some(&alpha), alg_clear, terrain_missing_rgba(alg_clear));
+        assert_eq!(&rgba[0..4], &[1, 134, 160, 73]);
+        for i in 1..elev.len() {
+            assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 0, 0, 0]);
+        }
+
+        let miss_f32 = terrain_missing_planes(alg_clear);
+        assert_eq!(terrain_sample_f32(alg_clear, elev[0], alpha[0], miss_f32), [1.0, 134.0, 160.0]);
+        for i in 1..elev.len() {
+            let s = terrain_sample_f32(alg_clear, elev[i], alpha[i], miss_f32);
+            assert!(s.iter().all(|v| v.is_nan()), "pixel {i} expected all NaN, got {s:?}");
+        }
+
+        let alg_fill = DemAlgorithm::TerrainRgb { nodata_height: Some(-9999.0) };
+        let fill_rgba = terrain_missing_rgba(alg_fill);
+        assert_eq!(fill_rgba, [0, 0, 10, 255]);
+        write_terrain_plane_rgba(&mut rgba, &elev, Some(&alpha), alg_fill, fill_rgba);
+        assert_eq!(&rgba[0..4], &[1, 134, 160, 73]);
+        for i in 1..elev.len() {
+            assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 0, 10, 255]);
+        }
+
+        let fill_f32 = terrain_missing_planes(alg_fill);
+        assert_eq!(terrain_sample_f32(alg_fill, elev[0], alpha[0], fill_f32), [1.0, 134.0, 160.0]);
+        for i in 1..elev.len() {
+            assert_eq!(terrain_sample_f32(alg_fill, elev[i], alpha[i], fill_f32), [0.0, 0.0, 10.0]);
+        }
+
+        // Allocating wrapper with absent alpha: valid pixels get alpha 255, missing get fill.
+        let packed = encode_terrain_plane_rgba(&elev, alg_fill);
+        assert_eq!(&packed[0..4], &[1, 134, 160, 255]);
+        assert_eq!(&packed[4..8], &[1, 134, 160, 255]);
+        for i in 2..elev.len() {
+            assert_eq!(&packed[i * 4..i * 4 + 4], &[0, 0, 10, 255]);
+        }
+
+        // Mosaic writer path: configured nodata_height with explicit `[0; 4]` keeps missing clear
+        // so color_formula runs before post-formula nodata fill.
+        write_terrain_plane_rgba(&mut rgba, &elev, Some(&alpha), alg_fill, [0; 4]);
+        assert_eq!(&rgba[0..4], &[1, 134, 160, 73]);
+        for i in 1..elev.len() {
+            assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 0, 0, 0]);
+        }
+
+        // Tile renderer parity: +/-Inf treated identically to NaN in RawRgba and RawF32.
+        let mut slab = crate::AlignedF32Slab::filled(4, 0.0);
+        slab.as_mut_slice()
+            .copy_from_slice(&[0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        let band = crate::DecodedBand {
+            data: crate::BandData::F32(slab),
+            width: 2,
+            height: 2,
+            stats: crate::BlockStats {
+                min: 0.0,
+                max: 0.0,
+                no_nodata: false,
+                all_nodata: false,
+            },
+        };
+        let bands_ref = [Some(&band)];
+        let src = crate::BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &bands_ref);
+        let plan = crate::CoordPlan::<2>::Separable1D {
+            u: Box::new([0.0, 1.0]),
+            v: Box::new([0.0, 1.0]),
+            src_min_col: 0,
+            src_max_col: 1,
+            src_min_row: 0,
+            src_max_row: 1,
+            all_in_bounds: true,
+        };
+        let rgba_tile = render_terrain_tile(
+            &plan,
+            &src,
+            alg_clear,
+            crate::ResampleMode::Nearest,
+            OutputFormat::RawRgba,
+        );
+        assert_eq!(&rgba_tile[0..4], &[1, 134, 160, 255]);
+        assert_eq!(&rgba_tile[4..16], &[0u8; 12]);
+
+        let f32_tile = render_terrain_tile(
+            &plan,
+            &src,
+            alg_clear,
+            crate::ResampleMode::Nearest,
+            OutputFormat::RawF32,
+        );
+        let planes: Vec<f32> = f32_tile
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!([planes[0], planes[4], planes[8]], [1.0, 134.0, 160.0]);
+        for px in 1..4 {
+            assert!(planes[px].is_nan() && planes[4 + px].is_nan() && planes[8 + px].is_nan());
         }
     }
 }

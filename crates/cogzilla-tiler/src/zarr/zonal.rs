@@ -1,12 +1,12 @@
 //! Zarr zonal statistics, analytical coverage rasterization, and GPU-accelerated
-//! weighted polygon statistics (`PreparedZarrZone`, `compute_zarr_mask_stats`).
+//! weighted polygon statistics (`PreparedZarrZone`, `compute_zarr_mask_stats_bands_with_ctx`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use cogzilla_raster::WorkingMemorySite;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
+    ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
     ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
@@ -23,11 +23,11 @@ use serde_json::Value;
 
 use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
-use crate::work::resize_lease;
-use crate::zarr::cache::ZarrCaches;
-use crate::zarr::render::{
-    ZarrBandSelection, ZarrWindowReadParams, configure_band_source, read_zarr_window,
+use crate::work::{
+    exact_coverage_burn_bytes, exact_cpu_reducer_scratch_bytes, resize_lease_checked,
 };
+use crate::zarr::ctx::ZarrVarCtx;
+use crate::zarr::render::{ZarrBandSelection, configure_band_source};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
@@ -59,15 +59,6 @@ pub struct PreparedZarrZone {
     pub win_h: usize,
     pub cov: Vec<f64>,
     pub geom: PreparedZonalGeom,
-}
-
-/// Estimate peak transient working memory (bytes) for [`PreparedZarrZone`] rasterization:
-/// `24 * win_w * win_h + 8 * win_h` bytes (`rasterize_exact_coverage` output + scanline scratch).
-pub(crate) fn estimate_zarr_zone_prepare_bytes(win_w: usize, win_h: usize) -> Option<u64> {
-    let n = cogzilla_raster::checked_working_bytes(&[win_w, win_h])?;
-    let cov_and_scratch = n.checked_mul(24)?;
-    let row_scratch = (win_h as u64).checked_mul(8)?;
-    cov_and_scratch.checked_add(row_scratch)
 }
 
 impl PreparedZarrZone {
@@ -210,15 +201,13 @@ impl PreparedZarrZone {
         let win_h = r1.saturating_sub(r0).max(1);
 
         if let Some(budget) = working_mem {
-            let prep_bytes = estimate_zarr_zone_prepare_bytes(win_w, win_h)
-                .and_then(|b| base_retained_bytes.checked_add(b))
-                .ok_or_else(|| {
-                    ZarrError::Work(budget.reject_too_large_at(
-                        cogzilla_raster::WorkingMemorySite::NativeZonal,
-                        u64::MAX,
-                    ))
-                })?;
-            resize_lease(budget, work_lease, WorkingMemorySite::NativeZonal, prep_bytes)?;
+            resize_lease_checked(
+                budget,
+                work_lease,
+                WorkingMemorySite::NativeZonal,
+                exact_coverage_burn_bytes(win_w, win_h)
+                    .and_then(|b| base_retained_bytes.checked_add(b)),
+            )?;
         }
 
         let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
@@ -285,16 +274,13 @@ impl PreparedZarrZone {
     /// pixel otherwise).
     pub(crate) fn cpu_stats_scratch_bytes(&self, area_weighted: bool) -> Option<u64> {
         let covered = self.cov.iter().filter(|&&c| c > COV_EPS).count();
-        let bytes_per_covered = match &self.geom {
-            PreparedZonalGeom::Polygon { area_model, .. }
-                if area_weighted && !area_model.is_constant() =>
-            {
-                48
-            }
-            PreparedZonalGeom::Line { .. } if area_weighted => 48,
-            _ => 32,
-        };
-        cogzilla_raster::checked_working_bytes(&[covered, bytes_per_covered])
+        let weighted = area_weighted
+            && match &self.geom {
+                PreparedZonalGeom::Polygon { area_model, .. } => !area_model.is_constant(),
+                PreparedZonalGeom::Line { .. } => true,
+                PreparedZonalGeom::Point => false,
+            };
+        exact_cpu_reducer_scratch_bytes(covered, weighted)
     }
 
     #[inline]
@@ -396,15 +382,10 @@ impl PreparedZarrZone {
     }
 }
 
-/// Parameters for [`compute_zarr_mask_stats`].
-pub struct ZarrMaskStatsParams<'a, Z: ZarrStore> {
+pub(crate) struct ZarrMaskStatsRequest<'a> {
     pub gpu_backend: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
     pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
     pub mask: &'a PolygonMask,
     pub area_weighted: bool,
     pub unscale: bool,
@@ -414,28 +395,18 @@ pub struct ZarrMaskStatsParams<'a, Z: ZarrStore> {
     pub temporal_gpu: Option<&'a dyn TemporalCubeGpu>,
 }
 
-impl<Z: ZarrStore> std::fmt::Debug for ZarrMaskStatsParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrMaskStatsParams")
-            .field("area_weighted", &self.area_weighted)
-            .field("unscale", &self.unscale)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Compute exact analytical coverage-weighted zonal statistics JSON for one or more Zarr
-/// band selections over `mask`, optionally applying a pointwise `expression`.
-pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
-    params: &ZarrMaskStatsParams<'_, Z>,
+pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    req: &ZarrMaskStatsRequest<'_>,
+    caps: &ZarrCaps,
     bands: &[(String, ZarrBandSelection)],
     expression: Option<&str>,
 ) -> Result<Value, ZarrError> {
-    let ZarrMaskStatsParams {
+    let sel_var = ctx.sel_var;
+    let caches = ctx.caches;
+    let ZarrMaskStatsRequest {
         gpu_backend,
         stats,
-        caches,
-        store,
-        sel_var,
         geo,
         mask,
         area_weighted,
@@ -444,8 +415,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         opts,
         empty_if_outside,
         temporal_gpu,
-        ..
-    } = *params;
+    } = *req;
     let compiled_exprs = match expression {
         Some(raw) => Some(crate::zarr::ops::compile_zarr_pointwise_expressions(
             raw,
@@ -484,60 +454,42 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         return Ok(Value::Object(out));
     };
 
-    let caps = ZarrCaps::from_env();
     let win_len = zone.win_w * zone.win_h;
+    let win_rect = (
+        zone.c0 as u32,
+        zone.r0 as u32,
+        (zone.c0 + zone.win_w) as u32,
+        (zone.r0 + zone.win_h) as u32,
+    );
+
+    let is_wide_f64 = compiled_exprs.is_none()
+        && (var_meta.dtype.needs_f64()
+            || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some()));
+    let live_planes = if compiled_exprs.is_some() { bands.len().saturating_add(1) } else { 1 };
+    let base_bytes = cogzilla_raster::checked_working_bytes(&[
+        win_len,
+        live_planes,
+        if is_wide_f64 { 8 } else { 4 },
+    ])
+    .and_then(|b| zone.retained_bytes().checked_add(b));
+    let with_cpu_bytes = base_bytes
+        .and_then(|b| b.checked_add(zone.cpu_stats_scratch_bytes(area_weighted)?));
+    let runs_cpu_upfront = is_wide_f64
+        || gpu_backend.is_none()
+        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+    resize_lease_checked(
+        &caches.working_mem,
+        &mut zone_lease,
+        WorkingMemorySite::NativeZonal,
+        if runs_cpu_upfront { with_cpu_bytes } else { base_bytes },
+    )?;
 
     if let Some(exprs) = compiled_exprs {
-        let expr_base_bytes = cogzilla_raster::checked_working_bytes(&[
-            win_len,
-            bands.len().saturating_add(1),
-            4,
-        ])
-        .and_then(|b| zone.retained_bytes().checked_add(b))
-        .ok_or_else(|| {
-            ZarrError::Work(caches.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
-        })?;
-        let cpu_scratch = zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
-            ZarrError::Work(caches.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
-        })?;
-        let expr_with_cpu_bytes = expr_base_bytes.checked_add(cpu_scratch).ok_or_else(|| {
-            ZarrError::Work(caches.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
-        })?;
-        let runs_cpu_upfront =
-            gpu_backend.is_none() || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
-        let init_target = if runs_cpu_upfront {
-            expr_with_cpu_bytes
-        } else {
-            expr_base_bytes
-        };
-        resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
-            let wb = read_zarr_window(&ZarrWindowReadParams {
-                store,
-                caches,
-                sel_var,
-                selection,
-                x0: zone.c0 as u32,
-                y0: zone.r0 as u32,
-                x1: (zone.c0 + zone.win_w) as u32,
-                y1: (zone.r0 + zone.win_h) as u32,
-                max_concurrency: 16,
-                caps: &caps,
-                nodata,
-                unscale,
-                gpu: temporal_gpu,
-            })
-            .await?;
+            let wb = ctx
+                .read_window(selection, win_rect, 16, caps, nodata, unscale, temporal_gpu)
+                .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
             let mut pixels = Vec::with_capacity(win_len);
@@ -577,7 +529,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, expr_with_cpu_bytes)?;
+                    resize_lease_checked(
+                        &caches.working_mem,
+                        &mut zone_lease,
+                        WorkingMemorySite::NativeZonal,
+                        with_cpu_bytes,
+                    )?;
                     compute_typed_weighted_band_stats(
                         &eval_pixels,
                         &zone.weighted_params(area_weighted, expr_name, &expr_opts),
@@ -595,57 +552,18 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     }
 
     let mut out = serde_json::Map::with_capacity(bands.len());
-    let is_wide_f64 = var_meta.dtype.needs_f64()
-        || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some());
-    let plane_base_bytes = cogzilla_raster::checked_working_bytes(&[
-        win_len,
-        if is_wide_f64 { 8 } else { 4 },
-    ])
-    .and_then(|b| zone.retained_bytes().checked_add(b))
-    .ok_or_else(|| {
-        ZarrError::Work(caches.working_mem.reject_too_large_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            u64::MAX,
-        ))
-    })?;
-    let cpu_scratch = zone.cpu_stats_scratch_bytes(area_weighted).ok_or_else(|| {
-        ZarrError::Work(caches.working_mem.reject_too_large_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            u64::MAX,
-        ))
-    })?;
-    let plane_with_cpu_bytes = plane_base_bytes.checked_add(cpu_scratch).ok_or_else(|| {
-        ZarrError::Work(caches.working_mem.reject_too_large_at(
-            cogzilla_raster::WorkingMemorySite::NativeZonal,
-            u64::MAX,
-        ))
-    })?;
-    let runs_cpu_upfront = is_wide_f64
-        || gpu_backend.is_none()
-        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
-    let init_target = if runs_cpu_upfront {
-        plane_with_cpu_bytes
-    } else {
-        plane_base_bytes
-    };
-    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, init_target)?;
     for (label, selection) in bands {
-        let wb = read_zarr_window(&ZarrWindowReadParams {
-            store,
-            caches,
-            sel_var,
-            selection,
-            x0: zone.c0 as u32,
-            y0: zone.r0 as u32,
-            x1: (zone.c0 + zone.win_w) as u32,
-            y1: (zone.r0 + zone.win_h) as u32,
-            max_concurrency: 16,
-            caps: &caps,
-            nodata,
-            unscale,
-            gpu: if is_wide_f64 { None } else { temporal_gpu },
-        })
-        .await?;
+        let wb = ctx
+            .read_window(
+                selection,
+                win_rect,
+                16,
+                caps,
+                nodata,
+                unscale,
+                if is_wide_f64 { None } else { temporal_gpu },
+            )
+            .await?;
 
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
@@ -706,7 +624,12 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    resize_lease(&caches.working_mem, &mut zone_lease, WorkingMemorySite::NativeZonal, plane_with_cpu_bytes)?;
+                    resize_lease_checked(
+                        &caches.working_mem,
+                        &mut zone_lease,
+                        WorkingMemorySite::NativeZonal,
+                        with_cpu_bytes,
+                    )?;
                     compute_typed_weighted_band_stats(
                         &pixels,
                         &zone.weighted_params(area_weighted, var_name, opts),
@@ -726,92 +649,6 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
 
 /// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
 /// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
-/// when a hardware GPU backend is available.
-pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
-    params: &ZarrMaskStatsParams<'_, Z>,
-) -> Result<Value, ZarrError> {
-    let single = [("b1".to_string(), params.selection.clone())];
-    compute_zarr_mask_stats_bands(params, &single, None).await
-}
-
-/// Parameters for [`compute_zarr_mask_stats_for_asset`].
-pub struct ZarrAssetMaskStatsParams<'a, Z: ZarrStore> {
-    pub gpu_backend: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store: &'a Z,
-    pub store_prefix: &'a str,
-    pub var_name: &'a str,
-    pub meta: &'a ArrayMeta,
-    pub dims: &'a ArrangedDims,
-    pub geo: &'a ZarrGeo,
-    pub pinned: &'a [(usize, u64)],
-    pub mask: &'a PolygonMask,
-    pub area_weighted: bool,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub opts: &'a StatsOptions,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrAssetMaskStatsParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrAssetMaskStatsParams")
-            .field("store_prefix", &self.store_prefix)
-            .field("var_name", &self.var_name)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Convenience wrapper for single-slice Zarr asset polygon statistics.
-pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
-    params: &ZarrAssetMaskStatsParams<'_, Z>,
-) -> Result<Value, ZarrError> {
-    let ZarrAssetMaskStatsParams {
-        gpu_backend,
-        stats,
-        caches,
-        store,
-        store_prefix,
-        var_name,
-        meta,
-        dims,
-        geo,
-        pinned,
-        mask,
-        area_weighted,
-        unscale,
-        nodata,
-        opts,
-    } = *params;
-    let (valid_min, valid_max) = cogzilla_zarr::valid_min_max(meta);
-    let sel_var = SelectedVariable {
-        name: var_name.to_string(),
-        store_prefix: store_prefix.to_string(),
-        meta,
-        dims: dims.clone(),
-        valid_min,
-        valid_max,
-    };
-    let selection = ZarrBandSelection::Single(pinned.to_vec());
-    compute_zarr_mask_stats(&ZarrMaskStatsParams {
-        gpu_backend,
-        stats,
-        caches,
-        store,
-        sel_var: &sel_var,
-        geo,
-        selection: &selection,
-        mask,
-        area_weighted,
-        unscale,
-        nodata,
-        opts,
-        empty_if_outside: false,
-        temporal_gpu: gpu_backend.and_then(|g| g.temporal_cube_gpu()),
-    })
-    .await
-}
-
 /// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`ZarrGeo`]
 /// by projecting the 4 pixel corners to `(lon, lat)` (with local antimeridian unwrapping) and
 /// integrating the planar `(lon_rad, lat_rad)` quad times the local WGS84 metric factor `R_M * R_N * cos(phi)`.
@@ -1562,9 +1399,9 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         use std::sync::Arc;
         use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
 
-        // 1024x1024 window -> estimate_zarr_zone_prepare_bytes = 24 MiB + 8 KiB.
+        // 1024x1024 window -> exact_coverage_burn_bytes = 24 MiB + 8 KiB.
         assert_eq!(
-            estimate_zarr_zone_prepare_bytes(1024, 1024),
+            exact_coverage_burn_bytes(1024, 1024),
             Some(24 * 1024 * 1024 + 8 * 1024)
         );
         let geo = test_zarr_geo(
@@ -1707,7 +1544,7 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
             h as u32,
             [0.0, 0.0, 1.0, 1.0],
         );
-        let sel_var = SelectedVariable {
+        let sel_var = cogzilla_zarr::SelectedVariable {
             name: "var".to_string(),
             store_prefix: "var".to_string(),
             meta: &meta,
@@ -1723,18 +1560,12 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         let selection = ZarrBandSelection::Single(Vec::new());
         let opts = StatsOptions::default();
 
-        // 1. TilerContext::with_working_mem (16 MiB) propagates to zarr_caches and rejects at prepare (24 MiB > 16 MiB).
-        let budget_16m = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
-        let ctx_16m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
-            .with_working_mem(Arc::clone(&budget_16m));
-        let err_prep = compute_zarr_mask_stats(&ZarrMaskStatsParams {
+        let caps = ZarrCaps::from_env();
+        let single = [("b1".to_string(), selection)];
+        let req = ZarrMaskStatsRequest {
             gpu_backend: None,
             stats: None,
-            caches: &ctx_16m.zarr_caches,
-            store: &zstore,
-            sel_var: &sel_var,
             geo: &geo,
-            selection: &selection,
             mask: &mask,
             area_weighted: false,
             unscale: false,
@@ -1742,7 +1573,19 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
             opts: &opts,
             empty_if_outside: false,
             temporal_gpu: None,
-        })
+        };
+
+        // 1. TilerContext::with_working_mem (16 MiB) propagates to zarr_caches and rejects at prepare (24 MiB > 16 MiB).
+        let budget_16m = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
+        let ctx_16m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
+            .with_working_mem(Arc::clone(&budget_16m));
+        let err_prep = compute_zarr_mask_stats_bands_with_ctx(
+            ZarrVarCtx::new(&zstore, &ctx_16m.zarr_caches, &sel_var),
+            &req,
+            &caps,
+            &single,
+            None,
+        )
         .await
         .unwrap_err();
         assert!(
@@ -1755,22 +1598,13 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         let budget_40m = Arc::new(WorkingMemoryBudget::new(40 * 1024 * 1024));
         let ctx_40m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
             .with_working_mem(Arc::clone(&budget_40m));
-        let err_cpu = compute_zarr_mask_stats(&ZarrMaskStatsParams {
-            gpu_backend: None,
-            stats: None,
-            caches: &ctx_40m.zarr_caches,
-            store: &zstore,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            mask: &mask,
-            area_weighted: false,
-            unscale: false,
-            nodata: None,
-            opts: &opts,
-            empty_if_outside: false,
-            temporal_gpu: None,
-        })
+        let err_cpu = compute_zarr_mask_stats_bands_with_ctx(
+            ZarrVarCtx::new(&zstore, &ctx_40m.zarr_caches, &sel_var),
+            &req,
+            &caps,
+            &single,
+            None,
+        )
         .await
         .unwrap_err();
         assert!(
@@ -1783,22 +1617,13 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         let budget_64m = Arc::new(WorkingMemoryBudget::new(64 * 1024 * 1024));
         let ctx_64m = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024)
             .with_working_mem(Arc::clone(&budget_64m));
-        let ok = compute_zarr_mask_stats(&ZarrMaskStatsParams {
-            gpu_backend: None,
-            stats: None,
-            caches: &ctx_64m.zarr_caches,
-            store: &zstore,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            mask: &mask,
-            area_weighted: false,
-            unscale: false,
-            nodata: None,
-            opts: &opts,
-            empty_if_outside: false,
-            temporal_gpu: None,
-        })
+        let ok = compute_zarr_mask_stats_bands_with_ctx(
+            ZarrVarCtx::new(&zstore, &ctx_64m.zarr_caches, &sel_var),
+            &req,
+            &caps,
+            &single,
+            None,
+        )
         .await
         .unwrap();
         assert!((ok["b1"]["mean"].as_f64().unwrap() - 7.0).abs() < 1e-4);

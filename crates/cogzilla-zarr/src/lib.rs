@@ -114,6 +114,8 @@ pub mod codecs;
 pub mod crs;
 pub mod curvilinear;
 pub mod decode_pool;
+#[doc(hidden)]
+pub mod fixture;
 pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
@@ -143,8 +145,9 @@ pub use codecs::{
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use store::{
-    BoxFuture, ChunkLocation, MaybeSend, MaybeSync, ShardIndexTail, VirtualChunkResolver,
-    ZarrStore, is_local_or_non_remote_uri,
+    BoxFuture, ChunkLocation, DecodedChunkToken, MaybeSend, MaybeSync, RefsGeneration,
+    ShardIndexTail, ValidatedChunkEntry, VirtualChunkResolver, ZarrStore,
+    is_local_or_non_remote_uri,
 };
 pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
@@ -185,34 +188,8 @@ pub use temporal::{
     harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
 };
 
-/// High-level cause classification for [`ZarrError`], mirroring `cogzilla_io::ErrorKind`
-/// without adding a dependency edge from `cogzilla-zarr` to `cogzilla-io`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ZarrErrorKind {
-    /// Malformed or invalid caller input (bad selection, ambiguous variable, non-Zarr prefix).
-    InvalidInput,
-    /// Requested store, group, variable, key, or chunk does not exist.
-    NotFound,
-    /// Query or `sel` value falls outside the array's spatial or coordinate extent.
-    OutOfBounds,
-    /// Access refused by local policy/allowlist or upstream authentication/authorization.
-    Forbidden,
-    /// Zarr version, data type, rank, codec, CRS, calendar, grid, or operation is not supported.
-    Unsupported,
-    /// Request or decoded chunk exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed or returned a truncated response.
-    Upstream,
-    /// Upstream store operation timed out.
-    Timeout,
-    /// Metadata JSON, schema fields, or compressed chunk stream is structurally corrupt.
-    Corrupt,
-    /// Generic store or filesystem I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+/// High-level cause classification for [`ZarrError`], aliased to [`cogzilla_raster::ErrorKind`].
+pub type ZarrErrorKind = cogzilla_raster::ErrorKind;
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]

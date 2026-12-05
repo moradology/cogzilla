@@ -333,8 +333,6 @@ fn resolve_stage_plan(
     Ok((logical_bytes, stages))
 }
 
-/// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
-/// inner chunks of a v3 shard).
 fn verify_trailing_checksum(
     buf: &mut Vec<u8>,
     codec: &str,
@@ -399,6 +397,8 @@ fn decompress_bytes_stage(
     }
 }
 
+/// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
+/// inner chunks of a v3 shard).
 pub fn decode_chunk_with_shape(
     meta: &ArrayMeta,
     chunk_shape: &[u64],

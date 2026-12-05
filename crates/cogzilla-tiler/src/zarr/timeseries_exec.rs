@@ -8,7 +8,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
-    SelectedVariable, TemporalChunkPlan, ZarrCaps, ZarrGeo, ZarrStore, stream_timeseries_chunks,
+    MaybeSend, SelectedVariable, TemporalChunkPlan, TimeseriesTzSlab, ZarrGeo, ZarrStore,
+    reader::TimeseriesSlabStream,
 };
 use cogzilla_zonal::StreamingZonalAcc;
 use futures_util::{Stream, StreamExt};
@@ -17,9 +18,9 @@ use serde_json::{Value, json};
 use crate::error::TilerError;
 use crate::point_batch::PointResample;
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::store_adapter::zarr_err_to_tiler_err;
 use crate::zarr::timeseries::{
-    PreparedPointTimeseries, PreparedZonesTimeseries, eval_zone_slice_stats, slice_time_label,
+    PreparedPointTimeseries, PreparedZonesTimeseries, consume_timeseries_slabs,
+    eval_zone_slice_stats, open_timeseries_slab_stream, slice_time_label,
 };
 
 /// Boxed streaming NDJSON byte stream produced by timeseries endpoints.
@@ -52,12 +53,45 @@ impl std::fmt::Debug for TimeseriesOutput {
     }
 }
 
+fn stream_timeseries_ndjson<F>(
+    slab_stream: TimeseriesSlabStream,
+    caches: Arc<ZarrCaches>,
+    mut format_slab: F,
+) -> TimeseriesOutput
+where
+    F: FnMut(&TimeseriesTzSlab, &mut String) + MaybeSend + 'static,
+{
+    let byte_stream = slab_stream.map(move |res| {
+        let slab = res.map_err(|e| std::io::Error::other(e.to_string()))?;
+        caches.record_timeseries_slab_metrics(&slab);
+        let mut out = String::new();
+        format_slab(&slab, &mut out);
+        Ok(Bytes::from(out))
+    });
+    TimeseriesOutput::Ndjson(Box::pin(byte_stream))
+}
+
+#[inline]
+fn eval_points_slice(
+    prepared: &PreparedPointTimeseries,
+    slab: &TimeseriesTzSlab,
+    plan: &TemporalChunkPlan,
+    lz: usize,
+    is_batch: bool,
+) -> Value {
+    if is_batch {
+        Value::Array(prepared.eval_batch_json(slab, plan, lz))
+    } else {
+        prepared.eval_single_json(slab, plan, lz)
+    }
+}
+
 struct PointsTimeseriesExecParams<'a> {
     caches: Arc<ZarrCaches>,
     store: Arc<dyn ZarrStore>,
     sel_var: &'a SelectedVariable<'a>,
     plan: Arc<TemporalChunkPlan>,
-    prepared: Arc<PreparedPointTimeseries>,
+    prepared: PreparedPointTimeseries,
     time_dim_name: String,
     time_labels: HashMap<usize, Value>,
     num_slices: usize,
@@ -74,7 +108,7 @@ async fn run_points_ts_impl(
         store,
         sel_var,
         plan,
-        prepared,
+        mut prepared,
         time_dim_name,
         time_labels,
         num_slices,
@@ -82,76 +116,53 @@ async fn run_points_ts_impl(
         is_batch,
         ndjson,
     } = params;
-    let caps = ZarrCaps::from_env();
-    let meta_arc = Arc::new(sel_var.meta.clone());
-    let slab_stream = stream_timeseries_chunks(
+    let active_chunks = std::mem::take(&mut prepared.active_chunks);
+    let slab_stream = open_timeseries_slab_stream(
         store,
         sel_var.store_prefix.clone(),
-        meta_arc,
+        Arc::new(sel_var.meta.clone()),
         Arc::clone(&plan),
-        prepared.active_chunks.clone(),
-        16,
-        &caps,
-    )
-    .map_err(zarr_err_to_tiler_err)?;
-
-    let labels = Arc::new(time_labels);
+        active_chunks,
+    )?;
     let val_key = if is_batch { "values" } else { "value" };
 
     if ndjson {
-        let coords_arc = Arc::new(coords_json);
-        let byte_stream = slab_stream.map(move |res| {
-            let slab = res.map_err(|e| std::io::Error::other(e.to_string()))?;
-            caches.record_timeseries_slab_metrics(&slab);
-            let mut out = String::new();
+        return Ok(stream_timeseries_ndjson(slab_stream, caches, move |slab, out| {
             for sl in &slab.slices {
-                let val = if is_batch {
-                    Value::Array(prepared.eval_batch_json(&slab, &plan, sl.lz))
-                } else {
-                    prepared.eval_single_json(&slab, &plan, sl.lz)
-                };
+                let val = eval_points_slice(&prepared, slab, &plan, sl.lz, is_batch);
                 let mut obj = serde_json::Map::with_capacity(4);
                 obj.insert("index".into(), json!(sl.slice_idx));
-                obj.insert("time".into(), slice_time_label(&labels, sl.slice_idx));
-                obj.insert("coordinates".into(), (*coords_arc).clone());
+                obj.insert("time".into(), slice_time_label(&time_labels, sl.slice_idx));
+                obj.insert("coordinates".into(), coords_json.clone());
                 obj.insert(val_key.into(), val);
                 out.push_str(&Value::Object(obj).to_string());
                 out.push('\n');
             }
-            Ok(Bytes::from(out))
-        });
-        return Ok(TimeseriesOutput::Ndjson(Box::pin(byte_stream)));
+        }));
     }
 
     let mut series = Vec::with_capacity(num_slices);
-    futures_util::pin_mut!(slab_stream);
-    while let Some(res) = slab_stream.next().await {
-        let slab = res.map_err(zarr_err_to_tiler_err)?;
-        caches.record_timeseries_slab_metrics(&slab);
+    consume_timeseries_slabs(slab_stream, &caches, |slab| {
         for sl in &slab.slices {
-            let val = if is_batch {
-                Value::Array(prepared.eval_batch_json(&slab, &plan, sl.lz))
-            } else {
-                prepared.eval_single_json(&slab, &plan, sl.lz)
-            };
+            let val = eval_points_slice(&prepared, slab, &plan, sl.lz, is_batch);
             let mut obj = serde_json::Map::with_capacity(3);
             obj.insert("index".into(), json!(sl.slice_idx));
-            obj.insert("time".into(), slice_time_label(&labels, sl.slice_idx));
+            obj.insert("time".into(), slice_time_label(&time_labels, sl.slice_idx));
             obj.insert(val_key.into(), val);
             series.push(Value::Object(obj));
         }
-    }
+    })
+    .await?;
     series.sort_by_key(|item| item["index"].as_u64().unwrap_or(0));
 
-    let body = json!({
-        "coordinates": coords_json,
-        "variable": sel_var.name,
-        "dimension": time_dim_name,
-        "band_names": ["b1"],
-        "series": series,
-    });
     Ok(TimeseriesOutput::Json {
-        body,
+        body: json!({
+            "coordinates": coords_json,
+            "variable": sel_var.name,
+            "dimension": time_dim_name,
+            "band_names": ["b1"],
+            "series": series,
+        }),
         content_type: "application/json",
     })
 }
@@ -173,7 +184,7 @@ pub async fn run_point_timeseries(
     mode: PointResample,
     ndjson: bool,
 ) -> Result<TimeseriesOutput, TilerError> {
-    let prepared = Arc::new(PreparedPointTimeseries::prepare_single(
+    let prepared = PreparedPointTimeseries::prepare_single(
         sel_var.meta,
         &sel_var.dims,
         geo,
@@ -181,7 +192,7 @@ pub async fn run_point_timeseries(
         py,
         coord_crs,
         mode,
-    )?);
+    )?;
     run_points_ts_impl(PointsTimeseriesExecParams {
         caches,
         store,
@@ -214,13 +225,13 @@ pub async fn run_batch_points_timeseries(
     mode: PointResample,
     ndjson: bool,
 ) -> Result<TimeseriesOutput, TilerError> {
-    let prepared = Arc::new(PreparedPointTimeseries::prepare_batch(
+    let prepared = PreparedPointTimeseries::prepare_batch(
         sel_var.meta,
         &sel_var.dims,
         geo,
         lonlat_pts,
         mode,
-    )?);
+    )?;
     run_points_ts_impl(PointsTimeseriesExecParams {
         caches,
         store,
@@ -275,7 +286,13 @@ pub async fn run_zones_timeseries(
     return_geometry: bool,
     ndjson: bool,
 ) -> Result<TimeseriesOutput, TilerError> {
-    let prepared = PreparedZonesTimeseries::prepare(
+    let PreparedZonesTimeseries {
+        is_fc,
+        features_slots,
+        fc_meta,
+        active_chunks,
+        _work_lease,
+    } = PreparedZonesTimeseries::prepare(
         sel_var,
         geo,
         &plan,
@@ -284,42 +301,26 @@ pub async fn run_zones_timeseries(
         area_weighted,
         Some(&caches.working_mem),
     )?;
-    let is_fc = prepared.is_fc;
-
-    let caps = ZarrCaps::from_env();
-    let meta_arc = Arc::new(sel_var.meta.clone());
-    let slab_stream = stream_timeseries_chunks(
+    let slab_stream = open_timeseries_slab_stream(
         store,
         sel_var.store_prefix.clone(),
-        meta_arc,
+        Arc::new(sel_var.meta.clone()),
         Arc::clone(&plan),
-        prepared.active_chunks,
-        16,
-        &caps,
-    )
-    .map_err(zarr_err_to_tiler_err)?;
-
-    let labels = Arc::new(time_labels);
+        active_chunks,
+    )?;
     let var_name = sel_var.name.clone();
-    let features_slots = Arc::new(prepared.features_slots);
-    let fc_meta = Arc::new(prepared.fc_meta);
-    let work_lease = prepared._work_lease;
+    let mut acc = StreamingZonalAcc::new();
 
     if ndjson {
-        let byte_stream = slab_stream.map(move |res| {
-            let _keep_lease = &work_lease;
-            let slab = res.map_err(|e| std::io::Error::other(e.to_string()))?;
-            caches.record_timeseries_slab_metrics(&slab);
-            let mut acc = StreamingZonalAcc::new();
-            let mut out = String::new();
+        return Ok(stream_timeseries_ndjson(slab_stream, caches, move |slab, out| {
+            let _keep_lease = &_work_lease;
             for sl in &slab.slices {
-                let time_val = slice_time_label(&labels, sl.slice_idx);
+                let time_val = slice_time_label(&time_labels, sl.slice_idx);
                 if is_fc {
                     for (fi, feat) in features_slots.iter().enumerate() {
-                        let b1 =
-                            eval_zone_slice_stats(feat, &slab, &plan, sl.lz, &var_name, &mut acc);
+                        let b1 = eval_zone_slice_stats(feat, slab, &plan, sl.lz, &var_name, &mut acc);
                         let (ref id_opt, ref props) = fc_meta[fi];
-                        let mut obj = serde_json::Map::new();
+                        let mut obj = serde_json::Map::with_capacity(6);
                         obj.insert("index".into(), json!(sl.slice_idx));
                         obj.insert("time".into(), time_val.clone());
                         obj.insert("feature_index".into(), json!(fi));
@@ -333,12 +334,7 @@ pub async fn run_zones_timeseries(
                     }
                 } else {
                     let b1 = eval_zone_slice_stats(
-                        &features_slots[0],
-                        &slab,
-                        &plan,
-                        sl.lz,
-                        &var_name,
-                        &mut acc,
+                        &features_slots[0], slab, &plan, sl.lz, &var_name, &mut acc,
                     );
                     let line = json!({
                         "index": sl.slice_idx,
@@ -349,22 +345,16 @@ pub async fn run_zones_timeseries(
                     out.push('\n');
                 }
             }
-            Ok(Bytes::from(out))
-        });
-        return Ok(TimeseriesOutput::Ndjson(Box::pin(byte_stream)));
+        }));
     }
 
     let mut per_feature_series: Vec<Vec<Value>> =
         vec![Vec::with_capacity(num_slices); features_slots.len()];
-    let mut acc = StreamingZonalAcc::new();
-    futures_util::pin_mut!(slab_stream);
-    while let Some(res) = slab_stream.next().await {
-        let slab = res.map_err(zarr_err_to_tiler_err)?;
-        caches.record_timeseries_slab_metrics(&slab);
+    consume_timeseries_slabs(slab_stream, &caches, |slab| {
         for sl in &slab.slices {
-            let time_val = slice_time_label(&labels, sl.slice_idx);
+            let time_val = slice_time_label(&time_labels, sl.slice_idx);
             for (fi, feat) in features_slots.iter().enumerate() {
-                let b1 = eval_zone_slice_stats(feat, &slab, &plan, sl.lz, &var_name, &mut acc);
+                let b1 = eval_zone_slice_stats(feat, slab, &plan, sl.lz, &var_name, &mut acc);
                 per_feature_series[fi].push(json!({
                     "index": sl.slice_idx,
                     "time": time_val.clone(),
@@ -372,7 +362,9 @@ pub async fn run_zones_timeseries(
                 }));
             }
         }
-    }
+    })
+    .await?;
+    drop((features_slots, _work_lease));
     for ts in &mut per_feature_series {
         ts.sort_by_key(|item| item["index"].as_u64().unwrap_or(0));
     }
@@ -433,49 +425,15 @@ mod tests {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
     /// Build a 3D `(time=4, y=4, x=4)` Zarr v2 store with 2 temporal chunks (`chunks=[2,4,4]`).
     /// Cell value at `(t, r, c)` is `10 * (t + 1) + c` so left columns (`c in 0..2`) and
     /// right columns (`c in 2..4`) have distinct values and means at every timestep.
     fn insert_v2_3d_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["time"],
-                    "units": "days since 2024-01-01"
-                },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/time/0"), f64_le_bytes(&[0.0, 1.0, 2.0, 3.0]));
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
-
+        let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}));
         for chunk_t in 0..2usize {
             let mut vals = Vec::with_capacity(32);
             for lt in 0..2usize {
@@ -486,7 +444,10 @@ mod tests {
                     }
                 }
             }
-            mem.insert(format!("{base}/temp/{chunk_t}.0.0"), f32_le_bytes(&vals));
+            b = b.chunk("temp", &[chunk_t, 0, 0], f32_le_bytes(&vals));
+        }
+        for (k, v) in b.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
         }
     }
 
@@ -579,24 +540,18 @@ mod tests {
         assert_eq!(feat2["properties"]["variable"], json!("temp"));
     }
 
+    async fn open_test_reader(url: &str) -> Arc<crate::zarr::ZarrReader<MemoryByteStore>> {
+        let mem = MemoryByteStore::new();
+        insert_v2_3d_store(&mem, url);
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+        ctx.open_zarr(url, Some("temp"), None, &ZarrOpenOpts::default_pinned()).await.unwrap()
+    }
+
     #[tokio::test]
     async fn run_point_and_batch_timeseries_json_and_ndjson() {
-        let mem = MemoryByteStore::new();
-        insert_v2_3d_store(&mem, "mem://ts_exec_pts.zarr");
-        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
-        let reader = ctx
-            .open_zarr("mem://ts_exec_pts.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
-            .await
-            .unwrap();
+        let reader = open_test_reader("mem://ts_exec_pts.zarr").await;
         let asset = &reader.asset;
-        let sel_var = SelectedVariable {
-            name: asset.variable.clone(),
-            store_prefix: asset.store_prefix.clone(),
-            meta: &asset.meta,
-            dims: asset.dims.clone(),
-            valid_min: asset.valid_min,
-            valid_max: asset.valid_max,
-        };
+        let sel_var = asset.selected_variable();
         let store: Arc<dyn ZarrStore> = Arc::new(asset.store.clone());
         let plan = build_plan(asset);
 
@@ -709,22 +664,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_zones_timeseries_handles_polygon_feature_and_feature_collection_in_json_and_ndjson() {
-        let mem = MemoryByteStore::new();
-        insert_v2_3d_store(&mem, "mem://ts_exec_zones.zarr");
-        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
-        let reader = ctx
-            .open_zarr("mem://ts_exec_zones.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
-            .await
-            .unwrap();
+        let reader = open_test_reader("mem://ts_exec_zones.zarr").await;
         let asset = &reader.asset;
-        let sel_var = SelectedVariable {
-            name: asset.variable.clone(),
-            store_prefix: asset.store_prefix.clone(),
-            meta: &asset.meta,
-            dims: asset.dims.clone(),
-            valid_min: asset.valid_min,
-            valid_max: asset.valid_max,
-        };
+        let sel_var = asset.selected_variable();
         let store: Arc<dyn ZarrStore> = Arc::new(asset.store.clone());
         let plan = build_plan(asset);
 
@@ -892,5 +834,225 @@ mod tests {
         assert!(f1_t0.get("id").is_none());
         assert_eq!(f1_t0["properties"]["side"], json!("E"));
         assert!((f1_t0["statistics"]["b1"]["mean"].as_f64().unwrap() - 12.5).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn ndjson_json_parity_empty_chunks_and_working_mem_lease() {
+        use std::sync::atomic::Ordering;
+
+        let reader = open_test_reader("mem://ts_exec_invariants.zarr").await;
+        let asset = &reader.asset;
+        let sel_var = asset.selected_variable();
+        let store: Arc<dyn ZarrStore> = Arc::new(asset.store.clone());
+        let plan = build_plan(asset);
+
+        // 1. JSON vs NDJSON parity + slab metrics on identical batch points (with OOB point).
+        let json_caches = Arc::new(ZarrCaches::new());
+        let nd_caches = Arc::new(ZarrCaches::new());
+        let pts = [(0.5, 3.5), (2.5, 1.5), (50.0, 50.0)];
+        let raw_pts = vec![[0.5, 3.5], [2.5, 1.5], [50.0, 50.0]];
+        let run_parity = |caches: &Arc<ZarrCaches>, ndjson: bool| {
+            run_batch_points_timeseries(
+                Arc::clone(caches),
+                Arc::clone(&store),
+                &sel_var,
+                &asset.geo,
+                Arc::clone(&plan),
+                "time".into(),
+                time_labels_partial(),
+                4,
+                raw_pts.clone(),
+                &pts,
+                PointResample::Nearest,
+                ndjson,
+            )
+        };
+        let TimeseriesOutput::Json { body: j_body, .. } = run_parity(&json_caches, false).await.unwrap() else {
+            panic!("expected Json");
+        };
+        let nd_out = run_parity(&nd_caches, true).await.unwrap();
+        let nd_lines = collect_ndjson(nd_out).await;
+        let j_rows = j_body["series"].as_array().unwrap();
+        assert_eq!(nd_lines.len(), j_rows.len());
+        for (j_row, nd_row) in j_rows.iter().zip(nd_lines.iter()) {
+            assert_eq!(nd_row["index"], j_row["index"]);
+            assert_eq!(nd_row["time"], j_row["time"]);
+            assert_eq!(nd_row["coordinates"], j_body["coordinates"]);
+            assert_eq!(nd_row["values"], j_row["values"]);
+        }
+        // 2 temporal chunks * (2 * 4 * 4 * 4 bytes/f32) = 256 decoded bytes, 0 holes.
+        for c in [&json_caches, &nd_caches] {
+            assert_eq!(c.metrics.chunks_fetched.load(Ordering::Relaxed), 2);
+            assert_eq!(c.metrics.chunk_holes.load(Ordering::Relaxed), 0);
+            assert_eq!(c.metrics.bytes_decoded.load(Ordering::Relaxed), 256);
+        }
+
+        // 2. Empty active_chunks: all-outside batch points, nonempty all-outside FeatureCollection,
+        //    and empty FeatureCollection produce exact rows with zero chunk fetches.
+        let empty_caches = Arc::new(ZarrCaches::new());
+        let oob_nd = run_batch_points_timeseries(
+            Arc::clone(&empty_caches),
+            Arc::clone(&store),
+            &sel_var,
+            &asset.geo,
+            Arc::clone(&plan),
+            "time".into(),
+            time_labels_partial(),
+            4,
+            vec![[50.0, 50.0], [-50.0, -50.0]],
+            &[(50.0, 50.0), (-50.0, -50.0)],
+            PointResample::Nearest,
+            true,
+        )
+        .await
+        .unwrap();
+        let oob_lines = collect_ndjson(oob_nd).await;
+        assert_eq!(oob_lines.len(), 4);
+        assert!(oob_lines.iter().all(|l| l["values"] == json!([Value::Null, Value::Null])));
+        let outside_poly = json!({
+            "type": "Polygon",
+            "coordinates": [[[50.0, 50.0], [51.0, 50.0], [51.0, 51.0], [50.0, 51.0], [50.0, 50.0]]]
+        });
+        let outside_fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "id": "oob-0", "geometry": outside_poly.clone(), "properties": {} },
+                { "type": "Feature", "id": "oob-1", "geometry": outside_poly, "properties": {} }
+            ]
+        });
+        let run_empty_zones = |fc: Value| {
+            run_zones_timeseries(
+                Arc::clone(&empty_caches),
+                Arc::clone(&store),
+                &sel_var,
+                &asset.geo,
+                None,
+                Arc::clone(&plan),
+                "time".into(),
+                time_labels_partial(),
+                4,
+                fc,
+                false,
+                false,
+                true,
+            )
+        };
+        let outside_fc_nd = run_empty_zones(outside_fc).await.unwrap();
+        let outside_fc_lines = collect_ndjson(outside_fc_nd).await;
+        assert_eq!(outside_fc_lines.len(), 8);
+        assert!(
+            outside_fc_lines
+                .iter()
+                .all(|l| l["statistics"]["b1"]["count"].as_u64() == Some(0))
+        );
+        let empty_fc = json!({ "type": "FeatureCollection", "features": [] });
+        let empty_fc_nd = run_empty_zones(empty_fc).await.unwrap();
+        assert!(collect_ndjson(empty_fc_nd).await.is_empty());
+        assert_eq!(empty_caches.metrics.chunks_fetched.load(Ordering::Relaxed), 0);
+        assert_eq!(empty_caches.metrics.bytes_decoded.load(Ordering::Relaxed), 0);
+
+        // 3. Working-memory lease is held across NDJSON stream until dropped (early or unpolled).
+        //    Use a 512x512 grid (> 8 MiB WORKING_MEM_RESERVE_THRESHOLD) backed by an empty store.
+        let (w, h) = (512usize, 512usize);
+        let big_meta = cogzilla_zarr::ArrayMeta::from_v2_value(
+            &json!({
+                "zarr_format": 2, "shape": [2, h, w], "chunks": [1, 256, 256],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            }),
+            Some(&json!({ "_ARRAY_DIMENSIONS": ["time", "y", "x"] })),
+        )
+        .unwrap();
+        let big_dims = cogzilla_zarr::ArrangedDims {
+            rank: 3,
+            x_axis: 2,
+            y_axis: 1,
+            x_name: Some("x".into()),
+            y_name: Some("y".into()),
+            non_spatial: vec![cogzilla_zarr::NonSpatialAxis {
+                axis: 0,
+                name: Some("time".into()),
+                len: 2,
+            }],
+        };
+        let big_geo = ZarrGeo {
+            crs: cogzilla_zarr::ZarrCrs {
+                model: CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D {
+                a: 1.0 / (w as f64),
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: -1.0 / (h as f64),
+                f: 1.0,
+            }),
+            width: w as u32,
+            height: h as u32,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            x_dim: "x".into(),
+            y_dim: "y".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        };
+        let big_sel = SelectedVariable {
+            name: "temp".into(),
+            store_prefix: "temp".into(),
+            meta: &big_meta,
+            dims: big_dims.clone(),
+            valid_min: None,
+            valid_max: None,
+        };
+        let big_slices = vec![
+            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: true },
+        ];
+        let big_plan = Arc::new(
+            TemporalChunkPlan::new(&big_meta, &big_dims, 0, &[], &big_slices, None, false).unwrap(),
+        );
+        let empty_store: Arc<dyn ZarrStore> = Arc::new(cogzilla_zarr::MemoryStore::new());
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(32 * 1024 * 1024));
+        let lease_caches = Arc::new(ZarrCaches::new().with_working_mem(Arc::clone(&budget)));
+        let unit_poly = json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        });
+        let run_lease_stream = || {
+            run_zones_timeseries(
+                Arc::clone(&lease_caches),
+                Arc::clone(&empty_store),
+                &big_sel,
+                &big_geo,
+                None,
+                Arc::clone(&big_plan),
+                "time".into(),
+                HashMap::new(),
+                2,
+                unit_poly.clone(),
+                false,
+                false,
+                true,
+            )
+        };
+        let TimeseriesOutput::Ndjson(mut stream) = run_lease_stream().await.unwrap() else {
+            panic!("expected Ndjson");
+        };
+        let held_before_poll = budget.snapshot().live_bytes;
+        assert!(held_before_poll > 0, "NDJSON stream must hold working_mem lease before first poll");
+        assert!(stream.next().await.expect("first slab").is_ok());
+        assert_eq!(
+            budget.snapshot().live_bytes,
+            held_before_poll,
+            "NDJSON stream must retain working_mem lease across slabs"
+        );
+        drop(stream);
+        assert_eq!(budget.snapshot().live_bytes, 0);
+
+        // Unpolled NDJSON stream also releases lease cleanly on drop.
+        let unpolled = run_lease_stream().await.unwrap();
+        assert_eq!(budget.snapshot().live_bytes, held_before_poll);
+        drop(unpolled);
+        assert_eq!(budget.snapshot().live_bytes, 0);
     }
 }

@@ -9,63 +9,29 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::lookup_tms;
-use common::{TempDir, get, test_engine};
+use common::{TempDir, decode_npy_f32_2band as parse_f32_npy, get, test_engine};
 use hyper::StatusCode;
 
 /// Write a global `1440 × 1440` Float32 `EPSG:4326` COG (`0.25° × 0.125°`) whose
 /// pixels encode `3 * lon + 100 * lat` at each pixel center.
 fn write_global_position_cog(path: &Path) {
-    let w = 1440u32;
-    let h = 1440u32;
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 1,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [-180.0, -90.0, 180.0, 90.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        buf.reserve((w * h * 4) as usize);
-        for row in 0..h {
-            let lat = 90.0 - (row as f64 + 0.5) * (180.0 / h as f64);
-            for col in 0..w {
-                let lon = -180.0 + (col as f64 + 0.5) * (360.0 / w as f64);
-                let val = (3.0 * lon + 100.0 * lat) as f32;
-                buf.extend_from_slice(&val.to_le_bytes());
+    let (w, h) = (1440u32, 1440u32);
+    let bytes = GeoTiffBuilder::new(w, h)
+        .bounds([-180.0, -90.0, 180.0, 90.0])
+        .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            buf.reserve((w * h * 4) as usize);
+            for row in 0..h {
+                let lat = 90.0 - (row as f64 + 0.5) * (180.0 / h as f64);
+                for col in 0..w {
+                    let lon = -180.0 + (col as f64 + 0.5) * (360.0 / w as f64);
+                    buf.extend_from_slice(&((3.0 * lon + 100.0 * lat) as f32).to_le_bytes());
+                }
             }
-        }
-    });
+        });
     fs::write(path, bytes).expect("write global position COG");
-}
-
-/// Parse a 2-plane `(2, H, W)` `<f4` `.npy` response (band 1 + mask plane).
-fn parse_f32_npy(npy: &[u8], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let hdr_str = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("utf8 npy header");
-    assert!(hdr_str.contains("'<f4'"), "expected <f4 npy dtype, got {hdr_str}");
-    let body = &npy[10 + hdr_len..];
-    let n_px = w * h;
-    assert_eq!(body.len(), 2 * n_px * 4, "expected (2, {h}, {w}) <f4 npy body, hdr={hdr_str}");
-    let vals: Vec<f32> = body[..n_px * 4]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let mask: Vec<f32> = body[n_px * 4..2 * n_px * 4]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    (vals, mask)
 }
 
 struct AnalyticGrid<'a> {

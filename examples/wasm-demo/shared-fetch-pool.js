@@ -1462,8 +1462,9 @@ export class SharedFetchPool {
         // splice bytes from a newer file version into the primary response's prefix.
         if (!primaryValidator) return;
         if (received >= knownLen * 0.65) return;
-        // Wait for a free socket before firing a hedge so it doesn't queue behind active flights.
-        if (this._inFlight.size >= 5) {
+        // Wait for a free socket (counting both primary flights AND active hedges!)
+        // so multiple stalled streams never stampede and saturate the 6-socket pool.
+        if (this._inFlight.size + (this._activeHedges || 0) >= 5) {
           stallTimer = setTimeout(checkStall, recheckMs);
           return;
         }
@@ -1484,6 +1485,7 @@ export class SharedFetchPool {
         if (resumeStart > explicitRange.end) return;
 
         this._stats.hedgesFired += 1;
+        this._activeHedges = (this._activeHedges || 0) + 1;
         const hedgeHeaders = new Headers(forwardInit.headers);
         hedgeHeaders.set('Range', `bytes=${resumeStart}-${explicitRange.end}`);
 
@@ -1535,6 +1537,7 @@ export class SharedFetchPool {
           } catch {
             // Ignore hedge errors; primary is still running!
           } finally {
+            this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
             try {
               hedgeReader?.releaseLock?.();
             } catch {
@@ -1693,7 +1696,33 @@ export class SharedFetchPool {
     if (live.length === 0) return;
 
     live.sort((a, b) => a.start - b.start);
-    const targetParallel = cfg.targetParallelSpans ?? 4;
+    const baseParallel = cfg.targetParallelSpans ?? 4;
+    let targetParallel = baseParallel;
+    if (baseParallel > 2) {
+      let groupOrigin = null;
+      try { groupOrigin = new URL(group.url).origin; } catch { /* ignore */ }
+      if (groupOrigin) {
+        const activeUrls = new Set([group.url]);
+        if (this._adaptiveGroups) {
+          for (const other of this._adaptiveGroups.values()) {
+            try {
+              if (new URL(other.url).origin === groupOrigin) activeUrls.add(other.url);
+            } catch { /* ignore */ }
+          }
+        }
+        for (const fk of this._inFlight.keys()) {
+          const u = fk.slice(0, fk.indexOf('\0'));
+          if (u && u !== group.url) {
+            try {
+              if (new URL(u).origin === groupOrigin) activeUrls.add(u);
+            } catch { /* ignore */ }
+          }
+        }
+        if (activeUrls.size > 1) {
+          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / activeUrls.size)));
+        }
+      }
+    }
     const minParallelBytes = cfg.minParallelSpanBytes ?? 256 * 1024;
     const spans = [];
 

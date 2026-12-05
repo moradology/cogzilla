@@ -1027,25 +1027,12 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
     }
     match cal {
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
-            let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-            let max_d = match m {
-                2 => if is_leap { 29 } else { 28 },
-                4 | 6 | 9 | 11 => 30,
-                _ => 31,
-            };
-            if d == 0 || d > max_d {
+            if cogzilla_raster::datetime::checked_civil_date(i64::from(y), m, d).is_none() {
                 return Err(ZarrError::InvalidSel {
                     detail: format!("day {d} invalid for {y:04}-{m:02} in {cal:?} calendar"),
                 });
             }
-            // Howard Hinnant's exact civil-to-days algorithm (days since 1970-01-01).
-            let y_adj = (y as i64) - if m <= 2 { 1 } else { 0 };
-            let era = y_adj.div_euclid(400);
-            let yoe = y_adj.rem_euclid(400);
-            let mp = (m as i64 + if m > 2 { -3 } else { 9 }) as u64;
-            let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-            let doe = (yoe as u64) * 365 + (yoe as u64) / 4 - (yoe as u64) / 100 + doy;
-            Ok(era * 146_097 + (doe as i64) - 719_468)
+            Ok(cogzilla_raster::datetime::days_from_civil(i64::from(y), m, d))
         }
         CfCalendar::NoLeap => {
             let max_d = (NOLEAP_MONTH_STARTS[m as usize] - NOLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;

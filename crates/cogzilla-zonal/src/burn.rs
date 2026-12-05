@@ -11,8 +11,8 @@ use cogzilla_raster::Affine2D;
 
 use crate::ZonalError;
 use crate::coverage::{
-    COV_EPS, RingToPixelOpts, densify_ring_lonlat_to_pixel, rasterize_exact_coverage, ring_area_px,
-    traverse_segment_dda,
+    COV_EPS, GridProjector, RasterWindow, TouchedPolicy, TouchedRasterizer,
+    rasterize_exact_coverage, ring_area_px,
 };
 
 /// Default memory cap (512 MiB) for burned label tensors.
@@ -245,14 +245,9 @@ enum BurnTarget {
 }
 
 struct BurnContext<'a> {
-    target_crs: &'a CrsModel,
+    projector: GridProjector<'a>,
     source_crs: &'a CrsModel,
-    c2p: Affine2D,
     same_crs: bool,
-    is_target_geo: bool,
-    grid_lon_bounds: Option<(f64, f64)>,
-    width: usize,
-    height: usize,
     mode: BurnMode<'a>,
     target: BurnTarget,
 }
@@ -271,11 +266,9 @@ impl<'a> BurnContext<'a> {
                 "burn grid dimensions must be non-zero (got {width}x{height})"
             )));
         }
-        let Some(c2p) = target_affine.invert() else {
-            return Err(ZonalError::SingularTransform);
-        };
         let w = width as usize;
         let h = height as usize;
+        let projector = GridProjector::from_affine(target_affine, w, h, target_crs)?;
         let pixels = w.checked_mul(h).ok_or(ZonalError::AllocationLimitExceeded {
             requested_bytes: usize::MAX,
             max_bytes: DEFAULT_MAX_BURN_BYTES,
@@ -363,44 +356,18 @@ impl<'a> BurnContext<'a> {
             }
         };
 
-        let is_target_geo = target_crs.is_geographic();
-        let grid_lon_bounds = if is_target_geo {
-            let corners = [
-                target_affine.forward(0.0, 0.0),
-                target_affine.forward(w as f64, 0.0),
-                target_affine.forward(0.0, h as f64),
-                target_affine.forward(w as f64, h as f64),
-            ];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            for (x, _) in corners {
-                if x.is_finite() {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                }
-            }
-            (min_x.is_finite() && max_x.is_finite()).then_some((min_x, max_x))
-        } else {
-            None
-        };
-
         Ok(Self {
-            target_crs,
+            projector,
             source_crs,
-            c2p,
             same_crs: same_crs(source_crs, target_crs),
-            is_target_geo,
-            grid_lon_bounds,
-            width: w,
-            height: h,
             mode,
             target,
         })
     }
 
     fn finish(self) -> BurnedLabels {
-        let width = self.width as u32;
-        let height = self.height as u32;
+        let width = self.projector.width as u32;
+        let height = self.projector.height as u32;
         match self.target {
             BurnTarget::I32 { data, .. } => BurnedLabels::I32 {
                 data,
@@ -511,12 +478,21 @@ impl<'a> BurnContext<'a> {
         };
 
         // Fast bbox reject against [0..width, 0..height).
-        let Some((c0, c1, r0, r1)) = projected.clamped_window(self.width, self.height) else {
+        let (width, height) = (self.projector.width, self.projector.height);
+        let Some((c0, c1, r0, r1)) = projected.clamped_window(width, height) else {
             return Ok(());
         };
         let win_w = c1 - c0;
         let win_h = r1 - r0;
 
+        let window = RasterWindow {
+            c0,
+            r0,
+            win_w,
+            win_h,
+            width,
+            height,
+        };
         match (&mut self.target, label) {
             (BurnTarget::FractionalF32 { data, .. }, FeatureLabel::ClassIdx(class_idx)) => {
                 if projected.polys_px.is_empty() {
@@ -524,9 +500,9 @@ impl<'a> BurnContext<'a> {
                 }
                 let cov =
                     rasterize_exact_coverage(&projected.polys_px, &[], &[], c0, r0, win_w, win_h);
-                let plane_offset = class_idx * (self.width * self.height);
+                let plane_offset = class_idx * (width * height);
                 for lr in 0..win_h {
-                    let dst_row = plane_offset + (r0 + lr) * self.width + c0;
+                    let dst_row = plane_offset + (r0 + lr) * width + c0;
                     let src_row = lr * win_w;
                     for lc in 0..win_w {
                         let c = cov[src_row + lc];
@@ -546,20 +522,10 @@ impl<'a> BurnContext<'a> {
                 },
                 FeatureLabel::I32(val),
             ) => {
-                let (w, merge) = (self.width, *merge);
-                rasterize_discrete(
-                    &projected,
-                    RasterWindow {
-                        c0,
-                        r0,
-                        win_w,
-                        win_h,
-                        width: w,
-                        height: self.height,
-                    },
-                    *all_touched,
-                    &mut |col, row| write_discrete(data, occupied.as_mut(), row * w + col, val, merge),
-                );
+                let merge = *merge;
+                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                    write_discrete(data, occupied.as_mut(), row * width + col, val, merge)
+                });
             }
             (
                 BurnTarget::U32 {
@@ -571,22 +537,10 @@ impl<'a> BurnContext<'a> {
                 },
                 FeatureLabel::Instance,
             ) => {
-                let (w, merge) = (self.width, *merge);
-                rasterize_discrete(
-                    &projected,
-                    RasterWindow {
-                        c0,
-                        r0,
-                        win_w,
-                        win_h,
-                        width: w,
-                        height: self.height,
-                    },
-                    *all_touched,
-                    &mut |col, row| {
-                        write_discrete(data, occupied.as_mut(), row * w + col, instance_id, merge)
-                    },
-                );
+                let merge = *merge;
+                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                    write_discrete(data, occupied.as_mut(), row * width + col, instance_id, merge)
+                });
             }
             _ => unreachable!(),
         }
@@ -623,33 +577,6 @@ impl<'a> BurnContext<'a> {
         out
     }
 
-    fn lon_shifts_for_ring(&self, lonlat: &[(f64, f64)]) -> Vec<f64> {
-        let Some((w, e)) = self.grid_lon_bounds else {
-            return vec![0.0];
-        };
-        let mut rmin = f64::INFINITY;
-        let mut rmax = f64::NEG_INFINITY;
-        for &(lon, _) in lonlat {
-            if lon.is_finite() {
-                rmin = rmin.min(lon);
-                rmax = rmax.max(lon);
-            }
-        }
-        if !rmin.is_finite() {
-            return vec![0.0];
-        }
-        let mut shifts = Vec::new();
-        for s in [-360.0_f64, 0.0, 360.0] {
-            if rmax + s >= w - 1e-9 && rmin + s <= e + 1e-9 {
-                shifts.push(s);
-            }
-        }
-        if shifts.is_empty() {
-            shifts.push(0.0);
-        }
-        shifts
-    }
-
     fn project_polygon(
         &self,
         rings: &[Vec<[f64; 2]>],
@@ -660,9 +587,9 @@ impl<'a> BurnContext<'a> {
             return;
         }
         if self.same_crs {
-            let shifts = if self.is_target_geo {
+            let shifts = if self.projector.is_geo {
                 let outer_ll: Vec<(f64, f64)> = rings[0].iter().map(|&[x, y]| (x, y)).collect();
-                self.lon_shifts_for_ring(&outer_ll)
+                self.projector.lon_shifts(&outer_ll)
             } else {
                 vec![0.0]
             };
@@ -670,7 +597,7 @@ impl<'a> BurnContext<'a> {
                 rings[ring_idx]
                     .iter()
                     .filter_map(|&[x, y]| {
-                        let (px, py) = self.c2p.forward(x + shift, y);
+                        let (px, py) = self.projector.target_to_pixel(x + shift, y);
                         (px.is_finite() && py.is_finite()).then_some((px, py))
                     })
                     .collect()
@@ -700,9 +627,10 @@ impl<'a> BurnContext<'a> {
             return;
         }
 
-        let shifts = self.lon_shifts_for_ring(&rings_ll[0]);
+        let shifts = self.projector.lon_shifts(&rings_ll[0]);
         self.collect_shifted_polygon(&shifts, rings_ll.len(), out, |ring_idx, shift| {
-            self.project_lonlat_ring(&rings_ll[ring_idx], shift, total_verts)
+            self.projector
+                .project_ring_finite(&rings_ll[ring_idx], shift, total_verts)
         });
     }
 
@@ -737,29 +665,6 @@ impl<'a> BurnContext<'a> {
         }
     }
 
-    fn project_lonlat_ring(
-        &self,
-        ll: &[(f64, f64)],
-        shift: f64,
-        total_verts: usize,
-    ) -> Vec<(f64, f64)> {
-        densify_ring_lonlat_to_pixel(
-            ll,
-            &RingToPixelOpts {
-                crs: self.target_crs,
-                crs_to_pixel: &self.c2p,
-                gcp_poly: None,
-                is_geo_dataset: self.is_target_geo,
-                densify_lonlat: !self.is_target_geo,
-                lon_shift_deg: shift,
-                total_vertices_hint: total_verts,
-            },
-        )
-        .into_iter()
-        .filter(|&(px, py)| px.is_finite() && py.is_finite())
-        .collect()
-    }
-
     fn project_line(&self, pts: &[[f64; 2]], total_verts: usize, out: &mut ProjectedFeature) {
         if pts.len() < 2 {
             return;
@@ -767,7 +672,7 @@ impl<'a> BurnContext<'a> {
         if self.same_crs {
             let mut lpx: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
             for &[x, y] in pts {
-                let (px, py) = self.c2p.forward(x, y);
+                let (px, py) = self.projector.target_to_pixel(x, y);
                 if px.is_finite() && py.is_finite() {
                     out.include_cell_pt(px, py);
                     lpx.push((px, py));
@@ -789,8 +694,8 @@ impl<'a> BurnContext<'a> {
         if ll.len() < 2 {
             return;
         }
-        for shift in self.lon_shifts_for_ring(&ll) {
-            let lpx = self.project_lonlat_ring(&ll, shift, total_verts);
+        for shift in self.projector.lon_shifts(&ll) {
+            let lpx = self.projector.project_ring_finite(&ll, shift, total_verts);
             if lpx.len() >= 2 {
                 for &(px, py) in &lpx {
                     out.include_cell_pt(px, py);
@@ -802,7 +707,7 @@ impl<'a> BurnContext<'a> {
 
     fn project_point(&self, [x, y]: [f64; 2], out: &mut ProjectedFeature) {
         if self.same_crs {
-            let (px, py) = self.c2p.forward(x, y);
+            let (px, py) = self.projector.target_to_pixel(x, y);
             if px.is_finite() && py.is_finite() {
                 out.include_cell_pt(px, py);
                 out.pts_px.push((px, py));
@@ -813,23 +718,12 @@ impl<'a> BurnContext<'a> {
         if !lon.is_finite() || !lat.is_finite() {
             return;
         }
-        let (tx, ty) = if self.is_target_geo {
-            let adj_lon = if let Some((w, e)) = self.grid_lon_bounds {
-                if lon < w && lon + 360.0 <= e {
-                    lon + 360.0
-                } else if lon > e && lon - 360.0 >= w {
-                    lon - 360.0
-                } else {
-                    lon
-                }
-            } else {
-                lon
-            };
-            (adj_lon, lat)
+        let (tx, ty) = if self.projector.is_geo {
+            (self.projector.shift_point_lon(lon), lat)
         } else {
-            self.target_crs.from_lonlat_deg(lon, lat)
+            self.projector.target_crs.from_lonlat_deg(lon, lat)
         };
-        let (px, py) = self.c2p.forward(tx, ty);
+        let (px, py) = self.projector.target_to_pixel(tx, ty);
         if px.is_finite() && py.is_finite() {
             out.include_cell_pt(px, py);
             out.pts_px.push((px, py));
@@ -940,16 +834,6 @@ fn write_discrete<T: Copy + Ord>(
     }
 }
 
-#[derive(Clone, Copy)]
-struct RasterWindow {
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-    width: usize,
-    height: usize,
-}
-
 /// Rasterize projected polygons, lines, and points in discrete (`Constant`/`ClassId`/`InstanceId`) mode.
 fn rasterize_discrete(
     projected: &ProjectedFeature,
@@ -957,105 +841,75 @@ fn rasterize_discrete(
     all_touched: bool,
     emit: &mut impl FnMut(usize, usize),
 ) {
-    let RasterWindow {
-        c0,
-        r0,
-        win_w,
-        win_h,
-        width,
-        height,
-    } = window;
-    if !projected.polys_px.is_empty() {
-        if all_touched {
-            // Exact sub-pixel coverage > 0 captures all interior + edge-touched cells with
-            // non-zero overlap, and DDA along outer+hole ring edges guarantees zero-area boundary
-            // touches are also marked.
-            let cov = rasterize_exact_coverage(&projected.polys_px, &[], &[], c0, r0, win_w, win_h);
-            for lr in 0..win_h {
-                let row = r0 + lr;
-                let base = lr * win_w;
-                for lc in 0..win_w {
-                    if cov[base + lc] > 0.0 {
-                        emit(c0 + lc, row);
-                    }
+    if !projected.polys_px.is_empty() && !all_touched {
+        // Center-point even-odd scanline fill per polygon across [outer, hole1, ...].
+        let RasterWindow {
+            c0,
+            r0,
+            win_w,
+            win_h,
+            ..
+        } = window;
+        let mut xs = Vec::new();
+        for poly in &projected.polys_px {
+            let mut p_min_r = f64::INFINITY;
+            let mut p_max_r = f64::NEG_INFINITY;
+            if let Some(outer) = poly.first() {
+                for &(_, py) in outer {
+                    p_min_r = p_min_r.min(py);
+                    p_max_r = p_max_r.max(py);
                 }
             }
-            for poly in &projected.polys_px {
+            if !p_min_r.is_finite() {
+                continue;
+            }
+            let row_start = (p_min_r.floor() as isize).max(r0 as isize) as usize;
+            let row_end = ((p_max_r.ceil() as isize).min((r0 + win_h) as isize)).max(0) as usize;
+            for row in row_start..row_end {
+                let y = row as f64 + 0.5;
+                xs.clear();
                 for ring in poly {
                     let n = ring.len();
+                    if n < 3 {
+                        continue;
+                    }
                     for i in 0..n {
                         let (x0, y0) = ring[i];
                         let (x1, y1) = ring[(i + 1) % n];
-                        traverse_segment_dda(x0, y0, x1, y1, width, height, emit);
+                        if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+                            let t = (y - y0) / (y1 - y0);
+                            xs.push(x0 + t * (x1 - x0));
+                        }
                     }
                 }
-            }
-        } else {
-            // Center-point even-odd scanline fill per polygon across [outer, hole1, ...].
-            let mut xs = Vec::new();
-            for poly in &projected.polys_px {
-                let mut p_min_r = f64::INFINITY;
-                let mut p_max_r = f64::NEG_INFINITY;
-                if let Some(outer) = poly.first() {
-                    for &(_, py) in outer {
-                        p_min_r = p_min_r.min(py);
-                        p_max_r = p_max_r.max(py);
-                    }
-                }
-                if !p_min_r.is_finite() {
+                if xs.len() < 2 {
                     continue;
                 }
-                let row_start = (p_min_r.floor() as isize).max(r0 as isize) as usize;
-                let row_end = ((p_max_r.ceil() as isize).min((r0 + win_h) as isize)).max(0) as usize;
-                for row in row_start..row_end {
-                    let y = row as f64 + 0.5;
-                    xs.clear();
-                    for ring in poly {
-                        let n = ring.len();
-                        if n < 3 {
-                            continue;
-                        }
-                        for i in 0..n {
-                            let (x0, y0) = ring[i];
-                            let (x1, y1) = ring[(i + 1) % n];
-                            if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
-                                let t = (y - y0) / (y1 - y0);
-                                xs.push(x0 + t * (x1 - x0));
-                            }
-                        }
-                    }
-                    if xs.len() < 2 {
-                        continue;
-                    }
-                    xs.sort_unstable_by(f64::total_cmp);
-                    for pair in xs.chunks_exact(2) {
-                        let x_lo = pair[0];
-                        let x_hi = pair[1];
-                        // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
-                        let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
-                        let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0)
-                            as usize;
-                        for col in cs..ce {
-                            emit(col, row);
-                        }
+                xs.sort_unstable_by(f64::total_cmp);
+                for pair in xs.chunks_exact(2) {
+                    let x_lo = pair[0];
+                    let x_hi = pair[1];
+                    // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
+                    let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
+                    let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0)
+                        as usize;
+                    for col in cs..ce {
+                        emit(col, row);
                     }
                 }
             }
         }
     }
 
-    for line in &projected.lines_px {
-        for seg in line.windows(2) {
-            traverse_segment_dda(seg[0].0, seg[0].1, seg[1].0, seg[1].1, width, height, emit);
-        }
+    let mut rast = TouchedRasterizer::new(window, TouchedPolicy::Burn, emit);
+    if all_touched {
+        rast.polygons(&projected.polys_px);
     }
-
-    for &(px, py) in &projected.pts_px {
-        let col = px.floor() as isize;
-        let row = py.floor() as isize;
-        if col >= 0 && col < width as isize && row >= 0 && row < height as isize {
-            emit(col as usize, row as usize);
-        }
+    for line in &projected.lines_px {
+        rast.line(line);
+    }
+    for &pt in &projected.pts_px {
+        rast.point(pt);
     }
 }
 

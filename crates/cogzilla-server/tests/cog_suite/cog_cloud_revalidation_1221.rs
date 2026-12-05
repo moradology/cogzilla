@@ -12,7 +12,9 @@ use std::time::Duration;
 use cogzilla_api::TileEngine;
 use cogzilla_io::{CogStore, DiskBlockCache, S3Config};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{GeoTiffBuilder, MockHttpRangeServer, TempDir, get, get_ok_json};
+use common::{
+    GeoTiffBuilder, MockHttpRangeServer, TempDir, get, get_ok_json, parse_u8_npy_band0,
+};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -103,20 +105,6 @@ fn build_tiled_3857_cog(
         .compression(if deflate { 8 } else { 1 })
         .tiles_bytes(blocks)
         .build()
-}
-
-/// Parse band-0 pixels of a 1-band `u8` `.npy` tile response (`shape = (2, H, W)` with mask band).
-fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let hdr_str = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("utf8 npy header");
-    assert!(
-        hdr_str.contains("'|u1'"),
-        "expected |u1 .npy response, got header: {hdr_str}"
-    );
-    let body = &npy[10 + hdr_len..];
-    assert_eq!(body.len() % 2, 0, "expected (2, H, W) band+mask body");
-    body[..body.len() / 2].to_vec()
 }
 
 /// Case 1 (TTL=0 and mid-TTL 412): Overwriting a Deflate COG with different pixels (same layout)

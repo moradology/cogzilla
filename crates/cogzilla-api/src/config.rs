@@ -106,8 +106,9 @@ impl fmt::Display for ConfigWarning {
 }
 
 /// Where an effective configuration value originated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConfigSource {
+    #[default]
     Default,
     Env,
     Flag,
@@ -144,7 +145,7 @@ pub struct CliOverrides {
     pub disable_html_ui: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ConfigSources {
     cache_control_max_age: ConfigSource,
     zarr_cache_control_max_age: ConfigSource,
@@ -303,110 +304,92 @@ fn format_cache_control(secs: u64) -> HeaderValue {
     }
 }
 
-fn parse_u64(
-    get: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    default: u64,
-    warnings: &mut Vec<ConfigWarning>,
-) -> (u64, ConfigSource) {
-    let Some(raw) = get(var) else {
-        return (default, ConfigSource::Default);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (default, ConfigSource::Default);
+struct EnvReader<'a> {
+    get: &'a dyn Fn(&str) -> Option<String>,
+    warnings: Vec<ConfigWarning>,
+}
+
+impl<'a> EnvReader<'a> {
+    fn new(get: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        Self { get, warnings: Vec::new() }
     }
-    match trimmed.parse::<u64>() {
-        Ok(v) => (v, ConfigSource::Env),
-        Err(_) => {
-            warnings.push(ConfigWarning {
-                var,
-                raw,
-                reason: format!("expected non-negative integer; using default {default}"),
-            });
-            (default, ConfigSource::Default)
+
+    fn parse<T>(
+        &mut self,
+        var: &'static str,
+        default: T,
+        src: &mut ConfigSource,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> T {
+        let Some(raw) = (self.get)(var) else {
+            return default;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return default;
         }
+        match parse(trimmed) {
+            Ok(v) => {
+                *src = ConfigSource::Env;
+                v
+            }
+            Err(reason) => {
+                self.warnings.push(ConfigWarning { var, raw, reason });
+                default
+            }
+        }
+    }
+
+    fn uint<T: std::str::FromStr + fmt::Display>(
+        &mut self,
+        var: &'static str,
+        default: T,
+        src: &mut ConfigSource,
+    ) -> T {
+        let msg = format!("expected non-negative integer; using default {default}");
+        self.parse(var, default, src, |s| s.parse::<T>().map_err(|_| msg))
+    }
+
+    fn opt_usize(
+        &mut self,
+        var: &'static str,
+        err_reason: &'static str,
+        src: &mut ConfigSource,
+    ) -> Option<usize> {
+        self.parse(var, None, src, |s| {
+            s.parse::<usize>().map(Some).map_err(|_| err_reason.into())
+        })
+    }
+
+    fn bool_enabled(&mut self, var: &'static str, default: bool, src: &mut ConfigSource) -> bool {
+        self.parse(var, default, src, |s| {
+            let lower = s.to_ascii_lowercase();
+            if let Some(b) = cogzilla_tiler::deps::io::env_parse::parse_bool_str(&lower) {
+                return Ok(b);
+            }
+            match lower.as_str() {
+                "enabled" => Ok(true),
+                "disabled" | "none" => Ok(false),
+                _ => Err(format!("expected on/off or true/false; using default {default}")),
+            }
+        })
+    }
+
+    fn nonempty(&self, var: &'static str, src: &mut ConfigSource) -> Option<String> {
+        let val = (self.get)(var)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if val.is_some() {
+            *src = ConfigSource::Env;
+        }
+        val
     }
 }
 
-fn parse_usize(
-    get: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    default: usize,
-    warnings: &mut Vec<ConfigWarning>,
-) -> (usize, ConfigSource) {
-    let Some(raw) = get(var) else {
-        return (default, ConfigSource::Default);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (default, ConfigSource::Default);
-    }
-    match trimmed.parse::<usize>() {
-        Ok(v) => (v, ConfigSource::Env),
-        Err(_) => {
-            warnings.push(ConfigWarning {
-                var,
-                raw,
-                reason: format!("expected non-negative integer; using default {default}"),
-            });
-            (default, ConfigSource::Default)
-        }
-    }
-}
-
-fn parse_optional_usize(
-    get: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    warnings: &mut Vec<ConfigWarning>,
-) -> (Option<usize>, ConfigSource) {
-    let Some(raw) = get(var) else {
-        return (None, ConfigSource::Default);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (None, ConfigSource::Default);
-    }
-    match trimmed.parse::<usize>() {
-        Ok(v) => (Some(v), ConfigSource::Env),
-        Err(_) => {
-            warnings.push(ConfigWarning {
-                var,
-                raw,
-                reason: "expected non-negative integer; using dynamic default".into(),
-            });
-            (None, ConfigSource::Default)
-        }
-    }
-}
-
-fn parse_bool_enabled(
-    get: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    default: bool,
-    warnings: &mut Vec<ConfigWarning>,
-) -> (bool, ConfigSource) {
-    let Some(raw) = get(var) else {
-        return (default, ConfigSource::Default);
-    };
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return (default, ConfigSource::Default);
-    }
-    if let Some(b) = cogzilla_tiler::deps::io::env_parse::parse_bool_str(&s) {
-        return (b, ConfigSource::Env);
-    }
-    match s.as_str() {
-        "enabled" => (true, ConfigSource::Env),
-        "disabled" | "none" => (false, ConfigSource::Env),
-        _ => {
-            warnings.push(ConfigWarning {
-                var,
-                raw,
-                reason: format!("expected on/off or true/false; using default {default}"),
-            });
-            (default, ConfigSource::Default)
-        }
+fn apply_override<T>(dst: &mut T, src: &mut ConfigSource, val: Option<T>) {
+    if let Some(v) = val {
+        *dst = v;
+        *src = ConfigSource::Flag;
     }
 }
 
@@ -419,114 +402,61 @@ impl Config {
 
     /// Parse server configuration from an arbitrary key lookup (used by unit tests).
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> (Self, Vec<ConfigWarning>) {
-        let mut warnings = Vec::new();
-        let (cache_control_max_age_secs, cache_control_max_age_src) = parse_u64(
-            get,
+        let mut r = EnvReader::new(get);
+        let mut sources = ConfigSources::default();
+
+        let cache_control_max_age_secs = r.uint(
             CACHE_CONTROL_MAX_AGE_ENV,
             DEFAULT_CACHE_CONTROL_MAX_AGE_SECS,
-            &mut warnings,
+            &mut sources.cache_control_max_age,
         );
         // Optional per-family override for `/zarr/*`, falling back to deprecated
         // `COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE` (with a warning) and then `COGZILLA_CACHE_CONTROL_MAX_AGE`.
         const LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE";
         let has_new_zarr = get(ZARR_CACHE_CONTROL_MAX_AGE_ENV).is_some_and(|v| !v.trim().is_empty());
         let has_legacy_zarr = get(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV).is_some_and(|v| !v.trim().is_empty());
-        let (zarr_cache_control_max_age_secs, zarr_cache_control_max_age_src) = if has_new_zarr {
+        let zarr_cache_control_max_age_secs = if has_new_zarr {
             if has_legacy_zarr {
-                warnings.push(ConfigWarning {
+                r.warnings.push(ConfigWarning {
                     var: LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV,
                     raw: get(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV).unwrap_or_default(),
-                    reason: "deprecated; ignored because COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR is set".to_string(),
+                    reason: "deprecated; ignored because COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR is set".into(),
                 });
             }
-            parse_u64(
-                get,
-                ZARR_CACHE_CONTROL_MAX_AGE_ENV,
-                cache_control_max_age_secs,
-                &mut warnings,
-            )
+            r.uint(ZARR_CACHE_CONTROL_MAX_AGE_ENV, cache_control_max_age_secs, &mut sources.zarr_cache_control_max_age)
         } else if has_legacy_zarr {
-            let (val, src) = parse_u64(
-                get,
-                LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV,
-                cache_control_max_age_secs,
-                &mut warnings,
-            );
-            warnings.push(ConfigWarning {
+            let val = r.uint(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV, cache_control_max_age_secs, &mut sources.zarr_cache_control_max_age);
+            r.warnings.push(ConfigWarning {
                 var: LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV,
                 raw: get(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV).unwrap_or_default(),
                 reason: format!("deprecated; migrate to COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR (using {val})"),
             });
-            (val, src)
+            val
         } else {
-            (cache_control_max_age_secs, ConfigSource::Default)
+            cache_control_max_age_secs
         };
-        let (max_statistics_features, max_statistics_features_src) = parse_usize(
-            get,
-            MAX_STATISTICS_FEATURES_ENV,
-            DEFAULT_MAX_STATISTICS_FEATURES,
-            &mut warnings,
-        );
-        let (max_zones_bytes, max_zones_bytes_src) = parse_usize(
-            get,
-            MAX_ZONES_BYTES_ENV,
-            DEFAULT_MAX_ZONES_BYTES,
-            &mut warnings,
-        );
-        let (max_batch_points, max_batch_points_src) = parse_usize(
-            get,
-            MAX_BATCH_POINTS_ENV,
-            DEFAULT_MAX_BATCH_POINTS,
-            &mut warnings,
-        );
-        let (max_batch_blocks, max_batch_blocks_src) = parse_usize(
-            get,
-            MAX_BATCH_BLOCKS_ENV,
-            DEFAULT_MAX_BATCH_BLOCKS,
-            &mut warnings,
-        );
-        let (body_timeout_secs, body_timeout_secs_src) = parse_u64(
-            get,
-            BODY_TIMEOUT_SECS_ENV,
-            DEFAULT_BODY_TIMEOUT_SECS,
-            &mut warnings,
-        );
-        let (shutdown_timeout_secs, shutdown_timeout_secs_src) = parse_u64(
-            get,
-            SHUTDOWN_TIMEOUT_SECS_ENV,
-            DEFAULT_SHUTDOWN_TIMEOUT_SECS,
-            &mut warnings,
-        );
-        let (aimd_enabled, aimd_enabled_src) = parse_bool_enabled(get, AIMD_ENV, true, &mut warnings);
-        let (raw_aimd_target_ms, aimd_target_ms_src) = parse_u64(
-            get,
-            AIMD_TARGET_MS_ENV,
-            DEFAULT_AIMD_TARGET_MS,
-            &mut warnings,
-        );
-        let aimd_target_ms = raw_aimd_target_ms.max(10);
-        let (raw_aimd_min_limit, aimd_min_limit_src) =
-            parse_optional_usize(get, AIMD_MIN_LIMIT_ENV, &mut warnings);
-        let aimd_min_limit = raw_aimd_min_limit.map(|v| v.max(1));
-        let (raw_aimd_max_limit, aimd_max_limit_src) = parse_usize(
-            get,
-            AIMD_MAX_LIMIT_ENV,
-            DEFAULT_AIMD_MAX_LIMIT,
-            &mut warnings,
-        );
-        let aimd_max_limit = raw_aimd_max_limit.max(aimd_min_limit.unwrap_or(1));
-        let (raw_max_tilesize, max_tilesize_src) = parse_usize(
-            get,
-            MAX_TILESIZE_ENV,
-            DEFAULT_MAX_TILESIZE as usize,
-            &mut warnings,
-        );
+
+        let max_statistics_features = r.uint(MAX_STATISTICS_FEATURES_ENV, DEFAULT_MAX_STATISTICS_FEATURES, &mut sources.max_statistics_features);
+        let max_zones_bytes = r.uint(MAX_ZONES_BYTES_ENV, DEFAULT_MAX_ZONES_BYTES, &mut sources.max_zones_bytes);
+        let max_batch_points = r.uint(MAX_BATCH_POINTS_ENV, DEFAULT_MAX_BATCH_POINTS, &mut sources.max_batch_points);
+        let max_batch_blocks = r.uint(MAX_BATCH_BLOCKS_ENV, DEFAULT_MAX_BATCH_BLOCKS, &mut sources.max_batch_blocks);
+        let body_timeout_secs = r.uint(BODY_TIMEOUT_SECS_ENV, DEFAULT_BODY_TIMEOUT_SECS, &mut sources.body_timeout_secs);
+        let shutdown_timeout_secs = r.uint(SHUTDOWN_TIMEOUT_SECS_ENV, DEFAULT_SHUTDOWN_TIMEOUT_SECS, &mut sources.shutdown_timeout_secs);
+        let aimd_enabled = r.bool_enabled(AIMD_ENV, true, &mut sources.aimd_enabled);
+        let aimd_target_ms = r.uint(AIMD_TARGET_MS_ENV, DEFAULT_AIMD_TARGET_MS, &mut sources.aimd_target_ms).max(10);
+        let aimd_min_limit = r
+            .opt_usize(AIMD_MIN_LIMIT_ENV, "expected non-negative integer; using dynamic default", &mut sources.aimd_min_limit)
+            .map(|v| v.max(1));
+        let aimd_max_limit = r
+            .uint(AIMD_MAX_LIMIT_ENV, DEFAULT_AIMD_MAX_LIMIT, &mut sources.aimd_max_limit)
+            .max(aimd_min_limit.unwrap_or(1));
+        let raw_max_tilesize = r.uint(MAX_TILESIZE_ENV, DEFAULT_MAX_TILESIZE as usize, &mut sources.max_tilesize);
         let max_tilesize = if (64..=HARD_MAX_TILESIZE as usize).contains(&raw_max_tilesize) {
             raw_max_tilesize as u32
         } else {
             let clamped = raw_max_tilesize.clamp(64, HARD_MAX_TILESIZE as usize) as u32;
             if let Some(raw) = get(MAX_TILESIZE_ENV) {
-                warnings.push(ConfigWarning {
+                r.warnings.push(ConfigWarning {
                     var: MAX_TILESIZE_ENV,
                     raw,
                     reason: format!("clamped to allowed range 64..={HARD_MAX_TILESIZE} (using {clamped})"),
@@ -534,84 +464,29 @@ impl Config {
             }
             clamped
         };
-
-        let (cache_mb, cache_mb_src) = parse_usize(get, CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut warnings);
-        let (tile_cache_mb, tile_cache_mb_src) =
-            parse_usize(get, TILE_CACHE_MB_ENV, DEFAULT_TILE_CACHE_MB, &mut warnings);
-        let (disk_cache_mb, disk_cache_mb_src) =
-            parse_u64(get, DISK_CACHE_MB_ENV, DEFAULT_DISK_CACHE_MB, &mut warnings);
-        let disk_cache_dir = get(DISK_CACHE_DIR_ENV)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let disk_cache_dir_src = if disk_cache_dir.is_some() {
-            ConfigSource::Env
-        } else {
-            ConfigSource::Default
-        };
-        let (max_working_mem_mb, max_working_mem_mb_src) = match get(MAX_WORKING_MEM_MB_ENV) {
-            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
-                Ok(n) => (Some(n), ConfigSource::Env),
-                Err(_) => {
-                    warnings.push(ConfigWarning {
-                        var: MAX_WORKING_MEM_MB_ENV,
-                        raw,
-                        reason: "expected non-negative integer MiB (using auto-sized default)"
-                            .into(),
-                    });
-                    (None, ConfigSource::Default)
-                }
-            },
-            _ => (None, ConfigSource::Default),
-        };
+        let cache_mb = r.uint(CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut sources.cache_mb);
+        let tile_cache_mb = r.uint(TILE_CACHE_MB_ENV, DEFAULT_TILE_CACHE_MB, &mut sources.tile_cache_mb);
+        let disk_cache_mb = r.uint(DISK_CACHE_MB_ENV, DEFAULT_DISK_CACHE_MB, &mut sources.disk_cache_mb);
+        let disk_cache_dir = r.nonempty(DISK_CACHE_DIR_ENV, &mut sources.disk_cache_dir).map(std::path::PathBuf::from);
+        let max_working_mem_mb = r.opt_usize(
+            MAX_WORKING_MEM_MB_ENV,
+            "expected non-negative integer MiB (using auto-sized default)",
+            &mut sources.max_working_mem_mb,
+        );
         let mosaics: Vec<String> = get(MOSAIC_ENV)
-            .map(|s| {
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
-        let mosaics_src = if mosaics.is_empty() {
-            ConfigSource::Default
-        } else {
-            ConfigSource::Env
-        };
-        let admin_token = get(ADMIN_TOKEN_ENV)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let admin_token_src = if admin_token.is_some() {
-            ConfigSource::Env
-        } else {
-            ConfigSource::Default
-        };
-        let (trust_proxy_headers, trust_proxy_headers_src) = parse_bool_enabled(
-            get,
-            TRUST_PROXY_HEADERS_ENV,
-            DEFAULT_TRUST_PROXY_HEADERS,
-            &mut warnings,
-        );
-        let (public_url, public_url_src) = match get(PUBLIC_URL_ENV) {
-            Some(raw) if !raw.trim().is_empty() => match normalize_public_url(&raw) {
-                Ok(norm) => (Some(norm), ConfigSource::Env),
-                Err(reason) => {
-                    warnings.push(ConfigWarning {
-                        var: PUBLIC_URL_ENV,
-                        raw,
-                        reason: format!("{reason}; ignoring {PUBLIC_URL_ENV}"),
-                    });
-                    (None, ConfigSource::Default)
-                }
-            },
-            _ => (None, ConfigSource::Default),
-        };
-        let (disable_html_ui, disable_html_ui_src) = parse_bool_enabled(
-            get,
-            DISABLE_HTML_UI_ENV,
-            DEFAULT_DISABLE_HTML_UI,
-            &mut warnings,
-        );
+        if !mosaics.is_empty() {
+            sources.mosaics = ConfigSource::Env;
+        }
+        let admin_token = r.nonempty(ADMIN_TOKEN_ENV, &mut sources.admin_token);
+        let trust_proxy_headers = r.bool_enabled(TRUST_PROXY_HEADERS_ENV, DEFAULT_TRUST_PROXY_HEADERS, &mut sources.trust_proxy_headers);
+        let public_url = r.parse(PUBLIC_URL_ENV, None, &mut sources.public_url, |s| {
+            normalize_public_url(s)
+                .map(Some)
+                .map_err(|reason| format!("{reason}; ignoring {PUBLIC_URL_ENV}"))
+        });
+        let disable_html_ui = r.bool_enabled(DISABLE_HTML_UI_ENV, DEFAULT_DISABLE_HTML_UI, &mut sources.disable_html_ui);
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -639,73 +514,23 @@ impl Config {
             disable_html_ui,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
-            sources: ConfigSources {
-                cache_control_max_age: cache_control_max_age_src,
-                zarr_cache_control_max_age: zarr_cache_control_max_age_src,
-                max_statistics_features: max_statistics_features_src,
-                max_zones_bytes: max_zones_bytes_src,
-                max_batch_points: max_batch_points_src,
-                max_batch_blocks: max_batch_blocks_src,
-                body_timeout_secs: body_timeout_secs_src,
-                shutdown_timeout_secs: shutdown_timeout_secs_src,
-                aimd_enabled: aimd_enabled_src,
-                aimd_target_ms: aimd_target_ms_src,
-                aimd_min_limit: aimd_min_limit_src,
-                aimd_max_limit: aimd_max_limit_src,
-                max_tilesize: max_tilesize_src,
-                cache_mb: cache_mb_src,
-                tile_cache_mb: tile_cache_mb_src,
-                disk_cache_mb: disk_cache_mb_src,
-                disk_cache_dir: disk_cache_dir_src,
-                max_working_mem_mb: max_working_mem_mb_src,
-                mosaics: mosaics_src,
-                admin_token: admin_token_src,
-                trust_proxy_headers: trust_proxy_headers_src,
-                public_url: public_url_src,
-                disable_html_ui: disable_html_ui_src,
-            },
+            sources,
         };
-        (cfg, warnings)
+        (cfg, r.warnings)
     }
 
     /// Return a new [`Config`] with any explicitly provided CLI flags applied on top of
     /// environment/default values, updating each overridden field's [`ConfigSource`] to `Flag`.
     pub fn with_cli_overrides(&self, overrides: &CliOverrides) -> Self {
         let mut cfg = self.clone();
-        if let Some(cache_mb) = overrides.cache_mb {
-            cfg.cache_mb = cache_mb;
-            cfg.sources.cache_mb = ConfigSource::Flag;
-        }
-        if let Some(tile_cache_mb) = overrides.tile_cache_mb {
-            cfg.tile_cache_mb = tile_cache_mb;
-            cfg.sources.tile_cache_mb = ConfigSource::Flag;
-        }
-        if let Some(disk_cache_mb) = overrides.disk_cache_mb {
-            cfg.disk_cache_mb = disk_cache_mb;
-            cfg.sources.disk_cache_mb = ConfigSource::Flag;
-        }
-        if let Some(ref disk_cache_dir) = overrides.disk_cache_dir {
-            cfg.disk_cache_dir = Some(disk_cache_dir.clone());
-            cfg.sources.disk_cache_dir = ConfigSource::Flag;
-        }
-        if !overrides.mosaics.is_empty() {
-            cfg.mosaics = overrides.mosaics.clone();
-            cfg.sources.mosaics = ConfigSource::Flag;
-        }
-        if let Some(trust) = overrides.trust_proxy_headers {
-            cfg.trust_proxy_headers = trust;
-            cfg.sources.trust_proxy_headers = ConfigSource::Flag;
-        }
-        if let Some(ref url) = overrides.public_url
-            && let Ok(norm) = normalize_public_url(url)
-        {
-            cfg.public_url = Some(norm);
-            cfg.sources.public_url = ConfigSource::Flag;
-        }
-        if let Some(disable) = overrides.disable_html_ui {
-            cfg.disable_html_ui = disable;
-            cfg.sources.disable_html_ui = ConfigSource::Flag;
-        }
+        apply_override(&mut cfg.cache_mb, &mut cfg.sources.cache_mb, overrides.cache_mb);
+        apply_override(&mut cfg.tile_cache_mb, &mut cfg.sources.tile_cache_mb, overrides.tile_cache_mb);
+        apply_override(&mut cfg.disk_cache_mb, &mut cfg.sources.disk_cache_mb, overrides.disk_cache_mb);
+        apply_override(&mut cfg.disk_cache_dir, &mut cfg.sources.disk_cache_dir, overrides.disk_cache_dir.clone().map(Some));
+        apply_override(&mut cfg.mosaics, &mut cfg.sources.mosaics, (!overrides.mosaics.is_empty()).then(|| overrides.mosaics.clone()));
+        apply_override(&mut cfg.trust_proxy_headers, &mut cfg.sources.trust_proxy_headers, overrides.trust_proxy_headers);
+        apply_override(&mut cfg.public_url, &mut cfg.sources.public_url, overrides.public_url.as_deref().and_then(|u| normalize_public_url(u).ok()).map(Some));
+        apply_override(&mut cfg.disable_html_ui, &mut cfg.sources.disable_html_ui, overrides.disable_html_ui);
         cfg
     }
 
@@ -772,139 +597,35 @@ impl Config {
     /// Enumerable list of `(ENV_VAR, effective_value, source)` triples for `--print-config`
     /// and diagnostics.
     pub fn effective_entries_with_sources(&self) -> Vec<(&'static str, String, ConfigSource)> {
+        let s = &self.sources;
+        let auto_working_mem = || {
+            let auto_mb = resolve_working_mem_bytes(None, self.cache_mb, self.tile_cache_mb) / (1024 * 1024);
+            format!("auto ({auto_mb} MiB)")
+        };
         vec![
-            (
-                CACHE_CONTROL_MAX_AGE_ENV,
-                self.cache_control_max_age_secs.to_string(),
-                self.sources.cache_control_max_age,
-            ),
-            (
-                ZARR_CACHE_CONTROL_MAX_AGE_ENV,
-                self.zarr_cache_control_max_age_secs.to_string(),
-                self.sources.zarr_cache_control_max_age,
-            ),
-            (
-                MAX_STATISTICS_FEATURES_ENV,
-                self.max_statistics_features.to_string(),
-                self.sources.max_statistics_features,
-            ),
-            (
-                MAX_ZONES_BYTES_ENV,
-                self.max_zones_bytes.to_string(),
-                self.sources.max_zones_bytes,
-            ),
-            (
-                MAX_BATCH_POINTS_ENV,
-                self.max_batch_points.to_string(),
-                self.sources.max_batch_points,
-            ),
-            (
-                MAX_BATCH_BLOCKS_ENV,
-                self.max_batch_blocks.to_string(),
-                self.sources.max_batch_blocks,
-            ),
-            (
-                BODY_TIMEOUT_SECS_ENV,
-                self.body_timeout_secs.to_string(),
-                self.sources.body_timeout_secs,
-            ),
-            (
-                SHUTDOWN_TIMEOUT_SECS_ENV,
-                self.shutdown_timeout_secs.to_string(),
-                self.sources.shutdown_timeout_secs,
-            ),
-            (AIMD_ENV, self.aimd_enabled.to_string(), self.sources.aimd_enabled),
-            (
-                AIMD_TARGET_MS_ENV,
-                self.aimd_target_ms.to_string(),
-                self.sources.aimd_target_ms,
-            ),
-            (
-                AIMD_MIN_LIMIT_ENV,
-                self.aimd_min_limit
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "auto".into()),
-                self.sources.aimd_min_limit,
-            ),
-            (
-                AIMD_MAX_LIMIT_ENV,
-                self.aimd_max_limit.to_string(),
-                self.sources.aimd_max_limit,
-            ),
-            (
-                MAX_TILESIZE_ENV,
-                self.max_tilesize.to_string(),
-                self.sources.max_tilesize,
-            ),
-            (CACHE_MB_ENV, self.cache_mb.to_string(), self.sources.cache_mb),
-            (
-                TILE_CACHE_MB_ENV,
-                self.tile_cache_mb.to_string(),
-                self.sources.tile_cache_mb,
-            ),
-            (
-                DISK_CACHE_MB_ENV,
-                self.disk_cache_mb.to_string(),
-                self.sources.disk_cache_mb,
-            ),
-            (
-                DISK_CACHE_DIR_ENV,
-                self.disk_cache_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "none".into()),
-                self.sources.disk_cache_dir,
-            ),
-            (
-                MAX_WORKING_MEM_MB_ENV,
-                self.max_working_mem_mb.map_or_else(
-                    || {
-                        let auto_mb = resolve_working_mem_bytes(
-                            None,
-                            self.cache_mb,
-                            self.tile_cache_mb,
-                        ) / (1024 * 1024);
-                        format!("auto ({auto_mb} MiB)")
-                    },
-                    |mb| mb.to_string(),
-                ),
-                self.sources.max_working_mem_mb,
-            ),
-            (
-                MOSAIC_ENV,
-                if self.mosaics.is_empty() {
-                    "none".into()
-                } else {
-                    self.mosaics.join(",")
-                },
-                self.sources.mosaics,
-            ),
-            (
-                ADMIN_TOKEN_ENV,
-                if self.admin_token.is_some() {
-                    "<redacted>".into()
-                } else {
-                    "none".into()
-                },
-                self.sources.admin_token,
-            ),
-            (
-                TRUST_PROXY_HEADERS_ENV,
-                self.trust_proxy_headers.to_string(),
-                self.sources.trust_proxy_headers,
-            ),
-            (
-                PUBLIC_URL_ENV,
-                self.public_url
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                self.sources.public_url,
-            ),
-            (
-                DISABLE_HTML_UI_ENV,
-                self.disable_html_ui.to_string(),
-                self.sources.disable_html_ui,
-            ),
+            (CACHE_CONTROL_MAX_AGE_ENV, self.cache_control_max_age_secs.to_string(), s.cache_control_max_age),
+            (ZARR_CACHE_CONTROL_MAX_AGE_ENV, self.zarr_cache_control_max_age_secs.to_string(), s.zarr_cache_control_max_age),
+            (MAX_STATISTICS_FEATURES_ENV, self.max_statistics_features.to_string(), s.max_statistics_features),
+            (MAX_ZONES_BYTES_ENV, self.max_zones_bytes.to_string(), s.max_zones_bytes),
+            (MAX_BATCH_POINTS_ENV, self.max_batch_points.to_string(), s.max_batch_points),
+            (MAX_BATCH_BLOCKS_ENV, self.max_batch_blocks.to_string(), s.max_batch_blocks),
+            (BODY_TIMEOUT_SECS_ENV, self.body_timeout_secs.to_string(), s.body_timeout_secs),
+            (SHUTDOWN_TIMEOUT_SECS_ENV, self.shutdown_timeout_secs.to_string(), s.shutdown_timeout_secs),
+            (AIMD_ENV, self.aimd_enabled.to_string(), s.aimd_enabled),
+            (AIMD_TARGET_MS_ENV, self.aimd_target_ms.to_string(), s.aimd_target_ms),
+            (AIMD_MIN_LIMIT_ENV, self.aimd_min_limit.map_or_else(|| "auto".into(), |v| v.to_string()), s.aimd_min_limit),
+            (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string(), s.aimd_max_limit),
+            (MAX_TILESIZE_ENV, self.max_tilesize.to_string(), s.max_tilesize),
+            (CACHE_MB_ENV, self.cache_mb.to_string(), s.cache_mb),
+            (TILE_CACHE_MB_ENV, self.tile_cache_mb.to_string(), s.tile_cache_mb),
+            (DISK_CACHE_MB_ENV, self.disk_cache_mb.to_string(), s.disk_cache_mb),
+            (DISK_CACHE_DIR_ENV, self.disk_cache_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()), s.disk_cache_dir),
+            (MAX_WORKING_MEM_MB_ENV, self.max_working_mem_mb.map_or_else(auto_working_mem, |mb| mb.to_string()), s.max_working_mem_mb),
+            (MOSAIC_ENV, if self.mosaics.is_empty() { "none".into() } else { self.mosaics.join(",") }, s.mosaics),
+            (ADMIN_TOKEN_ENV, if self.admin_token.is_some() { "<redacted>" } else { "none" }.into(), s.admin_token),
+            (TRUST_PROXY_HEADERS_ENV, self.trust_proxy_headers.to_string(), s.trust_proxy_headers),
+            (PUBLIC_URL_ENV, self.public_url.clone().unwrap_or_else(|| "none".into()), s.public_url),
+            (DISABLE_HTML_UI_ENV, self.disable_html_ui.to_string(), s.disable_html_ui),
         ]
     }
 }

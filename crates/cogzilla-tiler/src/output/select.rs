@@ -316,8 +316,8 @@ mod compat {
         }
     }
 
-    #[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
-    impl StacAssetLike for crate::stac::native_assets::NativeStacAsset {
+    #[cfg(feature = "stac")]
+    impl<S: cogzilla_io::ByteStore> StacAssetLike for crate::stac::StacRasterAsset<S> {
         fn asset_band_count(&self) -> u16 {
             self.band_count()
         }
@@ -326,24 +326,20 @@ mod compat {
         }
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
             match self {
-                crate::stac::native_assets::NativeStacAsset::Cog(cog) => {
-                    cog.asset_scale_offset(band_0based)
-                }
+                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset(band_0based),
                 #[cfg(feature = "zarr")]
-                crate::stac::native_assets::NativeStacAsset::Zarr(z) => {
-                    z.meta.scale_offset().unwrap_or((1.0, 0.0))
-                }
+                crate::stac::StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
                 #[cfg(not(feature = "zarr"))]
-                crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
+                crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},
             }
         }
         fn asset_nodata_f64(&self) -> Option<f64> {
             match self {
-                crate::stac::native_assets::NativeStacAsset::Cog(cog) => cog.asset_nodata_f64(),
+                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_nodata_f64(),
                 #[cfg(feature = "zarr")]
-                crate::stac::native_assets::NativeStacAsset::Zarr(z) => z.meta.effective_nodata(),
+                crate::stac::StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
                 #[cfg(not(feature = "zarr"))]
-                crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
+                crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},
             }
         }
         fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {

@@ -302,7 +302,14 @@ pub(super) fn parse_output_format(
 pub(super) async fn open_store_and_hierarchy(
     engine: &TileEngine,
     q: &ZarrQuery,
-) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
+) -> Result<
+    (
+        ServerZarrStore,
+        Arc<ZarrHierarchy>,
+        cogzilla_tiler::zarr::ZarrSourceRevision,
+    ),
+    ZarrError,
+> {
     let ice_ref = IcechunkRef::from_parts(
         q.zp.snapshot.as_deref(), q.zp.branch.as_deref(), q.zp.tag.as_deref(),
     )?;
@@ -557,72 +564,12 @@ mod tests {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        std::fs::create_dir_all(dir.join("y/c")).unwrap();
-        std::fs::create_dir_all(dir.join("x/c")).unwrap();
-        std::fs::write(
-            dir.join("zarr.json"),
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("data/zarr.json"),
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [70005, 2, 2],
-                "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "dimension_names": ["band", "y", "x"],
-                "attributes": {}
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("y/zarr.json"),
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2],
-                "data_type": "float64",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "dimension_names": ["y"],
-                "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("y/c/0"),
-            [1.5f64, 0.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("x/zarr.json"),
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2],
-                "data_type": "float64",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "dimension_names": ["x"],
-                "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("x/c/0"),
-            [0.5f64, 1.5f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        )
-        .unwrap();
+        cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(false)
+            .array_meta("data", &[70005, 2, 2], &[1, 2, 2], "float32", &["band", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .coord_f64("y", &[1.5, 0.5], serde_json::json!({"standard_name": "latitude", "units": "degrees_north"}))
+            .coord_f64("x", &[0.5, 1.5], serde_json::json!({"standard_name": "longitude", "units": "degrees_east"}))
+            .write_to_dir(&dir);
 
         let qs = format!("url={}&variable=data&bidx=70001", dir.display());
         let req = parse_zarr_request(&qs);

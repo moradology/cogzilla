@@ -67,7 +67,7 @@ pub(crate) struct ZarrRescaleRequest<'a> {
     pub(crate) threshold: f32,
     pub(crate) unscale: bool,
     pub(crate) nodata: Option<f64>,
-    pub(crate) validator: &'a str,
+    pub(crate) revision: &'a cogzilla_tiler::zarr::ZarrSourceRevision,
 }
 
 pub(crate) async fn resolve_zarr_rescale(
@@ -81,6 +81,7 @@ pub(crate) async fn resolve_zarr_rescale(
     let Some(RescaleSpec::Percentile(p_lo, p_hi)) = *rescale else {
         return Ok(None);
     };
+    let rev_key = req.revision.cache_scope_key();
     let (lo, hi, etag) = cogzilla_tiler::auto_rescale::resolve_zarr_rescale(
         &engine.auto_rescale_cache,
         store,
@@ -96,7 +97,7 @@ pub(crate) async fn resolve_zarr_rescale(
         req.threshold,
         req.unscale,
         req.nodata,
-        req.validator,
+        &rev_key,
     )
     .await?;
     *rescale = Some(RescaleSpec::Numeric(lo, hi));

@@ -942,38 +942,19 @@ mod tests {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn fetch_suffix_with_size_handles_206_200_416_and_404() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_http::{MockHttpServer, MockResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..4 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap();
-                let resp = match path {
-                    "/partial" => {
-                        assert!(req.to_ascii_lowercase().contains("range: bytes=-4"));
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\n\r\n6789"
-                    }
-                    "/full200" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD",
-                    "/unsatisfiable" => {
-                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\n\r\n"
-                    }
-                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-                };
-                sock.write_all(resp.as_bytes()).await.unwrap();
+        let server = MockHttpServer::spawn(|req| match req.path.as_str() {
+            "/partial" => {
+                assert_eq!(req.header("range"), Some("bytes=-4"));
+                MockResponse::partial("6789", 6, 9, 10)
             }
-        });
+            "/full200" => MockResponse::ok("ABCD"),
+            "/unsatisfiable" => MockResponse::status(416, "").header("Content-Range", "bytes */10"),
+            _ => MockResponse::status(404, ""),
+        })
+        .await;
+        let addr = server.addr();
 
         let store = crate::CogStore::new(1024 * 1024);
         let (b206, sz206) = store
@@ -1006,7 +987,7 @@ mod tests {
             Err(super::IoError::HttpStatus { status: 404, .. })
         ));
 
-        server.await.unwrap();
+        assert_eq!(server.hits(), 4);
     }
 
     #[test]

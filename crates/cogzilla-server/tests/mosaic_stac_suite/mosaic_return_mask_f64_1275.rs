@@ -9,10 +9,10 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
-use common::{TempDir, get, post_json, test_engine};
+use cogzilla_raster::SampleType;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffSample;
+use common::{TempDir, get, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -44,44 +44,6 @@ fn two_scene_mosaicjson_doc(tile: TileCoord, s1: &Path, s2: &Path) -> Value {
     })
 }
 
-struct ParsedNpy<'a> {
-    descr: String,
-    shape: Vec<usize>,
-    body: &'a [u8],
-}
-
-fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must start with \\x93NUMPY header (len={}, first16={:?})",
-        bytes.len(),
-        &bytes[..bytes.len().min(16)]
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-
-    let descr_key = "'descr': '";
-    let d_start = hdr_str.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start + hdr_str[d_start..].find('\'').expect("closing quote for descr");
-    let descr = hdr_str[d_start..d_end].to_string();
-
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("closing paren for shape");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("shape dim"))
-        .collect();
-
-    ParsedNpy {
-        descr,
-        shape,
-        body: &bytes[10 + hdr_len..],
-    }
-}
-
 fn write_single_band_cog(
     path: &Path,
     tile: TileCoord,
@@ -92,37 +54,19 @@ fn write_single_band_cog(
     fill_val: f64,
 ) {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-    let nodata_str = nodata.map(|v| v.to_string());
-    let spec = GeoTiffSpec {
-        width: dim,
-        height: dim,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: nodata_str.as_deref(),
-        bbox: [min_x, min_y, max_x, max_y],
-        epsg: 3857,
+    let st = match sample {
+        GeoTiffSample::F64 => SampleType::Float64,
+        GeoTiffSample::I32 => SampleType::Int32,
+        GeoTiffSample::U32 => SampleType::Uint32,
+        _ => unreachable!(),
     };
-    let bytes = write_geotiff(&spec, |buf| {
-        for y in 0..dim {
-            for _x in 0..dim {
-                let v = if y < hole_rows {
-                    nodata.expect("hole_rows > 0 requires nodata")
-                } else {
-                    fill_val
-                };
-                match sample {
-                    GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
-                    GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
-                    GeoTiffSample::U32 => buf.extend_from_slice(&(v as u32).to_le_bytes()),
-                    _ => unreachable!(),
-                }
-            }
-        }
-    });
+    let bytes = GeoTiffBuilder::new(dim, dim)
+        .epsg(3857)
+        .bounds([min_x, min_y, max_x, max_y])
+        .nodata(nodata)
+        .build_typed_f64_fn(st, 1, |_, _, y| {
+            if y < hole_rows { nodata.expect("hole_rows > 0 requires nodata") } else { fill_val }
+        });
     fs::write(path, bytes).expect("write single-band cog");
 }
 

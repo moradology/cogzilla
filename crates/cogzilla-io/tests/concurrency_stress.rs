@@ -1,78 +1,56 @@
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use cogzilla_io::CogStore;
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as ServerBuilder;
-use tokio::net::TcpListener;
+use cogzilla_io::test_http::{MockHttpServer, MockRequest, MockResponse};
 
-async fn start_mock_range_server(file_bytes: Arc<Vec<u8>>, delay_ms: u64) -> (String, Arc<AtomicU64>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn spawn_range_server<F, Fut>(
+    file_bytes: Arc<Vec<u8>>,
+    etag: Option<&'static str>,
+    before: F,
+) -> (MockHttpServer, Arc<AtomicU64>)
+where
+    F: Fn(&MockRequest, u64) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<MockResponse>> + Send + 'static,
+{
     let reqs = Arc::new(AtomicU64::new(0));
     let reqs_srv = reqs.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let data = file_bytes.clone();
-            let reqs_c = reqs_srv.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let data = data.clone();
-                    let reqs_c = reqs_c.clone();
-                    async move {
-                        reqs_c.fetch_add(1, Ordering::Relaxed);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        let total = data.len();
-                        let range = req
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("bytes="));
-                        if let Some(r) = range
-                            && let Some((a, b)) = r.split_once('-') {
-                                let start: usize = a.parse().unwrap_or(0);
-                                let end_incl: usize = b.parse().unwrap_or(total - 1).min(total - 1);
-                                let slice = &data[start..=end_incl];
-                                let mut resp = Response::new(Full::new(Bytes::copy_from_slice(slice)));
-                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                resp.headers_mut()
-                                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                                resp.headers_mut().insert(
-                                    CONTENT_RANGE,
-                                    HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}")).unwrap(),
-                                );
-                                resp.headers_mut().insert(
-                                    CONTENT_LENGTH,
-                                    HeaderValue::from_str(&slice.len().to_string()).unwrap(),
-                                );
-                                return Ok::<_, Infallible>(resp);
-                            }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(&data))))
-                    }
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
+    let before = Arc::new(before);
+    let srv = MockHttpServer::spawn_async(move |req| {
+        let data = file_bytes.clone();
+        let reqs_c = reqs_srv.clone();
+        let before_c = before.clone();
+        async move {
+            let n = reqs_c.fetch_add(1, Ordering::Relaxed);
+            if let Some(early) = before_c(&req, n).await {
+                return early;
+            }
+            let mut resp = MockResponse::range_bytes(&req, &data);
+            if let Some(et) = etag {
+                resp = resp.header("ETag", et);
+            }
+            resp
         }
-    });
-    (format!("http://{addr}/test.tif"), reqs)
+    })
+    .await;
+    (srv, reqs)
+}
+
+async fn start_mock_range_server(
+    file_bytes: Arc<Vec<u8>>,
+    delay_ms: u64,
+) -> (MockHttpServer, String, Arc<AtomicU64>) {
+    let (srv, reqs) = spawn_range_server(file_bytes, None, move |_, _| async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        None
+    })
+    .await;
+    let url = format!("{}/test.tif", srv.url());
+    (srv, url, reqs)
 }
 
 fn require_fixture(rel: &str) -> Option<PathBuf> {
@@ -106,7 +84,7 @@ async fn singleflight_open_uri_and_midflight_cancellation_never_deadlock() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let (url, reqs) = start_mock_range_server(bytes, 25).await;
+    let (_srv, url, reqs) = start_mock_range_server(bytes, 25).await;
 
     let store = Arc::new(CogStore::new(64 * 1024 * 1024));
 
@@ -368,7 +346,7 @@ async fn open_uri_cancellation_storm_never_deadlocks() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let (base_url, _reqs) = start_mock_range_server(bytes, 15).await;
+    let (_srv, base_url, _reqs) = start_mock_range_server(bytes, 15).await;
     let store = Arc::new(CogStore::new(16 * 1024 * 1024));
 
     for round in 0..8u32 {
@@ -410,67 +388,14 @@ async fn flaky_remote_singleflight_and_aborts_never_deadlock() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let req_counter = Arc::new(AtomicU64::new(0));
-    let rc_srv = req_counter.clone();
-    let data_srv = bytes.clone();
+    let (srv, _) = spawn_range_server(bytes, None, |_, n| async move {
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        // Succeed on header (n == 0), then fail requests 1..=6 with 500s
+        (1..=6).contains(&n).then(|| MockResponse::status(500, b"boom"))
+    })
+    .await;
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { break };
-            let io = TokioIo::new(stream);
-            let data = data_srv.clone();
-            let rc = rc_srv.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let data = data.clone();
-                    let rc = rc.clone();
-                    async move {
-                        let n = rc.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(8)).await;
-                        // Succeed on header (n == 0), then fail requests 1..=6 with 500s
-                        if (1..=6).contains(&n) {
-                            let mut resp = Response::new(Full::new(Bytes::from_static(b"boom")));
-                            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                            return Ok::<_, Infallible>(resp);
-                        }
-                        let total = data.len();
-                        let range = req
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("bytes="));
-                        if let Some(r) = range
-                            && let Some((a, b)) = r.split_once('-') {
-                                let start: usize = a.parse().unwrap_or(0);
-                                let end_incl: usize = b.parse().unwrap_or(total - 1).min(total - 1);
-                                let slice = &data[start..=end_incl];
-                                let mut resp = Response::new(Full::new(Bytes::copy_from_slice(slice)));
-                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                resp.headers_mut()
-                                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                                resp.headers_mut().insert(
-                                    CONTENT_RANGE,
-                                    HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}")).unwrap(),
-                                );
-                                resp.headers_mut().insert(
-                                    CONTENT_LENGTH,
-                                    HeaderValue::from_str(&slice.len().to_string()).unwrap(),
-                                );
-                                return Ok::<_, Infallible>(resp);
-                            }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(&data))))
-                    }
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-
-    let url = format!("http://{addr}/flaky.tif");
+    let url = format!("{}/flaky.tif", srv.url());
     let store = Arc::new(CogStore::new(4 * 1024 * 1024));
     let cog = store.open_uri(&url).await.unwrap();
 
@@ -524,98 +449,40 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));
-    let req_num = Arc::new(AtomicU64::new(0));
-
     let active_srv = active.clone();
     let max_srv = max_active.clone();
-    let req_srv = req_num.clone();
-    let data_srv = bytes.clone();
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { break };
-            let io = TokioIo::new(stream);
-            let data = data_srv.clone();
-            let active = active_srv.clone();
-            let max_active = max_srv.clone();
-            let req_num = req_srv.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let data = data.clone();
-                    let active = active.clone();
-                    let max_active = max_active.clone();
-                    let req_num = req_num.clone();
-                    async move {
-                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_active.fetch_max(cur, Ordering::SeqCst);
-                        struct ActiveGuard(Arc<AtomicUsize>);
-                        impl Drop for ActiveGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _ag = ActiveGuard(active);
+    let (srv, _) = spawn_range_server(bytes, None, move |_, n| {
+        let active = active_srv.clone();
+        let max_active = max_srv.clone();
+        async move {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(cur, Ordering::SeqCst);
+            struct ActiveGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _ag = ActiveGuard(active);
+            tokio::time::sleep(Duration::from_millis(8)).await;
 
-                        let n = req_num.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(8)).await;
-
-                        // Header (n == 0) succeeds; requests 1..=4 return 503 SlowDown with Retry-After
-                        if (1..=4).contains(&n) {
-                            let mut resp = Response::new(Full::new(Bytes::from_static(b"SlowDown")));
-                            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                            resp.headers_mut().insert(
-                                hyper::header::RETRY_AFTER,
-                                HeaderValue::from_static("0"),
-                            );
-                            return Ok::<_, Infallible>(resp);
-                        }
-
-                        let total = data.len();
-                        let range = req
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("bytes="));
-                        if let Some(r) = range
-                            && let Some((a, b)) = r.split_once('-') {
-                                let start: usize = a.parse().unwrap_or(0);
-                                let end_incl: usize = b.parse().unwrap_or(total - 1).min(total - 1);
-                                let slice = &data[start..=end_incl];
-                                let mut resp = Response::new(Full::new(Bytes::copy_from_slice(slice)));
-                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                resp.headers_mut()
-                                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                                resp.headers_mut().insert(
-                                    CONTENT_RANGE,
-                                    HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}")).unwrap(),
-                                );
-                                resp.headers_mut().insert(
-                                    CONTENT_LENGTH,
-                                    HeaderValue::from_str(&slice.len().to_string()).unwrap(),
-                                );
-                                return Ok::<_, Infallible>(resp);
-                            }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(&data))))
-                    }
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
+            // Header (n == 0) succeeds; requests 1..=4 return 503 SlowDown with Retry-After
+            (1..=4)
+                .contains(&n)
+                .then(|| MockResponse::status(503, b"SlowDown").header("Retry-After", "0"))
         }
-    });
+    })
+    .await;
 
     let max_cap = 6usize;
     let limiter = Arc::new(OriginLimiterPool::new(2, max_cap));
     let store = Arc::new(
         CogStore::with_limits(64 * 1024 * 1024, 64, limiter.clone()).without_range_coalescing(),
     );
-    let url = format!("http://{addr}/aimd.tif");
+    let url = format!("{}/aimd.tif", srv.url());
     let cog = store.open_uri(&url).await.unwrap();
 
     // Launch 24 concurrent distinct tile fetches against cap = 6
@@ -659,7 +526,7 @@ async fn datasets_by_uri_cap_enforced_under_concurrent_opens() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let (base_url, _reqs) = start_mock_range_server(bytes, 2).await;
+    let (_srv, base_url, _reqs) = start_mock_range_server(bytes, 2).await;
 
     let max_uris = 8usize;
     let store = Arc::new(CogStore::with_limits(
@@ -699,7 +566,7 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
-    let (url, reqs) = start_mock_range_server(bytes, 5).await;
+    let (_srv, url, reqs) = start_mock_range_server(bytes, 5).await;
 
     let dir = std::env::temp_dir().join(format!(
         "cogzilla_e2e_disk_cache_{}_{}",
@@ -787,73 +654,26 @@ async fn invalidate_uri_never_deadlocks_inflight_open_waiters_and_revalidate_ret
 
     let reval_hits = Arc::new(AtomicUsize::new(0));
     let reval_hits_srv = reval_hits.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let fixture_srv = fixture.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { break };
-            let io = TokioIo::new(stream);
-            let data = fixture_srv.clone();
-            let rh = reval_hits_srv.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let data = data.clone();
-                    let rh = rh.clone();
-                    async move {
-                        if req.headers().contains_key("if-none-match") {
-                            let n = rh.fetch_add(1, Ordering::Relaxed);
-                            if n == 0 {
-                                let mut r = Response::new(Full::new(Bytes::from_static(b"busy")));
-                                *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                                return Ok::<_, Infallible>(r);
-                            }
-                            let mut r = Response::new(Full::new(Bytes::new()));
-                            *r.status_mut() = StatusCode::NOT_MODIFIED;
-                            return Ok::<_, Infallible>(r);
-                        }
-                        // Slow open so a waiter parks and invalidate_uri(None) races mid-flight.
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        let total = data.len();
-                        let range = req
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("bytes="));
-                        if let Some(r) = range
-                            && let Some((a, b)) = r.split_once('-')
-                        {
-                            let start: usize = a.parse().unwrap_or(0);
-                            let end_incl: usize = b.parse().unwrap_or(total - 1).min(total - 1);
-                            let slice = &data[start..=end_incl];
-                            let mut resp = Response::new(Full::new(Bytes::copy_from_slice(slice)));
-                            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                            resp.headers_mut()
-                                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                            resp.headers_mut()
-                                .insert("etag", HeaderValue::from_static("\"v1\""));
-                            resp.headers_mut().insert(
-                                CONTENT_RANGE,
-                                HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}"))
-                                    .unwrap(),
-                            );
-                            resp.headers_mut().insert(
-                                CONTENT_LENGTH,
-                                HeaderValue::from_str(&slice.len().to_string()).unwrap(),
-                            );
-                            return Ok::<_, Infallible>(resp);
-                        }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(&data))))
-                    }
+    let (srv, _) = spawn_range_server(fixture, Some("\"v1\""), move |req, _| {
+        let has_inm = req.header("if-none-match").is_some();
+        let rh = reval_hits_srv.clone();
+        async move {
+            if has_inm {
+                let n = rh.fetch_add(1, Ordering::Relaxed);
+                return Some(if n == 0 {
+                    MockResponse::status(503, b"busy")
+                } else {
+                    MockResponse::status(304, [])
                 });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
+            }
+            // Slow open so a waiter parks and invalidate_uri(None) races mid-flight.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            None
         }
-    });
+    })
+    .await;
 
-    let url = format!("http://{addr}/slow.tif");
+    let url = format!("{}/slow.tif", srv.url());
     let store = Arc::new(CogStore::new(4 * 1024 * 1024));
 
     // 1. Start owner + waiter concurrently and call invalidate_uri(&url, None) mid-flight.

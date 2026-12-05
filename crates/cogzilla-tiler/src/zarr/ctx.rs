@@ -1,0 +1,217 @@
+//! Borrowed Zarr execution contexts ([`ZarrVarCtx`] and [`ZarrExecCtx`]) for internal
+//! window reads, rendering, point sampling, and statistics dispatch (#2150).
+
+use std::fmt;
+use std::sync::atomic::Ordering;
+
+use cogzilla_zarr::{
+    SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrStore, ZarrWindowBlocks,
+};
+
+use crate::engine_stats::EngineStats;
+use crate::gpu::GpuBackend;
+
+use super::cache::{ZarrCaches, ZarrSourceRevision};
+use super::selection::{ZarrBandSelection, effective_zarr_nodata};
+
+/// Borrowed variable-read context bundling the Zarr store, per-context caches, and selected
+/// variable metadata.
+///
+/// Implements [`Copy`] and [`Clone`] manually without requiring `Z: Copy` or `Z: Clone`.
+pub(crate) struct ZarrVarCtx<'a, Z: ZarrStore> {
+    pub store: &'a Z,
+    pub caches: &'a ZarrCaches,
+    pub sel_var: &'a SelectedVariable<'a>,
+}
+
+impl<Z: ZarrStore> Clone for ZarrVarCtx<'_, Z> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Z: ZarrStore> Copy for ZarrVarCtx<'_, Z> {}
+
+impl<Z: ZarrStore> fmt::Debug for ZarrVarCtx<'_, Z> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZarrVarCtx")
+            .field("var", &self.sel_var.name)
+            .field("store_prefix", &self.sel_var.store_prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
+    #[inline]
+    pub(crate) fn new(
+        store: &'a Z,
+        caches: &'a ZarrCaches,
+        sel_var: &'a SelectedVariable<'a>,
+    ) -> Self {
+        Self {
+            store,
+            caches,
+            sel_var,
+        }
+    }
+
+    /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
+    /// record decoded/cached chunk metrics in [`ZarrCaches`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_window(
+        self,
+        selection: &ZarrBandSelection,
+        (x0, y0, x1, y1): (u32, u32, u32, u32),
+        max_concurrency: usize,
+        caps: &ZarrCaps,
+        nodata: Option<f64>,
+        unscale: bool,
+        gpu: Option<&dyn TemporalCubeGpu>,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        let wb = match selection {
+            ZarrBandSelection::Single(pinned) => {
+                cogzilla_zarr::ChunkWindowRequest::new(
+                    &self.sel_var.store_prefix,
+                    self.sel_var.meta,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                )
+                .with_slices(&self.sel_var.dims, pinned)
+                .with_concurrency(max_concurrency)
+                .with_caps(*caps)
+                .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
+                .read_chunk_window(self.store)
+                .await?
+            }
+            ZarrBandSelection::Temporal(plan) => {
+                cogzilla_zarr::TemporalWindowRequest::from_ranges(
+                    &self.sel_var.store_prefix,
+                    self.sel_var.meta,
+                    &self.sel_var.dims,
+                    plan.op,
+                    &plan.slices,
+                    x0..x1,
+                    y0..y1,
+                )
+                .with_time_axis(plan.time_axis)
+                .with_pinned(&plan.pinned)
+                .with_params(plan.params)
+                .with_concurrency(max_concurrency)
+                .with_caps(*caps)
+                .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
+                .with_unscale(unscale)
+                .read_temporal_window_with_gpu(self.store, gpu)
+                .await?
+            }
+        };
+        self.caches.record_window_metrics(&wb);
+        Ok(wb)
+    }
+}
+
+/// Borrowed execution context for Zarr operations that also consume GPU dispatch, engine stats,
+/// and store identity (`store_url` + `revision`) for slab caching.
+///
+/// Implements [`Copy`] and [`Clone`] manually without requiring `Z: Copy` or `Z: Clone`.
+pub(crate) struct ZarrExecCtx<'a, Z: ZarrStore> {
+    pub var: ZarrVarCtx<'a, Z>,
+    pub gpu: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub store_url: &'a str,
+    pub revision: &'a ZarrSourceRevision,
+}
+
+impl<Z: ZarrStore> Clone for ZarrExecCtx<'_, Z> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Z: ZarrStore> Copy for ZarrExecCtx<'_, Z> {}
+
+impl<Z: ZarrStore> fmt::Debug for ZarrExecCtx<'_, Z> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZarrExecCtx")
+            .field("var", &self.var)
+            .field("store_url", &self.store_url)
+            .field("has_gpu", &self.gpu.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
+    #[inline]
+    pub(crate) fn new(
+        var: ZarrVarCtx<'a, Z>,
+        gpu: Option<&'a GpuBackend>,
+        stats: Option<&'a EngineStats>,
+        store_url: &'a str,
+        revision: &'a ZarrSourceRevision,
+    ) -> Self {
+        Self {
+            var,
+            gpu,
+            stats,
+            store_url,
+            revision,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn temporal_gpu(&self) -> Option<&'a dyn TemporalCubeGpu> {
+        self.gpu.and_then(GpuBackend::temporal_cube_gpu)
+    }
+
+    #[inline]
+    pub(crate) fn record_gpu_dispatch(&self) {
+        if let Some(st) = self.stats {
+            st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Read a 2-D spatial window using this execution context's temporal GPU backend (if any).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_window(
+        self,
+        selection: &ZarrBandSelection,
+        rect: (u32, u32, u32, u32),
+        max_concurrency: usize,
+        caps: &ZarrCaps,
+        nodata: Option<f64>,
+        unscale: bool,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.var
+            .read_window(
+                selection,
+                rect,
+                max_concurrency,
+                caps,
+                nodata,
+                unscale,
+                self.temporal_gpu(),
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_zarr::BoxFuture;
+
+    struct NonCopyStore;
+    impl ZarrStore for NonCopyStore {
+        fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn ctx_types_are_copy_without_store_copy() {
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<ZarrVarCtx<'_, NonCopyStore>>();
+        assert_copy::<ZarrExecCtx<'_, NonCopyStore>>();
+    }
+}

@@ -6,18 +6,31 @@
 //! `Selection::First` hits 100% pixel coverage), no further scenes can be pushed into the fold,
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
-use cogzilla_kernel::pixel_selection::{Fold, Sample};
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
-use cogzilla_kernel::pixel_selection::Selection;
-#[cfg(test)]
-use cogzilla_kernel::pixel_selection::Selected;
+use bytes::Bytes;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::pixel_selection::{Fold, Sample, Selected, Selection};
 use cogzilla_raster::SampleType;
 
-use crate::array_type::DtypeRule;
+use crate::array_type::{DtypeRule, SceneRounding};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::block_store::CogBlockStore;
+use crate::cog::BandRequest;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{
-    composite_float_first, composite_rgba_first, is_skippable_scene_error,
+    FloatPixel, composite_float_first, composite_float_first_with, composite_rgba_first,
+    is_skippable_scene_error,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::mosaic::gpu::FoldGpuExt;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::mosaic::render_ops::{
+    RawSceneFoldParams, push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold,
+};
+use crate::plan::RenderStyle;
 
 /// Initial read-ahead concurrency window for a mosaic [`Selection`].
 ///
@@ -27,7 +40,6 @@ use crate::mosaic::engine::{
 ///   read amplification 4× vs. eager 8 on full-coverage tiles, then ramping `2 -> 4 -> 8` via
 ///   [`ramp_mosaic_ahead`] if still incomplete.
 /// - Reducers that require every scene open up to `max_ahead` eagerly on small tiles.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn initial_mosaic_ahead(
     selection: Selection,
@@ -44,7 +56,6 @@ pub(crate) const fn initial_mosaic_ahead(
 }
 
 /// Exponentially ramp the read-ahead window after an incomplete scene, capped at `max_ahead`.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn ramp_mosaic_ahead(current: usize, max_ahead: usize) -> usize {
     let doubled = current.saturating_mul(2);
@@ -65,6 +76,42 @@ pub(crate) enum FoldStep<T: Sample> {
     Done(ClosedFold<T>),
 }
 
+impl<T: Sample> FoldStep<T> {
+    /// Whether this fold has already reached completion.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    /// Consume this step into a [`ClosedFold<T>`], closing it if still open.
+    #[inline]
+    pub(crate) fn into_closed(self) -> ClosedFold<T> {
+        match self {
+            Self::Continue(open) => open.close(),
+            Self::Done(closed) => closed,
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn fold_ref(&self) -> &Fold<T> {
+        match self {
+            Self::Continue(open) => &open.fold,
+            Self::Done(closed) => &closed.fold,
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn widest_sample_type(&self) -> SampleType {
+        match self {
+            Self::Continue(open) => open.dtype_rule.resolve().unwrap_or(open.first_st),
+            Self::Done(closed) => closed.widest_st,
+        }
+    }
+}
+
 /// Open mosaic pixel-selection fold accepting scenes in catalog order.
 pub(crate) struct OpenFold<T: Sample> {
     fold: Fold<T>,
@@ -81,16 +128,11 @@ pub(crate) struct ClosedFold<T: Sample> {
 
 impl<T: Sample> OpenFold<T> {
     /// Wrap a newly constructed [`Fold<T>`] seeded with the first scene's [`SampleType`] and
-    /// uncollapsed [`DtypeRule`] bitset.
+    /// uncollapsed [`DtypeRule`] bitset (stored unchanged so resolved intermediates are never
+    /// reinserted into the associative bitset).
     #[inline]
     pub(crate) fn new(fold: Fold<T>, first_st: SampleType, dtype_rule: DtypeRule) -> Self {
-        let mut rule = DtypeRule::of(first_st);
-        rule = rule.merge(dtype_rule);
-        Self {
-            fold,
-            first_st,
-            dtype_rule: rule,
-        }
+        Self { fold, first_st, dtype_rule }
     }
 
     /// Expected band count for incoming scenes.
@@ -230,12 +272,36 @@ impl FirstAccumulator {
         }
     }
 
+    /// Whether every output pixel has been claimed by at least one scene.
+    ///
+    /// For [`Self::Rgba`], a partially transparent first scene (`0 < alpha < 255`) claims the
+    /// pixel and stops further scene discovery (`is_complete() == true`) even though
+    /// [`Self::is_all_opaque`] remains `false` (so `Auto` output still selects PNG).
     #[inline]
     pub(crate) fn is_complete(&self) -> bool {
         match self {
             Self::Rgba { filled, n_px, .. }
             | Self::F32 { filled, n_px, .. }
             | Self::F64 { filled, n_px, .. } => *filled >= *n_px,
+        }
+    }
+
+    /// Whether every output pixel is fully opaque (`alpha == 255` for RGBA, or filled for float).
+    #[inline]
+    pub(crate) fn is_all_opaque(&self) -> bool {
+        match self {
+            Self::Rgba { opaque, n_px, .. } => *opaque >= *n_px,
+            Self::F32 { filled, n_px, .. } | Self::F64 { filled, n_px, .. } => *filled >= *n_px,
+        }
+    }
+
+    /// Whether at least one output pixel remains unfilled (`n_px > 0 && filled < n_px`).
+    #[inline]
+    pub(crate) fn has_unfilled(&self) -> bool {
+        match self {
+            Self::Rgba { filled, n_px, .. }
+            | Self::F32 { filled, n_px, .. }
+            | Self::F64 { filled, n_px, .. } => *n_px > 0 && *filled < *n_px,
         }
     }
 
@@ -246,6 +312,11 @@ impl FirstAccumulator {
         }
     }
 
+    /// Composite one RGBA scene onto the canvas.
+    ///
+    /// Returns `true` if `scene_rgba` had the expected byte length and was composited, or `false`
+    /// on length mismatch. Callers must query [`Self::is_complete`] or [`Self::is_all_opaque`]
+    /// separately for coverage/early-exit decisions.
     #[inline]
     pub(crate) fn push_rgba(&mut self, scene_rgba: &[u8]) -> bool {
         let Self::Rgba { buf, filled, opaque, n_px } = self else {
@@ -260,52 +331,94 @@ impl FirstAccumulator {
     }
 
     #[inline]
-    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8], finite_only: bool) -> bool {
+    fn push_f32_planes(
+        &mut self,
+        body: &[u8],
+        nb: usize,
+        mut alpha_out: Option<&mut [f32]>,
+        finite_only: bool,
+    ) -> bool {
         let Self::F32 { bands, buf, filled_mask, filled, n_px } = self else {
-            debug_assert!(false, "push_f32_bytes on non-F32 FirstAccumulator");
+            debug_assert!(false, "push_f32 on non-F32 FirstAccumulator");
             return false;
         };
         let n_px = *n_px;
-        if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+        if n_px == 0 || nb == 0 || *bands.get_or_insert_with(|| { buf.resize(nb * n_px, f32::NAN); nb }) != nb {
             return false;
         }
-        let nb = raw.len() / (n_px * 4);
-        if nb == 0 {
-            return false;
+        if alpha_out.is_none() && !finite_only {
+            composite_float_first::<f32, f32>(buf, filled_mask, body, nb, n_px, filled);
+            return true;
         }
-        let acc_nb = *bands.get_or_insert_with(|| {
-            buf.resize(nb * n_px, f32::NAN);
-            nb
-        });
-        if acc_nb != nb {
-            return false;
-        }
-        if !finite_only {
-            composite_float_first::<f32, f32>(buf, filled_mask, raw, nb, n_px, filled);
-        } else {
-            let read = |b, i| {
-                let off = (b * n_px + i) * 4;
-                f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-            };
-            for i in 0..n_px {
-                if !filled_mask[i] && (0..nb).any(|b| read(b, i).is_finite()) {
-                    for b in 0..nb {
-                        buf[b * n_px + i] = read(b, i);
+        let read = |plane: usize, i: usize| {
+            let off = (plane * n_px + i) * 4;
+            f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]])
+        };
+        for i in 0..n_px {
+            if filled_mask[i] {
+                continue;
+            }
+            let claim = match alpha_out.as_deref_mut() {
+                Some(a_buf) => {
+                    let a = read(nb, i);
+                    if a.is_finite() && a > 0.0 && (0..nb).any(|b| !read(b, i).is_nan()) {
+                        a_buf[i] = a;
+                        true
+                    } else {
+                        false
                     }
-                    filled_mask[i] = true;
-                    *filled += 1;
                 }
+                None => (0..nb).any(|b| read(b, i).is_finite()),
+            };
+            if claim {
+                for b in 0..nb {
+                    buf[b * n_px + i] = read(b, i);
+                }
+                filled_mask[i] = true;
+                *filled += 1;
             }
         }
         true
     }
 
+    #[inline]
+    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8], finite_only: bool) -> bool {
+        let Self::F32 { n_px, .. } = *self else {
+            debug_assert!(false, "push_f32_bytes on non-F32 FirstAccumulator");
+            return false;
+        };
+        if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+            return false;
+        }
+        self.push_f32_planes(raw, raw.len() / (n_px * 4), None, finite_only)
+    }
+
+    /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (where the trailing plane is
+    /// continuous `0.0..=255.0` alpha), copying the winning scene's alpha into `alpha_out`.
+    pub(crate) fn push_f32_npy_with_alpha(&mut self, raw: &[u8], h: usize, w: usize, alpha_out: &mut [f32]) -> bool {
+        let Self::F32 { n_px, .. } = *self else {
+            debug_assert!(false, "push_f32_npy_with_alpha on non-F32 FirstAccumulator");
+            return false;
+        };
+        if n_px == 0 || alpha_out.len() != n_px {
+            return false;
+        }
+        let Some((shape, start)) = cogzilla_raster::f32_npy_shape(raw) else { return false };
+        let [planes, nh, nw] = shape[..] else { return false };
+        if nh != h || nw != w || planes < 2 || raw.len() - start != planes * n_px * 4 {
+            return false;
+        }
+        self.push_f32_planes(&raw[start..], planes - 1, Some(alpha_out), false)
+    }
+
+    /// Composite one scene's `f64` CHW bytes, putting its values through `round` first.
     pub(crate) fn push_f64_bytes_exact(
         &mut self,
         raw: &[u8],
         expected_nb: usize,
         h: usize,
         w: usize,
+        round: Option<SceneRounding>,
     ) -> Result<bool, TilerError> {
         let Self::F64 { bands, buf, filled_mask, filled, n_px, .. } = self else {
             debug_assert!(false, "push_f64_bytes_exact on non-F64 FirstAccumulator");
@@ -324,20 +437,22 @@ impl FirstAccumulator {
         if acc_nb != expected_nb {
             return Ok(false);
         }
-        composite_float_first::<f64, f64>(buf, filled_mask, raw, expected_nb, n_px, filled);
+        composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
         Ok(true)
     }
 
+    /// Composite one scene's `f64` (or, from a renderer that fell back, `f32`) CHW bytes,
+    /// putting its values through `round` first.
     #[inline]
-    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8]) {
+    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) {
         let Self::F64 { bands: Some(nb), buf, filled_mask, filled, n_px, .. } = self else {
             debug_assert!(false, "push_f64_or_widened_f32_bytes requires sized F64 FirstAccumulator");
             return;
         };
         if raw.len() == *nb * *n_px * 8 {
-            composite_float_first::<f64, f64>(buf, filled_mask, raw, *nb, *n_px, filled);
+            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round);
         } else {
-            composite_float_first::<f32, f64>(buf, filled_mask, raw, *nb, *n_px, filled);
+            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round);
         }
     }
 
@@ -370,6 +485,24 @@ impl FirstAccumulator {
         let nb = bands.unwrap_or(default_bands);
         let buf = if bands.is_some() { buf } else { vec![f64::NAN; nb.saturating_mul(n_px)] };
         (nb, buf, filled_mask, filled, dtype_rule.resolve())
+    }
+}
+
+/// [`composite_float_first`] into `f64`, with the scene's rounding when it has one.
+fn composite_f64_first<Src: FloatPixel>(
+    buf: &mut [f64],
+    filled_mask: &mut [bool],
+    raw: &[u8],
+    nb: usize,
+    n_px: usize,
+    filled: &mut usize,
+    round: Option<SceneRounding>,
+) where
+    f64: From<Src>,
+{
+    match round {
+        Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled, |v| r.apply(v)),
+        None => composite_float_first::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled),
     }
 }
 
@@ -449,6 +582,460 @@ impl SceneErrorTracker {
         self.used_assets.extend(other.used_assets);
         self.failed_assets.extend(other.failed_assets);
     }
+
+    pub(crate) fn finish_temporal_window(
+        self,
+        window_idx: usize,
+        failed_assets: &mut Vec<String>,
+    ) -> Result<(), TilerError> {
+        if !self.rendered_any
+            && let Some(err) = self.last_err
+        {
+            return Err(err);
+        }
+        failed_assets.extend(
+            self.failed_assets
+                .into_iter()
+                .map(|u| format!("t{}:{u}", window_idx + 1)),
+        );
+        Ok(())
+    }
+}
+
+/// Whether `bands_1based` selects every data band `1..=data_bands` in order.
+#[inline]
+pub(crate) fn is_full_identity_band_list(bands_1based: &[u16], data_bands: u16) -> bool {
+    bands_1based.len() == usize::from(data_bands)
+        && bands_1based
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| usize::from(b) == i + 1)
+}
+
+/// Whether a [`RenderStyle`] reads all `data_bands` in identity order `1..=data_bands`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
+    match style {
+        RenderStyle::SingleBand { band_1based, .. } => {
+            is_full_identity_band_list(&[*band_1based], data_bands)
+        }
+        RenderStyle::Rgb { bands_1based, .. } => {
+            is_full_identity_band_list(bands_1based, data_bands)
+        }
+        RenderStyle::MultiBand { bands_1based } => {
+            is_full_identity_band_list(bands_1based, data_bands)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a [`BandRequest`] reads all `data_bands` in identity order `1..=data_bands`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn band_request_is_full_identity(bands: &BandRequest, data_bands: u16) -> bool {
+    match bands {
+        BandRequest::Single { band_1based, .. } => {
+            is_full_identity_band_list(&[*band_1based], data_bands)
+        }
+        BandRequest::Rgb { bands_1based, .. } => {
+            is_full_identity_band_list(bands_1based, data_bands)
+        }
+        BandRequest::MultiBand { bands_1based } => {
+            is_full_identity_band_list(bands_1based, data_bands)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every pixel in an RGBA buffer is fully opaque (`alpha == 255`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn rgba_is_all_opaque(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|px| px[3] == 255)
+}
+
+/// Whether every non-transparent pixel in an RGBA buffer is grayscale (`R == G == B`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn rgba_is_grey(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4)
+        .all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]))
+}
+
+/// Feed little-endian `f32` bytes into `fold`, vectorising optional scene-local rounding through
+/// `scratch` when no separate score planes are attached.
+#[allow(dead_code)]
+pub(crate) fn add_f32_le_bytes_to_fold(
+    fold: &mut Fold<f32>,
+    raw: &[u8],
+    round: Option<SceneRounding>,
+    score_vals: Option<&[f32]>,
+    integer: bool,
+    scratch: &mut Vec<f32>,
+) {
+    match (score_vals, round) {
+        (Some(score), Some(r)) => {
+            fold.add_with_score_planes(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| r.apply_to(f32::from_le_bytes(c))),
+                score,
+                integer,
+            );
+        }
+        (Some(score), None) => {
+            fold.add_with_score_planes(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c)),
+                score,
+                integer,
+            );
+        }
+        (None, Some(r)) => {
+            // A pass of its own vectorises; inside the fold's loop it cost about 4%.
+            scratch.clear();
+            scratch.extend(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| r.apply_to(f32::from_le_bytes(c))),
+            );
+            fold.add(scratch.iter().copied(), integer);
+        }
+        (None, None) => {
+            fold.add_le_bytes(raw, integer);
+        }
+    }
+}
+
+/// Decode `expected_samples` little-endian `f64` (or widened `f32`) values, applying `round`.
+#[allow(dead_code)]
+pub(crate) fn decode_f64_or_f32_samples(
+    bytes: &[u8],
+    expected_samples: usize,
+    round: Option<SceneRounding>,
+) -> Option<Vec<f64>> {
+    if bytes.len() == expected_samples * 8 {
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| {
+                    let v = f64::from_le_bytes(*c);
+                    round.map_or(v, |r| r.apply(v))
+                })
+                .collect(),
+        )
+    } else if bytes.len() == expected_samples * 4 {
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| {
+                    let v = f32::from_le_bytes(*c);
+                    f64::from(round.map_or(v, |r| r.apply_to(v)))
+                })
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn push_f64_iter_to_fold(
+    fold: &mut Fold<f64>,
+    iter: impl Iterator<Item = f64>,
+    score_vals: Option<&[f64]>,
+    reads_whole: bool,
+) -> bool {
+    match score_vals {
+        Some(s) => fold.add_with_score_planes(iter, s, reads_whole),
+        None => fold.add(iter, reads_whole),
+    }
+    fold.is_done()
+}
+
+/// Feed `expected_samples` little-endian `f64` (or widened `f32`) bytes into an `f64` [`Fold`],
+/// returning `fold.is_done()` (`false` if the buffer length did not match).
+#[allow(dead_code)]
+pub(crate) fn feed_f64_or_widened_f32_to_fold(
+    fold: &mut Fold<f64>,
+    bytes: &[u8],
+    expected_samples: usize,
+    round: Option<SceneRounding>,
+    score_vals: Option<&[f64]>,
+    reads_whole: bool,
+) -> bool {
+    if bytes.len() == expected_samples * 8 {
+        push_f64_iter_to_fold(
+            fold,
+            bytes.as_chunks::<8>().0.iter().map(|c| {
+                let v = f64::from_le_bytes(*c);
+                round.map_or(v, |r| r.apply(v))
+            }),
+            score_vals,
+            reads_whole,
+        )
+    } else if bytes.len() == expected_samples * 4 {
+        push_f64_iter_to_fold(
+            fold,
+            bytes.as_chunks::<4>().0.iter().map(|c| {
+                let v = f32::from_le_bytes(*c);
+                f64::from(round.map_or(v, |r| r.apply_to(v)))
+            }),
+            score_vals,
+            reads_whole,
+        )
+    } else {
+        false
+    }
+}
+
+/// Unified typed (`f32` or `f64`) pixel-selection fold state backed by [`FoldStep`], tracking
+/// associative [`DtypeRule`] promotion and scene count across `composite_ops` and `render_ops`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) struct MosaicFoldState {
+    fold_f32: Option<FoldStep<f32>>,
+    fold_f64: Option<FoldStep<f64>>,
+    taken: usize,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+impl MosaicFoldState {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { fold_f32: None, fold_f64: None, taken: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn widest_sample_type(&self) -> Option<SampleType> {
+        self.fold_f64
+            .as_ref()
+            .map(FoldStep::widest_sample_type)
+            .or_else(|| self.fold_f32.as_ref().map(FoldStep::widest_sample_type))
+    }
+
+    #[inline]
+    pub(crate) fn has_f32(&self) -> bool {
+        self.fold_f32.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_f64(&self) -> bool {
+        self.fold_f64.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_done(&self) -> bool {
+        self.fold_f32.as_ref().is_some_and(FoldStep::is_done)
+            || self.fold_f64.as_ref().is_some_and(FoldStep::is_done)
+    }
+
+    pub(crate) fn push_raw(
+        &mut self,
+        use_f64: bool,
+        expected_f64_nb: usize,
+        p: &RawSceneFoldParams<'_>,
+    ) -> Result<bool, TilerError> {
+        if use_f64 {
+            push_raw_f64_scene_to_fold(&mut self.fold_f64, &mut self.taken, expected_f64_nb, p)
+        } else {
+            push_raw_f32_scene_to_fold(&mut self.fold_f32, &mut self.taken, p)
+        }
+    }
+
+    pub(crate) fn try_gpu_composite<S: CogBlockStore>(
+        &self,
+        tiler: &TilerContext<S>,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<Selected<f32>> {
+        self.fold_f32
+            .as_ref()
+            .and_then(|s| s.fold_ref().try_gpu_composite(tiler, out_w, out_h))
+    }
+
+    pub(crate) fn finish_f32(
+        self,
+        gpu_selected: Option<Selected<f32>>,
+        default_bands: usize,
+        n_px: usize,
+        empty_fill: f32,
+    ) -> Selected<f32> {
+        gpu_selected
+            .or_else(|| self.fold_f32.and_then(|s| s.into_closed().into_parts().0.finish()))
+            .unwrap_or_else(|| Selected {
+                bands: default_bands,
+                values: vec![empty_fill; default_bands * n_px],
+            })
+    }
+
+    pub(crate) fn finish_f64(
+        self,
+        default_bands: usize,
+        n_px: usize,
+        empty_fill: f64,
+    ) -> Selected<f64> {
+        self.fold_f64
+            .and_then(|s| s.into_closed().into_parts().0.finish())
+            .unwrap_or_else(|| Selected {
+                bands: default_bands,
+                values: vec![empty_fill; default_bands * n_px],
+            })
+    }
+}
+
+/// Promote a single-band or RGB style to all `1..=data_bands` when a `by_last_band` selection is
+/// requested without explicit `bidx`, expression, or algorithm.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn promote_by_last_band_style(
+    style: &mut RenderStyle,
+    method: Selection,
+    bidx_empty: bool,
+    has_expr: bool,
+    has_algorithm: bool,
+    data_bands: u16,
+) {
+    if method.by_last_band()
+        && bidx_empty
+        && !has_expr
+        && !has_algorithm
+        && data_bands >= 2
+        && matches!(style, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+    {
+        *style = RenderStyle::MultiBand {
+            bands_1based: (1..=data_bands).collect(),
+        };
+    }
+}
+
+/// Resolve the `absent` nodata sentinel for a scene from an explicit override or a COG header.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) -> f64 {
+    nodata_override
+        .or(cog.index.nodata_f64)
+        .or_else(|| cog.index.nodata.map(f64::from))
+        .unwrap_or(0.0)
+}
+
+/// Probe up to 63 subsequent scenes to check whether any requires `f64` exact precision.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+pub(crate) async fn any_later_scene_needs_f64<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    later_scenes: &[Vec<String>],
+) -> bool {
+    for later in later_scenes.iter().take(63) {
+        for href in later {
+            if let Ok(cog) = tiler.open_cog(href).await
+                && cog.index.full_res().sample_type.needs_f64()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn resolve_f64_npy_sample_type(
+    method: Selection,
+    scene_count: usize,
+    force_float64: bool,
+    widest: Option<SampleType>,
+) -> SampleType {
+    match method {
+        Selection::Count => {
+            if scene_count <= 255 {
+                SampleType::Uint8
+            } else {
+                SampleType::Uint16
+            }
+        }
+        Selection::Stdev => SampleType::Float64,
+        Selection::Iqr => SampleType::Float32,
+        _ if force_float64 => SampleType::Float64,
+        _ => widest.unwrap_or(SampleType::Float64),
+    }
+}
+
+/// Encode an `f64` CHW buffer as either `OutputFormat::NpyF64` (typed) or raw `f64` LE bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_f64_raw_or_npy(
+    values: &[f64],
+    bands: usize,
+    width: usize,
+    height: usize,
+    fmt: OutputFormat,
+    kind: SampleType,
+    absent_fill: Option<f64>,
+    return_mask: bool,
+) -> Bytes {
+    if matches!(fmt, OutputFormat::NpyF64) {
+        cogzilla_kernel::encode_npy_typed_f64(
+            values,
+            bands,
+            height,
+            width,
+            kind,
+            absent_fill,
+            return_mask,
+        )
+    } else {
+        crate::encode::f64_slice_to_le_bytes(values)
+    }
+}
+
+/// Encode an `f32` CHW buffer as either `OutputFormat::Npy` or raw `f32` LE bytes,
+/// optionally carrying a continuous `0.0..=255.0` alpha plane when `fmt == OutputFormat::Npy`.
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub(crate) fn encode_f32_raw_or_npy(
+    values: &[f32],
+    bands: usize,
+    width: u32,
+    height: u32,
+    fmt: OutputFormat,
+    alpha_mask: Option<&[f32]>,
+    return_mask: bool,
+) -> Bytes {
+    let raw = crate::encode::f32_slice_to_le_bytes(values);
+    if matches!(fmt, OutputFormat::Npy) {
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(raw, bands, height, width, alpha_mask, return_mask)
+    } else {
+        raw
+    }
+}
+
+/// Encode an RGBA buffer using the GPU backend when available, falling back to CPU encoding.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+pub(crate) fn encode_rgba_with_gpu_fallback<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    fmt: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    if let Some(gpu) = tiler.accelerated() {
+        return gpu.encode_rgba_output(width, height, rgba, fmt, return_mask);
+    }
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let _ = tiler;
+    crate::encode::encode_rgba_output(width, height, rgba, fmt, return_mask)
 }
 
 #[cfg(test)]
@@ -465,7 +1052,9 @@ mod tests {
         let fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
         let mut s1_rule = DtypeRule::of(SampleType::Uint16);
         s1_rule.insert(SampleType::Int16);
-        let open = OpenFold::new(fold, SampleType::Uint16, s1_rule);
+        // Seeding with resolved Int32 must not inject a synthetic Int32 into the associative bitset
+        // (otherwise a later Float32 scene would promote to Float64 instead of Float32).
+        let open = OpenFold::new(fold, s1_rule.resolve().unwrap(), s1_rule);
 
         // Partial scene (2 of 4 valid) with mixed [Uint16, Int16] stays Continue.
         let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), s1_rule, true) {
@@ -484,7 +1073,7 @@ mod tests {
         };
 
         let (sel, first_st, widest_st) = closed.finish().unwrap();
-        assert_eq!(first_st, SampleType::Uint16);
+        assert_eq!(first_st, SampleType::Int32);
         // Associative DtypeRule across grouped scenes: ([Uint16, Int16]) + [Float32] -> Float32!
         assert_eq!(widest_st, SampleType::Float32);
         assert_eq!(sel.values, vec![10.0, 20.0, 30.0, 40.0]);
@@ -591,5 +1180,129 @@ mod tests {
         assert_eq!(ramp_mosaic_ahead(2, 8), 4);
         assert_eq!(ramp_mosaic_ahead(4, 8), 8);
         assert_eq!(ramp_mosaic_ahead(8, 8), 8);
+    }
+
+    #[test]
+    fn first_accumulator_distinguishes_filled_from_opaque_and_validates_len() {
+        let mut acc = super::FirstAccumulator::rgba(2);
+        assert!(!acc.is_complete());
+        assert!(!acc.is_all_opaque());
+        assert!(acc.has_unfilled());
+
+        // Length mismatch returns false and does not claim pixels.
+        assert!(!acc.push_rgba(&[1, 2, 3, 255]));
+        assert!(!acc.is_complete());
+        assert!(acc.has_unfilled());
+
+        // Pixel 0 claimed with partial alpha (128), pixel 1 transparent (0).
+        assert!(acc.push_rgba(&[10, 20, 30, 128, 0, 0, 0, 0]));
+        assert!(!acc.is_complete());
+        assert!(!acc.is_all_opaque());
+        assert!(acc.has_unfilled());
+
+        // Second scene fills pixel 1 with alpha=255; pixel 0 stays owned by scene 1 (alpha=128).
+        assert!(acc.push_rgba(&[99, 99, 99, 255, 40, 50, 60, 255]));
+        assert!(acc.is_complete());
+        assert!(!acc.has_unfilled());
+        assert!(!acc.is_all_opaque());
+
+        let (rgba, filled, opaque) = acc.into_rgba();
+        assert_eq!(filled, 2);
+        assert_eq!(opaque, 1);
+        assert_eq!(&rgba[0..4], &[10, 20, 30, 128]);
+        assert_eq!(&rgba[4..8], &[40, 50, 60, 255]);
+        assert!(!super::rgba_is_all_opaque(&rgba));
+    }
+
+    #[test]
+    fn band_permutation_is_not_mistaken_for_identity() {
+        let perm_style = crate::plan::RenderStyle::MultiBand {
+            bands_1based: vec![1, 3, 2],
+        };
+        let perm_req = crate::cog::BandRequest::MultiBand {
+            bands_1based: vec![1, 3, 2],
+        };
+        assert!(!super::style_is_full_identity_bands(&perm_style, 3));
+        assert!(!super::band_request_is_full_identity(&perm_req, 3));
+    }
+
+    #[test]
+    fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
+        // 1. FirstAccumulator::f64 claims the whole-scene tuple when any band is non-NaN.
+        let mut acc = super::FirstAccumulator::f64(2, Some(2));
+        let s1: Vec<u8> = [f64::NAN, f64::NAN, 1_000_000_000_001.0f64, f64::NAN]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        acc.push_f64_or_widened_f32_bytes(&s1, None);
+        assert!(!acc.is_complete());
+        let s2: Vec<u8> = [50.0f32, 7.0, 60.0, 8.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        acc.push_f64_or_widened_f32_bytes(&s2, None);
+        assert!(acc.is_complete());
+        let (nb, vals, _, filled, _) = acc.into_f64(2);
+        assert_eq!((nb, filled), (2, 2));
+        assert!(vals[0].is_nan());
+        assert_eq!(vals[2], 1_000_000_000_001.0);
+        assert_eq!(vals[1], 7.0);
+        assert_eq!(vals[3], 8.0);
+
+        // 2. feed_f64_or_widened_f32_to_fold preserves f64 precision and accepts widened f32.
+        let mut fold = Fold::<f64>::try_new(Selection::First, 1, 2, None).unwrap();
+        let f64_scene: Vec<u8> = [1_000_000_000_001.0f64, f64::NAN]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        assert!(!super::feed_f64_or_widened_f32_to_fold(&mut fold, &f64_scene, 2, None, None, false));
+        let f32_scene: Vec<u8> = [99.0f32, 7.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert!(super::feed_f64_or_widened_f32_to_fold(&mut fold, &f32_scene, 2, None, None, false));
+        let sel = fold.finish().unwrap();
+        assert_eq!(sel.values, vec![1_000_000_000_001.0, 7.0]);
+    }
+
+    #[test]
+    fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
+        // Front scene: pixel 0 transparent hole (alpha=0), pixel 1 semi-transparent (alpha=128),
+        // pixel 2 low alpha (alpha=1), pixel 3 opaque (alpha=255).
+        let front_vals = [0.0f32, 1000.0, 2000.0, 3000.0];
+        let front_alpha = [0.0f32, 128.0, 1.0, 255.0];
+        let front_npy = super::encode_f32_raw_or_npy(
+            &front_vals,
+            1,
+            2,
+            2,
+            cogzilla_kernel::OutputFormat::Npy,
+            Some(&front_alpha),
+            true,
+        );
+        // Rear scene fills pixel 0 with value 5000 and continuous alpha 64.
+        let rear_vals = [5000.0f32, 9999.0, 9999.0, 9999.0];
+        let rear_alpha = [64.0f32, 255.0, 255.0, 255.0];
+        let rear_npy = super::encode_f32_raw_or_npy(
+            &rear_vals,
+            1,
+            2,
+            2,
+            cogzilla_kernel::OutputFormat::Npy,
+            Some(&rear_alpha),
+            true,
+        );
+
+        let mut acc = super::FirstAccumulator::f32(4, None);
+        let mut alpha_out = vec![0.0f32; 4];
+        assert!(acc.push_f32_npy_with_alpha(&front_npy, 2, 2, &mut alpha_out));
+        assert!(acc.has_unfilled());
+        assert!(acc.push_f32_npy_with_alpha(&rear_npy, 2, 2, &mut alpha_out));
+        assert!(!acc.has_unfilled());
+
+        let (nb, vals, _, filled) = acc.into_f32(1);
+        assert_eq!((nb, filled), (1, 4));
+        assert_eq!(vals, vec![5000.0, 1000.0, 2000.0, 3000.0]);
+        assert_eq!(alpha_out, vec![64.0, 128.0, 1.0, 255.0]);
     }
 }

@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, ResampleMode,
-    SpeckleAlgorithm, SpectralExpr,
+    SpeckleAlgorithm,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
-    SelectedVariable, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
-    ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
+    SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
+    ZarrError, ZarrHierarchy, ZarrStore, harmonic_angular_freq,
     normalize_temporal_slices, parse_sel_params, parse_temporal_op,
     read_coord_1d_values, resolve_sel_indices, resolve_sel_indices_values,
     resolve_sel_range_indices, resolve_trend_unit,
@@ -19,7 +19,6 @@ use cogzilla_zarr::{
 use serde_json::{Value, json};
 
 use crate::algorithms::{AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
-use crate::zarr::cache::ZarrCaches;
 
 #[inline]
 pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f64>) -> Option<f64> {
@@ -141,7 +140,7 @@ pub struct ZarrRenderSpec {
 impl ZarrRenderSpec {
     /// Compile a single-band Zarr expression (`b1`) or preset spectral expression.
     pub fn compile_single_band_expr(s: &str) -> Result<ExprProgram, ZarrError> {
-        let prog = if let Some(preset) = SpectralExpr::from_str_opt(s) {
+        let prog = if let Some(preset) = crate::style::resolve::resolve_expression_preset(s) {
             let req_bands = preset.required_bands();
             if req_bands != 1 {
                 return Err(ZarrError::InvalidSelection {
@@ -150,13 +149,16 @@ impl ZarrRenderSpec {
                     ),
                 });
             }
-            let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!("expression '{s}' is not single-output"),
-            })?;
-            ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
+            crate::style::resolve::preset_program(preset).ok_or_else(|| {
+                ZarrError::InvalidSelection {
+                    detail: format!("expression '{s}' is not single-output"),
+                }
+            })?
         } else {
-            ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
-                detail: format!("invalid expression '{s}': {e}"),
+            crate::style::resolve::compile_expr_cached(s, ExprProgram::MAX_OPS).map_err(|e| {
+                ZarrError::InvalidSelection {
+                    detail: format!("invalid expression '{s}': {e}"),
+                }
             })?
         };
         if prog.used_bands.iter().any(|&b| b > 1) {
@@ -917,94 +919,6 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
     }))
 }
 
-/// Parameters for [`read_zarr_window`].
-pub struct ZarrWindowReadParams<'a, Z: ZarrStore> {
-    pub store: &'a Z,
-    pub caches: &'a ZarrCaches,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub selection: &'a ZarrBandSelection,
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-    pub max_concurrency: usize,
-    pub caps: &'a ZarrCaps,
-    pub nodata: Option<f64>,
-    pub unscale: bool,
-    pub gpu: Option<&'a dyn TemporalCubeGpu>,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrWindowReadParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrWindowReadParams")
-            .field("x0", &self.x0)
-            .field("y0", &self.y0)
-            .field("x1", &self.x1)
-            .field("y1", &self.y1)
-            .finish_non_exhaustive()
-    }
-}
-
-pub async fn read_zarr_window<Z: ZarrStore>(
-    params: &ZarrWindowReadParams<'_, Z>,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    let ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0,
-        y0,
-        x1,
-        y1,
-        max_concurrency,
-        caps,
-        nodata,
-        unscale,
-        gpu,
-    } = *params;
-    let wb = match selection {
-        ZarrBandSelection::Single(pinned) => {
-            cogzilla_zarr::ChunkWindowRequest::new(
-                &sel_var.store_prefix,
-                sel_var.meta,
-                x0,
-                y0,
-                x1,
-                y1,
-            )
-            .with_slices(&sel_var.dims, pinned)
-            .with_concurrency(max_concurrency)
-            .with_caps(*caps)
-            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
-            .read_chunk_window(store)
-            .await?
-        }
-        ZarrBandSelection::Temporal(plan) => {
-            cogzilla_zarr::TemporalWindowRequest::from_ranges(
-                &sel_var.store_prefix,
-                sel_var.meta,
-                &sel_var.dims,
-                plan.op,
-                &plan.slices,
-                x0..x1,
-                y0..y1,
-            )
-            .with_time_axis(plan.time_axis)
-            .with_pinned(&plan.pinned)
-            .with_params(plan.params)
-            .with_concurrency(max_concurrency)
-            .with_caps(*caps)
-            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
-            .with_unscale(unscale)
-            .read_temporal_window_with_gpu(store, gpu)
-            .await?
-        }
-    };
-    caches.record_window_metrics(&wb);
-    Ok(wb)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1094,9 @@ mod tests {
         let constant = ZarrRenderSpec::compile_single_band_expr("42.0").unwrap();
         assert!(constant.used_bands.is_empty());
 
+        let db_preset = ZarrRenderSpec::compile_single_band_expr(" db ").unwrap();
+        assert_eq!(db_preset.used_bands, vec![1]);
+
         // Multi-band algebraic expression rejected.
         let err = ZarrRenderSpec::compile_single_band_expr("b1 + b2").unwrap_err();
         assert!(
@@ -1251,13 +1168,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod async_tests {
         use super::*;
-        use cogzilla_zarr::{MemoryStore, select_variable};
+        use crate::zarr::cache::ZarrCaches;
+        use cogzilla_zarr::{
+            MemoryStore, ZarrCaps, fixture::ZarrFixtureBuilder, select_variable,
+        };
 
         fn f32_le(vals: &[f32]) -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        }
-
-        fn f64_le(vals: &[f64]) -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
 
@@ -1269,113 +1185,41 @@ mod tests {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
 
-        fn v2_array(shape: &[u64], chunks: &[u64], dtype: &str, fill: Value) -> Value {
-            json!({
-                "zarr_format": 2,
-                "shape": shape,
-                "chunks": chunks,
-                "dtype": dtype,
-                "compressor": null,
-                "fill_value": fill,
-                "order": "C",
-                "filters": null
-            })
-        }
-
-        fn insert_zmetadata(store: &mut MemoryStore, metadata: Value) {
-            let doc = json!({
-                "zarr_consolidated_format": 1,
-                "metadata": metadata,
-            });
-            store.insert(".zmetadata", doc.to_string().into_bytes());
-        }
-
         /// 2D `(y=2, x=2)` store.
         fn make_2d_store() -> MemoryStore {
-            let mut store = MemoryStore::new();
-            insert_zmetadata(
-                &mut store,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[2, 2], &[2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-                }),
-            );
-            store.insert("x/0", f64_le(&[0.5, 1.5]));
-            store.insert("y/0", f64_le(&[1.5, 0.5]));
-            store.insert("temp/0.0", f32_le(&[1.0, 2.0, 3.0, 4.0]));
-            store
+            ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({}))
+                .chunk("temp", &[0, 0], f32_le(&[1.0, 2.0, 3.0, 4.0]))
+                .build_memory()
         }
 
         /// 3D `(time=4, y=2, x=2)` store with CF time `"days since 2024-01-01"`.
         /// Pixel values at slice `t` are `[10*(t+1), 10*(t+1)+1, 10*(t+1)+2, 10*(t+1)+3]`.
         fn make_3d_cf_store() -> MemoryStore {
-            let mut store = MemoryStore::new();
-            insert_zmetadata(
-                &mut store,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "time/.zarray": v2_array(&[4], &[4], "<f8", Value::Null),
-                    "time/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["time"],
-                        "units": "days since 2024-01-01"
-                    },
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[4, 2, 2], &[1, 2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-                }),
-            );
-            store.insert("time/0", f64_le(&[0.0, 1.0, 2.0, 3.0]));
-            store.insert("x/0", f64_le(&[0.5, 1.5]));
-            store.insert("y/0", f64_le(&[1.5, 0.5]));
+            let mut b = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[4, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}));
             for t in 0..4usize {
                 let base = ((t + 1) * 10) as f32;
-                store.insert(
-                    format!("temp/{t}.0.0"),
-                    f32_le(&[base, base + 1.0, base + 2.0, base + 3.0]),
-                );
+                b = b.chunk("temp", &[t, 0, 0], f32_le(&[base, base + 1.0, base + 2.0, base + 3.0]));
             }
-            store
+            b.build_memory()
         }
 
         /// 4D `(time=3, level=level_len, y=2, x=2)` store.
         fn make_4d_store(level_len: u64) -> MemoryStore {
-            let mut store = MemoryStore::new();
-            insert_zmetadata(
-                &mut store,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "time/.zarray": v2_array(&[3], &[3], "<f8", Value::Null),
-                    "time/.zattrs": {
-                        "_ARRAY_DIMENSIONS": ["time"],
-                        "units": "days since 2024-01-01"
-                    },
-                    "level/.zarray": v2_array(&[level_len], &[level_len], "<f8", Value::Null),
-                    "level/.zattrs": { "_ARRAY_DIMENSIONS": ["level"] },
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[3, level_len, 2, 2], &[1, 1, 2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "level", "y", "x"] }
-                }),
-            );
-            store.insert("time/0", f64_le(&[0.0, 10.0, 20.0]));
             let levels: Vec<f64> = (0..level_len).map(|i| 100.0 * ((i + 1) as f64)).collect();
-            store.insert("level/0", f64_le(&levels));
-            store.insert("x/0", f64_le(&[0.5, 1.5]));
-            store.insert("y/0", f64_le(&[1.5, 0.5]));
-            store
+            ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .coord_f64("time", &[0.0, 10.0, 20.0], json!({"units": "days since 2024-01-01"}))
+                .coord_f64("level", &levels, json!({}))
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[3, level_len, 2, 2], &[1, 1, 2, 2], "<f4", &["time", "level", "y", "x"], json!("NaN"), json!({}))
+                .build_memory()
         }
 
         // -------------------------------------------------------------------
@@ -1384,22 +1228,13 @@ mod tests {
 
         #[tokio::test]
         async fn find_coord_meta_prefers_group_then_falls_back_to_root() {
-            let mut store = MemoryStore::new();
-            insert_zmetadata(
-                &mut store,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "root_only/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "root_only/.zattrs": { "_ARRAY_DIMENSIONS": ["root_only"] },
-                    "shared/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "shared/.zattrs": { "_ARRAY_DIMENSIONS": ["shared"] },
-                    "sub/.zgroup": { "zarr_format": 2 },
-                    "sub/.zattrs": {},
-                    "sub/shared/.zarray": v2_array(&[3], &[3], "<f8", Value::Null),
-                    "sub/shared/.zattrs": { "_ARRAY_DIMENSIONS": ["shared"] }
-                }),
-            );
+            let store = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .array_meta("root_only", &[2], &[2], "<f8", &["root_only"], Value::Null, json!({}))
+                .array_meta("shared", &[2], &[2], "<f8", &["shared"], Value::Null, json!({}))
+                .group("sub", json!({}))
+                .array_meta("sub/shared", &[3], &[3], "<f8", &["shared"], Value::Null, json!({}))
+                .build_memory();
             let h = ZarrHierarchy::open(&store).await.unwrap();
             let sub = h.group(Some("sub")).unwrap();
 
@@ -1425,30 +1260,18 @@ mod tests {
 
         #[tokio::test]
         async fn coord_range_hint_formats_numeric_int64_uint64_string_and_fallback() {
-            let mut store = MemoryStore::new();
-            insert_zmetadata(
-                &mut store,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "num/.zarray": v2_array(&[3], &[3], "<f8", Value::Null),
-                    "num/.zattrs": { "_ARRAY_DIMENSIONS": ["num"] },
-                    "cf_num/.zarray": v2_array(&[3], &[3], "<f8", Value::Null),
-                    "cf_num/.zattrs": { "_ARRAY_DIMENSIONS": ["cf_num"], "units": "days since 2024-01-01" },
-                    "i64_coord/.zarray": v2_array(&[3], &[3], "<i8", Value::Null),
-                    "i64_coord/.zattrs": { "_ARRAY_DIMENSIONS": ["i64_coord"], "units": "days since 2024-01-01" },
-                    "u64_coord/.zarray": v2_array(&[3], &[3], "<u8", Value::Null),
-                    "u64_coord/.zattrs": { "_ARRAY_DIMENSIONS": ["u64_coord"], "units": "days since 2024-01-01" },
-                    "str_coord/.zarray": v2_array(&[3], &[3], "|S3", Value::Null),
-                    "str_coord/.zattrs": { "_ARRAY_DIMENSIONS": ["str_coord"] }
-                }),
-            );
-            // Unsorted numeric values to verify min/max computation.
-            store.insert("num/0", f64_le(&[20.0, 5.0, 12.5]));
-            store.insert("cf_num/0", f64_le(&[0.0, 1.0, 2.0]));
-            store.insert("i64_coord/0", i64_le(&[10, 0, 5]));
-            store.insert("u64_coord/0", u64_le(&[0, 3, 6]));
-            store.insert("str_coord/0", b"redgrnblu".to_vec());
+            let store = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                // Unsorted numeric values to verify min/max computation.
+                .coord_f64("num", &[20.0, 5.0, 12.5], json!({}))
+                .coord_f64("cf_num", &[0.0, 1.0, 2.0], json!({"units": "days since 2024-01-01"}))
+                .array_meta("i64_coord", &[3], &[3], "<i8", &["i64_coord"], Value::Null, json!({"units": "days since 2024-01-01"}))
+                .chunk("i64_coord", &[0], i64_le(&[10, 0, 5]))
+                .array_meta("u64_coord", &[3], &[3], "<u8", &["u64_coord"], Value::Null, json!({"units": "days since 2024-01-01"}))
+                .chunk("u64_coord", &[0], u64_le(&[0, 3, 6]))
+                .array_meta("str_coord", &[3], &[3], "|S3", &["str_coord"], Value::Null, json!({}))
+                .chunk("str_coord", &[0], b"redgrnblu".to_vec())
+                .build_memory();
 
             let h = ZarrHierarchy::open(&store).await.unwrap();
             let g = h.group(None).unwrap();
@@ -1712,20 +1535,11 @@ mod tests {
             assert!(err.to_string().contains("requires at least a 3-D array"));
 
             // Zero-length temporal dimension.
-            let mut zstore = MemoryStore::new();
-            insert_zmetadata(
-                &mut zstore,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[0, 2, 2], &[1, 2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-                }),
-            );
+            let zstore = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[0, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+                .build_memory();
             let zh = ZarrHierarchy::open(&zstore).await.unwrap();
             let zg = zh.group(None).unwrap();
             let zsv = select_variable(&zh, None, Some("temp")).unwrap();
@@ -1791,23 +1605,13 @@ mod tests {
                 ("<i8", i64_le(&[10, 20, 30]), json!(20_i64)),
                 ("<u8", u64_le(&[10, 20, 30]), json!(20_u64)),
             ] {
-                let mut store = MemoryStore::new();
-                insert_zmetadata(
-                    &mut store,
-                    json!({
-                        ".zgroup": { "zarr_format": 2 },
-                        ".zattrs": {},
-                        "time/.zarray": v2_array(&[3], &[3], dtype, Value::Null),
-                        "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
-                        "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                        "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                        "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                        "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                        "temp/.zarray": v2_array(&[3, 2, 2], &[1, 2, 2], "<f4", json!("NaN")),
-                        "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-                    }),
-                );
-                store.insert("time/0", raw_bytes);
+                let store = ZarrFixtureBuilder::v2()
+                    .consolidated(true)
+                    .array_meta("time", &[3], &[3], dtype, &["time"], Value::Null, json!({}))
+                    .chunk("time", &[0], raw_bytes)
+                    .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                    .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+                    .build_memory();
                 let h = ZarrHierarchy::open(&store).await.unwrap();
                 let g = h.group(None).unwrap();
                 let sv = select_variable(&h, None, Some("temp")).unwrap();
@@ -1828,23 +1632,13 @@ mod tests {
             }
 
             // String coordinate array.
-            let mut sstore = MemoryStore::new();
-            insert_zmetadata(
-                &mut sstore,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "band/.zarray": v2_array(&[3], &[3], "|S3", Value::Null),
-                    "band/.zattrs": { "_ARRAY_DIMENSIONS": ["band"] },
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[3, 2, 2], &[1, 2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["band", "y", "x"] }
-                }),
-            );
-            sstore.insert("band/0", b"redgrnblu".to_vec());
+            let sstore = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .array_meta("band", &[3], &[3], "|S3", &["band"], Value::Null, json!({}))
+                .chunk("band", &[0], b"redgrnblu".to_vec())
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["band", "y", "x"], json!("NaN"), json!({}))
+                .build_memory();
             let sh = ZarrHierarchy::open(&sstore).await.unwrap();
             let sg = sh.group(None).unwrap();
             let ssv = select_variable(&sh, None, Some("temp")).unwrap();
@@ -1886,20 +1680,11 @@ mod tests {
             assert!(err.to_string().contains("not supported on string coordinate"));
 
             // Missing 1D coordinate array: no sel falls back to 0..depth; sel returns error.
-            let mut ustore = MemoryStore::new();
-            insert_zmetadata(
-                &mut ustore,
-                json!({
-                    ".zgroup": { "zarr_format": 2 },
-                    ".zattrs": {},
-                    "x/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                    "y/.zarray": v2_array(&[2], &[2], "<f8", Value::Null),
-                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                    "temp/.zarray": v2_array(&[3, 2, 2], &[1, 2, 2], "<f4", json!("NaN")),
-                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["step", "y", "x"] }
-                }),
-            );
+            let ustore = ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["step", "y", "x"], json!("NaN"), json!({}))
+                .build_memory();
             let uh = ZarrHierarchy::open(&ustore).await.unwrap();
             let ug = uh.group(None).unwrap();
             let usv = select_variable(&uh, None, Some("temp")).unwrap();
@@ -1991,7 +1776,7 @@ mod tests {
         }
 
         // -------------------------------------------------------------------
-        // resolve_zarr_selection & read_zarr_window
+        // resolve_zarr_selection & ZarrVarCtx::read_window
         // -------------------------------------------------------------------
 
         #[tokio::test]
@@ -2134,25 +1919,14 @@ mod tests {
             let caches = ZarrCaches::new();
             let caps = ZarrCaps::default();
 
+            let var_ctx = crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sv);
+
             // Single slice t=2 -> [30, 31, 32, 33].
             let single = ZarrBandSelection::Single(vec![(0, 2)]);
-            let wb_single = read_zarr_window(&ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &single,
-                x0: 0,
-                y0: 0,
-                x1: 2,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            })
-            .await
-            .unwrap();
+            let wb_single = var_ctx
+                .read_window(&single, (0, 0, 2, 2), 4, &caps, None, false, None)
+                .await
+                .unwrap();
             assert_eq!(wb_single.blocks.len(), 1);
             match &wb_single.blocks[0].as_ref().expect("decoded block").data {
                 cogzilla_raster::BandData::F32(slab) => {
@@ -2176,23 +1950,10 @@ mod tests {
             })
             .await
             .unwrap();
-            let wb_temp = read_zarr_window(&ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &temporal,
-                x0: 0,
-                y0: 0,
-                x1: 2,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            })
-            .await
-            .unwrap();
+            let wb_temp = var_ctx
+                .read_window(&temporal, (0, 0, 2, 2), 4, &caps, None, false, None)
+                .await
+                .unwrap();
             assert_eq!(wb_temp.blocks.len(), 1);
             match &wb_temp.blocks[0].as_ref().expect("decoded temporal block").data {
                 cogzilla_raster::BandData::F64(vals) => {
@@ -2201,22 +1962,14 @@ mod tests {
                 other => panic!("expected BandData::F64, got {other:?}"),
             }
 
-            let mut empty_read = ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &temporal,
-                x0: 1,
-                y0: 0,
-                x1: 1,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            };
-            assert!(read_zarr_window(&empty_read).await.unwrap().blocks.is_empty());
+            assert!(
+                var_ctx
+                    .read_window(&temporal, (1, 0, 1, 2), 4, &caps, None, false, None)
+                    .await
+                    .unwrap()
+                    .blocks
+                    .is_empty()
+            );
 
             let ZarrBandSelection::Temporal(plan) = &temporal else {
                 panic!("expected temporal selection");
@@ -2224,9 +1977,10 @@ mod tests {
             let mut invalid = plan.clone();
             invalid.pinned.push((invalid.time_axis, 0));
             let invalid = ZarrBandSelection::Temporal(invalid);
-            empty_read.selection = &invalid;
             assert!(matches!(
-                read_zarr_window(&empty_read).await,
+                var_ctx
+                    .read_window(&invalid, (1, 0, 1, 2), 4, &caps, None, false, None)
+                    .await,
                 Err(ZarrError::InvalidSelection { .. })
             ));
 

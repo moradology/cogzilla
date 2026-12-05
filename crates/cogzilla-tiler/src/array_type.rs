@@ -516,6 +516,75 @@ pub fn round_into(kind: SampleType) -> fn(f64) -> f64 {
     }
 }
 
+/// [`round_into`] for the values of one scene, applied before they are stacked or enter a
+/// mosaic's pixel selection. TiTiler reads each asset into its own type, so GDAL rounds a
+/// resampled value into an integer type per scene; the selection then works on those whole
+/// numbers and its result is cast back with truncation. Rounding at encode time instead would
+/// make a `mean` of 19.5 into 20 where TiTiler gives 19.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneRounding {
+    lo: f64,
+    hi: f64,
+}
+
+impl SceneRounding {
+    /// The rounding for a scene read in `kind`, or `None` when its values stay as they are:
+    /// `whole` is false (unscaled, band math, or not the bands as read; see
+    /// [`crate::plan::dims::reads_whole_numbers`]), the read is nearest (whole already), or
+    /// `kind` is not an integer type.
+    pub fn of(whole: bool, kind: SampleType, resample: cogzilla_kernel::ResampleMode) -> Option<Self> {
+        if !whole || resample == cogzilla_kernel::ResampleMode::Nearest {
+            return None;
+        }
+        let (lo, hi) = kind.storable_range()?;
+        Some(Self { lo, hi })
+    }
+
+    /// Round one value to the nearest and hold it to the type's range (NaN stays NaN).
+    #[inline(always)]
+    pub fn apply(self, v: f64) -> f64 {
+        v.round_within(self.lo, self.hi)
+    }
+
+    /// [`Self::apply`] for an `f32` or `f64` sample, in its own precision.
+    #[inline(always)]
+    pub fn apply_to<T: RoundSample>(self, v: T) -> T {
+        v.round_within(self.lo, self.hi)
+    }
+
+    /// [`Self::apply`] over one scene's values in place.
+    pub fn apply_all(self, values: &mut [f64]) {
+        for v in values {
+            *v = self.apply(*v);
+        }
+    }
+}
+
+/// A sample [`SceneRounding`] rounds without leaving its own precision: an `f32` rounds to
+/// the same whole number as through `f64`, and the bounds of the 32-bit types land on the
+/// same `f32` either way.
+pub trait RoundSample: Copy {
+    fn round_within(self, lo: f64, hi: f64) -> Self;
+}
+
+// Compares rather than `clamp`, whose bounds check stays in a per-pixel loop and keeps it
+// from holding its state in registers; a NaN fails both and stays NaN.
+impl RoundSample for f32 {
+    #[inline(always)]
+    fn round_within(self, lo: f64, hi: f64) -> f32 {
+        let (lo, hi, v) = (lo as f32, hi as f32, self.round());
+        if v < lo { lo } else if v > hi { hi } else { v }
+    }
+}
+
+impl RoundSample for f64 {
+    #[inline(always)]
+    fn round_within(self, lo: f64, hi: f64) -> f64 {
+        let v = self.round();
+        if v < lo { lo } else if v > hi { hi } else { v }
+    }
+}
+
 /// Request-query abstraction consumed by [`ArrayRule::of`].
 pub trait ArrayRuleQuery {
     fn algorithm(&self) -> Option<&str>;

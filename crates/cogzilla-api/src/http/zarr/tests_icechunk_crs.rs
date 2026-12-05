@@ -340,9 +340,24 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
             std::fs::write(dest, v).unwrap();
         }
     }
-    std::fs::write(local_repo.join("refs/branch.main/00000001.json"), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#)).unwrap();
+    // Start branch main at t0, read both branch and pinned t0, then advance branch head to t1
+    // and verify branch observes t1 while pinned ?snapshot=t0 still reads t0's original bytes.
     std::fs::write(local_repo.join("refs/branch.main/00000002.json"), format!(r#"{{"snapshot":"{snap_t0_id}"}}"#)).unwrap();
-    assert_eq!(zarr_get(&engine, &format!("/zarr/info?url={}", local_repo.display())).await.0, StatusCode::OK);
+    let local_url = local_repo.display().to_string();
+    let (_, _, branch_before) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&branch=main&variable=elev")).await;
+    let (_, _, pinned_before) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&snapshot={snap_t0_id}&variable=elev")).await;
+    let branch_before_v: Value = serde_json::from_slice(&branch_before).unwrap();
+    let pinned_before_v: Value = serde_json::from_slice(&pinned_before).unwrap();
+    assert_eq!(branch_before_v["b1"]["min"], pinned_before_v["b1"]["min"]);
+
+    std::fs::write(local_repo.join("refs/branch.main/00000001.json"), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#)).unwrap();
+    let (_, _, branch_after) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&branch=main&variable=elev")).await;
+    let (_, _, pinned_after) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&snapshot={snap_t0_id}&variable=elev")).await;
+    let branch_after_v: Value = serde_json::from_slice(&branch_after).unwrap();
+    let pinned_after_v: Value = serde_json::from_slice(&pinned_after).unwrap();
+    assert_ne!(branch_after_v["b1"]["min"], pinned_before_v["b1"]["min"], "branch head advance must reflect t1");
+    assert_eq!(pinned_after_v["b1"]["min"], pinned_before_v["b1"]["min"], "pinned snapshot must stay on t0 after branch advance");
+    assert_eq!(zarr_get(&engine, &format!("/zarr/info?url={local_url}")).await.0, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&local_repo);
 
     if let Ok(out_dir) = std::env::var("COGZILLA_ICECHUNK_PREVIEW_DIR") {
@@ -367,32 +382,20 @@ fn write_test_zarr_v3(
     }
     let write_json = |rel: &str, v: Value| std::fs::write(dir.join(rel), serde_json::to_vec(&v).unwrap()).unwrap();
     write_json("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": {}}));
-    write_json("gm/zarr.json", json!({
-        "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-        "chunk_key_encoding": {"name": "default"},
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": 0, "attributes": gm_attrs
-    }));
+    write_json("gm/zarr.json", super::test_fixtures::zarr_v3_array_meta(&[], "int32", &[], json!(0), gm_attrs));
     for (name, axis, vals, units) in [("x", "X", x_vals, x_units), ("y", "Y", y_vals, y_units)] {
         let mut attrs = serde_json::Map::from_iter([("axis".into(), json!(axis))]);
         if let Some(u) = units { attrs.insert("units".into(), json!(u)); }
-        write_json(&format!("{name}/zarr.json"), json!({
-            "zarr_format": 3, "node_type": "array", "shape": [vals.len()], "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [vals.len()]}},
-            "chunk_key_encoding": {"name": "default"},
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "fill_value": 0.0, "dimension_names": [name], "attributes": attrs
-        }));
+        write_json(
+            &format!("{name}/zarr.json"),
+            super::test_fixtures::zarr_v3_array_meta(&[vals.len()], "float64", &[name], json!(0.0), Value::Object(attrs)),
+        );
         std::fs::write(dir.join(format!("{name}/c/0")), vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
     }
-    write_json("band/zarr.json", json!({
-        "zarr_format": 3, "node_type": "array", "shape": [y_vals.len(), x_vals.len()], "data_type": "float32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len(), x_vals.len()]}},
-        "chunk_key_encoding": {"name": "default"},
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": "NaN", "dimension_names": ["y", "x"], "attributes": {"grid_mapping": "gm"}
-    }));
+    write_json(
+        "band/zarr.json",
+        super::test_fixtures::zarr_v3_array_meta(&[y_vals.len(), x_vals.len()], "float32", &["y", "x"], json!("NaN"), json!({"grid_mapping": "gm"})),
+    );
     std::fs::write(dir.join("band/c/0/0"), data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
 }
 
@@ -454,11 +457,10 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
 
 #[tokio::test]
 async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_config_1703() {
+    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_tiler::deps::zarr::ZarrStore as _;
     use cogzilla_tiler::deps::zarr::icechunk::{IcechunkRef, encode_crockford};
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     let snap_bytes_id = [7u8; 12];
     let man_bytes_id = [17u8; 12];
@@ -517,60 +519,24 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
     static_objects.insert(format!("/ice/manifests/{man_id}"), manifest_payload);
     let objects = Arc::new(static_objects);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let cfg_srv = Arc::clone(&config_state);
     let objs_srv = Arc::clone(&objects);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let cfg_srv = Arc::clone(&cfg_srv);
-            let objs_srv = Arc::clone(&objs_srv);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let n = match sock.read(&mut buf).await {
-                    Ok(n) if n > 0 => n,
-                    _ => return,
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-                if path == "/ice/config.yaml" {
-                    let (etag, body) = cfg_srv.lock().unwrap().clone();
-                    let send_body = if method == "HEAD" { Vec::new() } else { body };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        send_body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(&send_body).await;
-                    return;
-                }
-                if let Some(body) = objs_srv.get(path) {
-                    let send_body = if method == "HEAD" { &[][..] } else { body.as_slice() };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        send_body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(send_body).await;
-                    return;
-                }
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-            });
+    let srv = MockHttpServer::spawn(move |req| {
+        if req.path == "/ice/config.yaml" {
+            let (etag, body) = cfg_srv.lock().unwrap().clone();
+            return MockResponse::ok(body).header("ETag", etag);
         }
-    });
+        match objs_srv.get(&req.path) {
+            Some(body) => MockResponse::ok(body.as_slice()),
+            None => MockResponse::status(404, []),
+        }
+    })
+    .await;
 
     let mut store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
     store.remote_cache_ttl = std::time::Duration::ZERO;
     let caches = Arc::new(ZarrCaches::default());
-    let repo_url = format!("http://{addr}/ice");
+    let repo_url = format!("{}/ice", srv.url());
     let ice_ref = IcechunkRef::Snapshot(snap_id.clone());
 
     // 1. Open snapshot with config.yaml allowing only https://v1.example/.
@@ -625,17 +591,21 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
 /// same `snapshot_id` MUST deny access instead of serving a stale decoded-chunk cache hit.
 #[tokio::test]
 async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
+    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_tiler::deps::zarr::icechunk::{IcechunkRef, encode_crockford};
     use cogzilla_tiler::deps::zarr::read_chunk_window;
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
     use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let objs_srv = Arc::clone(&objects);
+    let srv = MockHttpServer::spawn(move |req| match objs_srv.lock().unwrap().get(&req.path) {
+        Some(body) => MockResponse::ok(body.as_slice()),
+        None => MockResponse::status(404, []),
+    })
+    .await;
 
-    let chunk_url = format!("http://{addr}/vcc/chunk.bin");
+    let chunk_url = format!("{}/vcc/chunk.bin", srv.url());
     let chunk_bytes: Vec<u8> = [42.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let snap_bytes_id = [0x21u8; 12];
@@ -692,69 +662,21 @@ async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
     );
 
     // Start with config.yaml ALLOWING http://<addr>/vcc/
-    let config_state: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(
-        format!("virtual_chunk_containers:\n  - url_prefix: http://{addr}/vcc/\n").into_bytes(),
-    ));
-
-    let snap_path = format!("/ice/snapshots/{snap_id}");
-    let man_path = format!("/ice/manifests/{man_id}");
-    let snap_clone = snap_bytes.clone();
-    let man_clone = man_bytes.clone();
-    let chunk_clone = chunk_bytes.clone();
-    let cfg_clone = Arc::clone(&config_state);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let snap_p = snap_path.clone();
-            let man_p = man_path.clone();
-            let snap_c = snap_clone.clone();
-            let man_c = man_clone.clone();
-            let chunk_c = chunk_clone.clone();
-            let cfg_c = Arc::clone(&cfg_clone);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-
-                let reply: Option<Vec<u8>> = if path == snap_p {
-                    Some(snap_c)
-                } else if path == man_p {
-                    Some(man_c)
-                } else if path == "/ice/config.yaml" {
-                    Some(cfg_c.lock().unwrap().clone())
-                } else if path == "/vcc/chunk.bin" {
-                    Some(chunk_c)
-                } else {
-                    None
-                };
-
-                if let Some(body) = reply {
-                    let send_body = if method == "HEAD" { &[][..] } else { &body[..] };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(send_body).await;
-                    return;
-                }
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-            });
-        }
-    });
+    {
+        let mut map = objects.lock().unwrap();
+        map.insert(format!("/ice/snapshots/{snap_id}"), snap_bytes);
+        map.insert(format!("/ice/manifests/{man_id}"), man_bytes);
+        map.insert("/vcc/chunk.bin".into(), chunk_bytes);
+        map.insert(
+            "/ice/config.yaml".into(),
+            format!("virtual_chunk_containers:\n  - url_prefix: {}/vcc/\n", srv.url()).into_bytes(),
+        );
+    }
 
     let mut store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
     store.remote_cache_ttl = std::time::Duration::ZERO;
     let caches = Arc::new(ZarrCaches::default());
-    let repo_url = format!("http://{addr}/ice");
+    let repo_url = format!("{}/ice", srv.url());
     let ice_ref = IcechunkRef::Snapshot(snap_id.clone());
 
     // 1. Open allowed snapshot and read chunk through the full decoded-chunk cache path.
@@ -776,8 +698,10 @@ async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
     );
 
     // 2. Revoke container access in config.yaml for the EXACT same snapshot_id.
-    *config_state.lock().unwrap() =
-        b"virtual_chunk_containers:\n  - url_prefix: https://other-only.example/\n".to_vec();
+    objects.lock().unwrap().insert(
+        "/ice/config.yaml".into(),
+        b"virtual_chunk_containers:\n  - url_prefix: https://other-only.example/\n".to_vec(),
+    );
 
     // 3. Reopen the same snapshot_id and read the same chunk again: MUST be denied (Forbidden),
     //    NOT served from the stale decoded-chunk cache!

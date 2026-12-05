@@ -6,33 +6,7 @@ use std::sync::atomic::AtomicU64;
 use bytes::Bytes;
 use thiserror::Error;
 
-/// High-level cause classification shared by [`IoError`] and downstream library error types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
-    InvalidInput,
-    /// Requested dataset, asset, object, or tile matrix set does not exist.
-    NotFound,
-    /// Query falls outside the dataset's spatial, temporal, or zoom extent (or produced no content).
-    OutOfBounds,
-    /// Access refused by policy allowlist or upstream authentication/authorization (HTTP 401/403).
-    Forbidden,
-    /// Feature, compression, sample format, codec, or operation is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed (HTTP 5xx, transport error, source mutated mid-read).
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Input file or compressed stream is structurally corrupt or truncated.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
     const MIB: u64 = 1024 * 1024;
@@ -88,35 +62,6 @@ pub enum IoError {
     Shared(Arc<IoError>),
 }
 
-fn classify_codec_error(err: &cogzilla_codec::CodecError) -> ErrorKind {
-    match err {
-        cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
-        cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
-        _ => ErrorKind::Corrupt,
-    }
-}
-
-fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> ErrorKind {
-    use cogzilla_tiff::TiffError;
-    match err {
-        TiffError::UnsupportedSampleFormat { .. }
-        | TiffError::UnsupportedCompression(_)
-        | TiffError::UnsupportedPredictor(_)
-        | TiffError::UnsupportedPredictorForSampleType { .. }
-        | TiffError::UnsupportedPhotometric { .. }
-        | TiffError::NotTiled
-        | TiffError::MissingGeoTransform
-        | TiffError::UnsupportedGcpGeoreferencing(_) => ErrorKind::Unsupported,
-        TiffError::TileOutOfRange { .. } => ErrorKind::OutOfBounds,
-        TiffError::Codec(c) => classify_codec_error(c),
-        TiffError::NeedMoreBytes { .. }
-        | TiffError::NeedRange { .. }
-        | TiffError::InvalidHeader
-        | TiffError::Corrupt(_)
-        | _ => ErrorKind::Corrupt,
-    }
-}
-
 impl IoError {
     /// Unwrap any [`IoError::Shared`] singleflight wrapper to inspect the underlying cause.
     pub fn root(&self) -> &IoError {
@@ -138,15 +83,9 @@ impl IoError {
             },
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             IoError::Http(req_err) => {
-                let mut src: Option<&(dyn std::error::Error + 'static)> =
-                    std::error::Error::source(req_err);
-                while let Some(s) = src {
-                    if matches!(s.downcast_ref::<IoError>(), Some(IoError::Forbidden(_))) {
-                        return ErrorKind::Forbidden;
-                    }
-                    src = s.source();
-                }
-                if req_err.is_timeout() {
+                if find_forbidden_source(req_err).is_some() {
+                    ErrorKind::Forbidden
+                } else if req_err.is_timeout() {
                     ErrorKind::Timeout
                 } else {
                     ErrorKind::Upstream
@@ -164,8 +103,8 @@ impl IoError {
             IoError::ResponseTooLarge { .. } | IoError::LimitExceeded { .. } => {
                 ErrorKind::LimitExceeded
             }
-            IoError::Tiff(e) => classify_tiff_error(e),
-            IoError::Codec(c) => classify_codec_error(c),
+            IoError::Tiff(e) => e.kind(),
+            IoError::Codec(c) => c.kind(),
             IoError::InvalidUri(_) | IoError::InvalidZone(_) => ErrorKind::InvalidInput,
             IoError::Forbidden(_) => ErrorKind::Forbidden,
             IoError::Shared(_) => ErrorKind::Internal,
@@ -342,17 +281,27 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
     format_error_chain(err)
 }
 
+/// Walk an error's `source()` chain and return the first nested [`IoError::Forbidden`] (if any),
+/// such as an allowlist refusal thrown by the redirect policy hook.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a IoError> {
+    let mut src = err.source();
+    while let Some(s) = src {
+        if let Some(io_e @ IoError::Forbidden(_)) = s.downcast_ref::<IoError>() {
+            return Some(io_e);
+        }
+        src = s.source();
+    }
+    None
+}
+
 /// Convert a `reqwest::Error` into `IoError`, surfacing any nested `IoError::Forbidden` thrown
 /// by the redirect-allowlist policy hook as top-level `IoError::Forbidden` so every caller maps
 /// cross-allowlist redirects to `403 Forbidden`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub fn io_error_from_reqwest(e: reqwest::Error) -> IoError {
-    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-    while let Some(s) = src {
-        if let Some(IoError::Forbidden(u)) = s.downcast_ref::<IoError>() {
-            return IoError::Forbidden(u.clone());
-        }
-        src = s.source();
+    if let Some(IoError::Forbidden(u)) = find_forbidden_source(&e) {
+        return IoError::Forbidden(u.clone());
     }
     IoError::Http(e.without_url())
 }
@@ -375,6 +324,33 @@ pub fn redact_http_url(url: &str) -> String {
         }
     }
     no_query.to_string()
+}
+
+/// Scrub `?query`, `#fragment`, and `user:pass@` credentials from any URL tokens embedded inside
+/// free-form error text.
+pub fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let scheme_start = prefix
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        out.push_str(&rest[..scheme_start]);
+        let url_slice = &rest[scheme_start..];
+        let url_end = url_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(url_slice.len());
+        let token = &url_slice[..url_end];
+        out.push_str(&redact_http_url(token));
+        rest = &url_slice[url_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Validate that a `206 Partial Content` response's `Content-Range` (when present) starts at
@@ -805,5 +781,18 @@ mod tests {
             total_size: None,
         };
         assert!(v_etag.check_response("https://ex/a", &empty_416).is_ok());
+    }
+
+    #[test]
+    fn redact_urls_in_text_handles_plain_single_multi_and_delimiters() {
+        assert_eq!(
+            redact_urls_in_text("plain error without urls"),
+            "plain error without urls"
+        );
+        let raw = "failed reading \"https://ak:sk@cdn.example/a.zarr?sig=123#top\" and (s3+https://u:p@bucket.example/b.zarr?token=xyz), <http://host.example/c?k=v>";
+        assert_eq!(
+            redact_urls_in_text(raw),
+            "failed reading \"https://cdn.example/a.zarr\" and (s3+https://bucket.example/b.zarr), <http://host.example/c>"
+        );
     }
 }

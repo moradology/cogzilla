@@ -512,22 +512,37 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
     .await
 }
 
+pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
+    if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
+        let bytes = Box::pin(self::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
+            engine, cogs, req, None, dst_affine,
+        ))
+        .await?;
+        return Ok((
+            bytes,
+            crate::dispatch::ExecutionReceipt::from_render_path(crate::plan::RenderPath::FusedCpu),
+        ));
+    }
+    self::core::render_same_grid_bbox_with_ortho_and_affine(engine, cogs, req, dst_affine).await
+}
+
 async fn render_bbox_style_impl_with_ortho_and_path<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
-    if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
-        let bytes = Box::pin(self::mixed_grid::render_mixed_grid_bbox_with_ortho(
-            engine, cogs, req, None,
-        ))
-        .await?;
-        return Ok((bytes, crate::plan::RenderPath::FusedCpu));
-    }
-    match Box::pin(render_bbox_core_with_ortho(engine, cogs, *req, None)).await? {
-        BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt.to_render_path())),
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
-    }
+    let clamped = BboxRenderRequest {
+        width: req.width.clamp(1, crate::reader::MAX_GEOTIFF_RENDER_DIM),
+        height: req.height.clamp(1, crate::reader::MAX_GEOTIFF_RENDER_DIM),
+        ..*req
+    };
+    let (b, receipt) = render_bbox_style_with_ortho_and_affine(engine, cogs, &clamped, None).await?;
+    Ok((b, receipt.to_render_path()))
 }
 
 #[cfg(test)]
@@ -537,10 +552,6 @@ mod tests {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
     use cogzilla_proj::CrsModel;
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
 
     use crate::cog::BandRequest;
     use crate::context::TilerContext;
@@ -553,29 +564,9 @@ mod tests {
     };
 
     fn make_f32_ramp_cog(w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v = (y * 100 + x) as f32;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_f32_fn(1, |_, x, y| (y * 100 + x) as f32)
     }
 
     async fn setup_ramp_cog(

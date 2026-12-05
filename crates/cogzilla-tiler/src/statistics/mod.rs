@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_raster::{WorkingMemoryLease, WorkingMemorySite};
+use cogzilla_raster::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
@@ -27,7 +27,10 @@ use crate::cog::BandRequest;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
-use crate::work::resize_lease;
+use crate::work::{
+    acquire_lease_checked, exact_coverage_burn_bytes, exact_zonal_eval_bytes,
+    ifd_decoded_blocks_bytes,
+};
 
 use self::cpu::{CpuStatsParams, compute_statistics_cpu};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
@@ -64,9 +67,7 @@ pub(crate) fn band_hist_dtype(
 pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
     let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
     if has_polygons {
-        let cov_and_scratch = n.checked_mul(24)?;
-        let row_scratch = (h as u64).checked_mul(8)?;
-        n.checked_add(cov_and_scratch)?.checked_add(row_scratch)
+        n.checked_add(exact_coverage_burn_bytes(w, h)?)
     } else {
         n.checked_add(n.div_ceil(8))
     }
@@ -260,10 +261,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .unwrap_or(count as usize)
                 .max(1);
             let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
-                .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
-                .unwrap_or(u64::MAX);
-            let mut _poly_lease = WorkingMemoryLease::inert();
-            resize_lease(&engine.working_mem, &mut _poly_lease, WorkingMemorySite::StatisticsPolygonPlanes, poly_est)?;
+                .and_then(|b| b.checked_add(exact_zonal_eval_bytes(out_w as usize, out_h as usize, opts.area_weighted)?));
+            let _poly_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsPolygonPlanes,
+                poly_est,
+            )?;
             let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
             let grid_opts = if let Some(ref exprs) = opts.expressions {
                 let expr_dtype = exprs.first().map(|(desc, _)| {
@@ -407,15 +410,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 out_w as usize,
                 out_h as usize,
                 !pm.polygons.is_empty(),
-            )
-            .ok_or_else(|| {
-                TilerError::Work(engine.working_mem.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                    u64::MAX,
-                ))
-            })?;
-            let mut _burn_lease = WorkingMemoryLease::inert();
-            resize_lease(&engine.working_mem, &mut _burn_lease, WorkingMemorySite::StatisticsCoverage, burn_bytes)?;
+            );
+            let _burn_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsCoverage,
+                burn_bytes,
+            )?;
             pm.rasterize_all_touched_bits(
                 out_w as usize,
                 out_h as usize,
@@ -706,28 +706,11 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
                 }
             }
-            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
-            let stats_est = cogzilla_raster::checked_working_bytes(&[
-                active_blocks,
-                block_px,
-                count.max(1),
-                elem_b,
-            ])
-            .ok_or_else(|| {
-                TilerError::Work(engine.working_mem.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
-                    u64::MAX,
-                ))
-            })?;
-            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
-                    stats_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let stats_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsChunkyBlocks,
+                ifd_decoded_blocks_bytes(ifd, active_blocks),
+            )?;
             let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
             crate::work::Admitted::with_lease(
                 StatsTiles::Chunky {
@@ -792,24 +775,11 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     }
                 }
             }
-            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
-            let stats_est =
-                cogzilla_raster::checked_working_bytes(&[active_blocks, block_px, elem_b])
-                    .ok_or_else(|| {
-                        TilerError::Work(engine.working_mem.reject_too_large_at(
-                            cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
-                            u64::MAX,
-                        ))
-                    })?;
-            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
-                    stats_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let stats_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsPlanarBlocks,
+                ifd_decoded_blocks_bytes(ifd, active_blocks),
+            )?;
             let mut flat = engine.get_blocks(cog, ifd_idx, &all_indices).await?;
             let mut band_tiles = Vec::with_capacity(count);
             for _ in 0..count {
@@ -881,9 +851,8 @@ mod tests {
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
     use cogzilla_zonal::StatsOptions;
 
     use crate::cog::TilerContext;
@@ -898,24 +867,13 @@ mod tests {
         vals: &[f32],
         nodata: Option<&str>,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .nodata(nodata.and_then(|s| s.parse().ok()))
+            .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            });
         let store = MemoryByteStore::new();
         store.insert(uri, bytes);
         let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -930,20 +888,11 @@ mod tests {
         vals: &[u8],
         nodata: Option<&str>,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(vals)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .nodata(nodata.and_then(|s| s.parse().ok()))
+            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                buf.extend_from_slice(vals);
+            });
         let store = MemoryByteStore::new();
         store.insert(uri, bytes);
         let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -1185,8 +1134,6 @@ mod tests {
 
     #[tokio::test]
     async fn statistics_native_f64_unscale_preserves_f64_scale_offset_precision_1698() {
-        use cogzilla_tiff::tags::*;
-
         // Cancellation case: raw = 2^24, scale = 1 + 2^-24, offset = -2^24.
         // In f64: 2^24 * (1 + 2^-24) - 2^24 == 1.0 exactly.
         // If scale is rounded to f32: (1 + 2^-24) as f32 == 1.0, producing 0.0!
@@ -1200,64 +1147,15 @@ mod tests {
             "<GDALMetadata>\
              <Item name=\"SCALE\" sample=\"0\">{scale_f64:.17}</Item>\
              <Item name=\"OFFSET\" sample=\"0\">{offset_f64:.17}</Item>\
-             </GDALMetadata>\0"
+             </GDALMetadata>"
         );
         let raw_bytes: Vec<u8> = vec![raw_val; 4 * 4]
             .into_iter()
             .flat_map(f64::to_le_bytes)
             .collect();
-
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        let n_entries: u16 = 15;
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-        let data_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(&raw_bytes);
-        let scale_off = (ifd_end + extra.len()) as u32;
-        for v in [1.0f64, 1.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let tie_off = (ifd_end + extra.len()) as u32;
-        for v in [0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let gkd_off = (ifd_end + extra.len()) as u32;
-        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let xml_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(xml.as_bytes());
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 64),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, raw_bytes.len() as u32),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3),
-            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
-            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
-            (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, 12, gkd_off),
-            (TAG_GDAL_METADATA, TYPE_ASCII, xml.len() as u32, xml_off),
-        ];
-        entries.sort_by_key(|e| e.0);
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&typ.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&extra);
+        let tiff = cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+            .gdal_metadata(xml)
+            .build_raw_ifd(1, 64, 3, &raw_bytes);
 
         let store = MemoryByteStore::new();
         store.insert("mem://stats_f64_cancel_1698.tif", tiff);
@@ -1285,7 +1183,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
         use super::estimate_all_touched_burn_bytes;
-        use cogzilla_raster::{SampleType, WorkError, WorkingMemoryBudget};
+        use cogzilla_raster::{WorkError, WorkingMemoryBudget};
         use cogzilla_zonal::{PolygonMask, zones::ZoneGeometry};
 
         // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
@@ -1293,26 +1191,9 @@ mod tests {
         let est = estimate_all_touched_burn_bytes(1024, 1024, true).unwrap();
         assert_eq!(est, 25 * 1024 * 1024 + 8 * 1024);
 
-        let raw: Vec<u8> = vec![42.0f32; 16 * 16]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let tif = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+        let tif = GeoTiffBuilder::new(16, 16)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_const(&[42.0]);
         let poly = ZoneGeometry::Polygon(vec![vec![
             [-9.8, 40.2],
             [-9.2, 40.2],

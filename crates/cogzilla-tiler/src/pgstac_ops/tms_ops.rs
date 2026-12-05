@@ -109,35 +109,6 @@ pub fn tms_tile_polygon_wgs84(
     Some(wgs84_bbox_polygon(clamp_wgs84_bbox([w, s, e, n])))
 }
 
-/// Compute `tileMatrixSetLimits` JSON entries for a non-WebMercator TMS.
-pub fn tms_tile_limits(
-    tms_def: &TmsDef,
-    minzoom: i64,
-    maxzoom: i64,
-    bounds: [f64; 4],
-) -> Vec<Value> {
-    let lo = minzoom.clamp(0, 30);
-    let hi = maxzoom.clamp(0, 30);
-    tms_def
-        .matrices
-        .iter()
-        .filter_map(|m| {
-            let z = m.id.parse::<i64>().ok()?;
-            if !(lo..=hi).contains(&z) {
-                return None;
-            }
-            let (c0, c1, r0, r1) = tms_def.tile_limits_for_wgs84_bounds(m, bounds);
-            Some(json!({
-                "tileMatrix": m.id,
-                "minTileRow": r0,
-                "maxTileRow": r1,
-                "minTileCol": c0,
-                "maxTileCol": c1,
-            }))
-        })
-        .collect()
-}
-
 /// Clamp `(minzoom, maxzoom)` and compute fallback WGS84 bounds for a non-WebMercator TMS TileJSON.
 pub fn tms_tilejson_extent(
     tms_def: &TmsDef,

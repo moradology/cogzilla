@@ -603,107 +603,31 @@ mod tests {
     }
 
     fn synthetic_cog(id: u64, samples_per_pixel: u16) -> Arc<OpenedCog> {
-        use cogzilla_raster::SampleType;
-        use cogzilla_tiff::{
-            Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta,
-            PlanarConfig, Predictor,
-        };
+        use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+        use cogzilla_tiff::{Affine2D, GeoKeys};
 
-        let pixel_to_crs = Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]);
-        let ifd = IfdMeta {
-            width: 16,
-            height: 16,
-            tile_width: 16,
-            tile_height: 16,
-            tiles_across: 1,
-            tiles_down: 1,
-            samples_per_pixel,
-            sample_type: SampleType::Uint8,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: vec![],
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: 16,
-                tile_height: 16,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 1,
-                extra_samples: vec![],
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            tile_offsets: vec![256].into_boxed_slice(),
-            tile_byte_counts: vec![256].into_boxed_slice(),
-            jpeg_tables: None,
-            pixel_to_crs,
-            crs_to_pixel: pixel_to_crs.invert().unwrap(),
-            gcp_poly: None,
-            mask_ifd: None,
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            geo_keys: GeoKeys::default(),
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            color_map: None,
-            scales: vec![1.0; usize::from(samples_per_pixel)],
-            offsets: vec![0.0; usize::from(samples_per_pixel)],
-            scales_f64: vec![1.0; usize::from(samples_per_pixel)],
-            offsets_f64: vec![0.0; usize::from(samples_per_pixel)],
-            band_descriptions: vec![],
-            band_metadata: vec![],
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            gcp_residual_px: None,
-            ifds: vec![ifd].into(),
-        };
+        let ifd = IfdMetaBuilder::new(16, 16)
+            .bands(samples_per_pixel)
+            .photometric(1)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]))
+            .offsets_and_counts(vec![256], vec![256])
+            .build();
+        let index = CogIndexBuilder::from_ifd(ifd)
+            .geo_keys(GeoKeys::default())
+            .build();
         Arc::new(OpenedCog::from_index(id, "mem://auto_rescale_test.tif", index))
     }
 
     fn synthetic_empty_ifd_cog(id: u64) -> Arc<OpenedCog> {
-        use cogzilla_tiff::{ByteOrder, CogIndex, GeoKeys};
+        use cogzilla_tiff::GeoKeys;
+        use cogzilla_tiff::fixture::CogIndexBuilder;
 
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![],
-            geo_keys: GeoKeys::default(),
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            color_map: None,
-            scales: vec![],
-            offsets: vec![],
-            scales_f64: vec![],
-            offsets_f64: vec![],
-            band_descriptions: vec![],
-            band_metadata: vec![],
-            is_georeferenced: false,
-            has_geo_transform: false,
-            has_rpc: false,
-            rpc: None,
-            gcp_residual_px: None,
-            ifds: Vec::new().into(),
-        };
+        let mut index = CogIndexBuilder::from_ifds(Vec::new())
+            .geo_keys(GeoKeys::default())
+            .georeferenced(false)
+            .scales_offsets(Vec::new(), Vec::new())
+            .build();
+        index.ifd_offsets.clear();
         Arc::new(OpenedCog::from_index(id, "mem://empty_ifd_test.tif", index))
     }
 

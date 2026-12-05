@@ -94,20 +94,10 @@ struct DlPackManager {
 enum DlPackOwner {
     /// Shared zero-copy reference (MUST only be exported with `DLPACK_FLAG_BITMASK_READ_ONLY`).
     Raster(Arc<RasterBuffer>),
-    /// Uniquely-owned typed copies (safe for writable DLPack tensors).
-    OwnedU8(Vec<u8>),
-    OwnedI8(Vec<i8>),
-    OwnedU16(Vec<u16>),
-    OwnedI16(Vec<i16>),
-    OwnedU32(Vec<u32>),
-    OwnedI32(Vec<i32>),
-    OwnedU64(Vec<u64>),
-    OwnedI64(Vec<i64>),
-    OwnedF16(Vec<half::f16>),
+    /// Uniquely-owned typed copy (safe for writable DLPack tensors).
+    Owned(RasterPlanes),
+    /// Uniquely-owned flattened `f32` copy for heterogeneous bands.
     OwnedF32(Vec<f32>),
-    OwnedF64(Vec<f64>),
-    OwnedComplexF32(Vec<[f32; 2]>),
-    OwnedComplexF64(Vec<[f64; 2]>),
 }
 
 /// Pure-C-ABI deleter for legacy [`DLManagedTensor`].
@@ -148,351 +138,47 @@ unsafe extern "C" fn dlpack_versioned_deleter(self_ptr: *mut DLManagedTensorVers
     }
 }
 
-fn planes_dlpack_info(planes: &RasterPlanes) -> (*const u8, DLDataType, usize) {
-    match planes {
-        RasterPlanes::Bool(v) => (
-            v.as_ptr(),
-            DLDataType {
-                code: K_DL_BOOL,
-                bits: 8,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::U8(v) => (
-            v.as_ptr(),
-            DLDataType {
-                code: K_DL_UINT,
-                bits: 8,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::I8(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_INT,
-                bits: 8,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::U16(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_UINT,
-                bits: 16,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::I16(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_INT,
-                bits: 16,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::U32(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_UINT,
-                bits: 32,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::I32(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_INT,
-                bits: 32,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::U64(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_UINT,
-                bits: 64,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::I64(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_INT,
-                bits: 64,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::F16(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_FLOAT,
-                bits: 16,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::F32(s) => (
-            s.as_slice().as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_FLOAT,
-                bits: 32,
-                lanes: 1,
-            },
-            s.len(),
-        ),
-        RasterPlanes::F64(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_FLOAT,
-                bits: 64,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::ComplexF32(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_COMPLEX,
-                bits: 64,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-        RasterPlanes::ComplexF64(v) => (
-            v.as_ptr().cast::<u8>(),
-            DLDataType {
-                code: K_DL_COMPLEX,
-                bits: 128,
-                lanes: 1,
-            },
-            v.len(),
-        ),
-    }
+fn sample_type_dlpack_dtype(st: cogzilla_tiler::SampleType) -> DLDataType {
+    use cogzilla_tiler::SampleType;
+    let (code, bits) = match st {
+        SampleType::Bool => (K_DL_BOOL, 8),
+        SampleType::Uint8 => (K_DL_UINT, 8),
+        SampleType::Int8 => (K_DL_INT, 8),
+        SampleType::Uint16 => (K_DL_UINT, 16),
+        SampleType::Int16 => (K_DL_INT, 16),
+        SampleType::Uint32 => (K_DL_UINT, 32),
+        SampleType::Int32 => (K_DL_INT, 32),
+        SampleType::Uint64 => (K_DL_UINT, 64),
+        SampleType::Int64 => (K_DL_INT, 64),
+        SampleType::Float16 => (K_DL_FLOAT, 16),
+        SampleType::Float32 => (K_DL_FLOAT, 32),
+        SampleType::Float64 => (K_DL_FLOAT, 64),
+        SampleType::CFloat32 => (K_DL_COMPLEX, 64),
+        SampleType::CFloat64 => (K_DL_COMPLEX, 128),
+        SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32 => unreachable!("RasterPlanes does not store {st:?}"),
+    };
+    DLDataType { code, bits, lanes: 1 }
 }
 
-/// Clone a [`RasterPlanes`] into a uniquely-owned typed [`DlPackOwner`], preserving native dtype.
+fn planes_dlpack_info(planes: &RasterPlanes) -> (*const u8, DLDataType, usize) {
+    (
+        planes.as_raw_bytes().as_ptr(),
+        sample_type_dlpack_dtype(planes.sample_type()),
+        planes.len(),
+    )
+}
+
+/// Clone a [`RasterPlanes`] into a uniquely-owned [`DlPackOwner`], preserving native dtype.
 fn clone_planes_owned(planes: &RasterPlanes) -> (*mut u8, DLDataType, usize, DlPackOwner) {
-    match planes {
-        RasterPlanes::Bool(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_BOOL,
-                    bits: 8,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedU8(copy),
-            )
-        }
-        RasterPlanes::U8(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_UINT,
-                    bits: 8,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedU8(copy),
-            )
-        }
-        RasterPlanes::I8(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_INT,
-                    bits: 8,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedI8(copy),
-            )
-        }
-        RasterPlanes::U16(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_UINT,
-                    bits: 16,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedU16(copy),
-            )
-        }
-        RasterPlanes::I16(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_INT,
-                    bits: 16,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedI16(copy),
-            )
-        }
-        RasterPlanes::U32(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_UINT,
-                    bits: 32,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedU32(copy),
-            )
-        }
-        RasterPlanes::I32(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_INT,
-                    bits: 32,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedI32(copy),
-            )
-        }
-        RasterPlanes::U64(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_UINT,
-                    bits: 64,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedU64(copy),
-            )
-        }
-        RasterPlanes::I64(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_INT,
-                    bits: 64,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedI64(copy),
-            )
-        }
-        RasterPlanes::F16(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_FLOAT,
-                    bits: 16,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedF16(copy),
-            )
-        }
-        RasterPlanes::F32(s) => {
-            let mut copy = s.as_slice().to_vec();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_FLOAT,
-                    bits: 32,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedF32(copy),
-            )
-        }
-        RasterPlanes::F64(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_FLOAT,
-                    bits: 64,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedF64(copy),
-            )
-        }
-        RasterPlanes::ComplexF32(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_COMPLEX,
-                    bits: 64,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedComplexF32(copy),
-            )
-        }
-        RasterPlanes::ComplexF64(v) => {
-            let mut copy = v.clone();
-            let ptr = copy.as_mut_ptr().cast::<u8>();
-            let len = copy.len();
-            (
-                ptr,
-                DLDataType {
-                    code: K_DL_COMPLEX,
-                    bits: 128,
-                    lanes: 1,
-                },
-                len,
-                DlPackOwner::OwnedComplexF64(copy),
-            )
-        }
-    }
+    let mut copy = planes.clone();
+    let ptr = copy.as_mut_raw_bytes().as_mut_ptr();
+    let dt = sample_type_dlpack_dtype(copy.sample_type());
+    let len = copy.len();
+    (ptr, dt, len, DlPackOwner::Owned(copy))
 }
 
 struct PreparedTensor {

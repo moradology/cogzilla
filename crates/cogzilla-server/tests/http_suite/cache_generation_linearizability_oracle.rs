@@ -23,11 +23,10 @@ use std::time::Duration;
 
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{GeoTiffBuilder, get, get_hdrs};
+use common::{GeoTiffBuilder, get, get_hdrs, parse_npy};
 use hyper::StatusCode;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
 
 fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
@@ -50,29 +49,25 @@ fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
 /// Strict NPY decoder: validates magic, `(2, H, W)` shape, `|u1` dtype, exact payload length,
 /// and non-empty valid mask before returning band 0.
 fn parse_u8_npy_band0(npy: &[u8], expected_h: usize, expected_w: usize) -> Vec<u8> {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("UTF-8 NPY header");
-    let expected_shape = format!("(2, {expected_h}, {expected_w})");
+    let parsed = parse_npy(npy);
     assert!(
-        hdr.contains(&expected_shape) && hdr.contains("|u1"),
-        "unexpected NPY header: {hdr}"
+        parsed.shape == [2, expected_h, expected_w] && parsed.descr == "|u1",
+        "unexpected NPY header: {}",
+        parsed.header
     );
     let plane_len = expected_h * expected_w;
-    let body = &npy[10 + hdr_len..];
     assert_eq!(
-        body.len(),
+        parsed.body.len(),
         2 * plane_len,
         "NPY payload length mismatch: got {}, expected {}",
-        body.len(),
+        parsed.body.len(),
         2 * plane_len
     );
-    let mask = &body[plane_len..];
     assert!(
-        mask.iter().all(|&m| m > 0),
+        parsed.body[plane_len..].iter().all(|&m| m > 0),
         "expected all pixels valid in mask plane"
     );
-    body[..plane_len].to_vec()
+    parsed.body[..plane_len].to_vec()
 }
 
 struct BarrierArm {
@@ -125,29 +120,11 @@ struct BarrierRangeServer {
     origin: Arc<RwLock<VersionedOrigin>>,
     gate: Arc<BarrierGate>,
     status_412_count: Arc<AtomicU64>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-/// Read a complete HTTP/1.1 request header block through `\r\n\r\n` (bounded at 16 KiB).
-async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> Option<String> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    loop {
-        let n = sock.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
-            return Some(String::from_utf8_lossy(&buf).into_owned());
-        }
-    }
+    server: MockHttpServer,
 }
 
 impl BarrierRangeServer {
     async fn start(initial_data: Vec<u8>, initial_etag: &str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let origin = Arc::new(RwLock::new(VersionedOrigin {
             data: initial_data,
             etag: initial_etag.to_string(),
@@ -155,129 +132,72 @@ impl BarrierRangeServer {
         let gate = BarrierGate::new();
         let status_412_count = Arc::new(AtomicU64::new(0));
 
-        let origin_c = Arc::clone(&origin);
-        let gate_c = Arc::clone(&gate);
-        let c412 = Arc::clone(&status_412_count);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let origin_s = Arc::clone(&origin_c);
-                let gate_s = Arc::clone(&gate_c);
-                let c412_s = Arc::clone(&c412);
-                tokio::spawn(async move {
-                    let Some(req) = read_http_headers(&mut sock).await else {
-                        return;
-                    };
-                    let mut method = "GET";
-                    let mut range: Option<(u64, u64)> = None;
-                    let mut if_match: Option<String> = None;
-                    for (idx, line) in req.lines().enumerate() {
-                        if idx == 0 {
-                            if let Some(m) = line.split_whitespace().next() {
-                                method = m;
-                            }
-                        } else if let Some((k, v)) = line.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vv = v.trim();
-                            if kl == "range"
-                                && let Some(spec) = vv.strip_prefix("bytes=")
-                                && let Some((s, e)) = spec.split_once('-')
-                                && let (Ok(sv), Ok(ev)) = (s.parse::<u64>(), e.parse::<u64>())
-                            {
-                                range = Some((sv, ev));
-                            } else if kl == "if-match" {
-                                if_match = Some(vv.to_string());
-                            }
-                        }
-                    }
-
-                    // Check if this Range read trips the armed barrier.
-                    let matched_arm = if let Some((start, _)) = range {
-                        let mut armed = gate_s.armed.lock().await;
-                        if let Some(arm) = armed.as_ref()
-                            && start >= arm.min_range_start
-                        {
-                            armed.take()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Snapshot BEFORE waiting when Schedule 2 wants a genuine late-A `206` response.
-                    let pre_snap = if let Some(ref arm) = matched_arm
-                        && arm.snapshot_before_wait
+        let (origin_c, gate_c, c412) = (
+            Arc::clone(&origin),
+            Arc::clone(&gate),
+            Arc::clone(&status_412_count),
+        );
+        let server = MockHttpServer::spawn_async(move |req| {
+            let (origin_s, gate_s, c412_s) =
+                (Arc::clone(&origin_c), Arc::clone(&gate_c), Arc::clone(&c412));
+            async move {
+                // Check if this Range read trips the armed barrier.
+                let matched_arm = if let Some((start, _)) = req.range_span(usize::MAX) {
+                    let mut armed = gate_s.armed.lock().await;
+                    if let Some(arm) = armed.as_ref()
+                        && (start as u64) >= arm.min_range_start
                     {
-                        let g = origin_s.read().await;
-                        Some((g.data.clone(), g.etag.clone()))
+                        armed.take()
                     } else {
                         None
-                    };
-
-                    if matched_arm.is_some() {
-                        gate_s.entered.notify_one();
-                        gate_s.release.notified().await;
                     }
+                } else {
+                    None
+                };
 
-                    let (data, etag) = if let Some(snap) = pre_snap {
-                        snap
-                    } else {
+                // Snapshot BEFORE waiting when Schedule 2 wants a genuine late-A `206` response.
+                let pre_snap = if let Some(ref arm) = matched_arm
+                    && arm.snapshot_before_wait
+                {
+                    let g = origin_s.read().await;
+                    Some((g.data.clone(), g.etag.clone()))
+                } else {
+                    None
+                };
+
+                if matched_arm.is_some() {
+                    gate_s.entered.notify_one();
+                    gate_s.release.notified().await;
+                }
+
+                let (data, etag) = match pre_snap {
+                    Some(snap) => snap,
+                    None => {
                         let g = origin_s.read().await;
                         (g.data.clone(), g.etag.clone())
-                    };
-                    let total = data.len() as u64;
-
-                    // Enforce strong `If-Match` precondition -> 412 on generation mismatch!
-                    if let Some(im) = if_match.as_deref()
-                        && im != "*"
-                        && im != etag
-                    {
-                        c412_s.fetch_add(1, Ordering::Relaxed);
-                        let resp = format!(
-                            "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        return;
                     }
+                };
 
-                    if method == "HEAD" {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        return;
-                    }
+                // Enforce strong `If-Match` precondition -> 412 on generation mismatch!
+                if let Some(im) = req.header("if-match")
+                    && im != "*"
+                    && im != etag
+                {
+                    c412_s.fetch_add(1, Ordering::Relaxed);
+                    return MockResponse::status(412, []).header("ETag", etag);
+                }
 
-                    if let Some((s, e)) = range {
-                        let end = e.min(total.saturating_sub(1));
-                        let slice = &data[s as usize..=end as usize];
-                        let hdr = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(slice).await;
-                    } else {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&data).await;
-                    }
-                });
+                MockResponse::range_bytes(&req, &data).header("ETag", etag)
             }
-        });
+        })
+        .await;
 
         Self {
-            url: format!("http://{addr}/gen.tif"),
+            url: format!("{}/gen.tif", server.url()),
             origin,
             gate,
             status_412_count,
-            handle,
+            server,
         }
     }
 
@@ -288,7 +208,7 @@ impl BarrierRangeServer {
     }
 
     fn abort(&self) {
-        self.handle.abort();
+        self.server.abort();
     }
 }
 

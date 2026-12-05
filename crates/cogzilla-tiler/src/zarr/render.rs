@@ -4,8 +4,6 @@
 //! generic over [`cogzilla_zarr::ZarrStore`]. Uses [`crate::algorithms::resolve_dem_spec`]
 //! as the single authoritative DEM algorithm resolver (#848).
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
@@ -13,15 +11,14 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
-use cogzilla_zarr::{SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
+use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::PolygonMask;
 
-use crate::engine_stats::EngineStats;
 use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandSlabKey, SlabKey,
     ZarrGpuSourceKey,
 };
-use crate::zarr::cache::ZarrCaches;
+use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_coords::{
     BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
 };
@@ -34,8 +31,8 @@ pub use super::render_encode::{
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
-    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, coord_range_hint,
-    effective_zarr_nodata, find_coord_meta, read_zarr_window, resolve_non_spatial_slices_parts,
+    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, coord_range_hint,
+    effective_zarr_nodata, find_coord_meta, resolve_non_spatial_slices_parts,
     resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 
@@ -170,23 +167,9 @@ pub fn try_build_zarr_render_plan(
     })
 }
 
-/// Returns `true` iff `validator` proves immutable snapshot / chunk-level freshness
-/// (matching [`crate::zarr::cache::StoreFreshness::ImmutableSnapshot`], currently Icechunk
-/// content-addressed snapshots prefixed with `"icechunk:"`).
-///
-/// Mutable Zarr stores (local filesystem, HTTP/S3, Kerchunk) only stamp hierarchy metadata or
-/// a TTL generation, so individual chunks may be rewritten independently of `validator`;
-/// returning `false` causes [`make_zarr_slab_key`] / [`make_zarr_multiband_key`] to return
-/// `None` so requests still run on GPU without caching stale slabs.
-pub(crate) fn zarr_validator_is_chunk_immutable(validator: &str) -> bool {
-    validator
-        .strip_prefix("icechunk:")
-        .is_some_and(|rest| !rest.split('|').next().unwrap_or("").is_empty())
-}
-
 fn build_gpu_source_key<'a>(
     store_url: &'a str,
-    validator: &'a str,
+    revision_key: &'a str,
     array_path: &'a str,
     selection: &'a ZarrBandSelection,
     unscale: bool,
@@ -206,7 +189,7 @@ fn build_gpu_source_key<'a>(
         };
     ZarrGpuSourceKey {
         store_url,
-        store_validator: validator,
+        store_validator: revision_key,
         array_path,
         pinned_slices,
         temporal_axis,
@@ -222,7 +205,7 @@ fn build_gpu_source_key<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn make_zarr_slab_key(
     store_url: &str,
-    validator: &str,
+    revision: &super::cache::ZarrSourceRevision,
     array_path: &str,
     selection: &ZarrBandSelection,
     unscale: bool,
@@ -230,12 +213,13 @@ pub fn make_zarr_slab_key(
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<SlabKey> {
-    if !zarr_validator_is_chunk_immutable(validator) {
+    if !revision.is_chunk_immutable() {
         return None;
     }
+    let rev_key = revision.cache_scope_key();
     let zkey = build_gpu_source_key(
         store_url,
-        validator,
+        &rev_key,
         array_path,
         selection,
         unscale,
@@ -248,7 +232,7 @@ pub fn make_zarr_slab_key(
 #[allow(clippy::too_many_arguments)]
 pub fn make_zarr_multiband_key(
     store_url: &str,
-    validator: &str,
+    revision: &super::cache::ZarrSourceRevision,
     array_path: &str,
     selection: &ZarrBandSelection,
     unscale: bool,
@@ -256,12 +240,13 @@ pub fn make_zarr_multiband_key(
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<MultiBandSlabKey> {
-    if !zarr_validator_is_chunk_immutable(validator) {
+    if !revision.is_chunk_immutable() {
         return None;
     }
+    let rev_key = revision.cache_scope_key();
     let zkey = build_gpu_source_key(
         store_url,
-        validator,
+        &rev_key,
         array_path,
         selection,
         unscale,
@@ -286,7 +271,7 @@ fn alg_halo_pixels(alg: Option<&ZarrAlg>, step_x: f64) -> usize {
 pub struct ZarrGpuRenderParams<'a> {
     pub gpu: Option<&'a GpuBackend>,
     pub store_url: &'a str,
-    pub validator: &'a str,
+    pub revision: &'a super::cache::ZarrSourceRevision,
     pub array_path: &'a str,
     pub selection: &'a ZarrBandSelection,
     pub built: &'a BuiltZarrRectCoords,
@@ -316,7 +301,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     let ZarrGpuRenderParams {
         gpu,
         store_url,
-        validator,
+        revision,
         array_path,
         selection,
         built,
@@ -344,7 +329,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         .as_bbox_coord_source(out_w as usize, out_h as usize);
     let cache_key = make_zarr_slab_key(
         store_url,
-        validator,
+        revision,
         array_path,
         selection,
         opts.unscale,
@@ -386,7 +371,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             (Some(prog), None) => {
                 let mb_key = make_zarr_multiband_key(
                     store_url,
-                    validator,
+                    revision,
                     array_path,
                     selection,
                     opts.unscale,
@@ -490,7 +475,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         (Some(prog), None) => {
             let mb_key = make_zarr_multiband_key(
                 store_url,
-                validator,
+                revision,
                 array_path,
                 selection,
                 opts.unscale,
@@ -581,11 +566,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     }
 }
 
-/// Parameters for [`render_zarr_rect_scalar_plane`].
-pub struct ZarrRectScalarParams<'a, Z: ZarrStore> {
-    pub store: &'a Z,
-    pub caches: &'a ZarrCaches,
-    pub sel_var: &'a SelectedVariable<'a>,
+pub(crate) struct ZarrRectScalarTarget<'a> {
     pub geo: &'a ZarrGeo,
     pub selection: &'a ZarrBandSelection,
     pub dst_crs: &'a CrsModel,
@@ -598,30 +579,12 @@ pub struct ZarrRectScalarParams<'a, Z: ZarrStore> {
     pub gpu: Option<&'a dyn TemporalCubeGpu>,
 }
 
-impl<Z: ZarrStore> std::fmt::Debug for ZarrRectScalarParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrRectScalarParams")
-            .field("out_w", &self.out_w)
-            .field("out_h", &self.out_h)
-            .finish_non_exhaustive()
-    }
-}
-
-pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
-    params: ZarrRectScalarParams<'_, Z>,
-) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let caps = ZarrCaps::from_env();
-    render_zarr_rect_scalar_plane_with_caps(params, &caps).await
-}
-
-pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
-    params: ZarrRectScalarParams<'_, Z>,
+pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    target: ZarrRectScalarTarget<'_>,
     caps: &ZarrCaps,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let ZarrRectScalarParams {
-        store,
-        caches,
-        sel_var,
+    let ZarrRectScalarTarget {
         geo,
         selection,
         dst_crs,
@@ -632,7 +595,7 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
         mut spec,
         mode_override,
         gpu,
-    } = params;
+    } = target;
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
     let mode = mode_override.unwrap_or(opts.resample);
@@ -655,27 +618,22 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
         });
     };
 
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: built.wx0,
-        y0: built.wy0,
-        x1: built.wx1,
-        y1: built.wy1,
-        max_concurrency: 16,
-        caps,
-        nodata: opts.nodata,
-        unscale: opts.unscale,
-        gpu,
-    })
-    .await?;
+    let wb = ctx
+        .read_window(
+            selection,
+            (built.wx0, built.wy0, built.wx1, built.wy1),
+            16,
+            caps,
+            opts.nodata,
+            opts.unscale,
+            gpu,
+        )
+        .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
         &wb,
         &refs,
-        sel_var.meta.dtype,
+        ctx.sel_var.meta.dtype,
         opts.unscale,
         opts.nodata,
         selection,
@@ -701,15 +659,7 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
-/// Parameters for coordinate-based Zarr raster rendering.
-pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store_url: &'a str,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
+pub(crate) struct ZarrCoordsTarget<'a> {
     pub geo: &'a ZarrGeo,
     pub selection: &'a ZarrBandSelection,
     pub dst_crs: &'a CrsModel,
@@ -723,36 +673,13 @@ pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
     pub fmt: OutputFormat,
 }
 
-impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrCoordsRenderParams")
-            .field("store_url", &self.store_url)
-            .field("out_w", &self.out_w)
-            .field("out_h", &self.out_h)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
-    params: &ZarrCoordsRenderParams<'_, Z>,
-) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
-    let caps = ZarrCaps::from_env();
-    render_zarr_coords_to_bytes_with_path_and_caps(params, &caps).await
-}
-
-pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>(
-    params: &ZarrCoordsRenderParams<'_, Z>,
+pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
+    ctx: ZarrExecCtx<'_, Z>,
+    target: &ZarrCoordsTarget<'_>,
     caps: &ZarrCaps,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
-    let ZarrCoordsRenderParams {
-        gpu,
-        stats,
-        caches,
-        store_url,
-        validator,
-        store,
-        sel_var,
+    let sel_var = ctx.var.sel_var;
+    let ZarrCoordsTarget {
         geo,
         selection,
         dst_crs,
@@ -764,7 +691,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         opts,
         spec,
         fmt,
-    } = *params;
+    } = *target;
     use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
@@ -808,9 +735,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
-        .read_chunk_window_exact_int64(store, opts.nodata)
+        .read_chunk_window_exact_int64(ctx.var.store, opts.nodata)
         .await?;
-        caches.record_exact_int64_window_metrics(&exact_win);
+        ctx.var.caches.record_exact_int64_window_metrics(&exact_win);
         let plane = built
             .coords
             .sample_plane_cpu_exact_int64(&exact_win, built.grid_w, built.grid_h);
@@ -829,23 +756,16 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         ));
     }
 
-    let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: built.wx0,
-        y0: built.wy0,
-        x1: built.wx1,
-        y1: built.wy1,
-        max_concurrency: 16,
-        caps,
-        nodata: opts.nodata,
-        unscale: opts.unscale,
-        gpu: temporal_gpu,
-    })
-    .await?;
+    let wb = ctx
+        .read_window(
+            selection,
+            (built.wx0, built.wy0, built.wx1, built.wy1),
+            16,
+            caps,
+            opts.nodata,
+            opts.unscale,
+        )
+        .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
         &wb,
@@ -880,9 +800,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
 
     if !src.is_complex()
         && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
-            gpu,
-            store_url,
-            validator,
+            gpu: ctx.gpu,
+            store_url: ctx.store_url,
+            revision: ctx.revision,
             array_path: &sel_var.store_prefix,
             selection,
             built: &built,
@@ -897,9 +817,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
             src_dtype: sel_var.meta.dtype,
         })
     {
-        if let Some(st) = stats {
-            st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-        }
+        ctx.record_gpu_dispatch();
         return Ok((gpu_bytes, RenderPath::Gpu));
     }
 
@@ -934,22 +852,16 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         {
             halo_built.sample_plane_cpu(&src, mode, effective_cm)
         } else {
-            let wb_h = read_zarr_window(&ZarrWindowReadParams {
-                store,
-                caches,
-                sel_var,
-                selection,
-                x0: halo_built.wx0,
-                y0: halo_built.wy0,
-                x1: halo_built.wx1,
-                y1: halo_built.wy1,
-                max_concurrency: 16,
-                caps,
-                nodata: opts.nodata,
-                unscale: opts.unscale,
-                gpu: temporal_gpu,
-            })
-            .await?;
+            let wb_h = ctx
+                .read_window(
+                    selection,
+                    (halo_built.wx0, halo_built.wy0, halo_built.wx1, halo_built.wy1),
+                    16,
+                    caps,
+                    opts.nodata,
+                    opts.unscale,
+                )
+                .await?;
             let refs_h = wb_h.block_refs();
             let src_h = configure_band_source(
                 &wb_h,
@@ -1000,6 +912,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zarr::cache::ZarrCaches;
     use cogzilla_raster::SampleType;
     use cogzilla_zarr::{ArrayMeta, MemoryStore, ZarrHierarchy, resolve_geo, select_variable};
 
@@ -1011,71 +924,20 @@ mod tests {
     }
 
     fn build_2x2_v3_store(dtype_str: &str, fill_json: &str, raw_chunk: Vec<u8>) -> MemoryStore {
-        let mut store = MemoryStore::new();
-        store.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-        );
-        let var_json = format!(
-            r#"{{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 2],
-                "data_type": "{dtype_str}",
-                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 2]}}}},
-                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}},
-                "fill_value": {fill_json},
-                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
-                "dimension_names": ["y", "x"],
-                "attributes": {{"_FillValue": {fill_json}}}
-            }}"#
-        );
-        store.insert("data/zarr.json", var_json.into_bytes());
-        store.insert("data/c/0/0", raw_chunk);
-
-        let y_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y"],
-            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-        }"#;
-        store.insert("y/zarr.json", y_json.to_vec());
-        store.insert(
-            "y/c/0",
-            [1.5f64, 0.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        let x_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["x"],
-            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-        }"#;
-        store.insert("x/zarr.json", x_json.to_vec());
-        store.insert(
-            "x/c/0",
-            [0.5f64, 1.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        store
+        let fill: serde_json::Value = serde_json::from_str(fill_json).unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .array_meta(
+                "data",
+                &[2, 2],
+                &[2, 2],
+                dtype_str,
+                &["y", "x"],
+                fill.clone(),
+                serde_json::json!({"_FillValue": fill}),
+            )
+            .chunk("data", &[0, 0], raw_chunk)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .build_memory()
     }
 
     #[tokio::test]
@@ -1106,15 +968,16 @@ mod tests {
                 ..ZarrRenderOpts::default()
             };
 
-            // 1. NPY output
-            let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-                gpu: None,
-                stats: None,
-                caches: &caches,
-                store_url: "mem://u64",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
+            let caps = ZarrCaps::from_env();
+            let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+            let ctx = ZarrExecCtx::new(
+                ZarrVarCtx::new(&store, &caches, &sel_var),
+                None,
+                None,
+                "mem://u64",
+                &test_rev,
+            );
+            let target = |fmt| ZarrCoordsTarget {
                 geo: &geo,
                 selection: &selection,
                 dst_crs: &dst_crs,
@@ -1125,10 +988,13 @@ mod tests {
                 poly_mask: None,
                 opts: &opts,
                 spec: &spec,
-                fmt: OutputFormat::Npy,
-            })
-            .await
-            .unwrap();
+                fmt,
+            };
+
+            // 1. NPY output
+            let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
+                .await
+                .unwrap();
 
             let (hdr, body) = parse_npy_header_and_body(&npy);
             assert!(hdr.contains("'descr': '<u8'"), "unexpected header: {hdr}");
@@ -1150,28 +1016,9 @@ mod tests {
             }
 
             // 2. GeoTIFF output
-            let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-                gpu: None,
-                stats: None,
-                caches: &caches,
-                store_url: "mem://u64",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
-                geo: &geo,
-                selection: &selection,
-                dst_crs: &dst_crs,
-                dst_bounds,
-                dst_epsg: 4326,
-                out_w: 2,
-                out_h: 2,
-                poly_mask: None,
-                opts: &opts,
-                spec: &spec,
-                fmt: OutputFormat::RawF32,
-            })
-            .await
-            .unwrap();
+            let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+                .await
+                .unwrap();
 
             let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
             let ifd = &cog.ifds[0];
@@ -1231,15 +1078,16 @@ mod tests {
             ..ZarrRenderOpts::default()
         };
 
-        // 1. NPY output
-        let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: None,
-            stats: None,
-            caches: &caches,
-            store_url: "mem://i64",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
+        let caps = ZarrCaps::from_env();
+        let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+        let ctx = ZarrExecCtx::new(
+            ZarrVarCtx::new(&store, &caches, &sel_var),
+            None,
+            None,
+            "mem://i64",
+            &test_rev,
+        );
+        let target = |fmt| ZarrCoordsTarget {
             geo: &geo,
             selection: &selection,
             dst_crs: &dst_crs,
@@ -1250,10 +1098,13 @@ mod tests {
             poly_mask: None,
             opts: &opts,
             spec: &spec,
-            fmt: OutputFormat::Npy,
-        })
-        .await
-        .unwrap();
+            fmt,
+        };
+
+        // 1. NPY output
+        let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
+            .await
+            .unwrap();
 
         let (hdr, body) = parse_npy_header_and_body(&npy);
         assert!(hdr.contains("'descr': '<i8'"), "unexpected header: {hdr}");
@@ -1269,28 +1120,9 @@ mod tests {
         assert_eq!(&words[4..8], &[i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
 
         // 2. GeoTIFF output
-        let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: None,
-            stats: None,
-            caches: &caches,
-            store_url: "mem://i64",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt: OutputFormat::RawF32,
-        })
-        .await
-        .unwrap();
+        let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+            .await
+            .unwrap();
 
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         let ifd = &cog.ifds[0];
@@ -1426,18 +1258,37 @@ mod tests {
 
         // Mutable Zarr stores lacking immutable snapshot / chunk-level freshness evidence
         // must return None so GPU renders bypass the persistent slab cache.
-        for mutable_validator in [
-            "",
-            "fs:none",
-            "fs:zarr.json:100:1",
-            "e:\"abc\"#mgen:1",
-            "icechunk:",
-            "icechunk:|cfg-v1",
-        ] {
+        use std::sync::Arc;
+        use crate::zarr::cache::{DataGeneration, RootObject, ZarrRootRevision, ZarrSourceRevision};
+        let non_immutable_revs = [
+            ZarrSourceRevision::Virtual,
+            ZarrSourceRevision::Root(ZarrRootRevision::Local {
+                validator: Arc::from("fs:none"),
+            }),
+            ZarrSourceRevision::Root(ZarrRootRevision::Local {
+                validator: Arc::from("fs:zarr.json:100:1"),
+            }),
+            ZarrSourceRevision::Mutable {
+                root: ZarrRootRevision::Remote {
+                    object: RootObject::ZarrJson,
+                    validator: Arc::from("e:\"abc\""),
+                },
+                data_generation: DataGeneration(1),
+            },
+            ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from(""),
+                config_digest: None,
+            },
+            ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from(""),
+                config_digest: Some(Arc::from("cfg-v1")),
+            },
+        ];
+        for mutable_rev in &non_immutable_revs {
             assert!(
                 make_zarr_slab_key(
                     "file:///tmp/mutable.zarr",
-                    mutable_validator,
+                    mutable_rev,
                     "temp",
                     &sel_a,
                     false,
@@ -1446,12 +1297,12 @@ mod tests {
                     &src,
                 )
                 .is_none(),
-                "mutable validator {mutable_validator:?} must not produce a SlabKey"
+                "mutable revision {mutable_rev:?} must not produce a SlabKey"
             );
             assert!(
                 make_zarr_multiband_key(
                     "file:///tmp/mutable.zarr",
-                    mutable_validator,
+                    mutable_rev,
                     "temp",
                     &sel_a,
                     false,
@@ -1460,16 +1311,27 @@ mod tests {
                     &src,
                 )
                 .is_none(),
-                "mutable validator {mutable_validator:?} must not produce a MultiBandSlabKey"
+                "mutable revision {mutable_rev:?} must not produce a MultiBandSlabKey"
             );
         }
 
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         {
-            let imm = "icechunk:snap-001|cfg-v1";
+            let imm = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-001"),
+                config_digest: Some(Arc::from("cfg-v1")),
+            };
+            let imm_other_snap = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-002"),
+                config_digest: Some(Arc::from("cfg-v1")),
+            };
+            let imm_other_cfg = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-001"),
+                config_digest: Some(Arc::from("cfg-v2")),
+            };
             let k_a = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 true,
@@ -1478,9 +1340,33 @@ mod tests {
                 &src,
             )
             .expect("immutable snapshot produces SlabKey");
+            let k_other_snap = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_snap,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            let k_other_cfg = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_cfg,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            assert_ne!(k_a, k_other_snap, "different snapshots must produce distinct SlabKeys");
+            assert_ne!(k_a, k_other_cfg, "different Icechunk configs must produce distinct SlabKeys");
             let k_b = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_b,
                 true,
@@ -1496,7 +1382,7 @@ mod tests {
 
             let mb_a = make_zarr_multiband_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 true,
@@ -1505,9 +1391,21 @@ mod tests {
                 &src,
             )
             .expect("immutable snapshot produces MultiBandSlabKey");
+            let mb_other_cfg = make_zarr_multiband_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_cfg,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces MultiBandSlabKey");
+            assert_ne!(mb_a, mb_other_cfg, "different Icechunk configs must produce distinct MultiBandSlabKeys");
             let mb_b = make_zarr_multiband_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_b,
                 true,
@@ -1524,7 +1422,7 @@ mod tests {
             // Different unscale / time_axis / reduction params also produce distinct keys.
             let k_no_unscale = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 false,
@@ -1544,7 +1442,7 @@ mod tests {
             });
             let k_axis1 = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_axis1,
                 true,
@@ -1567,7 +1465,7 @@ mod tests {
             });
             let k_thresh = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_thresh,
                 true,

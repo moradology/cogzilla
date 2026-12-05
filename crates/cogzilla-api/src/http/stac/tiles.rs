@@ -24,7 +24,7 @@ use crate::http::responses::{
     TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
 };
 use crate::stac::StacSource;
-use crate::tile_cache::{TileHeaders, attach_cached_headers};
+use crate::tile_cache::TileHeaders;
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native;
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
@@ -81,8 +81,8 @@ pub(super) async fn handle_tile(
     // Bypass Tier-0 encoded-tile retention whenever any selected STAC asset is a local
     // filesystem Zarr store so in-place chunk-only writes take effect immediately.
     let cache_ready = !zarr_val
-        .as_deref()
-        .is_some_and(|v| v.split(',').any(|p| p.starts_with("fs:")));
+        .as_ref()
+        .is_some_and(|(_, any_local_mutable)| *any_local_mutable);
     let cache_policy = if cache_ready {
         crate::tile_cache::CachePolicy::CacheAndCoalesce
     } else {
@@ -90,7 +90,7 @@ pub(super) async fn handle_tile(
     };
     let source_id = stac_plan_source_identity(&plan);
     let cache_key = match zarr_val {
-        Some(zv) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
+        Some((zv, _)) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
         None => format!("{path}?{raw_query}#{source_id:x}"),
     };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;
@@ -197,16 +197,12 @@ pub(super) async fn handle_tile(
 
     #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
-    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some((extra, has_failed)) = extra_headers {
-        attach_cached_headers(&mut resp, &extra, has_failed);
-    }
     if let (Some(z), Some(x), Some((y, sc, _))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) {
-        attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
+        let mut opts = stac_tile_geo;
+        opts.use_python_float = stac_prefix != "stac";
+        attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, opts);
     }
-    #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" { resp = pgstac::item_placed(resp, _sub, raw_query); }
     resp
 }
 
