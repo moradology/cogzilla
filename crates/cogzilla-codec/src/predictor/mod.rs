@@ -3,6 +3,8 @@
 mod pred1;
 mod pred2;
 mod pred3;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod simd_ops;
 
 #[cfg(test)]
 mod tests;

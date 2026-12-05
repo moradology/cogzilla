@@ -2417,38 +2417,75 @@ pub fn reconstruct_u8(
 /// In-place NEON forward horizontal differencing for stride-1 `u8` rows.
 ///
 /// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn diff_u8_stride1_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let len = row.len();
+/// In-place SIMD forward horizontal differencing for stride-1 little-endian rows (`ELEM_BYTES`
+/// in `{1, 2, 4, 8}`) on `aarch64` NEON and `x86_64` AVX2.
+///
+/// # Safety
+/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`. On `aarch64`, NEON is
+/// mandatory.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", inline(always))]
+unsafe fn diff_stride1_simd<const ELEM_BYTES: usize>(row: &mut [u8]) {
+    use super::simd_ops::ops;
+    let byte_len = (row.len() / ELEM_BYTES) * ELEM_BYTES;
     let ptr = row.as_mut_ptr();
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut prev = unsafe { vdupq_n_u8(0) };
+    // SAFETY: Caller verified target SIMD availability.
+    let mut prev = unsafe { ops::zero() };
     let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`;
-        // `vld1q_u8`/`vst1q_u8` accept unaligned byte pointers.
+    while i + 16 <= byte_len {
+        // SAFETY: `i + 16 <= byte_len <= row.len()` guarantees 16 readable/writable bytes.
         unsafe {
-            let v = vld1q_u8(ptr.add(i));
-            let shifted = vextq_u8::<15>(prev, v);
-            vst1q_u8(ptr.add(i), vsubq_u8(v, shifted));
+            let v = ops::load16(ptr.add(i));
+            let shifted = ops::alignr_prev::<ELEM_BYTES>(prev, v);
+            ops::store16(ptr.add(i), ops::sub_elem::<ELEM_BYTES>(v, shifted));
             prev = v;
         }
         i += 16;
     }
-    if i < len {
-        let mut prev_b = if i > 0 {
-            // SAFETY: NEON is mandatory on `aarch64`; pure register lane extract intrinsic.
-            unsafe { vgetq_lane_u8::<15>(prev) }
-        } else {
-            0
-        };
-        for b in &mut row[i..] {
-            let orig = *b;
-            *b = orig.wrapping_sub(prev_b);
-            prev_b = orig;
+    if i < byte_len {
+        let mut pbuf = [0u8; 16];
+        if i > 0 {
+            // SAFETY: `pbuf` is a 16-byte stack array.
+            unsafe { ops::store16(pbuf.as_mut_ptr(), prev) };
+        }
+        let tail = &mut row[i..byte_len];
+        match ELEM_BYTES {
+            1 => {
+                let mut prev_s = pbuf[15];
+                for b in tail {
+                    let orig = *b;
+                    *b = orig.wrapping_sub(prev_s);
+                    prev_s = orig;
+                }
+            }
+            2 => {
+                let mut prev_s = u16::from_le_bytes([pbuf[14], pbuf[15]]);
+                for c in tail.chunks_exact_mut(2) {
+                    let orig = u16::from_le_bytes([c[0], c[1]]);
+                    c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
+                    prev_s = orig;
+                }
+            }
+            4 => {
+                let mut prev_s = u32::from_le_bytes([pbuf[12], pbuf[13], pbuf[14], pbuf[15]]);
+                for c in tail.chunks_exact_mut(4) {
+                    let orig = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
+                    prev_s = orig;
+                }
+            }
+            8 => {
+                let mut prev_s = u64::from_le_bytes([
+                    pbuf[8], pbuf[9], pbuf[10], pbuf[11], pbuf[12], pbuf[13], pbuf[14], pbuf[15],
+                ]);
+                for c in tail.chunks_exact_mut(8) {
+                    let orig = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
+                    prev_s = orig;
+                }
+            }
+            _ => unreachable!(),
         }
     }
 }
@@ -2465,14 +2502,11 @@ unsafe fn diff_u8_stride3_neon(row: &mut [u8]) {
     let ptr = row.as_mut_ptr();
     // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
     let mut p0 = unsafe { vdupq_n_u8(0) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
     let mut p1 = unsafe { vdupq_n_u8(0) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
     let mut p2 = unsafe { vdupq_n_u8(0) };
     let mut i = 0usize;
     while i + 48 <= len {
-        // SAFETY: `i + 48 <= len` guarantees 48 readable/writable bytes at `ptr.add(i)`;
-        // `vld3q_u8`/`vst3q_u8` accept unaligned byte pointers.
+        // SAFETY: `i + 48 <= len` guarantees 48 readable/writable bytes at `ptr.add(i)`.
         unsafe {
             let mut v = vld3q_u8(ptr.add(i));
             let s0 = vextq_u8::<15>(p0, v.0);
@@ -2513,288 +2547,41 @@ unsafe fn diff_u8_stride3_neon(row: &mut [u8]) {
     }
 }
 
-/// In-place NEON forward horizontal differencing for stride-1 little-endian `u16` rows.
+/// In-place AVX2/SSSE3 forward horizontal differencing for stride-3 `u8` rows.
 ///
 /// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn diff_u16_stride1_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let samples = row.len() / 2;
-    let ptr = row.as_mut_ptr() as *mut u16;
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut prev = unsafe { vdupq_n_u16(0) };
-    let mut i = 0usize;
-    while i + 8 <= samples {
-        // SAFETY: `i + 8 <= samples == row.len() / 2` guarantees 16 readable/writable bytes
-        // at `ptr.add(i)`; `vld1q_u16`/`vst1q_u16` accept unaligned pointers on AArch64.
-        unsafe {
-            let v = vld1q_u16(ptr.add(i));
-            let shifted = vextq_u16::<7>(prev, v);
-            vst1q_u16(ptr.add(i), vsubq_u16(v, shifted));
-            prev = v;
-        }
-        i += 8;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            // SAFETY: NEON is mandatory on `aarch64`; pure register lane extract intrinsic.
-            unsafe { vgetq_lane_u16::<7>(prev) }
-        } else {
-            0
-        };
-        while i < samples {
-            let off = i * 2;
-            let orig = u16::from_le_bytes([row[off], row[off + 1]]);
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off] = diff[0];
-            row[off + 1] = diff[1];
-            prev_s = orig;
-            i += 1;
-        }
-    }
-}
-
-/// In-place NEON forward horizontal differencing for stride-1 little-endian `u32` rows.
-///
-/// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn diff_u32_stride1_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let samples = row.len() / 4;
-    let ptr = row.as_mut_ptr() as *mut u32;
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut prev = unsafe { vdupq_n_u32(0) };
-    let mut i = 0usize;
-    while i + 4 <= samples {
-        // SAFETY: `i + 4 <= samples == row.len() / 4` guarantees 16 readable/writable bytes
-        // at `ptr.add(i)`; `vld1q_u32`/`vst1q_u32` accept unaligned pointers on AArch64.
-        unsafe {
-            let v = vld1q_u32(ptr.add(i));
-            let shifted = vextq_u32::<3>(prev, v);
-            vst1q_u32(ptr.add(i), vsubq_u32(v, shifted));
-            prev = v;
-        }
-        i += 4;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            // SAFETY: NEON is mandatory on `aarch64`; pure register lane extract intrinsic.
-            unsafe { vgetq_lane_u32::<3>(prev) }
-        } else {
-            0
-        };
-        while i < samples {
-            let off = i * 4;
-            let orig = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off..off + 4].copy_from_slice(&diff);
-            prev_s = orig;
-            i += 1;
-        }
-    }
-}
-
-/// In-place NEON forward horizontal differencing for stride-1 little-endian `u64` rows.
-///
-/// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn diff_u64_stride1_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let samples = row.len() / 8;
-    let ptr = row.as_mut_ptr() as *mut u64;
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut prev = unsafe { vdupq_n_u64(0) };
-    let mut i = 0usize;
-    while i + 2 <= samples {
-        // SAFETY: `i + 2 <= samples == row.len() / 8` guarantees 16 readable/writable bytes
-        // at `ptr.add(i)`; `vld1q_u64`/`vst1q_u64` accept unaligned pointers on AArch64.
-        unsafe {
-            let v = vld1q_u64(ptr.add(i));
-            let shifted = vextq_u64::<1>(prev, v);
-            vst1q_u64(ptr.add(i), vsubq_u64(v, shifted));
-            prev = v;
-        }
-        i += 2;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            // SAFETY: NEON is mandatory on `aarch64`; pure register lane extract intrinsic.
-            unsafe { vgetq_lane_u64::<1>(prev) }
-        } else {
-            0
-        };
-        let (chunks, _) = row.as_chunks_mut::<8>();
-        while i < chunks.len() {
-            let orig = u64::from_le_bytes(chunks[i]);
-            chunks[i] = orig.wrapping_sub(prev_s).to_le_bytes();
-            prev_s = orig;
-            i += 1;
-        }
-    }
-}
-
-/// In-place AVX2/SSSE3 forward horizontal differencing for stride-1 or stride-3 `u8` rows.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and pass `stride` equal to `1` or `3`.
+/// Caller must verify `is_x86_feature_detected!("avx2")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn diff_u8_stride_1_or_3_avx2(row: &mut [u8], stride: usize) {
+unsafe fn diff_u8_stride3_avx2(row: &mut [u8]) {
     use std::arch::x86_64::*;
     let len = row.len();
     let ptr = row.as_mut_ptr();
     let mut prev = _mm_setzero_si128();
     let mut i = 0usize;
     while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes at `ptr.add(i)` with unaligned load.
+        // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`.
         let v = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
-        let shifted = if stride == 1 {
-            _mm_alignr_epi8::<15>(v, prev)
-        } else {
-            _mm_alignr_epi8::<13>(v, prev)
-        };
-        // SAFETY: `i + 16 <= len` guarantees 16 writable bytes at `ptr.add(i)` with unaligned store.
+        let shifted = _mm_alignr_epi8::<13>(v, prev);
         unsafe { _mm_storeu_si128(ptr.add(i) as *mut __m128i, _mm_sub_epi8(v, shifted)) };
         prev = v;
         i += 16;
     }
     if i < len {
         let mut tail_prev = [0u8; 3];
-        if i >= stride {
+        if i >= 3 {
             let mut pbuf = [0u8; 16];
-            // SAFETY: `pbuf` is a 16-byte stack array; `_mm_storeu_si128` allows unaligned stores.
+            // SAFETY: `pbuf` is a 16-byte stack array.
             unsafe { _mm_storeu_si128(pbuf.as_mut_ptr() as *mut __m128i, prev) };
-            for c in 0..stride {
-                tail_prev[c] = pbuf[16 - stride + c];
-            }
+            tail_prev.copy_from_slice(&pbuf[13..16]);
         }
         let mut idx = i;
         while idx < len {
-            let lane = (idx - i) % stride;
+            let lane = (idx - i) % 3;
             let orig = row[idx];
             row[idx] = orig.wrapping_sub(tail_prev[lane]);
             tail_prev[lane] = orig;
             idx += 1;
-        }
-    }
-}
-
-/// In-place AVX2/SSSE3 forward horizontal differencing for stride-1 little-endian `u16` rows.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn diff_u16_stride1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let samples = row.len() / 2;
-    let ptr = row.as_mut_ptr();
-    let mut prev = _mm_setzero_si128();
-    let mut i = 0usize;
-    while i + 8 <= samples {
-        // SAFETY: `i + 8 <= samples == row.len() / 2` guarantees 16 readable bytes at `ptr.add(i * 2)`.
-        let v = unsafe { _mm_loadu_si128(ptr.add(i * 2) as *const __m128i) };
-        let shifted = _mm_alignr_epi8::<14>(v, prev);
-        // SAFETY: `i + 8 <= samples == row.len() / 2` guarantees 16 writable bytes at `ptr.add(i * 2)`.
-        unsafe { _mm_storeu_si128(ptr.add(i * 2) as *mut __m128i, _mm_sub_epi16(v, shifted)) };
-        prev = v;
-        i += 8;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            _mm_extract_epi16::<7>(prev) as u16
-        } else {
-            0
-        };
-        while i < samples {
-            let off = i * 2;
-            let orig = u16::from_le_bytes([row[off], row[off + 1]]);
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off] = diff[0];
-            row[off + 1] = diff[1];
-            prev_s = orig;
-            i += 1;
-        }
-    }
-}
-
-/// In-place AVX2/SSSE3 forward horizontal differencing for stride-1 little-endian `u32` rows.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn diff_u32_stride1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let samples = row.len() / 4;
-    let ptr = row.as_mut_ptr();
-    let mut prev = _mm_setzero_si128();
-    let mut i = 0usize;
-    while i + 4 <= samples {
-        // SAFETY: `i + 4 <= samples == row.len() / 4` guarantees 16 readable bytes at `ptr.add(i * 4)`.
-        let v = unsafe { _mm_loadu_si128(ptr.add(i * 4) as *const __m128i) };
-        let shifted = _mm_alignr_epi8::<12>(v, prev);
-        // SAFETY: `i + 4 <= samples == row.len() / 4` guarantees 16 writable bytes at `ptr.add(i * 4)`.
-        unsafe { _mm_storeu_si128(ptr.add(i * 4) as *mut __m128i, _mm_sub_epi32(v, shifted)) };
-        prev = v;
-        i += 4;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            _mm_extract_epi32::<3>(prev) as u32
-        } else {
-            0
-        };
-        while i < samples {
-            let off = i * 4;
-            let orig = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off..off + 4].copy_from_slice(&diff);
-            prev_s = orig;
-            i += 1;
-        }
-    }
-}
-
-/// In-place AVX2/SSSE3 forward horizontal differencing for stride-1 little-endian `u64` rows.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn diff_u64_stride1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let samples = row.len() / 8;
-    let ptr = row.as_mut_ptr();
-    let mut prev = _mm_setzero_si128();
-    let mut i = 0usize;
-    while i + 2 <= samples {
-        // SAFETY: `i + 2 <= samples == row.len() / 8` guarantees 16 readable bytes at `ptr.add(i * 8)`.
-        let v = unsafe { _mm_loadu_si128(ptr.add(i * 8) as *const __m128i) };
-        let shifted = _mm_alignr_epi8::<8>(v, prev);
-        // SAFETY: `i + 2 <= samples == row.len() / 8` guarantees 16 writable bytes at `ptr.add(i * 8)`.
-        unsafe { _mm_storeu_si128(ptr.add(i * 8) as *mut __m128i, _mm_sub_epi64(v, shifted)) };
-        prev = v;
-        i += 2;
-    }
-    if i < samples {
-        let mut prev_s = if i > 0 {
-            _mm_extract_epi64::<1>(prev) as u64
-        } else {
-            0
-        };
-        let (chunks, _) = row.as_chunks_mut::<8>();
-        while i < chunks.len() {
-            let orig = u64::from_le_bytes(chunks[i]);
-            chunks[i] = orig.wrapping_sub(prev_s).to_le_bytes();
-            prev_s = orig;
-            i += 1;
         }
     }
 }
@@ -2884,36 +2671,28 @@ pub fn encode_predictor2_le(
         match (bytes_per_sample, bands_in_tile) {
             (1, 1) => {
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; `diff_u8_stride1_neon` bounds all accesses to `row.len()`.
-                unsafe {
-                    diff_u8_stride1_neon(row);
-                }
+                // SAFETY: NEON is mandatory on `aarch64`.
+                unsafe { diff_stride1_simd::<1>(row); }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    if has_avx2 {
-                        // SAFETY: AVX2 availability verified above; stride is 1.
-                        unsafe { diff_u8_stride_1_or_3_avx2(row, 1) };
-                    } else {
-                        diff_u8_backward_scalar(row, 1);
-                    }
+                if has_avx2 {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe { diff_stride1_simd::<1>(row) };
+                } else {
+                    diff_u8_backward_scalar(row, 1);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 diff_u8_backward_scalar(row, 1);
             }
             (1, 3) => {
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; `diff_u8_stride3_neon` bounds all accesses to `row.len()`.
-                unsafe {
-                    diff_u8_stride3_neon(row);
-                }
+                // SAFETY: NEON is mandatory on `aarch64`.
+                unsafe { diff_u8_stride3_neon(row); }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    if has_avx2 {
-                        // SAFETY: AVX2 availability verified above; stride is 3.
-                        unsafe { diff_u8_stride_1_or_3_avx2(row, 3) };
-                    } else {
-                        diff_u8_backward_scalar(row, 3);
-                    }
+                if has_avx2 {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe { diff_u8_stride3_avx2(row) };
+                } else {
+                    diff_u8_backward_scalar(row, 3);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 diff_u8_backward_scalar(row, 3);
@@ -2921,18 +2700,14 @@ pub fn encode_predictor2_le(
             (1, s) => diff_u8_backward_scalar(row, s),
             (2, 1) => {
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; `diff_u16_stride1_neon` bounds all accesses to `row.len()`.
-                unsafe {
-                    diff_u16_stride1_neon(row);
-                }
+                // SAFETY: NEON is mandatory on `aarch64`.
+                unsafe { diff_stride1_simd::<2>(row); }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    if has_avx2 {
-                        // SAFETY: AVX2 availability verified above; `diff_u16_stride1_avx2` bounds all accesses to `row.len()`.
-                        unsafe { diff_u16_stride1_avx2(row) };
-                    } else {
-                        diff_u16_backward_scalar(row, 1);
-                    }
+                if has_avx2 {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe { diff_stride1_simd::<2>(row) };
+                } else {
+                    diff_u16_backward_scalar(row, 1);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 diff_u16_backward_scalar(row, 1);
@@ -2940,18 +2715,14 @@ pub fn encode_predictor2_le(
             (2, s) => diff_u16_backward_scalar(row, s),
             (4, 1) => {
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; `diff_u32_stride1_neon` bounds all accesses to `row.len()`.
-                unsafe {
-                    diff_u32_stride1_neon(row);
-                }
+                // SAFETY: NEON is mandatory on `aarch64`.
+                unsafe { diff_stride1_simd::<4>(row); }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    if has_avx2 {
-                        // SAFETY: AVX2 availability verified above; `diff_u32_stride1_avx2` bounds all accesses to `row.len()`.
-                        unsafe { diff_u32_stride1_avx2(row) };
-                    } else {
-                        diff_u32_backward_scalar(row, 1);
-                    }
+                if has_avx2 {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe { diff_stride1_simd::<4>(row) };
+                } else {
+                    diff_u32_backward_scalar(row, 1);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 diff_u32_backward_scalar(row, 1);
@@ -2959,18 +2730,14 @@ pub fn encode_predictor2_le(
             (4, s) => diff_u32_backward_scalar(row, s),
             (8, 1) => {
                 #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; `diff_u64_stride1_neon` bounds all accesses to `row.len()`.
-                unsafe {
-                    diff_u64_stride1_neon(row);
-                }
+                // SAFETY: NEON is mandatory on `aarch64`.
+                unsafe { diff_stride1_simd::<8>(row); }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    if has_avx2 {
-                        // SAFETY: AVX2 availability verified above; `diff_u64_stride1_avx2` bounds all accesses to `row.len()`.
-                        unsafe { diff_u64_stride1_avx2(row) };
-                    } else {
-                        diff_u64_backward_scalar(row, 1);
-                    }
+                if has_avx2 {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe { diff_stride1_simd::<8>(row) };
+                } else {
+                    diff_u64_backward_scalar(row, 1);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 diff_u64_backward_scalar(row, 1);
@@ -3114,8 +2881,8 @@ mod tests {
             let mut simd = input;
             diff_u8_backward_scalar(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
-            unsafe { diff_u8_stride1_neon(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u8_stride1_neon len={len}");
+            unsafe { diff_stride1_simd::<1>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<1> neon len={len}");
         }
 
         for w in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 65] {
@@ -3138,8 +2905,8 @@ mod tests {
             let mut simd = input;
             diff_u16_backward_scalar(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
-            unsafe { diff_u16_stride1_neon(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u16_stride1_neon samples={samples}");
+            unsafe { diff_stride1_simd::<2>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<2> neon samples={samples}");
         }
 
         for samples in [0usize, 1, 3, 4, 5, 8, 9, 17] {
@@ -3150,8 +2917,8 @@ mod tests {
             let mut simd = input;
             diff_u32_backward_scalar(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
-            unsafe { diff_u32_stride1_neon(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u32_stride1_neon samples={samples}");
+            unsafe { diff_stride1_simd::<4>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<4> neon samples={samples}");
         }
 
         for samples in [0usize, 1, 2, 3, 4, 5, 9] {
@@ -3162,8 +2929,8 @@ mod tests {
             let mut simd = input;
             diff_u64_backward_scalar(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
-            unsafe { diff_u64_stride1_neon(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u64_stride1_neon samples={samples}");
+            unsafe { diff_stride1_simd::<8>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<8> neon samples={samples}");
         }
     }
 
@@ -3180,9 +2947,9 @@ mod tests {
             let mut scalar = input.clone();
             let mut simd = input;
             diff_u8_backward_scalar(&mut scalar, 1);
-            // SAFETY: AVX2 availability verified above; stride is 1.
-            unsafe { diff_u8_stride_1_or_3_avx2(&mut simd, 1) };
-            assert_eq!(simd, scalar, "diff_u8_stride1_avx2 len={len}");
+            // SAFETY: AVX2 availability verified above.
+            unsafe { diff_stride1_simd::<1>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<1> avx2 len={len}");
         }
 
         for w in [0usize, 1, 2, 5, 6, 15, 16, 17, 33] {
@@ -3192,8 +2959,8 @@ mod tests {
             let mut scalar = input.clone();
             let mut simd = input;
             diff_u8_backward_scalar(&mut scalar, 3);
-            // SAFETY: AVX2 availability verified above; stride is 3.
-            unsafe { diff_u8_stride_1_or_3_avx2(&mut simd, 3) };
+            // SAFETY: AVX2 availability verified above.
+            unsafe { diff_u8_stride3_avx2(&mut simd) };
             assert_eq!(simd, scalar, "diff_u8_stride3_avx2 w={w}");
         }
 
@@ -3205,8 +2972,8 @@ mod tests {
             let mut simd = input;
             diff_u16_backward_scalar(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
-            unsafe { diff_u16_stride1_avx2(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u16_stride1_avx2 samples={samples}");
+            unsafe { diff_stride1_simd::<2>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<2> avx2 samples={samples}");
         }
 
         for samples in [0usize, 1, 3, 4, 5, 8, 9, 17] {
@@ -3217,8 +2984,8 @@ mod tests {
             let mut simd = input;
             diff_u32_backward_scalar(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
-            unsafe { diff_u32_stride1_avx2(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u32_stride1_avx2 samples={samples}");
+            unsafe { diff_stride1_simd::<4>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<4> avx2 samples={samples}");
         }
 
         for samples in [0usize, 1, 2, 3, 4, 5, 9] {
@@ -3229,8 +2996,8 @@ mod tests {
             let mut simd = input;
             diff_u64_backward_scalar(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
-            unsafe { diff_u64_stride1_avx2(&mut simd) };
-            assert_eq!(simd, scalar, "diff_u64_stride1_avx2 samples={samples}");
+            unsafe { diff_stride1_simd::<8>(&mut simd) };
+            assert_eq!(simd, scalar, "diff_stride1_simd::<8> avx2 samples={samples}");
         }
     }
 
