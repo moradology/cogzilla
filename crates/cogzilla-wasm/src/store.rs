@@ -238,7 +238,7 @@ impl<T> SharedCell<T> {
 /// Browser/host byte store with `local://` overlay, per-prefix reload-once tracking,
 /// and telemetry counters (`cache_hits`, `cache_misses`, `remote_bytes_fetched`).
 ///
-/// - On `wasm32`: wraps [`cogzilla_tiler::FetchByteStore`] with lazy `Blob`/`File.slice()`
+/// - On `wasm32`: wraps `cogzilla_tiler::FetchByteStore` with lazy `Blob`/`File.slice()`
 ///   local handles, single-flight `Promise` coalescing, and cross-tile range coalescing.
 /// - On native host targets: wraps [`cogzilla_tiler::MemoryByteStore`] with reload URI recording.
 #[derive(Clone, Default)]
