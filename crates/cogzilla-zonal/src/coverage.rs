@@ -367,10 +367,7 @@ impl PixelAreaModel {
     }
 }
 
-/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring so that
-/// every overlapping shift intersects a geographic raster's native `[x_lo, x_hi]` longitude span
-/// without tearing or inverting rings that cross `0°` or `±180°`.
-pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
+pub(crate) fn ring_lon_shifts_tol(ring: &[(f64, f64)], x_span: (f64, f64), eps: f64) -> Vec<f64> {
     if ring.is_empty() {
         return vec![0.0];
     }
@@ -379,20 +376,24 @@ pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
     } else {
         (x_span.1, x_span.0)
     };
-    let mut r_lo = f64::INFINITY;
-    let mut r_hi = f64::NEG_INFINITY;
+    let (mut r_lo, mut r_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for &(lon, _) in ring {
         if lon.is_finite() {
             r_lo = r_lo.min(lon);
             r_hi = r_hi.max(lon);
         }
     }
-    if !r_lo.is_finite() || !r_hi.is_finite() {
+    if !r_lo.is_finite() {
         return vec![0.0];
     }
     let mut shifts = Vec::with_capacity(2);
     for shift in [0.0_f64, 360.0, -360.0] {
-        if r_lo + shift < x_hi && r_hi + shift > x_lo {
+        let overlaps = if eps > 0.0 {
+            r_hi + shift >= x_lo - eps && r_lo + shift <= x_hi + eps
+        } else {
+            r_lo + shift < x_hi && r_hi + shift > x_lo
+        };
+        if overlaps {
             shifts.push(shift);
         }
     }
@@ -400,6 +401,13 @@ pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
         shifts.push(0.0);
     }
     shifts
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring so that
+/// every overlapping shift intersects a geographic raster's native `[x_lo, x_hi]` longitude span
+/// without tearing or inverting rings that cross `0°` or `±180°`.
+pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
+    ring_lon_shifts_tol(ring, x_span, 0.0)
 }
 
 /// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring against a
@@ -417,15 +425,16 @@ pub fn geo_ring_lon_shifts(
     ring_lon_shifts(ring, (a, b))
 }
 
-/// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
-/// native `[x_lo, x_hi]` span.
-pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
-    if !is_geo_dataset || !lon.is_finite() {
+/// Shift a single point's longitude by `±360°` if needed to land inside `[x_lo, x_hi]`.
+pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
+    if !lon.is_finite() {
         return lon;
     }
-    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
-    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
-    let (x_lo, x_hi) = if a <= b { (a, b) } else { (b, a) };
+    let (x_lo, x_hi) = if x_span.0 <= x_span.1 {
+        x_span
+    } else {
+        (x_span.1, x_span.0)
+    };
     if lon < x_lo && lon + 360.0 <= x_hi {
         lon + 360.0
     } else if lon > x_hi && lon - 360.0 >= x_lo {
@@ -433,6 +442,17 @@ pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_datase
     } else {
         lon
     }
+}
+
+/// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
+/// native `[x_lo, x_hi]` span.
+pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
+    if !is_geo_dataset {
+        return lon;
+    }
+    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
+    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
+    point_lon_shift(lon, (a, b))
 }
 
 /// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
@@ -1375,10 +1395,18 @@ pub fn project_mask_to_ifd(
         .pixel_to_crs
         .invert()
         .ok_or(ZonalError::SingularTransform)?;
-    let mut min_c = f64::INFINITY;
-    let mut max_c = f64::NEG_INFINITY;
-    let mut min_r = f64::INFINITY;
-    let mut max_r = f64::NEG_INFINITY;
+    let mut bounds = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let mut include_pt = |c: f64, r: f64, pad: f64| -> bool {
+        if c.is_finite() && r.is_finite() {
+            bounds.0 = bounds.0.min(c);
+            bounds.1 = bounds.1.max(c + pad);
+            bounds.2 = bounds.2.min(r);
+            bounds.3 = bounds.3.max(r + pad);
+            true
+        } else {
+            false
+        }
+    };
 
     let mut polys_px = Vec::with_capacity(pm.polygons.len());
     let mut poly_area_px = 0.0_f64;
@@ -1387,23 +1415,22 @@ pub fn project_mask_to_ifd(
         if ifd.gcp_poly.is_some() { None } else { lon_period_px(&ifd.pixel_to_crs, is_geo) },
     );
     let effective_densify = densify_lonlat || ifd.gcp_poly.is_some();
+    let project_ring = |ring: &[(f64, f64)], shift: f64| -> Vec<(f64, f64)> {
+        densify_ring_lonlat_to_pixel(
+            ring,
+            &RingToPixelOpts {
+                crs,
+                crs_to_pixel: &c2p,
+                gcp_poly: ifd.gcp_poly.as_deref(),
+                is_geo_dataset: is_geo,
+                densify_lonlat: effective_densify,
+                lon_shift_deg: shift,
+                total_vertices_hint: total_verts,
+            },
+        )
+    };
     let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
-        poly.iter()
-            .map(|ring| {
-                densify_ring_lonlat_to_pixel(
-                    ring,
-                    &RingToPixelOpts {
-                        crs,
-                        crs_to_pixel: &c2p,
-                        gcp_poly: ifd.gcp_poly.as_deref(),
-                        is_geo_dataset: is_geo,
-                        densify_lonlat: effective_densify,
-                        lon_shift_deg: shift,
-                        total_vertices_hint: total_verts,
-                    },
-                )
-            })
-            .collect()
+        poly.iter().map(|ring| project_ring(ring, shift)).collect()
     };
     for poly in &pm.polygons {
         let shifts = poly
@@ -1412,12 +1439,7 @@ pub fn project_mask_to_ifd(
             .unwrap_or_else(|| vec![0.0]);
         let copies: Vec<_> = shifts.iter().map(|&shift| project(poly, shift)).collect();
         for &(c, r) in copies.iter().flatten().flatten() {
-            if c.is_finite() && r.is_finite() {
-                min_c = min_c.min(c);
-                max_c = max_c.max(c);
-                min_r = min_r.min(r);
-                max_r = max_r.max(r);
-            }
+            include_pt(c, r, 0.0);
         }
         if let Some(first) = copies.first() {
             poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
@@ -1429,25 +1451,9 @@ pub fn project_mask_to_ifd(
     let mut lines_px = Vec::with_capacity(pm.lines.len());
     for line in &pm.lines {
         for shift in geo_ring_lon_shifts(line, ifd, is_geo) {
-            let lp = densify_ring_lonlat_to_pixel(
-                line,
-                &RingToPixelOpts {
-                    crs,
-                    crs_to_pixel: &c2p,
-                    gcp_poly: ifd.gcp_poly.as_deref(),
-                    is_geo_dataset: is_geo,
-                    densify_lonlat: effective_densify,
-                    lon_shift_deg: shift,
-                    total_vertices_hint: total_verts,
-                },
-            );
+            let lp = project_ring(line, shift);
             for &(c, r) in &lp {
-                if c.is_finite() && r.is_finite() {
-                    min_c = min_c.min(c);
-                    max_c = max_c.max(c + 1.0);
-                    min_r = min_r.min(r);
-                    max_r = max_r.max(r + 1.0);
-                }
+                include_pt(c, r, 1.0);
             }
             lines_px.push(lp);
         }
@@ -1460,14 +1466,12 @@ pub fn project_mask_to_ifd(
         let (sx, sy) =
             lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, adj_lon - lon, lon, lat);
         let (c, r) = ifd.crs_to_pixel_pt(sx, sy);
-        if c.is_finite() && r.is_finite() {
-            min_c = min_c.min(c);
-            max_c = max_c.max(c + 1.0);
-            min_r = min_r.min(r);
-            max_r = max_r.max(r + 1.0);
+        if include_pt(c, r, 1.0) {
             pts_px.push((c, r));
         }
     }
+
+    let (min_c, max_c, min_r, max_r) = bounds;
 
     if !min_c.is_finite() || !min_r.is_finite() {
         return Ok(ProjectedMaskWindow {
@@ -1525,94 +1529,62 @@ impl PolygonMask {
         if !dlx.is_finite() || !dly.is_finite() || dlx <= 0.0 || dly <= 0.0 {
             return mask;
         }
-        let wrap_hi = self.bbox[2] > 180.0;
-        let wrap_lo = self.bbox[0] < -180.0;
+        let c2p = Affine2D {
+            a: 1.0 / dlx,
+            b: 0.0,
+            c: -bbox[0] / dlx,
+            d: 0.0,
+            e: -1.0 / dly,
+            f: bbox[3] / dly,
+        };
         if !self.polygons.is_empty() {
             let is_wgs84_geo = dst_crs.is_wgs84_degrees();
             let is_merc = matches!(
                 dst_crs,
                 cogzilla_proj::CrsModel::Epsg3857 | cogzilla_proj::CrsModel::WorldMercator
             );
-            let project_pt = |lon: f64, lat: f64, lon_shift: f64| -> (f64, f64) {
-                let (ax, ay) = if lon_shift != 0.0 && is_wgs84_geo {
-                    (lon + lon_shift, lat)
-                } else {
-                    dst_crs.from_lonlat_deg(lon + lon_shift, lat)
-                };
-                ((ax - bbox[0]) / dlx, (bbox[3] - ay) / dly)
-            };
-            let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(self.polygons.len());
-            let mut push_poly = |poly: &Vec<Vec<(f64, f64)>>, lon_shift: f64| {
-                let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(poly.len());
-                for (ring_idx, ring) in poly.iter().enumerate() {
-                    let mut rpx: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
-                    if is_wgs84_geo {
-                        for &(lon, lat) in ring {
-                            let (px, py) = project_pt(lon, lat, lon_shift);
-                            if px.is_finite() && py.is_finite() {
-                                rpx.push((px, py));
-                            }
-                        }
-                    } else if ring.len() >= 3 {
-                        // Adaptive midpoint densification for curved projected CRSs (Polar Stereo,
-                        // LCC, LAEA, Albers, wide UTM) so straight lon/lat chords stay within 0.15 px.
-                        fn push_densified(
-                            a: (f64, f64),
-                            pa: (f64, f64),
-                            b: (f64, f64),
-                            pb: (f64, f64),
-                            depth: u8,
-                            project: &impl Fn(f64, f64) -> (f64, f64),
-                            out: &mut Vec<(f64, f64)>,
-                        ) {
-                            if depth < 6 {
-                                let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-                                let pm = project(mid.0, mid.1);
-                                if pm.0.is_finite() && pm.1.is_finite() {
-                                    let lin_x = 0.5 * (pa.0 + pb.0);
-                                    let lin_y = 0.5 * (pa.1 + pb.1);
-                                    let err2 = (pm.0 - lin_x).powi(2) + (pm.1 - lin_y).powi(2);
-                                    if err2 > 0.0225 {
-                                        push_densified(a, pa, mid, pm, depth + 1, project, out);
-                                        out.push(pm);
-                                        push_densified(mid, pm, b, pb, depth + 1, project, out);
-                                    }
-                                }
-                            }
-                        }
-                        let proj = |lon: f64, lat: f64| project_pt(lon, lat, lon_shift);
-                        for i in 0..ring.len() {
-                            let a = ring[i];
-                            let b = ring[(i + 1) % ring.len()];
-                            let pa = proj(a.0, a.1);
-                            let pb = proj(b.0, b.1);
-                            if pa.0.is_finite() && pa.1.is_finite() {
-                                rpx.push(pa);
-                                if pb.0.is_finite() && pb.1.is_finite() {
-                                    push_densified(a, pa, b, pb, 0, &proj, &mut rpx);
-                                }
-                            }
-                        }
-                    }
-                    if rpx.len() >= 3 {
-                        rings_px.push(rpx);
-                    } else if ring_idx == 0 {
-                        // Never promote a hole ring to exterior when the outer ring is clipped away.
-                        return;
-                    }
+            let total_verts: usize = self.polygons.iter().flatten().map(Vec::len).sum();
+            let mut shifts = vec![0.0_f64];
+            if is_wgs84_geo || is_merc {
+                if (is_wgs84_geo && bbox[2] > 180.0) || self.bbox[0] < -180.0 {
+                    shifts.push(360.0);
                 }
-                if !rings_px.is_empty() {
-                    polys_px.push(rings_px);
+                if (is_wgs84_geo && bbox[0] < -180.0) || self.bbox[2] > 180.0 {
+                    shifts.push(-360.0);
                 }
-            };
+            }
+            let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> =
+                Vec::with_capacity(self.polygons.len() * shifts.len());
             for poly in &self.polygons {
-                push_poly(poly, 0.0);
-                if is_wgs84_geo || is_merc {
-                    if (is_wgs84_geo && bbox[2] > 180.0) || wrap_lo {
-                        push_poly(poly, 360.0);
+                for &lon_shift in &shifts {
+                    let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(poly.len());
+                    let mut outer_ok = true;
+                    for (ring_idx, ring) in poly.iter().enumerate() {
+                        let rpx: Vec<(f64, f64)> = densify_ring_lonlat_to_pixel(
+                            ring,
+                            &RingToPixelOpts {
+                                crs: dst_crs,
+                                crs_to_pixel: &c2p,
+                                gcp_poly: None,
+                                is_geo_dataset: is_wgs84_geo,
+                                densify_lonlat: !is_wgs84_geo,
+                                lon_shift_deg: lon_shift,
+                                total_vertices_hint: total_verts,
+                            },
+                        )
+                        .into_iter()
+                        .filter(|&(px, py)| px.is_finite() && py.is_finite())
+                        .collect();
+                        if rpx.len() >= 3 {
+                            rings_px.push(rpx);
+                        } else if ring_idx == 0 {
+                            // Never promote a hole ring to exterior when the outer ring is clipped away.
+                            outer_ok = false;
+                            break;
+                        }
                     }
-                    if (is_wgs84_geo && bbox[0] < -180.0) || wrap_hi {
-                        push_poly(poly, -360.0);
+                    if outer_ok && !rings_px.is_empty() {
+                        polys_px.push(rings_px);
                     }
                 }
             }
@@ -1625,27 +1597,21 @@ impl PolygonMask {
                 }
             }
         }
-        let mut mark_segment = |ax: f64, ay: f64, bx: f64, by: f64| {
-            let x0 = (ax - bbox[0]) / dlx;
-            let y0 = (bbox[3] - ay) / dly;
-            let x1 = (bx - bbox[0]) / dlx;
-            let y1 = (bbox[3] - by) / dly;
-            traverse_segment_dda(x0, y0, x1, y1, w, h, &mut |col, row| {
-                mask[row * w + col] = true;
-            });
-        };
         for line in &self.lines {
             for seg in line.windows(2) {
                 let (ax, ay) = dst_crs.from_lonlat_deg(seg[0].0, seg[0].1);
                 let (bx, by) = dst_crs.from_lonlat_deg(seg[1].0, seg[1].1);
-                mark_segment(ax, ay, bx, by);
+                let (x0, y0) = c2p.forward(ax, ay);
+                let (x1, y1) = c2p.forward(bx, by);
+                traverse_segment_dda(x0, y0, x1, y1, w, h, &mut |col, row| {
+                    mask[row * w + col] = true;
+                });
             }
         }
         const EDGE_EPS: f64 = 1e-9;
         for &(lon, lat) in &self.points {
             let (px_crs, py_crs) = dst_crs.from_lonlat_deg(lon, lat);
-            let fx = (px_crs - bbox[0]) / dlx;
-            let fy = (bbox[3] - py_crs) / dly;
+            let (fx, fy) = c2p.forward(px_crs, py_crs);
             if fx.is_finite()
                 && fy.is_finite()
                 && fx >= -EDGE_EPS
