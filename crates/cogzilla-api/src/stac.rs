@@ -9,8 +9,8 @@ use cogzilla_tiler::stac::native_assets::{
 
 pub(crate) use cogzilla_tiler::stac::native_assets::{
     NativeResolvedAssets as ResolvedAssets, NativeStacAsset as StacRasterAsset,
-    finalize_multi_epoch_expr_native as finalize_multi_epoch_expr,
 };
+pub(crate) use cogzilla_tiler::stac::{finalize_multi_epoch_expr, multi_epoch_slot_epochs};
 pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
 pub use crate::api::list_colormaps_json;
 pub use cogzilla_tiler::stac::{
@@ -177,11 +177,6 @@ pub(crate) async fn open_multi_epoch_assets(
             ).await
         },
     ).await
-}
-
-pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_assets: &[StacRasterAsset], asset_as_band: bool) -> Vec<usize> {
-    let tiler_assets: Vec<_> = pre_expansion_assets.iter().map(StacRasterAsset::to_tiler_asset).collect();
-    cogzilla_tiler::stac::multi_epoch_slot_epochs(plan, &tiler_assets, asset_as_band)
 }
 
 pub fn list_tms_json(host: &str) -> serde_json::Value { crate::api::list_all_tms_json(host) }

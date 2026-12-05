@@ -324,9 +324,7 @@ pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::st
         let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
         return render_stac_bbox_opt_with_ortho(tiler, &cogs, slot_bands, req).await;
     }
-    let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<S>>> =
-        assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    render_mixed_raster_bbox_with_ortho(tiler, &tiler_assets, req, slot_bands).await
+    render_mixed_raster_bbox_with_ortho(tiler, assets, req, slot_bands).await
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

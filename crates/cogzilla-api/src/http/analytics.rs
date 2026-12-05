@@ -142,7 +142,8 @@ async fn sample_multi_epoch_stac_matrix(
         ordered[idx] = Some(mat);
     }
 
-    let poly_assets = cogs.into_iter().map(crate::stac::StacRasterAsset::Cog).collect();
+    let poly_assets: Vec<crate::stac::StacRasterAsset> =
+        cogs.into_iter().map(crate::stac::StacRasterAsset::Cog).collect();
     let (_, _, rewritten_expr, slot_descriptions) = crate::stac::finalize_multi_epoch_expr(items, &plan, poly_assets, pq.expr_raw.as_deref(), pq.asset_as_band)?;
     let n_pts = lonlat_pts.len();
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
