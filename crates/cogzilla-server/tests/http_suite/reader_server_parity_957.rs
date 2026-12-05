@@ -109,45 +109,6 @@ fn write_rgb_3857_cog(path: &Path, bbox: [f64; 4]) {
 }
 
 fn write_temporal_zarr_v2(root: &Path) {
-    for sub in ["time", "x", "y", "temp"] {
-        fs::create_dir_all(root.join(sub)).unwrap();
-    }
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "time/.zarray": {
-                "zarr_format": 2, "shape": [2], "chunks": [2],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "temp/.zarray": {
-                "zarr_format": 2, "shape": [2, 4, 4], "chunks": [2, 4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-        }
-    });
-    fs::write(root.join(".zmetadata"), zmeta.to_string()).unwrap();
-
-    let f64_bytes = |vals: &[f64]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let f32_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
-
-    fs::write(root.join("time/0"), f64_bytes(&[0.0, 1.0])).unwrap();
-    fs::write(root.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
-    fs::write(root.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
-
     // Slice 0: 10..26, Slice 1: 100..116 (with pixel (0,0) = NaN to exercise masked pixels).
     let mut vals = Vec::with_capacity(32);
     for i in 0..16 {
@@ -156,7 +117,15 @@ fn write_temporal_zarr_v2(root: &Path) {
     for i in 0..16 {
         vals.push(if i == 0 { f32::NAN } else { 100.0 + (i as f32) * 2.0 });
     }
-    fs::write(root.join("temp/0.0.0"), f32_bytes(&vals)).unwrap();
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .coord_f64("time", &[0.0, 1.0], json!({}))
+        .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({"standard_name": "longitude"}))
+        .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({"standard_name": "latitude"}))
+        .array_meta("temp", &[2, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+        .chunk("temp", &[0, 0, 0], raw)
+        .write_to_dir(root);
 }
 
 #[tokio::test]

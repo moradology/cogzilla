@@ -189,6 +189,13 @@ impl ZarrFixtureBuilder {
         self
     }
 
+    /// Insert an arbitrary JSON metadata document (included in consolidated metadata when enabled).
+    #[must_use]
+    pub fn meta_file(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.meta_files.insert(key.into(), value);
+        self
+    }
+
     /// Insert an arbitrary raw file key/payload into the store.
     #[must_use]
     pub fn raw_file(mut self, key: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {

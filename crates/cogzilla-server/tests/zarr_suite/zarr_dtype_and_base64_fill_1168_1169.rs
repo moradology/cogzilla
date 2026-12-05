@@ -11,7 +11,8 @@
 use crate::common;
 use std::path::Path;
 
-use common::{TempDir, get, get_ok_json, test_engine, write_zarr_v3_coord_f64, write_zarr_v3_group};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get, get_ok_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -19,96 +20,27 @@ fn f32_le(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn f64_le(vals: &[f64]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
 fn write_v3_good_and_unreadable_store(root: &Path, consolidated: bool) {
-    let x_vals = [0.5_f64, 1.5, 2.5, 3.5];
-    let y_vals = [3.5_f64, 2.5, 1.5, 0.5];
     let good_vals: Vec<f32> = (1..=16).map(|i| i as f32).collect();
-
-    let good_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4, 4],
-        "data_type": "float32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "NaN",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["y", "x"],
-        "attributes": {}
-    });
-    let x_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4],
-        "data_type": "float64",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "NaN",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["x"],
-        "attributes": {"axis": "X", "standard_name": "longitude"}
-    });
-    let y_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4],
-        "data_type": "float64",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "NaN",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["y"],
-        "attributes": {"axis": "Y", "standard_name": "latitude"}
-    });
-    let labels_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [3],
-        "data_type": {"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}},
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["labels"],
-        "attributes": {}
-    });
-
-    std::fs::create_dir_all(root.join("good/c/0")).unwrap();
-    std::fs::create_dir_all(root.join("x/c")).unwrap();
-    std::fs::create_dir_all(root.join("y/c")).unwrap();
-    std::fs::create_dir_all(root.join("labels")).unwrap();
-
-    if consolidated {
-        let root_meta = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "good": good_meta,
-                    "x": x_meta,
-                    "y": y_meta,
-                    "labels": labels_meta,
-                }
-            }
-        });
-        std::fs::write(root.join("zarr.json"), root_meta.to_string()).unwrap();
-    } else {
-        write_zarr_v3_group(root, json!({}));
-    }
-
-    std::fs::write(root.join("good/zarr.json"), good_meta.to_string()).unwrap();
-    std::fs::write(root.join("good/c/0/0"), f32_le(&good_vals)).unwrap();
-    std::fs::write(root.join("x/zarr.json"), x_meta.to_string()).unwrap();
-    std::fs::write(root.join("x/c/0"), f64_le(&x_vals)).unwrap();
-    std::fs::write(root.join("y/zarr.json"), y_meta.to_string()).unwrap();
-    std::fs::write(root.join("y/c/0"), f64_le(&y_vals)).unwrap();
-    std::fs::write(root.join("labels/zarr.json"), labels_meta.to_string()).unwrap();
+    ZarrFixtureBuilder::v3()
+        .consolidated(consolidated)
+        .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({"axis": "X", "standard_name": "longitude"}))
+        .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({"axis": "Y", "standard_name": "latitude"}))
+        .array_meta("good", &[4, 4], &[4, 4], "float32", &["y", "x"], json!("NaN"), json!({}))
+        .chunk("good", &[0, 0], f32_le(&good_vals))
+        .meta_file(
+            "labels/zarr.json",
+            json!({
+                "zarr_format": 3, "node_type": "array", "shape": [3],
+                "data_type": {"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}},
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["labels"], "attributes": {}
+            }),
+        )
+        .write_to_dir(root);
 }
 
 #[tokio::test]
@@ -177,7 +109,7 @@ async fn issue_1168_v3_fixed_length_utf32_coord_keeps_store_open_and_serves_good
 async fn issue_1168_v2_datetime64_and_structured_dtype_keep_store_open() {
     let dir = TempDir::new("zarr_1168_v2_dtypes");
     let store_path = dir.path().join("v2.zarr");
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    ZarrFixtureBuilder::v2()
         .coord_f64("x", &[0.5, 1.5], json!({}))
         .coord_f64("y", &[1.5, 0.5], json!({}))
         .array_meta("good", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({}))
@@ -229,12 +161,8 @@ async fn issue_1168_v2_datetime64_and_structured_dtype_keep_store_open() {
 async fn issue_1169_v3_base64_fill_value_masks_sentinel_and_preserves_zero() {
     let dir = TempDir::new("zarr_1169_base64_fill");
     let store_path = dir.path().join("v3_fill.zarr");
-    write_zarr_v3_group(&store_path, json!({}));
-
     let xs: Vec<f64> = (0..10).map(|i| i as f64 + 0.5).collect();
     let ys: Vec<f64> = (0..10).map(|i| 9.5 - i as f64).collect();
-    write_zarr_v3_coord_f64(&store_path, "x", "X", &xs, None);
-    write_zarr_v3_coord_f64(&store_path, "y", "Y", &ys, None);
 
     // 10x10 float32: row 0 = -9999.0 (missing sentinel), row 1 = 0.0 (valid), rows 2..10 = 1..=80.
     let mut data = Vec::with_capacity(100);
@@ -251,24 +179,20 @@ async fn issue_1169_v3_base64_fill_value_masks_sentinel_and_preserves_zero() {
         }
     }
 
-    let arr_dir = store_path.join("var");
-    std::fs::create_dir_all(arr_dir.join("c/0")).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [10, 10],
-        "data_type": "float32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [10, 10]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "NaN",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["y", "x"],
-        "attributes": {
-            "_FillValue": "AAAAAICHw8A="
-        }
-    });
-    std::fs::write(arr_dir.join("zarr.json"), meta.to_string()).unwrap();
-    std::fs::write(arr_dir.join("c/0/0"), f32_le(&data)).unwrap();
+    ZarrFixtureBuilder::v3()
+        .coord_f64("x", &xs, json!({"axis": "X"}))
+        .coord_f64("y", &ys, json!({"axis": "Y"}))
+        .array_meta(
+            "var",
+            &[10, 10],
+            &[10, 10],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"_FillValue": "AAAAAICHw8A="}),
+        )
+        .chunk("var", &[0, 0], f32_le(&data))
+        .write_to_dir(&store_path);
 
     let eng = test_engine();
     let url = format!("file://{}", store_path.display());
@@ -310,28 +234,20 @@ async fn issue_1169_v3_base64_fill_value_masks_sentinel_and_preserves_zero() {
 async fn issue_1169_undecodable_fill_value_attribute_fails_loudly() {
     let dir = TempDir::new("zarr_1169_bad_fill");
     let store_path = dir.path().join("v3_bad_fill.zarr");
-    write_zarr_v3_group(&store_path, json!({}));
-    write_zarr_v3_coord_f64(&store_path, "x", "X", &[0.5, 1.5], None);
-    write_zarr_v3_coord_f64(&store_path, "y", "Y", &[1.5, 0.5], None);
-
-    let arr_dir = store_path.join("broken");
-    std::fs::create_dir_all(arr_dir.join("c/0")).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [2, 2],
-        "data_type": "float32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": "NaN",
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "dimension_names": ["y", "x"],
-        "attributes": {
-            "_FillValue": "not-valid-base64!"
-        }
-    });
-    std::fs::write(arr_dir.join("zarr.json"), meta.to_string()).unwrap();
-    std::fs::write(arr_dir.join("c/0/0"), f32_le(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    ZarrFixtureBuilder::v3()
+        .coord_f64("x", &[0.5, 1.5], json!({"axis": "X"}))
+        .coord_f64("y", &[1.5, 0.5], json!({"axis": "Y"}))
+        .array_meta(
+            "broken",
+            &[2, 2],
+            &[2, 2],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"_FillValue": "not-valid-base64!"}),
+        )
+        .chunk("broken", &[0, 0], f32_le(&[1.0, 2.0, 3.0, 4.0]))
+        .write_to_dir(&store_path);
 
     let eng = test_engine();
     let url = format!("file://{}", store_path.display());
