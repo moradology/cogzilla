@@ -415,9 +415,13 @@ impl<'a> FbTable<'a> {
 ///
 /// Follows the FlatGeobuf `PackedRTree::generateLevelBounds` specification (`do { ... } while (n > 1)`),
 /// which always emits at least two levels (a root level and a leaf level) even when `num_items == 1`.
-pub fn packed_rtree_level_bounds(num_items: u64, node_size: u16) -> Vec<(u64, u64)> {
+/// Errors when the total node count overflows `u64` (a header claiming close to `u64::MAX` features).
+pub fn packed_rtree_level_bounds(
+    num_items: u64,
+    node_size: u16,
+) -> Result<Vec<(u64, u64)>, IoError> {
     if num_items == 0 || node_size == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let b = u64::from(node_size.max(2));
     let mut counts = Vec::new();
@@ -434,10 +438,13 @@ pub fn packed_rtree_level_bounds(num_items: u64, node_size: u16) -> Vec<(u64, u6
     let mut bounds = Vec::with_capacity(counts.len());
     let mut off = 0u64;
     for c in counts {
-        bounds.push((off, off + c));
-        off += c;
+        let end = off
+            .checked_add(c)
+            .ok_or_else(|| IoError::InvalidZone("FlatGeobuf tree size overflow".into()))?;
+        bounds.push((off, end));
+        off = end;
     }
-    bounds
+    Ok(bounds)
 }
 
 fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, IoError> {
@@ -480,7 +487,7 @@ fn parse_header_bytes(
         None
     };
 
-    let tree_nodes = packed_rtree_level_bounds(features_count, index_node_size)
+    let tree_nodes = packed_rtree_level_bounds(features_count, index_node_size)?
         .last()
         .map_or(0u64, |&(_, end)| end);
     let features_offset = index_offset
@@ -1231,7 +1238,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
 
         let n_feats = self.header.features_count;
         if self.header.index_node_size > 0 && n_feats > 0 {
-            let levels = packed_rtree_level_bounds(n_feats, self.header.index_node_size);
+            let levels = packed_rtree_level_bounds(n_feats, self.header.index_node_size)?;
             let b = u64::from(self.header.index_node_size.max(2));
             let leaf_lvl = levels.len() - 1;
             let (_leaves_start, leaves_end) = levels[leaf_lvl];
@@ -1606,7 +1613,8 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         }
                         None => *offset + 1024 * 1024,
                     };
-                    let buf = self.reader.read_range(*offset, end).await?;
+                    let window_start = *offset;
+                    let buf = self.reader.read_range(window_start, end).await?;
                     if buf.is_empty() {
                         break;
                     }
@@ -1673,7 +1681,9 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                             break;
                         }
                     }
-                    if !advanced_any || (buf.len() as u64) < (end - *offset + pos as u64) {
+                    // A short read means EOF. Compare against the window start: an oversized
+                    // feature read past `end` moves `*offset` beyond it.
+                    if !advanced_any || (buf.len() as u64) < end - window_start {
                         break;
                     }
                 }
@@ -2198,7 +2208,8 @@ pub mod test_fgb_builder {
         out.extend_from_slice(&hdr_buf);
 
         if index_node_size > 0 && !encoded_feats.is_empty() {
-            let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size);
+            let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size)
+                .expect("test tree fits in u64");
             let b = usize::from(index_node_size.max(2));
             let Some(&(leaf_start, total_nodes_u64)) = levels.last() else {
                 unreachable!("packed_rtree_level_bounds is non-empty for non-empty features");
@@ -2320,24 +2331,25 @@ mod tests {
 
     #[test]
     fn packed_rtree_level_bounds_matches_fgb_spec() {
-        assert_eq!(packed_rtree_level_bounds(0, 16), vec![]);
-        assert_eq!(packed_rtree_level_bounds(1, 0), vec![]);
+        assert_eq!(packed_rtree_level_bounds(0, 16).unwrap(), vec![]);
+        assert_eq!(packed_rtree_level_bounds(1, 0).unwrap(), vec![]);
         // Single-feature tree still has a root level and a leaf level (2 nodes = 80 bytes).
-        assert_eq!(packed_rtree_level_bounds(1, 16), vec![(0, 1), (1, 2)]);
-        assert_eq!(packed_rtree_level_bounds(2, 16), vec![(0, 1), (1, 3)]);
-        assert_eq!(packed_rtree_level_bounds(16, 16), vec![(0, 1), (1, 17)]);
+        assert_eq!(packed_rtree_level_bounds(1, 16).unwrap(), vec![(0, 1), (1, 2)]);
+        assert_eq!(packed_rtree_level_bounds(2, 16).unwrap(), vec![(0, 1), (1, 3)]);
+        assert_eq!(packed_rtree_level_bounds(16, 16).unwrap(), vec![(0, 1), (1, 17)]);
         assert_eq!(
-            packed_rtree_level_bounds(17, 16),
+            packed_rtree_level_bounds(17, 16).unwrap(),
             vec![(0, 1), (1, 3), (3, 20)]
         );
         assert_eq!(
-            packed_rtree_level_bounds(256, 16),
+            packed_rtree_level_bounds(256, 16).unwrap(),
             vec![(0, 1), (1, 17), (17, 273)]
         );
         assert_eq!(
-            packed_rtree_level_bounds(257, 16),
+            packed_rtree_level_bounds(257, 16).unwrap(),
             vec![(0, 1), (1, 3), (3, 20), (20, 277)]
         );
+        assert!(packed_rtree_level_bounds(u64::MAX, 16).is_err());
     }
 
     #[tokio::test]
@@ -3607,7 +3619,7 @@ mod zones_unit_tests {
     fn packed_rtree_level_bounds_clamps_node_size_one_to_two() {
         // With node_size=1 clamped to b=2: 4 leaves -> 2 parents -> 1 root => 7 nodes total.
         assert_eq!(
-            packed_rtree_level_bounds(4, 1),
+            packed_rtree_level_bounds(4, 1).unwrap(),
             vec![(0, 1), (1, 3), (3, 7)]
         );
     }
@@ -4518,6 +4530,32 @@ mod fgb_stream_unit_tests {
         let batch = stream.next_batch().await.unwrap().unwrap();
         let ids: Vec<_> = batch.iter().map(|f| f.id.clone()).collect();
         assert_eq!(ids, vec![Some(ZoneValue::Int(10)), Some(ZoneValue::Int(30))]);
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fgb_source_unindexed_filtered_oversized_feature_keeps_streaming() {
+        // ~1.1 MB of ring coordinates: larger than the 1 MiB sequential read window, outside the bbox.
+        let (bbox, mut rings, props) = unit_square_feature(100.0, 0.0, 1, "big");
+        rings[0].splice(1..1, (1..70_000).map(|k| [100.0 + f64::from(k) / 70_000.0, 0.0]));
+        let feats = [
+            (bbox, rings, props),
+            unit_square_feature(0.0, 0.0, 2, "a"),
+            unit_square_feature(0.0, 0.0, 3, "b"),
+        ];
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
+        let store = MemoryByteStore::new();
+        store.insert("mem://oversized.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://oversized.fgb", 4 << 20)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query(Some([-1.0, -1.0, 2.0, 2.0]), Some("id"), 0)
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        let ids: Vec<_> = batch.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(ids, vec![Some(ZoneValue::Int(2)), Some(ZoneValue::Int(3))]);
         assert!(stream.next_batch().await.unwrap().is_none());
     }
 
