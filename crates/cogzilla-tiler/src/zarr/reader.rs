@@ -658,6 +658,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
         let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+        let grid = ValidatedGrid::try_new(&target_geobox)?;
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
         if matches!(
             product,
@@ -670,8 +672,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             #[cfg(not(target_arch = "wasm32"))]
             return self.render_vector_impl(geobox, plan, None).await;
         }
-        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
-        let grid = ValidatedGrid::try_new(&target_geobox)?;
         let north_up = grid.require_north_up("ZarrReader::render")?;
         let dst_bounds = north_up.bbox();
         let out_w = grid.width();
