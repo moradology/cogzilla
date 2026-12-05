@@ -8,9 +8,8 @@
 use crate::common;
 use bytes::BufMut;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiff::{IfdMeta, MaskIfdMeta, PlanarConfig, parse_cog};
 use common::{TempDir, get, test_engine};
 use hyper::StatusCode;
@@ -92,26 +91,16 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
 
     // 1. Exact #1158 reproducer: 2x2 int16 with [[-9999, 0], [25, 99]] and nodata = -9999.
     let i16_path = tmp.join("i16_2x2.tif");
-    let i16_spec = GeoTiffSpec {
-        width: 2,
-        height: 2,
-        bands: 1,
-        sample: GeoTiffSample::I16,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("-9999"),
-        bbox,
-        epsg: 4326,
-    };
     std::fs::write(
         &i16_path,
-        write_geotiff(&i16_spec, |buf| {
-            for v in [-9999i16, 0, 25, 99] {
-                buf.put_i16_le(v);
-            }
-        }),
+        GeoTiffBuilder::new(2, 2)
+            .bounds(bbox)
+            .nodata(Some(-9999.0))
+            .build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| {
+                for v in [-9999i16, 0, 25, 99] {
+                    buf.put_i16_le(v);
+                }
+            }),
     )
     .expect("write i16 fixture");
 
@@ -141,26 +130,16 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
 
     // 2. Float32 2x2 with [[-9999.0, 0.0], [25.5, 99.25]] and nodata = -9999.
     let f32_path = tmp.join("f32_2x2.tif");
-    let f32_spec = GeoTiffSpec {
-        width: 2,
-        height: 2,
-        bands: 1,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("-9999"),
-        bbox,
-        epsg: 4326,
-    };
     std::fs::write(
         &f32_path,
-        write_geotiff(&f32_spec, |buf| {
-            for v in [-9999.0f32, 0.0, 25.5, 99.25] {
-                buf.put_f32_le(v);
-            }
-        }),
+        GeoTiffBuilder::new(2, 2)
+            .bounds(bbox)
+            .nodata(Some(-9999.0))
+            .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+                for v in [-9999.0f32, 0.0, 25.5, 99.25] {
+                    buf.put_f32_le(v);
+                }
+            }),
     )
     .expect("write f32 fixture");
 
@@ -186,26 +165,16 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
 
     // 3. Float64 2x2 with [[-9999.0, 0.0], [25.125, 99.75]] and nodata = -9999.
     let f64_path = tmp.join("f64_2x2.tif");
-    let f64_spec = GeoTiffSpec {
-        width: 2,
-        height: 2,
-        bands: 1,
-        sample: GeoTiffSample::F64,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("-9999"),
-        bbox,
-        epsg: 4326,
-    };
     std::fs::write(
         &f64_path,
-        write_geotiff(&f64_spec, |buf| {
-            for v in [-9999.0f64, 0.0, 25.125, 99.75] {
-                buf.put_f64_le(v);
-            }
-        }),
+        GeoTiffBuilder::new(2, 2)
+            .bounds(bbox)
+            .nodata(Some(-9999.0))
+            .build_raw(1, GeoTiffSample::F64, GeoTiffLayout::Chunky, |buf| {
+                for v in [-9999.0f64, 0.0, 25.125, 99.75] {
+                    buf.put_f64_le(v);
+                }
+            }),
     )
     .expect("write f64 fixture");
 
@@ -231,22 +200,14 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
 
     // 4. Positive controls: uint8 and uint16 keep ExtraSamples = 2 alpha band.
     let u8_path = tmp.join("u8_2x2.tif");
-    let u8_spec = GeoTiffSpec {
-        width: 2,
-        height: 2,
-        bands: 1,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("255"),
-        bbox,
-        epsg: 4326,
-    };
     std::fs::write(
         &u8_path,
-        write_geotiff(&u8_spec, |buf| buf.put_slice(&[255u8, 0, 25, 99])),
+        GeoTiffBuilder::new(2, 2)
+            .bounds(bbox)
+            .nodata(Some(255.0))
+            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                buf.put_slice(&[255u8, 0, 25, 99]);
+            }),
     )
     .expect("write u8 fixture");
     let resp_u8 = get(
@@ -273,28 +234,19 @@ async fn cog_bbox_int16_tiled_overviews_with_return_mask_emits_overview_mask_ifd
     let engine = test_engine();
 
     let src_path = tmp.join("i16_32x32.tif");
-    let spec = GeoTiffSpec {
-        width: 32,
-        height: 32,
-        bands: 1,
-        sample: GeoTiffSample::I16,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("-9999"),
-        bbox,
-        epsg: 3857,
-    };
     std::fs::write(
         &src_path,
-        write_geotiff(&spec, |buf| {
-            for _y in 0..32 {
-                for x in 0..32 {
-                    buf.put_i16_le(if x < 17 { 200 } else { -9999 });
+        GeoTiffBuilder::new(32, 32)
+            .bounds(bbox)
+            .epsg(3857)
+            .nodata(Some(-9999.0))
+            .build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| {
+                for _y in 0..32 {
+                    for x in 0..32 {
+                        buf.put_i16_le(if x < 17 { 200 } else { -9999 });
+                    }
                 }
-            }
-        }),
+            }),
     )
     .expect("write 32x32 i16 fixture");
 

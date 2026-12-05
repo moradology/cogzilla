@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::{
     CogReader, DatasetReader, DatasetStatsOpts, PointOpts, StatsOptions, TilerError, ZarrOpenOpts,
     ZarrReader,
@@ -78,62 +77,34 @@ fn assert_json_approx_eq(lhs: &Value, rhs: &Value, tol: f64, ctx: &str) {
 }
 
 fn write_f32_wgs84_cog_with_nodata(path: &Path) {
-    let w = 32u32;
-    let h = 32u32;
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 1,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("-9999"),
-        bbox: [10.0, 20.0, 14.0, 24.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for y in 0..h {
-            for x in 0..w {
-                let v: f32 = if x < 8 && y < 8 {
-                    -9999.0
-                } else {
-                    10.0 + (x as f32) * 2.5 + (y as f32) * 1.25
-                };
-                buf.extend_from_slice(&v.to_le_bytes());
+    let bytes = GeoTiffBuilder::new(32, 32)
+        .bounds([10.0, 20.0, 14.0, 24.0])
+        .nodata(Some(-9999.0))
+        .build_f32_fn(1, |_, x, y| {
+            if x < 8 && y < 8 {
+                -9999.0
+            } else {
+                10.0 + (x as f32) * 2.5 + (y as f32) * 1.25
             }
-        }
-    });
+        });
     fs::write(path, bytes).unwrap();
 }
 
 fn write_rgb_3857_cog(path: &Path, bbox: [f64; 4]) {
-    let w = 16u32;
-    let h = 16u32;
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 3,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[],
-        nodata: None,
-        bbox,
-        epsg: 3857,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for y in 0..h {
-            for x in 0..w {
-                let r = (20 + x * 10) as u8;
-                let g = (40 + y * 12) as u8;
-                let b = (60 + ((x + y) * 5)) as u8;
-                buf.extend_from_slice(&[r, g, b]);
+    let bytes = GeoTiffBuilder::new(16, 16)
+        .bounds(bbox)
+        .epsg(3857)
+        .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    buf.extend_from_slice(&[
+                        (20 + x * 10) as u8,
+                        (40 + y * 12) as u8,
+                        (60 + ((x + y) * 5)) as u8,
+                    ]);
+                }
             }
-        }
-    });
+        });
     fs::write(path, bytes).unwrap();
 }
 
