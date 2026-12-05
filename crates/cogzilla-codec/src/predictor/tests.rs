@@ -79,8 +79,8 @@ fn prefix_sum_stride3_neon_matches_scalar() {
         let mut a = input.clone();
         let mut b = input;
         prefix_sum_scalar(&mut a, 3);
-        // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride3_neon` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride3_neon(&mut b) };
+        // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride3_simd` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride3_simd(&mut b) };
         assert_eq!(a, b, "mismatch for len={len}");
     }
 }
@@ -98,8 +98,8 @@ fn prefix_sum_stride3_avx2_matches_scalar() {
         let mut a = input.clone();
         let mut b = input;
         prefix_sum_scalar(&mut a, 3);
-        // SAFETY: AVX2 availability verified above; `prefix_sum_stride3_avx2` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride3_avx2(&mut b) };
+        // SAFETY: AVX2 availability verified above; `prefix_sum_stride3_simd` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride3_simd(&mut b) };
         assert_eq!(a, b, "mismatch for len={len}");
     }
 }
@@ -786,8 +786,8 @@ fn prefix_sum_stride1_neon_matches_scalar() {
         let mut a = input.clone();
         let mut b = input;
         prefix_sum_scalar(&mut a, 1);
-        // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride1_neon` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride1_neon(&mut b) };
+        // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride1_simd` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride1_simd(&mut b) };
         assert_eq!(a, b, "prefix_sum_stride1_neon mismatch for len={len}");
     }
 }
@@ -807,8 +807,8 @@ fn prefix_sum_stride1_avx2_matches_scalar() {
         let mut a = input.clone();
         let mut b = input;
         prefix_sum_scalar(&mut a, 1);
-        // SAFETY: AVX2 availability verified above; `prefix_sum_stride1_avx2` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride1_avx2(&mut b) };
+        // SAFETY: AVX2 availability verified above; `prefix_sum_stride1_simd` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride1_simd(&mut b) };
         assert_eq!(a, b, "prefix_sum_stride1_avx2 mismatch for len={len}");
     }
 }
