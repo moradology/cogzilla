@@ -1776,26 +1776,17 @@ mod crs_state_tests {
 mod pruning_evidence_tests {
     use super::*;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
+    use cogzilla_parquet::fixture::{
+        FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+    };
     use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
-        write_geoparquet,
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        encode_wkb_bbox_polygon, encode_wkb_point, write_geoparquet,
     };
     use cogzilla_parquet::{CompressionCodec, Encoding, Repetition};
 
     fn encode_wkb_rect(bb: [f64; 4]) -> Vec<u8> {
-        let [x0, y0, x1, y1] = bb;
-        let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
-        let mut b = Vec::with_capacity(13 + ring.len() * 16);
-        b.push(1u8);
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&1u32.to_le_bytes());
-        b.extend_from_slice(&(ring.len() as u32).to_le_bytes());
-        for [x, y] in ring {
-            b.extend_from_slice(&x.to_le_bytes());
-            b.extend_from_slice(&y.to_le_bytes());
-        }
-        b
+        encode_wkb_bbox_polygon(bb)
     }
 
     /// Build a custom GeoParquet file with per-row-group control over whether bbox stats are
@@ -1804,40 +1795,46 @@ mod pruning_evidence_tests {
         rows_per_rg: &[([f64; 4], [f64; 4], &str, bool)], // (bbox_col_val, geom_bb, id, emit_bbox_stats)
         undefined_column_orders: bool,
     ) -> Vec<u8> {
-        let mut file = Vec::from(*PARQUET_MAGIC);
-        struct ChunkMeta {
-            pt: PhysicalType,
-            path: Vec<&'static str>,
-            off: i64,
-            uncomp: usize,
-            comp: usize,
-            min_max: Option<(Vec<u8>, Vec<u8>)>,
-        }
-        let mut all_rgs = Vec::new();
+        let mut fb = ParquetFixtureBuilder::new();
+        let push_plain = |fb: &mut ParquetFixtureBuilder,
+                          chunks: &mut Vec<FixtureChunk>,
+                          pt: PhysicalType,
+                          path: &[&str],
+                          raw: &[u8],
+                          min_max: Option<(Vec<u8>, Vec<u8>)>| {
+            let (pg, uncomp, comp) = cogzilla_parquet::writer::wrap_data_page_v1(
+                raw.len(),
+                raw,
+                1,
+                Encoding::Plain,
+            );
+            let offset = fb.write_page_bytes(&pg);
+            let (min_value, max_value) = match min_max {
+                Some((mn, mx)) => (Some(mn), Some(mx)),
+                None => (None, None),
+            };
+            chunks.push(FixtureChunk {
+                pt,
+                path: path.iter().map(|s| (*s).to_string()).collect(),
+                codec: CompressionCodec::Uncompressed,
+                encoding: Encoding::Plain,
+                offset,
+                uncomp,
+                comp,
+                num_values: 1,
+                min_value,
+                max_value,
+                null_count: Some(0),
+            });
+        };
         for &(bbox_val, geom_bb, id, emit_stats) in rows_per_rg {
+            let rg_start = fb.len();
             let mut chunks = Vec::new();
-            // 0: geometry
             let wkb = encode_wkb_rect(geom_bb);
             let mut graw = Vec::with_capacity(4 + wkb.len());
             graw.extend_from_slice(&(wkb.len() as u32).to_le_bytes());
             graw.extend_from_slice(&wkb);
-            let goff = file.len() as i64;
-            let (gpg, gu, gc) = cogzilla_parquet::writer::wrap_data_page_v1(
-                graw.len(),
-                &graw,
-                1,
-                Encoding::Plain,
-            );
-            file.extend_from_slice(&gpg);
-            chunks.push(ChunkMeta {
-                pt: PhysicalType::ByteArray,
-                path: vec!["geometry"],
-                off: goff,
-                uncomp: gu,
-                comp: gc,
-                min_max: None,
-            });
-            // 1..=4: bbox.{xmin, ymin, xmax, ymax}
+            push_plain(&mut fb, &mut chunks, PhysicalType::ByteArray, &["geometry"], &graw, None);
             for (name, v) in [
                 ("xmin", bbox_val[0]),
                 ("ymin", bbox_val[1]),
@@ -1845,152 +1842,39 @@ mod pruning_evidence_tests {
                 ("ymax", bbox_val[3]),
             ] {
                 let raw = v.to_le_bytes();
-                let off = file.len() as i64;
-                let (pg, u, c) = cogzilla_parquet::writer::wrap_data_page_v1(
-                    raw.len(),
-                    &raw,
-                    1,
-                    Encoding::Plain,
-                );
-                file.extend_from_slice(&pg);
-                chunks.push(ChunkMeta {
-                    pt: PhysicalType::Double,
-                    path: vec!["bbox", name],
-                    off,
-                    uncomp: u,
-                    comp: c,
-                    min_max: emit_stats.then(|| (raw.to_vec(), raw.to_vec())),
-                });
+                let mm = emit_stats.then(|| (raw.to_vec(), raw.to_vec()));
+                push_plain(&mut fb, &mut chunks, PhysicalType::Double, &["bbox", name], &raw, mm);
             }
-            // 5: id
             let mut iraw = Vec::with_capacity(4 + id.len());
             iraw.extend_from_slice(&(id.len() as u32).to_le_bytes());
             iraw.extend_from_slice(id.as_bytes());
-            let ioff = file.len() as i64;
-            let (ipg, iu, ic) = cogzilla_parquet::writer::wrap_data_page_v1(
-                iraw.len(),
-                &iraw,
-                1,
-                Encoding::Plain,
-            );
-            file.extend_from_slice(&ipg);
-            chunks.push(ChunkMeta {
-                pt: PhysicalType::ByteArray,
-                path: vec!["id"],
-                off: ioff,
-                uncomp: iu,
-                comp: ic,
-                min_max: None,
-            });
-            all_rgs.push(chunks);
+            push_plain(&mut fb, &mut chunks, PhysicalType::ByteArray, &["id"], &iraw, None);
+            fb.push_row_group(rg_start, 1, 128, chunks);
         }
-
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0i16;
-        fmd.write_i32_field(&mut fl, 1, 2);
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        // root(3: geometry, bbox, id), geometry, bbox(4), xmin, ymin, xmax, ymax, id -> 8 elements
-        fmd.write_list_header(CompactType::Struct, 8);
-        let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
-            let mut l = 0i16;
-            w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-            w.write_str_field(&mut l, 4, name);
-            w.write_i32_field(&mut l, 5, kids);
-            w.write_stop();
-        };
-        let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
-            let mut l = 0i16;
-            w.write_i32_field(&mut l, 1, pt as i32);
-            w.write_i32_field(&mut l, 3, Repetition::Required as i32);
-            w.write_str_field(&mut l, 4, name);
-            w.write_stop();
-        };
-        write_group(&mut fmd, "schema", 3);
-        write_leaf(&mut fmd, "geometry", PhysicalType::ByteArray);
-        write_group(&mut fmd, "bbox", 4);
-        write_leaf(&mut fmd, "xmin", PhysicalType::Double);
-        write_leaf(&mut fmd, "ymin", PhysicalType::Double);
-        write_leaf(&mut fmd, "xmax", PhysicalType::Double);
-        write_leaf(&mut fmd, "ymax", PhysicalType::Double);
-        write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
-
-        fmd.write_i64_field(&mut fl, 3, rows_per_rg.len() as i64);
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, all_rgs.len());
-        for rg_chunks in &all_rgs {
-            let mut rl = 0i16;
-            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, rg_chunks.len());
-            for ch in rg_chunks {
-                let mut cc = 0i16;
-                fmd.write_i64_field(&mut cc, 2, ch.off);
-                fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-                let mut cm = 0i16;
-                fmd.write_i32_field(&mut cm, 1, ch.pt as i32);
-                fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                fmd.write_list_header(CompactType::I32, 1);
-                fmd.write_i32(Encoding::Plain as i32);
-                fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-                fmd.write_list_header(CompactType::Binary, ch.path.len());
-                for seg in &ch.path {
-                    fmd.write_binary(seg.as_bytes());
-                }
-                fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
-                fmd.write_i64_field(&mut cm, 5, 1);
-                fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
-                fmd.write_i64_field(&mut cm, 7, ch.comp as i64);
-                fmd.write_i64_field(&mut cm, 9, ch.off);
-                if let Some((mn, mx)) = &ch.min_max {
-                    fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                    let mut st = 0i16;
-                    fmd.write_i64_field(&mut st, 3, 0);
-                    fmd.write_binary_field(&mut st, 5, mx);
-                    fmd.write_binary_field(&mut st, 6, mn);
-                    if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double) {
-                        fmd.write_i64_field(&mut st, 9, 0);
-                    }
-                    fmd.write_stop();
-                }
-                fmd.write_stop();
-                fmd.write_stop();
-            }
-            fmd.write_i64_field(&mut rl, 2, 128);
-            fmd.write_i64_field(&mut rl, 3, 1);
-            fmd.write_stop();
-        }
-
+        fb.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 3),
+            FixtureSchema::leaf("geometry", PhysicalType::ByteArray, Repetition::Required),
+            FixtureSchema::group("bbox", Repetition::Required, 4),
+            FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
+            FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
+        ]);
         // GeoParquet metadata intentionally omits file-level "bbox"
-        let geo_json = serde_json::json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"]
-                }
-            }
-        });
-        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut kl = 0i16;
-        fmd.write_str_field(&mut kl, 1, "geo");
-        fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
-        fmd.write_stop();
-
+        fb.add_kv(
+            "geo",
+            serde_json::json!({
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": { "geometry": { "encoding": "WKB", "geometry_types": ["Polygon"] } }
+            })
+            .to_string(),
+        );
         if undefined_column_orders {
-            // Field 7: column_orders (list<ColumnOrder>), 6 leaves -> empty union structs = Undefined
-            fmd.write_field_hdr(&mut fl, 7, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, 6);
-            for _ in 0..6 {
-                fmd.write_stop();
-            }
+            fb.set_column_orders(FixtureColumnOrders::Undefined(6));
         }
-        fmd.write_stop();
-
-        file.extend_from_slice(&fmd.buf);
-        file.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-        file.extend_from_slice(PARQUET_MAGIC);
-        file
+        fb.finish().0
     }
 
     async fn drain_ids(mut stream: GeoparquetFeatureStream<MemoryByteStore>) -> Vec<String> {
