@@ -8,10 +8,12 @@ use super::{
     BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64, finalize_stats,
     prefix_sum_scalar, validate_tile_buf,
 };
-#[cfg(target_arch = "x86_64")]
-use super::{prefix_sum_stride1_avx2, prefix_sum_stride3_avx2};
-#[cfg(target_arch = "aarch64")]
-use super::{prefix_sum_stride1_neon, prefix_sum_stride3_neon};
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+use super::{prefix_sum_stride1_simd, prefix_sum_stride3_simd};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
@@ -47,265 +49,26 @@ struct Rgb3F32Stats<'a> {
     max_val: &'a mut [f32; 3],
 }
 
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy)]
-struct NeonNodataCfg {
-    has_finite_nd: bool,
-    v_nd: std::arch::aarch64::float32x4_t,
-    v_nan: std::arch::aarch64::float32x4_t,
-}
-
-#[cfg(target_arch = "aarch64")]
-struct NeonStatsAcc<'a> {
-    v_min: &'a mut std::arch::aarch64::float32x4_t,
-    v_max: &'a mut std::arch::aarch64::float32x4_t,
-    v_any_valid: &'a mut std::arch::aarch64::uint32x4_t,
-    v_any_nodata: &'a mut std::arch::aarch64::uint32x4_t,
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use super::{prefix_sum_stride1_wasm, prefix_sum_stride3_wasm};
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn transpose_and_store_16_f32_wasm(
-    bytes: [core::arch::wasm32::v128; 4], // [LSB (p3), byte 1 (p2), byte 2 (p1), MSB (p0)]
-    dst_f32: *mut f32,
-    has_finite_nd: bool,
-    v_nd: core::arch::wasm32::v128,
-    v_nan: core::arch::wasm32::v128,
-    v_min: &mut core::arch::wasm32::v128,
-    v_max: &mut core::arch::wasm32::v128,
-    v_any_valid: &mut core::arch::wasm32::v128,
-    v_any_nodata: &mut core::arch::wasm32::v128,
-) {
-    use core::arch::wasm32::*;
-    let [b0, b1, b2, b3] = bytes;
-    // SAFETY: `simd128` enabled and caller guarantees 16 writable `f32`s at `dst_f32`.
-    unsafe {
-        let lo01 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b0, b1);
-        let hi01 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(b0, b1);
-        let lo23 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b2, b3);
-        let hi23 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(b2, b3);
-
-        let mut f0 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(lo01, lo23);
-        let mut f1 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(lo01, lo23);
-        let mut f2 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(hi01, hi23);
-        let mut f3 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(hi01, hi23);
-
-        macro_rules! proc_v {
-            ($fv:expr) => {{
-                let not_nan = f32x4_eq($fv, $fv);
-                let valid = if has_finite_nd {
-                    v128_andnot(not_nan, f32x4_eq($fv, v_nd))
-                } else {
-                    not_nan
-                };
-                *v_any_valid = v128_or(*v_any_valid, valid);
-                *v_any_nodata = v128_or(*v_any_nodata, v128_not(valid));
-                if has_finite_nd {
-                    $fv = v128_bitselect($fv, v_nan, valid);
-                }
-                *v_min = f32x4_pmin(*v_min, $fv);
-                *v_max = f32x4_pmax(*v_max, $fv);
-            }};
-        }
-
-        proc_v!(f0);
-        proc_v!(f1);
-        proc_v!(f2);
-        proc_v!(f3);
-
-        v128_store(dst_f32 as *mut v128, f0);
-        v128_store(dst_f32.add(4) as *mut v128, f1);
-        v128_store(dst_f32.add(8) as *mut v128, f2);
-        v128_store(dst_f32.add(12) as *mut v128, f3);
-    }
-}
-
-/// Hardware-accelerated 1-band Predictor-3 byte-unshuffle on WASM `simd128`.
+/// Portable SIMD 1-band Predictor-3 byte-unshuffle across NEON (16-wide), AVX2 (32-wide),
+/// and WASM `simd128` (16-wide).
 ///
 /// # Safety
-/// Must be called on `wasm32` with `simd128` enabled; `p0..p3` each have length `>= dst.len()`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-unsafe fn unshuffle_row_stride1_wasm(
-    planes: [&[u8]; 4],
-    dst: &mut [f32],
-    finite_nodata: Option<f32>,
-    stats: BandF32Stats<'_>,
-) {
-    use core::arch::wasm32::*;
-    let [p0, p1, p2, p3] = planes;
-    let BandF32Stats {
-        any_valid,
-        any_nodata,
-        min_val,
-        max_val,
-    } = stats;
-    let n = dst.len();
-    let mut i = 0usize;
-
-    let mut v_min = f32x4_splat(f32::INFINITY);
-    let mut v_max = f32x4_splat(f32::NEG_INFINITY);
-    let mut v_any_valid = u32x4_splat(0);
-    let mut v_any_nodata = u32x4_splat(0);
-    let v_nan = f32x4_splat(f32::NAN);
-    let has_finite_nd = finite_nodata.is_some();
-    let v_nd = f32x4_splat(finite_nodata.unwrap_or(0.0));
-
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n == dst.len()` and `p0..p3` each have `>= n` bytes.
-        unsafe {
-            let b0 = v128_load(p3.as_ptr().add(i) as *const v128);
-            let b1 = v128_load(p2.as_ptr().add(i) as *const v128);
-            let b2 = v128_load(p1.as_ptr().add(i) as *const v128);
-            let b3 = v128_load(p0.as_ptr().add(i) as *const v128);
-            transpose_and_store_16_f32_wasm(
-                [b0, b1, b2, b3],
-                dst.as_mut_ptr().add(i),
-                has_finite_nd,
-                v_nd,
-                v_nan,
-                &mut v_min,
-                &mut v_max,
-                &mut v_any_valid,
-                &mut v_any_nodata,
-            );
-        }
-        i += 16;
-    }
-
-    if v128_any_true(v_any_valid) {
-        *any_valid = true;
-        let mn = f32x4_extract_lane::<0>(v_min)
-            .min(f32x4_extract_lane::<1>(v_min))
-            .min(f32x4_extract_lane::<2>(v_min))
-            .min(f32x4_extract_lane::<3>(v_min));
-        let mx = f32x4_extract_lane::<0>(v_max)
-            .max(f32x4_extract_lane::<1>(v_max))
-            .max(f32x4_extract_lane::<2>(v_max))
-            .max(f32x4_extract_lane::<3>(v_max));
-        if mn < *min_val {
-            *min_val = mn;
-        }
-        if mx > *max_val {
-            *max_val = mx;
-        }
-    }
-    if v128_any_true(v_any_nodata) {
-        *any_nodata = true;
-    }
-
-    while i < n {
-        let raw = f32::from_le_bytes([p3[i], p2[i], p1[i], p0[i]]);
-        let (v, is_nd) = check_val(raw, finite_nodata);
-        dst[i] = v;
-        if is_nd {
-            *any_nodata = true;
-        } else {
-            *any_valid = true;
-            if v < *min_val {
-                *min_val = v;
-            }
-            if v > *max_val {
-                *max_val = v;
-            }
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn transpose_and_store_16_f32_neon(
-    bytes: [std::arch::aarch64::uint8x16_t; 4], // [LSB (p3), byte 1 (p2), byte 2 (p1), MSB (p0)]
-    dst_f32: *mut f32,
-    nd: NeonNodataCfg,
-    acc: NeonStatsAcc<'_>,
-) {
-    let [b0, b1, b2, b3] = bytes;
-    let NeonNodataCfg {
-        has_finite_nd,
-        v_nd,
-        v_nan,
-    } = nd;
-    let NeonStatsAcc {
-        v_min,
-        v_max,
-        v_any_valid,
-        v_any_nodata,
-    } = acc;
-    use std::arch::aarch64::*;
-    // SAFETY: NEON is mandatory on `aarch64`, and caller guarantees 16 writable `f32`s at `dst_f32`;
-    // `vst1q_f32` accepts unaligned pointers on AArch64.
-    unsafe {
-        let lo01 = vzip1q_u8(b0, b1);
-        let hi01 = vzip2q_u8(b0, b1);
-        let lo23 = vzip1q_u8(b2, b3);
-        let hi23 = vzip2q_u8(b2, b3);
-
-        let mut f0 = vreinterpretq_f32_u16(vzip1q_u16(
-            vreinterpretq_u16_u8(lo01),
-            vreinterpretq_u16_u8(lo23),
-        ));
-        let mut f1 = vreinterpretq_f32_u16(vzip2q_u16(
-            vreinterpretq_u16_u8(lo01),
-            vreinterpretq_u16_u8(lo23),
-        ));
-        let mut f2 = vreinterpretq_f32_u16(vzip1q_u16(
-            vreinterpretq_u16_u8(hi01),
-            vreinterpretq_u16_u8(hi23),
-        ));
-        let mut f3 = vreinterpretq_f32_u16(vzip2q_u16(
-            vreinterpretq_u16_u8(hi01),
-            vreinterpretq_u16_u8(hi23),
-        ));
-
-        macro_rules! proc_v {
-            ($fv:expr) => {{
-                let not_nan = vceqq_f32($fv, $fv);
-                let valid = if has_finite_nd {
-                    vbicq_u32(not_nan, vceqq_f32($fv, v_nd))
-                } else {
-                    not_nan
-                };
-                *v_any_valid = vorrq_u32(*v_any_valid, valid);
-                *v_any_nodata = vorrq_u32(*v_any_nodata, vmvnq_u32(valid));
-                if has_finite_nd {
-                    $fv = vbslq_f32(valid, $fv, v_nan);
-                }
-                *v_min = vminnmq_f32(*v_min, $fv);
-                *v_max = vmaxnmq_f32(*v_max, $fv);
-            }};
-        }
-
-        proc_v!(f0);
-        proc_v!(f1);
-        proc_v!(f2);
-        proc_v!(f3);
-
-        vst1q_f32(dst_f32, f0);
-        vst1q_f32(dst_f32.add(4), f1);
-        vst1q_f32(dst_f32.add(8), f2);
-        vst1q_f32(dst_f32.add(12), f3);
-    }
-}
-
-/// Hardware-accelerated 1-band Predictor-3 byte-unshuffle on ARM64 NEON.
-///
-/// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure
+/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`. Caller must ensure
 /// `p0..p3` each have length `>= dst.len()`.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn unshuffle_row_stride1_neon(
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+unsafe fn unshuffle_row_stride1_simd(
     planes: [&[u8]; 4],
     dst: &mut [f32],
     finite_nodata: Option<f32>,
     stats: BandF32Stats<'_>,
 ) {
+    use super::simd_ops::decode;
     let [p0, p1, p2, p3] = planes;
     let BandF32Stats {
         any_valid,
@@ -313,68 +76,32 @@ unsafe fn unshuffle_row_stride1_neon(
         min_val,
         max_val,
     } = stats;
-    use std::arch::aarch64::*;
     let n = dst.len();
     let mut i = 0usize;
 
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let mut v_min = unsafe { vdupq_n_f32(f32::INFINITY) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut v_max = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut v_any_valid = unsafe { vdupq_n_u32(0) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let mut v_any_nodata = unsafe { vdupq_n_u32(0) };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let v_nan = unsafe { vdupq_n_f32(f32::NAN) };
-    let has_finite_nd = finite_nodata.is_some();
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let v_nd = unsafe { vdupq_n_f32(finite_nodata.unwrap_or(0.0)) };
+    // SAFETY: Caller guarantees target SIMD availability.
+    let mut st = unsafe { decode::f32_stats_init(finite_nodata) };
 
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n == dst.len()` and caller guarantees `p0..p3` each have `>= n` bytes,
-        // so 16 readable bytes exist at `p*.as_ptr().add(i)` and 16 writable `f32`s at `dst.as_mut_ptr().add(i)`.
+    while i + decode::P3_STRIDE1_LANES <= n {
+        // SAFETY: `i + P3_STRIDE1_LANES <= n == dst.len()` and caller guarantees `p0..p3`
+        // each have `>= n` bytes.
         unsafe {
-            let b0 = vld1q_u8(p3.as_ptr().add(i));
-            let b1 = vld1q_u8(p2.as_ptr().add(i));
-            let b2 = vld1q_u8(p1.as_ptr().add(i));
-            let b3 = vld1q_u8(p0.as_ptr().add(i));
-            transpose_and_store_16_f32_neon(
-                [b0, b1, b2, b3],
+            decode::p3_unshuffle_stride1_chunk(
+                [
+                    p0.as_ptr().add(i),
+                    p1.as_ptr().add(i),
+                    p2.as_ptr().add(i),
+                    p3.as_ptr().add(i),
+                ],
                 dst.as_mut_ptr().add(i),
-                NeonNodataCfg {
-                    has_finite_nd,
-                    v_nd,
-                    v_nan,
-                },
-                NeonStatsAcc {
-                    v_min: &mut v_min,
-                    v_max: &mut v_max,
-                    v_any_valid: &mut v_any_valid,
-                    v_any_nodata: &mut v_any_nodata,
-                },
+                &mut st,
             );
         }
-        i += 16;
+        i += decode::P3_STRIDE1_LANES;
     }
 
-    // SAFETY: NEON is mandatory on `aarch64`; pure horizontal reduction intrinsics.
-    unsafe {
-        if vmaxvq_u32(v_any_valid) != 0 {
-            *any_valid = true;
-            let mn = vminnmvq_f32(v_min);
-            let mx = vmaxnmvq_f32(v_max);
-            if mn < *min_val {
-                *min_val = mn;
-            }
-            if mx > *max_val {
-                *max_val = mx;
-            }
-        }
-        if vmaxvq_u32(v_any_nodata) != 0 {
-            *any_nodata = true;
-        }
-    }
+    // SAFETY: Caller guarantees target SIMD availability.
+    unsafe { decode::f32_stats_reduce(&st, any_valid, any_nodata, min_val, max_val) };
 
     while i < n {
         let raw = f32::from_le_bytes([p3[i], p2[i], p1[i], p0[i]]);
@@ -395,20 +122,23 @@ unsafe fn unshuffle_row_stride1_neon(
     }
 }
 
-/// Hardware-accelerated 3-band chunky Predictor-3 unshuffle + planar deinterleave on ARM64 NEON
-/// using `vld3q_u8` (deinterleaves 16 RGB pixels / 48 floats / 192 bytes per iteration in registers!).
+/// Portable SIMD 3-band chunky Predictor-3 byte-unshuffle + planar deinterleave (16 RGB pixels /
+/// 48 floats / 192 bytes per iteration) across NEON (`vld3q_u8`) and AVX2 (`pshufb`).
 ///
 /// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure
-/// `p0..p3` each have `>= dst0.len() * 3` bytes and `dst1.len() >= dst0.len()`, `dst2.len() >= dst0.len()`.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn unshuffle_row_stride3_neon(
+/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`. Caller must ensure
+/// `p0..p3` each have `>= dst0.len() * 3` bytes and `dst1.len() >= dst0.len()`,
+/// `dst2.len() >= dst0.len()`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+unsafe fn unshuffle_row_stride3_simd(
     planes: [&[u8]; 4],
     dst: [&mut [f32]; 3],
     finite_nodata: Option<f32>,
     stats: &mut Rgb3F32Stats<'_>,
 ) {
+    use super::simd_ops::decode;
     let [p0, p1, p2, p3] = planes;
     let [dst0, dst1, dst2] = dst;
     let Rgb3F32Stats {
@@ -417,424 +147,45 @@ unsafe fn unshuffle_row_stride3_neon(
         min_val,
         max_val,
     } = stats;
-    use std::arch::aarch64::*;
     let w = dst0.len();
     let mut x = 0usize;
 
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let v_nan = unsafe { vdupq_n_f32(f32::NAN) };
-    let has_finite_nd = finite_nodata.is_some();
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-    let v_nd = unsafe { vdupq_n_f32(finite_nodata.unwrap_or(0.0)) };
-
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let mut v_min = unsafe { [vdupq_n_f32(f32::INFINITY); 3] };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let mut v_max = unsafe { [vdupq_n_f32(f32::NEG_INFINITY); 3] };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let mut v_av = unsafe { [vdupq_n_u32(0); 3] };
-    // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-    let mut v_an = unsafe { [vdupq_n_u32(0); 3] };
+    // SAFETY: Caller guarantees target SIMD availability.
+    let mut states = unsafe { [decode::f32_stats_init(finite_nodata); 3] };
 
     while x + 16 <= w {
         let byte_off = x * 3;
-        // SAFETY: `x + 16 <= w` guarantees `byte_off + 48 <= w * 3 <= p*.len()` for each plane
-        // and 16 writable `f32`s at `dst{0,1,2}.as_mut_ptr().add(x)`.
+        // SAFETY: `x + 16 <= w` guarantees `byte_off + 48 <= w * 3 <= p*.len()` and 16 writable
+        // `f32`s at `dst{0,1,2}.as_mut_ptr().add(x)`.
         unsafe {
-            // 4 hardware 3-way deinterleaving loads (48 bytes each)
-            let d3 = vld3q_u8(p3.as_ptr().add(byte_off));
-            let d2 = vld3q_u8(p2.as_ptr().add(byte_off));
-            let d1 = vld3q_u8(p1.as_ptr().add(byte_off));
-            let d0 = vld3q_u8(p0.as_ptr().add(byte_off));
-
-            let nd_cfg = NeonNodataCfg {
-                has_finite_nd,
-                v_nd,
-                v_nan,
-            };
-            transpose_and_store_16_f32_neon(
-                [d3.0, d2.0, d1.0, d0.0],
-                dst0.as_mut_ptr().add(x),
-                nd_cfg,
-                NeonStatsAcc {
-                    v_min: &mut v_min[0],
-                    v_max: &mut v_max[0],
-                    v_any_valid: &mut v_av[0],
-                    v_any_nodata: &mut v_an[0],
-                },
-            );
-            transpose_and_store_16_f32_neon(
-                [d3.1, d2.1, d1.1, d0.1],
-                dst1.as_mut_ptr().add(x),
-                nd_cfg,
-                NeonStatsAcc {
-                    v_min: &mut v_min[1],
-                    v_max: &mut v_max[1],
-                    v_any_valid: &mut v_av[1],
-                    v_any_nodata: &mut v_an[1],
-                },
-            );
-            transpose_and_store_16_f32_neon(
-                [d3.2, d2.2, d1.2, d0.2],
-                dst2.as_mut_ptr().add(x),
-                nd_cfg,
-                NeonStatsAcc {
-                    v_min: &mut v_min[2],
-                    v_max: &mut v_max[2],
-                    v_any_valid: &mut v_av[2],
-                    v_any_nodata: &mut v_an[2],
-                },
+            decode::p3_unshuffle_stride3_16(
+                [
+                    p0.as_ptr().add(byte_off),
+                    p1.as_ptr().add(byte_off),
+                    p2.as_ptr().add(byte_off),
+                    p3.as_ptr().add(byte_off),
+                ],
+                [
+                    dst0.as_mut_ptr().add(x),
+                    dst1.as_mut_ptr().add(x),
+                    dst2.as_mut_ptr().add(x),
+                ],
+                &mut states,
             );
         }
-        x += 16;
-    }
-
-    // SAFETY: NEON is mandatory on `aarch64`; pure horizontal reduction intrinsics.
-    unsafe {
-        for b in 0..3 {
-            if vmaxvq_u32(v_av[b]) != 0 {
-                any_valid[b] = true;
-                let mn = vminnmvq_f32(v_min[b]);
-                let mx = vmaxnmvq_f32(v_max[b]);
-                if mn < min_val[b] {
-                    min_val[b] = mn;
-                }
-                if mx > max_val[b] {
-                    max_val[b] = mx;
-                }
-            }
-            if vmaxvq_u32(v_an[b]) != 0 {
-                any_nodata[b] = true;
-            }
-        }
-    }
-
-    while x < w {
-        let base = x * 3;
-        for (b, dst) in [(0, &mut *dst0), (1, &mut *dst1), (2, &mut *dst2)] {
-            let idx = base + b;
-            let raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-            let (v, is_nd) = check_val(raw, finite_nodata);
-            dst[x] = v;
-            if is_nd {
-                any_nodata[b] = true;
-            } else {
-                any_valid[b] = true;
-                if v < min_val[b] {
-                    min_val[b] = v;
-                }
-                if v > max_val[b] {
-                    max_val[b] = v;
-                }
-            }
-        }
-        x += 1;
-    }
-}
-
-// ============================================================================
-// x86_64 AVX2 Unshuffle Kernels
-// ============================================================================
-
-/// Hardware-accelerated 1-band Predictor-3 byte-unshuffle on x86_64 AVX2.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `p0..p3` each have `>= dst.len()` bytes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unshuffle_row_stride1_avx2(
-    planes: [&[u8]; 4],
-    dst: &mut [f32],
-    finite_nodata: Option<f32>,
-    stats: BandF32Stats<'_>,
-) {
-    let [p0, p1, p2, p3] = planes;
-    let BandF32Stats {
-        any_valid,
-        any_nodata,
-        min_val,
-        max_val,
-    } = stats;
-    use std::arch::x86_64::*;
-    let n = dst.len();
-    let mut i = 0usize;
-
-    let mut v_min = _mm256_set1_ps(f32::INFINITY);
-    let mut v_max = _mm256_set1_ps(f32::NEG_INFINITY);
-    let mut v_any_valid = _mm256_setzero_ps();
-    let mut v_any_nodata = _mm256_setzero_ps();
-    let v_nan = _mm256_set1_ps(f32::NAN);
-    let has_finite_nd = finite_nodata.is_some();
-    let v_nd = _mm256_set1_ps(finite_nodata.unwrap_or(0.0));
-
-    while i + 32 <= n {
-        // SAFETY: `i + 32 <= n` and caller guarantees `p0..p3` each have `>= n` bytes,
-        // so 32 readable bytes exist at `p*.as_ptr().add(i)` with unaligned loads.
-        let (b0, b1, b2, b3) = unsafe {
-            (
-                _mm256_loadu_si256(p3.as_ptr().add(i) as *const __m256i),
-                _mm256_loadu_si256(p2.as_ptr().add(i) as *const __m256i),
-                _mm256_loadu_si256(p1.as_ptr().add(i) as *const __m256i),
-                _mm256_loadu_si256(p0.as_ptr().add(i) as *const __m256i),
-            )
-        };
-
-        // Permute lanes to keep linear order after in-lane AVX2 unpacks
-        let lo01 = _mm256_unpacklo_epi8(b0, b1);
-        let hi01 = _mm256_unpackhi_epi8(b0, b1);
-        let lo23 = _mm256_unpacklo_epi8(b2, b3);
-        let hi23 = _mm256_unpackhi_epi8(b2, b3);
-
-        let t0 = _mm256_unpacklo_epi16(lo01, lo23); // lanes: [0..3 | 16..19]
-        let t1 = _mm256_unpackhi_epi16(lo01, lo23); // lanes: [4..7 | 20..23]
-        let t2 = _mm256_unpacklo_epi16(hi01, hi23); // lanes: [8..11 | 24..27]
-        let t3 = _mm256_unpackhi_epi16(hi01, hi23); // lanes: [12..15 | 28..31]
-
-        let mut f0 = _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t0, t1)); // [0..7]
-        let mut f1 = _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t2, t3)); // [8..15]
-        let mut f2 = _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t0, t1)); // [16..23]
-        let mut f3 = _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t2, t3)); // [24..31]
-
-        macro_rules! proc_avx {
-            ($fv:expr) => {{
-                let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>($fv, $fv);
-                let valid = if has_finite_nd {
-                    _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>($fv, v_nd), not_nan)
-                } else {
-                    not_nan
-                };
-                v_any_valid = _mm256_or_ps(v_any_valid, valid);
-                v_any_nodata = _mm256_or_ps(
-                    v_any_nodata,
-                    _mm256_andnot_ps(valid, _mm256_castsi256_ps(_mm256_set1_epi32(-1))),
-                );
-                if has_finite_nd {
-                    $fv = _mm256_blendv_ps(v_nan, $fv, valid);
-                }
-                // Masked min/max preserving valid finite extrema
-                let mn_cand = _mm256_blendv_ps(v_min, $fv, valid);
-                let mx_cand = _mm256_blendv_ps(v_max, $fv, valid);
-                v_min = _mm256_min_ps(v_min, mn_cand);
-                v_max = _mm256_max_ps(v_max, mx_cand);
-            }};
-        }
-
-        proc_avx!(f0);
-        proc_avx!(f1);
-        proc_avx!(f2);
-        proc_avx!(f3);
-
-        // SAFETY: `i + 32 <= dst.len()` guarantees 32 writable `f32`s at `dst.as_mut_ptr().add(i)`
-        // with unaligned stores.
-        unsafe {
-            _mm256_storeu_ps(dst.as_mut_ptr().add(i), f0);
-            _mm256_storeu_ps(dst.as_mut_ptr().add(i + 8), f1);
-            _mm256_storeu_ps(dst.as_mut_ptr().add(i + 16), f2);
-            _mm256_storeu_ps(dst.as_mut_ptr().add(i + 24), f3);
-        }
-        i += 32;
-    }
-
-    if _mm256_movemask_ps(v_any_valid) != 0 {
-        *any_valid = true;
-        let mut mn_arr = [0.0f32; 8];
-        let mut mx_arr = [0.0f32; 8];
-        // SAFETY: `mn_arr` and `mx_arr` are 8-element `f32` stack arrays (32 bytes each).
-        unsafe {
-            _mm256_storeu_ps(mn_arr.as_mut_ptr(), v_min);
-            _mm256_storeu_ps(mx_arr.as_mut_ptr(), v_max);
-        }
-        for k in 0..8 {
-            if mn_arr[k] < *min_val {
-                *min_val = mn_arr[k];
-            }
-            if mx_arr[k] > *max_val {
-                *max_val = mx_arr[k];
-            }
-        }
-    }
-    if _mm256_movemask_ps(v_any_nodata) != 0 {
-        *any_nodata = true;
-    }
-
-    while i < n {
-        let raw = f32::from_le_bytes([p3[i], p2[i], p1[i], p0[i]]);
-        let (v, is_nd) = check_val(raw, finite_nodata);
-        dst[i] = v;
-        if is_nd {
-            *any_nodata = true;
-        } else {
-            *any_valid = true;
-            if v < *min_val {
-                *min_val = v;
-            }
-            if v > *max_val {
-                *max_val = v;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Hardware-accelerated 3-band chunky Predictor-3 unshuffle + planar deinterleave on x86_64 AVX2
-/// using `pshufb` 3-way deinterleave (16 RGB pixels / 48 floats / 192 bytes per iteration).
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `p0..p3` have `>= w * 3` bytes
-/// and `dst0..dst2` each have `>= w` elements (where `w = dst0.len()`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unshuffle_row_stride3_avx2(
-    planes: [&[u8]; 4],
-    dst: [&mut [f32]; 3],
-    finite_nodata: Option<f32>,
-    stats: &mut Rgb3F32Stats<'_>,
-) {
-    let [p0, p1, p2, p3] = planes;
-    let [dst0, dst1, dst2] = dst;
-    let Rgb3F32Stats {
-        any_valid,
-        any_nodata,
-        min_val,
-        max_val,
-    } = stats;
-    use std::arch::x86_64::*;
-    let w = dst0.len();
-    let mut x = 0usize;
-
-    let v_nan = _mm256_set1_ps(f32::NAN);
-    let has_finite_nd = finite_nodata.is_some();
-    let v_nd = _mm256_set1_ps(finite_nodata.unwrap_or(0.0));
-    let all_ones = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
-
-    let mut v_min = [_mm256_set1_ps(f32::INFINITY); 3];
-    let mut v_max = [_mm256_set1_ps(f32::NEG_INFINITY); 3];
-    let mut v_av = [_mm256_setzero_ps(); 3];
-    let mut v_an = [_mm256_setzero_ps(); 3];
-
-    // 3-way deinterleave masks for 48 bytes (a=0..15, b=16..31, c=32..47) -> 16 bytes per band
-    let r_a = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let r_b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
-    let r_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
-
-    let g_a = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let g_b = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1);
-    let g_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14);
-
-    let b_a = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    let b_b = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1);
-    let b_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
-
-    macro_rules! deinterleave_plane {
-        ($ptr:expr) => {{
-            let p = $ptr;
-            // SAFETY: `x + 16 <= w` guarantees `byte_off + 48 <= w * 3 <= p*.len()`, so 48 readable bytes exist at `p`.
-            let (a, b, c) = unsafe {
-                (
-                    _mm_loadu_si128(p as *const __m128i),
-                    _mm_loadu_si128(p.add(16) as *const __m128i),
-                    _mm_loadu_si128(p.add(32) as *const __m128i),
-                )
-            };
-            let c0 = _mm_or_si128(
-                _mm_or_si128(_mm_shuffle_epi8(a, r_a), _mm_shuffle_epi8(b, r_b)),
-                _mm_shuffle_epi8(c, r_c),
-            );
-            let c1 = _mm_or_si128(
-                _mm_or_si128(_mm_shuffle_epi8(a, g_a), _mm_shuffle_epi8(b, g_b)),
-                _mm_shuffle_epi8(c, g_c),
-            );
-            let c2 = _mm_or_si128(
-                _mm_or_si128(_mm_shuffle_epi8(a, b_a), _mm_shuffle_epi8(b, b_b)),
-                _mm_shuffle_epi8(c, b_c),
-            );
-            (c0, c1, c2)
-        }};
-    }
-
-    macro_rules! transpose_store_16 {
-        ($b0:expr, $b1:expr, $b2:expr, $b3:expr, $dst:expr, $bi:expr) => {{
-            let lo01 = _mm_unpacklo_epi8($b0, $b1);
-            let hi01 = _mm_unpackhi_epi8($b0, $b1);
-            let lo23 = _mm_unpacklo_epi8($b2, $b3);
-            let hi23 = _mm_unpackhi_epi8($b2, $b3);
-
-            let f0 = _mm_castsi128_ps(_mm_unpacklo_epi16(lo01, lo23));
-            let f1 = _mm_castsi128_ps(_mm_unpackhi_epi16(lo01, lo23));
-            let f2 = _mm_castsi128_ps(_mm_unpacklo_epi16(hi01, hi23));
-            let f3 = _mm_castsi128_ps(_mm_unpackhi_epi16(hi01, hi23));
-
-            let mut v0 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f0), f1);
-            let mut v1 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f2), f3);
-
-            for fv in [&mut v0, &mut v1] {
-                let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(*fv, *fv);
-                let valid = if has_finite_nd {
-                    _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(*fv, v_nd), not_nan)
-                } else {
-                    not_nan
-                };
-                v_av[$bi] = _mm256_or_ps(v_av[$bi], valid);
-                v_an[$bi] = _mm256_or_ps(v_an[$bi], _mm256_andnot_ps(valid, all_ones));
-                if has_finite_nd {
-                    *fv = _mm256_blendv_ps(v_nan, *fv, valid);
-                }
-                v_min[$bi] = _mm256_min_ps(v_min[$bi], _mm256_blendv_ps(v_min[$bi], *fv, valid));
-                v_max[$bi] = _mm256_max_ps(v_max[$bi], _mm256_blendv_ps(v_max[$bi], *fv, valid));
-            }
-            let dst_p = $dst;
-            // SAFETY: `x + 16 <= w` guarantees 16 writable `f32` elements at `dst_p` with unaligned stores.
-            unsafe {
-                _mm256_storeu_ps(dst_p, v0);
-                _mm256_storeu_ps(dst_p.add(8), v1);
-            }
-        }};
-    }
-
-    while x + 16 <= w {
-        let byte_off = x * 3;
-        // SAFETY: `byte_off + 48 <= w * 3 <= p3.len()`.
-        let d3 = deinterleave_plane!(unsafe { p3.as_ptr().add(byte_off) });
-        // SAFETY: `byte_off + 48 <= w * 3 <= p2.len()`.
-        let d2 = deinterleave_plane!(unsafe { p2.as_ptr().add(byte_off) });
-        // SAFETY: `byte_off + 48 <= w * 3 <= p1.len()`.
-        let d1 = deinterleave_plane!(unsafe { p1.as_ptr().add(byte_off) });
-        // SAFETY: `byte_off + 48 <= w * 3 <= p0.len()`.
-        let d0 = deinterleave_plane!(unsafe { p0.as_ptr().add(byte_off) });
-
-        // SAFETY: `x + 16 <= w == dst0.len()`.
-        let dst0_p = unsafe { dst0.as_mut_ptr().add(x) };
-        // SAFETY: `x + 16 <= w <= dst1.len()`.
-        let dst1_p = unsafe { dst1.as_mut_ptr().add(x) };
-        // SAFETY: `x + 16 <= w <= dst2.len()`.
-        let dst2_p = unsafe { dst2.as_mut_ptr().add(x) };
-        transpose_store_16!(d3.0, d2.0, d1.0, d0.0, dst0_p, 0);
-        transpose_store_16!(d3.1, d2.1, d1.1, d0.1, dst1_p, 1);
-        transpose_store_16!(d3.2, d2.2, d1.2, d0.2, dst2_p, 2);
         x += 16;
     }
 
     for b in 0..3 {
-        if _mm256_movemask_ps(v_av[b]) != 0 {
-            any_valid[b] = true;
-            let mut mn_arr = [0.0f32; 8];
-            let mut mx_arr = [0.0f32; 8];
-            // SAFETY: `mn_arr` and `mx_arr` are 8-element `f32` stack arrays (32 bytes each).
-            unsafe {
-                _mm256_storeu_ps(mn_arr.as_mut_ptr(), v_min[b]);
-                _mm256_storeu_ps(mx_arr.as_mut_ptr(), v_max[b]);
-            }
-            for k in 0..8 {
-                if mn_arr[k] < min_val[b] {
-                    min_val[b] = mn_arr[k];
-                }
-                if mx_arr[k] > max_val[b] {
-                    max_val[b] = mx_arr[k];
-                }
-            }
-        }
-        if _mm256_movemask_ps(v_an[b]) != 0 {
-            any_nodata[b] = true;
+        // SAFETY: Caller guarantees target SIMD availability.
+        unsafe {
+            decode::f32_stats_reduce(
+                &states[b],
+                &mut any_valid[b],
+                &mut any_nodata[b],
+                &mut min_val[b],
+                &mut max_val[b],
+            );
         }
     }
 
@@ -888,28 +239,26 @@ pub fn reconstruct_predictor3(
         let mut max_val = f32::NEG_INFINITY;
 
         #[cfg(target_arch = "x86_64")]
-        let has_avx2 = std::is_x86_feature_detected!("avx2");
+        let use_simd = std::is_x86_feature_detected!("avx2");
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
+        let use_simd = true;
 
         for y in 0..h {
             let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride1_neon` bounds all accesses to `row.len()`.
-            unsafe {
-                prefix_sum_stride1_neon(row);
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above; `prefix_sum_stride1_avx2` bounds all accesses to `row.len()`.
-                    unsafe { prefix_sum_stride1_avx2(row) };
-                } else {
-                    prefix_sum_scalar(row, 1);
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            // SAFETY: `simd128` enabled; `prefix_sum_stride1_wasm` bounds all accesses to `row.len()`.
-            unsafe {
-                prefix_sum_stride1_wasm(row);
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            ))]
+            if use_simd {
+                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `prefix_sum_stride1_simd`
+                // bounds all accesses to `row.len()`.
+                unsafe { prefix_sum_stride1_simd(row) };
+            } else {
+                prefix_sum_scalar(row, 1);
             }
             #[cfg(not(any(
                 target_arch = "aarch64",
@@ -924,92 +273,41 @@ pub fn reconstruct_predictor3(
             let p3 = &row[3 * w..4 * w];
             let dst_row = &mut slab[y * w..(y + 1) * w];
 
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on `aarch64`; `p0..p3` and `dst_row` all have length `w`.
-            unsafe {
-                unshuffle_row_stride1_neon(
-                    [p0, p1, p2, p3],
-                    dst_row,
-                    finite_nodata,
-                    BandF32Stats {
-                        any_valid: &mut any_valid,
-                        any_nodata: &mut any_nodata,
-                        min_val: &mut min_val,
-                        max_val: &mut max_val,
-                    },
-                );
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above; `p0..p3` and `dst_row` all have length `w`.
-                    unsafe {
-                        unshuffle_row_stride1_avx2(
-                            [p0, p1, p2, p3],
-                            dst_row,
-                            finite_nodata,
-                            BandF32Stats {
-                                any_valid: &mut any_valid,
-                                any_nodata: &mut any_nodata,
-                                min_val: &mut min_val,
-                                max_val: &mut max_val,
-                            },
-                        );
-                    }
-                } else {
-                    for x in 0..w {
-                        let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
-                        let (v, is_nd) = check_val(v_raw, finite_nodata);
-                        dst_row[x] = v;
-                        if is_nd {
-                            any_nodata = true;
-                        } else {
-                            any_valid = true;
-                            if v < min_val {
-                                min_val = v;
-                            }
-                            if v > max_val {
-                                max_val = v;
-                            }
-                        }
-                    }
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            // SAFETY: `simd128` enabled; `p0..p3` and `dst_row` all have length `w`.
-            unsafe {
-                unshuffle_row_stride1_wasm(
-                    [p0, p1, p2, p3],
-                    dst_row,
-                    finite_nodata,
-                    BandF32Stats {
-                        any_valid: &mut any_valid,
-                        any_nodata: &mut any_nodata,
-                        min_val: &mut min_val,
-                        max_val: &mut max_val,
-                    },
-                );
-            }
-            #[cfg(not(any(
+            #[cfg(any(
                 target_arch = "aarch64",
                 target_arch = "x86_64",
                 all(target_arch = "wasm32", target_feature = "simd128")
-            )))]
-            {
-                for x in 0..w {
-                    let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
-                    let (v, is_nd) = check_val(v_raw, finite_nodata);
-                    dst_row[x] = v;
-                    if is_nd {
-                        any_nodata = true;
-                    } else {
-                        any_valid = true;
-                        if v < min_val {
-                            min_val = v;
-                        }
-                        if v > max_val {
-                            max_val = v;
-                        }
+            ))]
+            if use_simd {
+                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `p0..p3` and `dst_row` all have length `w`.
+                unsafe {
+                    unshuffle_row_stride1_simd(
+                        [p0, p1, p2, p3],
+                        dst_row,
+                        finite_nodata,
+                        BandF32Stats {
+                            any_valid: &mut any_valid,
+                            any_nodata: &mut any_nodata,
+                            min_val: &mut min_val,
+                            max_val: &mut max_val,
+                        },
+                    );
+                }
+                continue;
+            }
+            for x in 0..w {
+                let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
+                let (v, is_nd) = check_val(v_raw, finite_nodata);
+                dst_row[x] = v;
+                if is_nd {
+                    any_nodata = true;
+                } else {
+                    any_valid = true;
+                    if v < min_val {
+                        min_val = v;
+                    }
+                    if v > max_val {
+                        max_val = v;
                     }
                 }
             }
@@ -1032,28 +330,26 @@ pub fn reconstruct_predictor3(
         let mut max_val = [f32::NEG_INFINITY; 3];
 
         #[cfg(target_arch = "x86_64")]
-        let has_avx2 = std::is_x86_feature_detected!("avx2");
+        let use_simd = std::is_x86_feature_detected!("avx2");
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
+        let use_simd = true;
 
         for y in 0..h {
             let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride3_neon` bounds all accesses to `row.len()`.
-            unsafe {
-                prefix_sum_stride3_neon(row);
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above; `prefix_sum_stride3_avx2` bounds all accesses to `row.len()`.
-                    unsafe { prefix_sum_stride3_avx2(row) };
-                } else {
-                    prefix_sum_scalar(row, 3);
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            // SAFETY: `simd128` enabled; `prefix_sum_stride3_wasm` bounds all accesses to `row.len()`.
-            unsafe {
-                prefix_sum_stride3_wasm(row);
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            ))]
+            if use_simd {
+                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `prefix_sum_stride3_simd`
+                // bounds all accesses to `row.len()`.
+                unsafe { prefix_sum_stride3_simd(row) };
+            } else {
+                prefix_sum_scalar(row, 3);
             }
             #[cfg(not(any(
                 target_arch = "aarch64",
@@ -1068,92 +364,46 @@ pub fn reconstruct_predictor3(
             let p3 = &row[3 * samples_per_row..4 * samples_per_row];
             let row_off = y * w;
 
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on `aarch64`; `p0..p3` each have `samples_per_row == w * 3` bytes
-            // and each destination row slice has length `w`.
-            unsafe {
-                let mut stats = Rgb3F32Stats {
-                    any_valid: &mut any_valid,
-                    any_nodata: &mut any_nodata,
-                    min_val: &mut min_val,
-                    max_val: &mut max_val,
-                };
-                unshuffle_row_stride3_neon(
-                    [p0, p1, p2, p3],
-                    [
-                        &mut s0[row_off..row_off + w],
-                        &mut s1[row_off..row_off + w],
-                        &mut s2[row_off..row_off + w],
-                    ],
-                    finite_nodata,
-                    &mut stats,
-                );
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above; `p0..p3` each have `samples_per_row == w * 3` bytes
-                    // and each destination row slice has length `w`.
-                    unsafe {
-                        let mut stats = Rgb3F32Stats {
-                            any_valid: &mut any_valid,
-                            any_nodata: &mut any_nodata,
-                            min_val: &mut min_val,
-                            max_val: &mut max_val,
-                        };
-                        unshuffle_row_stride3_avx2(
-                            [p0, p1, p2, p3],
-                            [
-                                &mut s0[row_off..row_off + w],
-                                &mut s1[row_off..row_off + w],
-                                &mut s2[row_off..row_off + w],
-                            ],
-                            finite_nodata,
-                            &mut stats,
-                        );
-                    }
-                } else {
-                    for x in 0..w {
-                        let base = x * 3;
-                        for (b, slab) in [(0, &mut s0), (1, &mut s1), (2, &mut s2)] {
-                            let idx = base + b;
-                            let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-                            let (v, is_nd) = check_val(v_raw, finite_nodata);
-                            slab[row_off + x] = v;
-                            if is_nd {
-                                any_nodata[b] = true;
-                            } else {
-                                any_valid[b] = true;
-                                if v < min_val[b] {
-                                    min_val[b] = v;
-                                }
-                                if v > max_val[b] {
-                                    max_val[b] = v;
-                                }
-                            }
-                        }
-                    }
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            if use_simd {
+                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `p0..p3` each have
+                // `samples_per_row == w * 3` bytes and each destination row slice has length `w`.
+                unsafe {
+                    let mut stats = Rgb3F32Stats {
+                        any_valid: &mut any_valid,
+                        any_nodata: &mut any_nodata,
+                        min_val: &mut min_val,
+                        max_val: &mut max_val,
+                    };
+                    unshuffle_row_stride3_simd(
+                        [p0, p1, p2, p3],
+                        [
+                            &mut s0[row_off..row_off + w],
+                            &mut s1[row_off..row_off + w],
+                            &mut s2[row_off..row_off + w],
+                        ],
+                        finite_nodata,
+                        &mut stats,
+                    );
                 }
+                continue;
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            {
-                for x in 0..w {
-                    let base = x * 3;
-                    for (b, slab) in [(0, &mut s0), (1, &mut s1), (2, &mut s2)] {
-                        let idx = base + b;
-                        let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-                        let (v, is_nd) = check_val(v_raw, finite_nodata);
-                        slab[row_off + x] = v;
-                        if is_nd {
-                            any_nodata[b] = true;
-                        } else {
-                            any_valid[b] = true;
-                            if v < min_val[b] {
-                                min_val[b] = v;
-                            }
-                            if v > max_val[b] {
-                                max_val[b] = v;
-                            }
+            for x in 0..w {
+                let base = x * 3;
+                for (b, slab) in [(0, &mut s0), (1, &mut s1), (2, &mut s2)] {
+                    let idx = base + b;
+                    let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
+                    let (v, is_nd) = check_val(v_raw, finite_nodata);
+                    slab[row_off + x] = v;
+                    if is_nd {
+                        any_nodata[b] = true;
+                    } else {
+                        any_valid[b] = true;
+                        if v < min_val[b] {
+                            min_val[b] = v;
+                        }
+                        if v > max_val[b] {
+                            max_val[b] = v;
                         }
                     }
                 }
@@ -2137,25 +1387,9 @@ mod tests {
                 let mut an = false;
                 let mut mn = f32::INFINITY;
                 let mut mx = f32::NEG_INFINITY;
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; planes and `got_dst` have length `w`.
+                // SAFETY: Target SIMD verified above; planes and `got_dst` have length `w`.
                 unsafe {
-                    unshuffle_row_stride1_neon(
-                        [&p0, &p1, &p2, &p3],
-                        &mut got_dst,
-                        nd,
-                        BandF32Stats {
-                            any_valid: &mut av,
-                            any_nodata: &mut an,
-                            min_val: &mut mn,
-                            max_val: &mut mx,
-                        },
-                    );
-                }
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: AVX2 verified above; planes and `got_dst` have length `w`.
-                unsafe {
-                    unshuffle_row_stride1_avx2(
+                    unshuffle_row_stride1_simd(
                         [&p0, &p1, &p2, &p3],
                         &mut got_dst,
                         nd,
@@ -2215,20 +1449,9 @@ mod tests {
                     min_val: &mut mn,
                     max_val: &mut mx,
                 };
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`; planes have `w * 3` bytes and dsts have `w` elements.
+                // SAFETY: Target SIMD verified above; planes have `w * 3` bytes and dsts have `w` elements.
                 unsafe {
-                    unshuffle_row_stride3_neon(
-                        [&p0, &p1, &p2, &p3],
-                        [&mut d0, &mut d1, &mut d2],
-                        nd,
-                        &mut stats,
-                    );
-                }
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: AVX2 verified above; planes have `w * 3` bytes and dsts have `w` elements.
-                unsafe {
-                    unshuffle_row_stride3_avx2(
+                    unshuffle_row_stride3_simd(
                         [&p0, &p1, &p2, &p3],
                         [&mut d0, &mut d1, &mut d2],
                         nd,
