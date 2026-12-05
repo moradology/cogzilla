@@ -109,6 +109,73 @@ fn colorize_plane(
     }
 }
 
+struct ThreePlaneWriter<'a> {
+    r: &'a mut BytesMut,
+    g: Vec<u8>,
+    b: Vec<u8>,
+}
+
+impl<'a> ThreePlaneWriter<'a> {
+    fn new(out: &'a mut BytesMut, npix: usize) -> Self {
+        out.reserve(npix * 8);
+        Self {
+            r: out,
+            g: Vec::with_capacity(npix * 4),
+            b: Vec::with_capacity(npix * 4),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, rgb: [f32; 3]) {
+        self.r.put_slice(&rgb[0].to_le_bytes());
+        self.g.extend_from_slice(&rgb[1].to_le_bytes());
+        self.b.extend_from_slice(&rgb[2].to_le_bytes());
+    }
+
+    fn finish(self) {
+        self.r.put_slice(&self.g);
+        self.r.put_slice(&self.b);
+    }
+}
+
+fn with_dem_src<R>(
+    sampler: &BboxSampler<'_>,
+    band_1based: u16,
+    math: Option<&cogzilla_kernel::ExprProgram>,
+    f: impl FnOnce(&cogzilla_kernel::BandSource<'_>) -> R,
+) -> R {
+    let refs = sampler.band_refs(band_1based);
+    let math_refs = sampler.dem_math_refs(math);
+    let src = match &math_refs {
+        Some(blocks) => sampler.make_raw_src(blocks),
+        None => sampler.make_src(&refs),
+    };
+    f(&src)
+}
+
+#[inline]
+fn write_rgb_px(dst: &mut [u8], rgb: [f32; 3], rescale_min: [f32; 3], inv: [f32; 3]) {
+    dst[0] = ((rgb[0] - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+    dst[1] = ((rgb[1] - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+    dst[2] = ((rgb[2] - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+    dst[3] = 255;
+}
+
+fn paint_rgb_planes_strict(
+    rgba: &mut [u8],
+    planes: [&[f32]; 3],
+    rescale_min: [f32; 3],
+    rescale_max: [f32; 3],
+) {
+    let inv = inv_rgb(rescale_min, rescale_max);
+    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+        let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
+        if !(r.is_nan() || g.is_nan() || b.is_nan()) {
+            write_rgb_px(dst, [r, g, b], rescale_min, inv);
+        }
+    }
+}
+
 pub(super) fn render_cpu_raw_f32(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
@@ -123,69 +190,38 @@ pub(super) fn render_cpu_raw_f32(
             rescale,
             colormap,
             math,
-        } => {
-            let refs = sampler.band_refs(*band_1based);
-            let math_refs = sampler.dem_math_refs(math.as_ref());
-            let src = match &math_refs {
-                Some(blocks) => sampler.make_raw_src(blocks),
-                None => sampler.make_src(&refs),
-            };
+        } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
             if algorithm.is_colorized_rgba() {
                 let pixels = sampler.eval_dem_shaded_relief(
-                    &src, *algorithm, *rescale, *colormap, custom_lut,
+                    src, *algorithm, *rescale, *colormap, custom_lut,
                 );
-                let mut g_plane = Vec::with_capacity(npix * 4);
-                let mut b_plane = Vec::with_capacity(npix * 4);
-                out.reserve(npix * 8);
+                let mut w3 = ThreePlaneWriter::new(&mut out, npix);
                 for [r, g, b, a] in pixels {
-                    if a == 0 {
-                        out.put_slice(&f32::NAN.to_le_bytes());
-                        g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
-                        b_plane.extend_from_slice(&f32::NAN.to_le_bytes());
-                    } else {
-                        out.put_slice(&(r as f32).to_le_bytes());
-                        g_plane.extend_from_slice(&(g as f32).to_le_bytes());
-                        b_plane.extend_from_slice(&(b as f32).to_le_bytes());
-                    }
+                    w3.push(if a == 0 { [f32::NAN; 3] } else { [r as f32, g as f32, b as f32] });
                 }
-                out.put_slice(&g_plane);
-                out.put_slice(&b_plane);
+                w3.finish();
             } else {
-                write_f32_plane(&mut out, &sampler.eval_dem_scalar_plane(&src, *algorithm));
+                write_f32_plane(&mut out, &sampler.eval_dem_scalar_plane(src, *algorithm));
             }
-        }
+        }),
         RenderStyle::SingleBand { band_1based, .. } => write_band_f32(sampler, &mut out, *band_1based),
         RenderStyle::Terrain {
             band_1based,
             algorithm,
             math,
-        } => {
-            let refs = sampler.band_refs(*band_1based);
-            let math_refs = sampler.dem_math_refs(math.as_ref());
-            let src = match &math_refs {
-                Some(blocks) => sampler.make_raw_src(blocks),
-                None => sampler.make_src(&refs),
-            };
-            let mut g_plane = Vec::with_capacity(npix * 4);
-            let mut b_plane = Vec::with_capacity(npix * 4);
-            out.reserve(npix * 8);
-            let [miss_r, miss_g, miss_b] = cogzilla_kernel::terrain_missing_planes(*algorithm);
+        } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
+            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
+            let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
             sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
-                let elev = sampler.sample(&src, u, v);
-                if elev.is_nan() {
-                    out.put_slice(&miss_r.to_le_bytes());
-                    g_plane.extend_from_slice(&miss_g.to_le_bytes());
-                    b_plane.extend_from_slice(&miss_b.to_le_bytes());
+                let elev = sampler.sample(src, u, v);
+                w3.push(if elev.is_nan() {
+                    miss
                 } else {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, elev);
-                    out.put_slice(&(r as f32).to_le_bytes());
-                    g_plane.extend_from_slice(&(g as f32).to_le_bytes());
-                    b_plane.extend_from_slice(&(b as f32).to_le_bytes());
-                }
+                    cogzilla_kernel::encode_terrain_pixel(*algorithm, elev).map(f32::from)
+                });
             });
-            out.put_slice(&g_plane);
-            out.put_slice(&b_plane);
-        }
+            w3.finish();
+        }),
         RenderStyle::ExprVm { prog, .. } => {
             write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
         }
@@ -211,38 +247,26 @@ pub(super) fn render_cpu_raw_f32(
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let r2 = sampler.band_refs(bands_1based[2]);
-            let (s0, s1, s2) = (
-                sampler.make_src(&r0),
-                sampler.make_src(&r1),
-                sampler.make_src(&r2),
-            );
-            let mut g_plane = Vec::with_capacity(npix * 4);
-            let mut b_plane = Vec::with_capacity(npix * 4);
-            out.reserve(npix * 8);
+            let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
+            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
             sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
                 let (r, g, b) = (
                     sampler.sample(&s0, u, v),
                     sampler.sample(&s1, u, v),
                     sampler.sample(&s2, u, v),
                 );
-                if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                    out.put_slice(&f32::NAN.to_le_bytes());
-                    g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
-                    b_plane.extend_from_slice(&f32::NAN.to_le_bytes());
+                w3.push(if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                    [f32::NAN; 3]
                 } else {
-                    let [rf, gf, bf] = cogzilla_kernel::lupton_rgb_f32(
+                    cogzilla_kernel::lupton_rgb_f32(
                         if r.is_finite() { r } else { s0.nodata_fill() },
                         if g.is_finite() { g } else { s1.nodata_fill() },
                         if b.is_finite() { b } else { s2.nodata_fill() },
                         params,
-                    );
-                    out.put_slice(&rf.to_le_bytes());
-                    g_plane.extend_from_slice(&gf.to_le_bytes());
-                    b_plane.extend_from_slice(&bf.to_le_bytes());
-                }
+                    )
+                });
             });
-            out.put_slice(&g_plane);
-            out.put_slice(&b_plane);
+            w3.finish();
         }
         RenderStyle::Rgb { bands_1based, .. } => {
             for &b1 in bands_1based {
@@ -258,18 +282,13 @@ pub(super) fn render_cpu_raw_f32(
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
-            let mut vh_plane = Vec::with_capacity(npix * 4);
-            let mut diff_plane = Vec::with_capacity(npix * 4);
-            out.reserve(npix * 8);
+            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
             sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
                 let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                 let vh = fast_db_from_power(sampler.sample(&s1, u, v));
-                out.put_slice(&vv.to_le_bytes());
-                vh_plane.extend_from_slice(&vh.to_le_bytes());
-                diff_plane.extend_from_slice(&(vv - vh).to_le_bytes());
+                w3.push([vv, vh, vv - vh]);
             });
-            out.put_slice(&vh_plane);
-            out.put_slice(&diff_plane);
+            w3.finish();
         }
         RenderStyle::Speckle {
             bands_1based,
@@ -380,18 +399,14 @@ pub(super) fn render_cpu_rgba(
             algorithm,
             math,
         } => {
-            let refs = sampler.band_refs(*band_1based);
-            let math_refs = sampler.dem_math_refs(math.as_ref());
-            let src = match &math_refs {
-                Some(blocks) => sampler.make_raw_src(blocks),
-                None => sampler.make_src(&refs),
-            };
-            sampler.coord_map.for_each_uv(w, h, |i, u, v| {
-                let val = sampler.sample(&src, u, v);
-                if !val.is_nan() {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, val);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-                }
+            with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
+                sampler.coord_map.for_each_uv(w, h, |i, u, v| {
+                    let val = sampler.sample(src, u, v);
+                    if !val.is_nan() {
+                        let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, val);
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+                    }
+                });
             });
             // A `nodata_height` is written as data where there was no sample.
             if let Some(fill) = bands.terrain_nodata_fill() {
@@ -404,25 +419,19 @@ pub(super) fn render_cpu_rgba(
             rescale,
             colormap,
             math,
-        } => {
-            let refs = sampler.band_refs(*band_1based);
-            let math_refs = sampler.dem_math_refs(math.as_ref());
-            let src = match &math_refs {
-                Some(blocks) => sampler.make_raw_src(blocks),
-                None => sampler.make_src(&refs),
-            };
+        } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
             if algorithm.is_colorized_rgba() {
                 let pixels = sampler.eval_dem_shaded_relief(
-                    &src, *algorithm, *rescale, *colormap, custom_lut,
+                    src, *algorithm, *rescale, *colormap, custom_lut,
                 );
                 for (i, c) in pixels.iter().enumerate() {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(c);
                 }
             } else {
-                let plane = sampler.eval_dem_scalar_plane(&src, *algorithm);
+                let plane = sampler.eval_dem_scalar_plane(src, *algorithm);
                 colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
             }
-        }
+        }),
         RenderStyle::Rgb {
             bands_1based,
             rescale_min,
@@ -431,22 +440,21 @@ pub(super) fn render_cpu_rgba(
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let r2 = sampler.band_refs(bands_1based[2]);
-            let (s0, s1, s2) = (
-                sampler.make_src(&r0),
-                sampler.make_src(&r1),
-                sampler.make_src(&r2),
-            );
+            let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
             let inv = inv_rgb(*rescale_min, *rescale_max);
             let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
             let paint_px = |dst: &mut [u8], r: f32, g: f32, b: f32| {
                 if !(r.is_nan() && g.is_nan() && b.is_nan()) {
-                    let r = if r.is_nan() { fill[0] } else { r };
-                    let g = if g.is_nan() { fill[1] } else { g };
-                    let b = if b.is_nan() { fill[2] } else { b };
-                    dst[0] = ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    dst[1] = ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    dst[2] = ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    dst[3] = 255;
+                    write_rgb_px(
+                        dst,
+                        [
+                            if r.is_nan() { fill[0] } else { r },
+                            if g.is_nan() { fill[1] } else { g },
+                            if b.is_nan() { fill[2] } else { b },
+                        ],
+                        *rescale_min,
+                        inv,
+                    );
                 }
             };
             if let (Some(p0), Some(p1), Some(p2)) = (
@@ -482,19 +490,11 @@ pub(super) fn render_cpu_rgba(
                 let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                 let vh = fast_db_from_power(sampler.sample(&s1, u, v));
                 if !vv.is_nan() && !vh.is_nan() {
-                    rgba[i * 4] = ((vv - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((vh - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] =
-                        (((vv - vh) - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
+                    write_rgb_px(&mut rgba[i * 4..i * 4 + 4], [vv, vh, vv - vh], *rescale_min, inv);
                 }
             });
         }
-        RenderStyle::ExprVm {
-            prog,
-            rescale,
-            colormap,
-        } => {
+        RenderStyle::ExprVm { prog, rescale, colormap } => {
             let plane = sampler.eval_expr_plane(prog);
             colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
         }
@@ -503,29 +503,14 @@ pub(super) fn render_cpu_rgba(
             rescale_min,
             rescale_max,
         } => {
-            let inv = inv_rgb(*rescale_min, *rescale_max);
             if progs.iter().any(|p| p.halo_pixels() > 0) {
-                let ch_planes: [Vec<f32>; 3] =
-                    std::array::from_fn(|c| sampler.eval_expr_plane(&progs[c]));
-                for i in 0..npix {
-                    let (r, g, b) = (ch_planes[0][i], ch_planes[1][i], ch_planes[2][i]);
-                    if r.is_nan() || g.is_nan() || b.is_nan() {
-                        continue;
-                    }
-                    rgba[i * 4] = ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] = ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
-                }
+                let ch: [Vec<f32>; 3] = std::array::from_fn(|c| sampler.eval_expr_plane(&progs[c]));
+                paint_rgb_planes_strict(&mut rgba, [&ch[0], &ch[1], &ch[2]], *rescale_min, *rescale_max);
             } else {
+                let inv = inv_rgb(*rescale_min, *rescale_max);
                 let all_refs: Vec<Vec<_>> = progs
                     .iter()
-                    .map(|prog| {
-                        prog.used_bands
-                            .iter()
-                            .map(|&b| sampler.band_refs(b))
-                            .collect()
-                    })
+                    .map(|prog| prog.used_bands.iter().map(|&b| sampler.band_refs(b)).collect())
                     .collect();
                 let all_srcs: Vec<Vec<_>> = all_refs
                     .iter()
@@ -534,12 +519,7 @@ pub(super) fn render_cpu_rgba(
                 paint_rgb_band_math(progs, &all_srcs, sampler, *rescale_min, inv, &mut rgba);
             }
         }
-        RenderStyle::Spectral {
-            expr,
-            bands_1based,
-            rescale,
-            colormap,
-        } => {
+        RenderStyle::Spectral { expr, bands_1based, rescale, colormap } => {
             let plane = sampler.eval_spectral_plane(*expr, bands_1based);
             colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
         }
@@ -550,11 +530,7 @@ pub(super) fn render_cpu_rgba(
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let r2 = sampler.band_refs(bands_1based[2]);
-            let (s0, s1, s2) = (
-                sampler.make_src(&r0),
-                sampler.make_src(&r1),
-                sampler.make_src(&r2),
-            );
+            let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
             let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
             sampler.coord_map.for_each_uv(w, h, |i, u, v| {
                 let (r, g, b) = (
@@ -581,18 +557,9 @@ pub(super) fn render_cpu_rgba(
             rescale_min,
             rescale_max,
         } => {
-            let inv = inv_rgb(*rescale_min, *rescale_max);
             let [r_plane, g_plane, b_plane] =
                 sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
-            for i in 0..npix {
-                let (ro, go, bo) = (r_plane[i], g_plane[i], b_plane[i]);
-                if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
-                    rgba[i * 4] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
+            paint_rgb_planes_strict(&mut rgba, [&r_plane, &g_plane, &b_plane], *rescale_min, *rescale_max);
         }
         RenderStyle::MultiBand { .. }
         | RenderStyle::ExprMulti { .. }
@@ -616,25 +583,13 @@ pub(super) fn render_cpu_rgba(
                 );
             } else if planes.len() >= 3 {
                 let inv = inv_rgb(*rescale_min, *rescale_max);
-                for i in 0..npix {
+                for (i, dst) in rgba[..npix * 4].chunks_exact_mut(4).enumerate() {
                     let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
                     if !(r.is_nan() && g.is_nan() && b.is_nan()) {
-                        rgba[i * 4] = if r.is_nan() {
-                            0
-                        } else {
-                            ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8
+                        let ch = |v: f32, c: usize| {
+                            if v.is_nan() { 0 } else { ((v - rescale_min[c]) * inv[c]).clamp(0.0, 255.0) as u8 }
                         };
-                        rgba[i * 4 + 1] = if g.is_nan() {
-                            0
-                        } else {
-                            ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8
-                        };
-                        rgba[i * 4 + 2] = if b.is_nan() {
-                            0
-                        } else {
-                            ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8
-                        };
-                        rgba[i * 4 + 3] = 255;
+                        dst.copy_from_slice(&[ch(r, 0), ch(g, 1), ch(b, 2), 255]);
                     }
                 }
             }
