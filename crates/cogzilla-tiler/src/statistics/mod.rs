@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_raster::{WorkingMemoryLease, WorkingMemorySite};
+use cogzilla_raster::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
@@ -27,7 +27,10 @@ use crate::cog::BandRequest;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
-use crate::work::resize_lease;
+use crate::work::{
+    acquire_lease_checked, exact_coverage_burn_bytes, exact_zonal_eval_bytes,
+    ifd_decoded_blocks_bytes,
+};
 
 use self::cpu::{CpuStatsParams, compute_statistics_cpu};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
@@ -64,9 +67,7 @@ pub(crate) fn band_hist_dtype(
 pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
     let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
     if has_polygons {
-        let cov_and_scratch = n.checked_mul(24)?;
-        let row_scratch = (h as u64).checked_mul(8)?;
-        n.checked_add(cov_and_scratch)?.checked_add(row_scratch)
+        n.checked_add(exact_coverage_burn_bytes(w, h)?)
     } else {
         n.checked_add(n.div_ceil(8))
     }
@@ -260,10 +261,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .unwrap_or(count as usize)
                 .max(1);
             let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
-                .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
-                .unwrap_or(u64::MAX);
-            let mut _poly_lease = WorkingMemoryLease::inert();
-            resize_lease(&engine.working_mem, &mut _poly_lease, WorkingMemorySite::StatisticsPolygonPlanes, poly_est)?;
+                .and_then(|b| b.checked_add(exact_zonal_eval_bytes(out_w as usize, out_h as usize, opts.area_weighted)?));
+            let _poly_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsPolygonPlanes,
+                poly_est,
+            )?;
             let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
             let grid_opts = if let Some(ref exprs) = opts.expressions {
                 let expr_dtype = exprs.first().map(|(desc, _)| {
@@ -407,15 +410,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 out_w as usize,
                 out_h as usize,
                 !pm.polygons.is_empty(),
-            )
-            .ok_or_else(|| {
-                TilerError::Work(engine.working_mem.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                    u64::MAX,
-                ))
-            })?;
-            let mut _burn_lease = WorkingMemoryLease::inert();
-            resize_lease(&engine.working_mem, &mut _burn_lease, WorkingMemorySite::StatisticsCoverage, burn_bytes)?;
+            );
+            let _burn_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsCoverage,
+                burn_bytes,
+            )?;
             pm.rasterize_all_touched_bits(
                 out_w as usize,
                 out_h as usize,
@@ -706,28 +706,11 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
                 }
             }
-            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
-            let stats_est = cogzilla_raster::checked_working_bytes(&[
-                active_blocks,
-                block_px,
-                count.max(1),
-                elem_b,
-            ])
-            .ok_or_else(|| {
-                TilerError::Work(engine.working_mem.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
-                    u64::MAX,
-                ))
-            })?;
-            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsChunkyBlocks,
-                    stats_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let stats_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsChunkyBlocks,
+                ifd_decoded_blocks_bytes(ifd, active_blocks),
+            )?;
             let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
             crate::work::Admitted::with_lease(
                 StatsTiles::Chunky {
@@ -792,24 +775,11 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     }
                 }
             }
-            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
-            let stats_est =
-                cogzilla_raster::checked_working_bytes(&[active_blocks, block_px, elem_b])
-                    .ok_or_else(|| {
-                        TilerError::Work(engine.working_mem.reject_too_large_at(
-                            cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
-                            u64::MAX,
-                        ))
-                    })?;
-            let stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsPlanarBlocks,
-                    stats_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let stats_lease = acquire_lease_checked(
+                &engine.working_mem,
+                WorkingMemorySite::StatisticsPlanarBlocks,
+                ifd_decoded_blocks_bytes(ifd, active_blocks),
+            )?;
             let mut flat = engine.get_blocks(cog, ifd_idx, &all_indices).await?;
             let mut band_tiles = Vec::with_capacity(count);
             for _ in 0..count {

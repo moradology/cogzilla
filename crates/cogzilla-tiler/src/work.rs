@@ -8,7 +8,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
-use cogzilla_raster::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite};
+use cogzilla_raster::{
+    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
+};
+use cogzilla_tiff::{IfdMeta, PlanarConfig};
 
 /// A job payload `J` paired with the [`WorkingMemoryLease`] that admitted it.
 #[derive(Debug)]
@@ -50,6 +53,71 @@ pub(crate) fn resize_lease(
         lease.shrink_to(target_bytes);
     }
     Ok(())
+}
+
+/// Like [`resize_lease`], translating `None` (checked arithmetic overflow) into `WorkError::TooLarge`.
+pub(crate) fn resize_lease_checked(
+    budget: &Arc<WorkingMemoryBudget>,
+    lease: &mut WorkingMemoryLease,
+    site: WorkingMemorySite,
+    target_bytes: Option<u64>,
+) -> Result<(), WorkError> {
+    let bytes = target_bytes.ok_or_else(|| budget.reject_too_large_at(site, u64::MAX))?;
+    resize_lease(budget, lease, site, bytes)
+}
+
+/// Acquire a fresh [`WorkingMemoryLease`] for a checked byte estimate (returning an inert lease
+/// below [`crate::context::WORKING_MEM_RESERVE_THRESHOLD`]).
+pub(crate) fn acquire_lease_checked(
+    budget: &Arc<WorkingMemoryBudget>,
+    site: WorkingMemorySite,
+    target_bytes: Option<u64>,
+) -> Result<WorkingMemoryLease, WorkError> {
+    let mut lease = WorkingMemoryLease::inert();
+    resize_lease_checked(budget, &mut lease, site, target_bytes)?;
+    Ok(lease)
+}
+
+/// Peak transient bytes for `rasterize_exact_coverage(win_w, win_h)`:
+/// `24 * win_w * win_h + 8 * win_h` (`cov` output + scanline scratch).
+pub(crate) fn exact_coverage_burn_bytes(win_w: usize, win_h: usize) -> Option<u64> {
+    let n = checked_working_bytes(&[win_w, win_h])?;
+    n.checked_mul(24)?.checked_add((win_h as u64).checked_mul(8)?)
+}
+
+/// Peak CPU weighted-stats reducer scratch bytes (`2 * 24 = 48` B/covered pixel when
+/// area/length-weighted, or `2 * 16 = 32` B/covered pixel otherwise).
+pub(crate) fn exact_cpu_reducer_scratch_bytes(
+    covered_px: usize,
+    area_weighted: bool,
+) -> Option<u64> {
+    checked_working_bytes(&[covered_px, if area_weighted { 48 } else { 32 }])
+}
+
+/// Peak transient bytes for exact coverage + CPU weighted reduction over `(win_w, win_h)`:
+/// `max(exact_coverage_burn_bytes, 8*N retained cov + exact_cpu_reducer_scratch_bytes)`.
+pub(crate) fn exact_zonal_eval_bytes(
+    win_w: usize,
+    win_h: usize,
+    area_weighted: bool,
+) -> Option<u64> {
+    let n_px = win_w.checked_mul(win_h)?;
+    let burn = exact_coverage_burn_bytes(win_w, win_h)?;
+    let cov_retained = checked_working_bytes(&[n_px, 8])?;
+    let reducer = exact_cpu_reducer_scratch_bytes(n_px, area_weighted)?;
+    Some(burn.max(cov_retained.checked_add(reducer)?))
+}
+
+/// Decoded source-block working bytes for `n_blocks` tiles/strips of `ifd` at native sample width.
+pub(crate) fn ifd_decoded_blocks_bytes(ifd: &IfdMeta, n_blocks: usize) -> Option<u64> {
+    let tile_px = (ifd.tile_width as usize).checked_mul(ifd.tile_height as usize)?;
+    let tile_bands = if matches!(ifd.planar_config, PlanarConfig::Planar) {
+        1
+    } else {
+        (ifd.samples_per_pixel as usize).max(1)
+    };
+    let sample_bytes = ifd.sample_type.bytes_per_sample().max(1);
+    checked_working_bytes(&[n_blocks, tile_px, tile_bands, sample_bytes])
 }
 
 /// Run `n` indexed async items with bounded `concurrency`, returning results in input order.
@@ -134,7 +202,7 @@ mod tests {
 
     use cogzilla_raster::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite};
 
-    use super::{Admitted, resize_lease};
+    use super::{Admitted, acquire_lease_checked, resize_lease, resize_lease_checked};
     use crate::context::WORKING_MEM_RESERVE_THRESHOLD;
 
     #[test]
@@ -142,8 +210,23 @@ mod tests {
         let thr = WORKING_MEM_RESERVE_THRESHOLD;
         let budget = Arc::new(WorkingMemoryBudget::new(thr * 2));
         let site = WorkingMemorySite::NativeZonal;
+        // Exact-threshold (`== 8 MiB`) must acquire a real lease and contend under `Busy`,
+        // while `None` (overflow) translates to `TooLarge`.
+        assert!(matches!(
+            acquire_lease_checked(&budget, site, None),
+            Err(WorkError::TooLarge { .. })
+        ));
+        let exact = acquire_lease_checked(&budget, site, Some(thr)).unwrap();
+        assert_eq!((exact.bytes(), budget.live_bytes()), (thr, thr));
+        let _occupy = budget.try_acquire(thr).unwrap();
+        assert!(matches!(
+            acquire_lease_checked(&budget, site, Some(thr)),
+            Err(WorkError::Busy { .. })
+        ));
+        drop((exact, _occupy));
+
         let mut lease = WorkingMemoryLease::inert();
-        resize_lease(&budget, &mut lease, site, thr - 1).unwrap();
+        resize_lease_checked(&budget, &mut lease, site, Some(thr - 1)).unwrap();
         assert_eq!(lease.bytes(), 0);
         resize_lease(&budget, &mut lease, site, thr).unwrap();
         resize_lease(&budget, &mut lease, site, thr + thr / 2).unwrap();

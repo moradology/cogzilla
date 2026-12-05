@@ -81,10 +81,21 @@ async fn feature_statistics(
         let (width, height) = (planes.width, planes.height);
         let rings = rings_on_grid(&mask, planes.bounds, (width, height), req.mercator);
         let (opts, cover_scale, single) = (req.opts.clone(), req.cover_scale, req.single);
-        let stats = engine.store.run_heavy_cpu(move || {
-            compute_band_statistics_from_planes(planes.canvas, &planes.descriptions, &rings, width, height, &opts, cover_scale, single)
+        let (stats, used) = engine.store.run_heavy_cpu(move || {
+            let planes = planes;
+            let stats = compute_band_statistics_from_planes(
+                planes.canvas,
+                &planes.descriptions,
+                &rings,
+                width,
+                height,
+                &opts,
+                cover_scale,
+                single,
+            )?;
+            Ok::<_, cogzilla_tiler::TilerError>((stats, planes.used))
         }).await??;
-        Ok(Some((stats, planes.used)))
+        Ok(Some((stats, used)))
     }.await;
     computed.map_err(|e| engine_error(&e))
 }
