@@ -130,6 +130,9 @@ fn eval_nearest_pair(src: &BandSource<'_>, u: f32, v: f32) -> (f32, f32) {
     src.sample_complex_checked(col, row)
 }
 
+/// Call `on_sample(re, im, overlap_area)` for every finite source pixel under the footprint of
+/// output pixel `(u, v)` and return the summed overlap area, plus the pixel itself when the
+/// footprint lies inside a single source pixel.
 #[inline(always)]
 fn visit_footprint(
     src: &BandSource<'_>,
@@ -138,7 +141,7 @@ fn visit_footprint(
     scale_x: f32,
     scale_y: f32,
     mut on_sample: impl FnMut(f64, f64, f64),
-) -> f64 {
+) -> (f64, Option<(f64, f64)>) {
     let sx = f64::from(scale_x).abs().max(1e-6);
     let sy = f64::from(scale_y).abs().max(1e-6);
     let cx = f64::from(u) + 0.5;
@@ -148,12 +151,23 @@ fn visit_footprint(
     let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
     let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-        return 0.0;
+        return (0.0, None);
     }
     let ix0 = x0.floor() as i32;
     let ix1 = x1.next_down().floor() as i32;
     let iy0 = y0.floor() as i32;
     let iy1 = y1.next_down().floor() as i32;
+    // Fast 1-pixel path (overzoom or exact 1:1): the footprint lies inside one source pixel, so
+    // its overlap is exactly `(x1 - x0) * (y1 - y0)` and the result matches the loop bit for bit.
+    if ix0 == ix1 && iy0 == iy1 {
+        let (re, im) = src.sample_complex_f64_checked(ix0, iy0);
+        if !(re.is_finite() && im.is_finite()) {
+            return (0.0, None);
+        }
+        let area = (x1 - x0) * (y1 - y0);
+        on_sample(re, im, area);
+        return (area, Some((re, im)));
+    }
     let mut wsum = 0.0f64;
     for iy in iy0..=iy1 {
         let oy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
@@ -173,7 +187,7 @@ fn visit_footprint(
             }
         }
     }
-    wsum
+    (wsum, None)
 }
 
 #[inline(always)]
@@ -186,14 +200,22 @@ fn eval_footprint_pair(
     sum_only: bool,
 ) -> (f32, f32) {
     let (mut sre, mut sim) = (0.0f64, 0.0f64);
-    let wsum = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
+    let (wsum, single) = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
         sre += re * area;
         sim += im * area;
     });
+    let f32_exact = |x: f64| f64::from(x as f32) == x;
     if wsum <= 1e-12 {
         (f32::NAN, f32::NAN)
     } else if sum_only {
         (sre as f32, sim as f32)
+    } else if let Some((re, im)) = single
+        && f32_exact(re)
+        && f32_exact(im)
+    {
+        // For an f32 value, `(0.0 + re * area) / area` rounds back to `re` (with `-0.0` becoming
+        // `0.0`, hence the `+ 0.0`), so the single-pixel average skips both divisions.
+        (re as f32 + 0.0, im as f32 + 0.0)
     } else {
         ((sre / wsum) as f32, (sim / wsum) as f32)
     }
@@ -392,7 +414,7 @@ pub fn sample_complex_general_scaled(
         && (scale_x.abs() > 1.25 || scale_y.abs() > 1.25)
     {
         let mut spow = 0.0f64;
-        let wsum = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
+        let (wsum, _) = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
             spow += (re * re + im * im) * area;
         });
         if wsum <= 1e-12 {
@@ -734,5 +756,38 @@ mod tests {
         let coh_uncorr = eval_coherence_plane(&re1, &im1, &re2, &im2, w, h, halo);
         let mean_uncorr = coh_uncorr.iter().sum::<f32>() / (coh_uncorr.len() as f32);
         assert!(mean_uncorr < 0.25, "expected low coherence for uncorrelated noise, got {mean_uncorr}");
+    }
+
+    #[test]
+    fn single_pixel_footprint_averages_to_the_pixel_and_sums_by_overlap_area() {
+        let (w, h) = (4usize, 4usize);
+        let mut re = AlignedF32Slab::new_uninit(w * h);
+        let mut im = AlignedF32Slab::new_uninit(w * h);
+        for i in 0..w * h {
+            re[i] = 1.5 + i as f32;
+            im[i] = -0.25 * i as f32;
+        }
+        im[2 * w + 3] = f32::NAN;
+        let blk = DecodedBand {
+            data: BandData::ComplexF32 { re, im },
+            width: w as u32,
+            height: h as u32,
+            stats: BlockStats { all_nodata: false, no_nodata: false, min: 0.0, max: 16.0 },
+        };
+        let ptrs = [Some(&blk)];
+        let src = make_complex_src(&ptrs, w as u32, h as u32);
+        // A 0.25 px footprint (4x overzoom) at fractional positions inside pixel (1, 2).
+        for (u, v) in [(1.0, 2.0), (1.3, 1.7), (0.875, 2.375)] {
+            let px = (1.5 + 9.0, -0.25 * 9.0);
+            let avg = sample_complex_pair_scaled(&src, u, v, 0.25, 0.25, ResampleMode::Average);
+            let sum = sample_complex_pair_scaled(&src, u, v, 0.25, 0.25, ResampleMode::Sum);
+            assert_eq!(avg, px, "Average at ({u}, {v})");
+            assert_eq!(sum, (px.0 * 0.0625, px.1 * 0.0625), "Sum at ({u}, {v})");
+        }
+        let (r, i) = sample_complex_pair_scaled(&src, 3.0, 2.0, 0.25, 0.25, ResampleMode::Average);
+        assert!(r.is_nan() && i.is_nan());
+        // Pixel (0, 0) has `im == -0.0`; the area-weighted average yields `+0.0`.
+        let (_, i) = sample_complex_pair_scaled(&src, 0.0, 0.0, 0.25, 0.25, ResampleMode::Average);
+        assert_eq!(i.to_bits(), 0.0f32.to_bits());
     }
 }
