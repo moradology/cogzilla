@@ -35,59 +35,22 @@ fn build_fixtures(tmp: &TempDir) -> (String, String, String) {
 
     // Write Zarr v2 store
     let zdir = tmp.path().join("fixture.zarr");
-    std::fs::create_dir_all(zdir.join("x")).unwrap();
-    std::fs::create_dir_all(zdir.join("y")).unwrap();
-    std::fs::create_dir_all(zdir.join("band")).unwrap();
-    std::fs::create_dir_all(zdir.join("single")).unwrap();
-    std::fs::create_dir_all(zdir.join("stack")).unwrap();
-
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "band/.zarray": {
-                "zarr_format": 2, "shape": [3], "chunks": [3],
-                "dtype": "<i4", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "band/.zattrs": { "_ARRAY_DIMENSIONS": ["band"] },
-            "single/.zarray": {
-                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                "dtype": "<u2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "single/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
-            "stack/.zarray": {
-                "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
-                "dtype": "<u2", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "stack/.zattrs": { "_ARRAY_DIMENSIONS": ["band", "y", "x"] }
-        }
-    });
-    std::fs::write(zdir.join(".zmetadata"), zmeta.to_string()).unwrap();
-
-    let f64_le = |xs: &[f64]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let i32_le = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let u16_le = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
-
-    std::fs::write(zdir.join("x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5])).unwrap();
-    std::fs::write(zdir.join("y/0"), f64_le(&[3.5, 2.5, 1.5, 0.5])).unwrap();
-    std::fs::write(zdir.join("band/0"), i32_le(&[1, 2, 3])).unwrap();
-    std::fs::write(zdir.join("single/0.0"), u16_le(&single_u16)).unwrap();
     let mut stack_u16 = Vec::with_capacity(48);
     stack_u16.extend_from_slice(&band1_u16);
     stack_u16.extend_from_slice(&band2_u16);
     stack_u16.extend_from_slice(&band3_u16);
-    std::fs::write(zdir.join("stack/0.0.0"), u16_le(&stack_u16)).unwrap();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+        .array_meta("band", &[3], &[3], "<i4", &["band"], Value::Null, json!({}))
+        .chunk("band", &[0], i32_le(&[1, 2, 3]))
+        .array_meta("single", &[4, 4], &[4, 4], "<u2", &["y", "x"], Value::Null, json!({}))
+        .chunk("single", &[0, 0], u16_le(&single_u16))
+        .array_meta("stack", &[3, 4, 4], &[3, 4, 4], "<u2", &["band", "y", "x"], Value::Null, json!({}))
+        .chunk("stack", &[0, 0, 0], u16_le(&stack_u16))
+        .write_to_dir(&zdir);
 
     // Write matching GeoTIFFs (single-band and 3-band interleaved)
     let single_tif = tmp.path().join("single.tif");

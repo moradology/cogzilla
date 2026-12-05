@@ -52,86 +52,17 @@ fn count_get_requests(stats: &RangeMockStats, path: &str) -> u64 {
 }
 
 fn build_v3_consolidated_root_json(revision: u32) -> Vec<u8> {
-    let root = json!({
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": {
-            "revision": revision
-        },
-        "consolidated_metadata": {
-            "kind": "inline",
-            "must_understand": false,
-            "metadata": {
-                "lat": {
-                    "zarr_format": 3,
-                    "node_type": "array",
-                    "shape": [4],
-                    "data_type": "float64",
-                    "chunk_grid": {
-                        "name": "regular",
-                        "configuration": { "chunk_shape": [4] }
-                    },
-                    "chunk_key_encoding": {
-                        "name": "default",
-                        "configuration": { "separator": "/" }
-                    },
-                    "fill_value": "NaN",
-                    "codecs": [
-                        { "name": "bytes", "configuration": { "endian": "little" } }
-                    ],
-                    "dimension_names": ["lat"],
-                    "attributes": {
-                        "standard_name": "latitude",
-                        "units": "degrees_north"
-                    }
-                },
-                "lon": {
-                    "zarr_format": 3,
-                    "node_type": "array",
-                    "shape": [4],
-                    "data_type": "float64",
-                    "chunk_grid": {
-                        "name": "regular",
-                        "configuration": { "chunk_shape": [4] }
-                    },
-                    "chunk_key_encoding": {
-                        "name": "default",
-                        "configuration": { "separator": "/" }
-                    },
-                    "fill_value": "NaN",
-                    "codecs": [
-                        { "name": "bytes", "configuration": { "endian": "little" } }
-                    ],
-                    "dimension_names": ["lon"],
-                    "attributes": {
-                        "standard_name": "longitude",
-                        "units": "degrees_east"
-                    }
-                },
-                "data": {
-                    "zarr_format": 3,
-                    "node_type": "array",
-                    "shape": [4, 4],
-                    "data_type": "float32",
-                    "chunk_grid": {
-                        "name": "regular",
-                        "configuration": { "chunk_shape": [4, 4] }
-                    },
-                    "chunk_key_encoding": {
-                        "name": "default",
-                        "configuration": { "separator": "/" }
-                    },
-                    "fill_value": "NaN",
-                    "codecs": [
-                        { "name": "bytes", "configuration": { "endian": "little" } }
-                    ],
-                    "dimension_names": ["lat", "lon"],
-                    "attributes": {}
-                }
-            }
-        }
-    });
-    serde_json::to_vec(&root).expect("serialize zarr.json")
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+        .consolidated(true)
+        .group_attrs(json!({"revision": revision}))
+        .array_meta("lat", &[4], &[4], "float64", &["lat"], json!("NaN"), json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .array_meta("lon", &[4], &[4], "float64", &["lon"], json!("NaN"), json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta("data", &[4, 4], &[4, 4], "float32", &["lat", "lon"], json!("NaN"), json!({}))
+        .build_files()
+        .into_iter()
+        .find(|(k, _)| k == "zarr.json")
+        .unwrap()
+        .1
 }
 
 async fn put_with_content_etag(srv: &MockHttpRangeServer, path: &str, bytes: Vec<u8>) {

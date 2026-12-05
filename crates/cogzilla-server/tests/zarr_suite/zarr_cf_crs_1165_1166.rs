@@ -8,40 +8,14 @@
 
 use crate::common;
 use cogzilla_proj::CrsModel;
-use common::{TempDir, get, test_engine};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get, get_ok_json as get_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use std::path::Path;
 
 fn f32_le(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn f64_le(vals: &[f64]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn write_file(dir: &Path, rel: &str, bytes: &[u8]) {
-    let p = dir.join(rel);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(p, bytes).unwrap();
-}
-
-async fn get_json(
-    engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>,
-    uri: &str,
-) -> Value {
-    let r = get(engine, uri).await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "GET {uri} failed ({}): {}",
-        r.status,
-        String::from_utf8_lossy(&r.body)
-    );
-    serde_json::from_slice(&r.body).expect("valid JSON response")
 }
 
 struct XyIndexGrid<'a> {
@@ -83,60 +57,20 @@ fn write_xy_index_store(dir: &Path, grid: &XyIndexGrid<'_>, gm_attrs: Value) {
         }
     }
 
-    let mut x_attrs = json!({ "_ARRAY_DIMENSIONS": ["x"] });
-    if let Some(u) = x_units {
-        x_attrs["units"] = json!(u);
-    }
-    let mut y_attrs = json!({ "_ARRAY_DIMENSIONS": ["y"] });
-    if let Some(u) = y_units {
-        y_attrs["units"] = json!(u);
-    }
-
-    let zmeta = json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "spatial_ref/.zarray": {
-                "zarr_format": 2, "shape": [], "chunks": [],
-                "dtype": "<i4", "compressor": null, "fill_value": 0, "order": "C", "filters": null
-            },
-            "spatial_ref/.zattrs": gm_attrs,
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [N], "chunks": [N],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": x_attrs,
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [N], "chunks": [N],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": y_attrs,
-            "col/.zarray": {
-                "zarr_format": 2, "shape": [N, N], "chunks": [N, N],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "col/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["y", "x"],
-                "grid_mapping": "spatial_ref"
-            },
-            "row/.zarray": {
-                "zarr_format": 2, "shape": [N, N], "chunks": [N, N],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "row/.zattrs": {
-                "_ARRAY_DIMENSIONS": ["y", "x"],
-                "grid_mapping": "spatial_ref"
-            }
-        }
-    });
-
-    write_file(dir, ".zmetadata", zmeta.to_string().as_bytes());
-    write_file(dir, "spatial_ref/0", &0i32.to_le_bytes());
-    write_file(dir, "x/0", &f64_le(&xs));
-    write_file(dir, "y/0", &f64_le(&ys));
-    write_file(dir, "col/0.0", &f32_le(&cols));
-    write_file(dir, "row/0.0", &f32_le(&rows));
+    let x_attrs = x_units.map_or_else(|| json!({}), |u| json!({"units": u}));
+    let y_attrs = y_units.map_or_else(|| json!({}), |u| json!({"units": u}));
+    let n = N as u64;
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta("spatial_ref", &[], &[], "<i4", &[], json!(0), gm_attrs)
+        .chunk("spatial_ref", &[0], 0i32.to_le_bytes().to_vec())
+        .coord_f64("x", &xs, x_attrs)
+        .coord_f64("y", &ys, y_attrs)
+        .array_meta("col", &[n, n], &[n, n], "<f4", &["y", "x"], json!("NaN"), json!({"grid_mapping": "spatial_ref"}))
+        .chunk("col", &[0, 0], f32_le(&cols))
+        .array_meta("row", &[n, n], &[n, n], "<f4", &["y", "x"], json!("NaN"), json!({"grid_mapping": "spatial_ref"}))
+        .chunk("row", &[0, 0], f32_le(&rows))
+        .write_to_dir(dir);
 }
 
 async fn assert_point_hits_target(

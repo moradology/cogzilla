@@ -16,10 +16,6 @@ fn i16_le(vals: &[i16]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn f64_le(vals: &[f64]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
 struct V3ChunkedArraySpec<'a> {
     name: &'a str,
     dtype: &'a str,
@@ -65,74 +61,12 @@ fn write_v3_array_chunks(root: &Path, spec: &V3ChunkedArraySpec<'_>, chunks: &[(
 }
 
 fn write_zarr_v2_2x3_i16_store(root: &Path, attrs: Value, data: &[i16]) {
-    std::fs::create_dir_all(root.join("x")).unwrap();
-    std::fs::create_dir_all(root.join("y")).unwrap();
-    std::fs::create_dir_all(root.join("v")).unwrap();
-
-    std::fs::write(root.join(".zgroup"), json!({"zarr_format": 2}).to_string()).unwrap();
-    std::fs::write(root.join(".zattrs"), json!({}).to_string()).unwrap();
-
-    std::fs::write(
-        root.join("x/.zarray"),
-        json!({
-            "zarr_format": 2,
-            "shape": [3],
-            "chunks": [3],
-            "dtype": "<f8",
-            "compressor": null,
-            "fill_value": null,
-            "order": "C",
-            "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("x/.zattrs"),
-        json!({"_ARRAY_DIMENSIONS": ["x"]}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(root.join("x/0"), f64_le(&[0.5, 1.5, 2.5])).unwrap();
-
-    std::fs::write(
-        root.join("y/.zarray"),
-        json!({
-            "zarr_format": 2,
-            "shape": [2],
-            "chunks": [2],
-            "dtype": "<f8",
-            "compressor": null,
-            "fill_value": null,
-            "order": "C",
-            "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("y/.zattrs"),
-        json!({"_ARRAY_DIMENSIONS": ["y"]}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(root.join("y/0"), f64_le(&[1.5, 0.5])).unwrap();
-
-    std::fs::write(
-        root.join("v/.zarray"),
-        json!({
-            "zarr_format": 2,
-            "shape": [2, 3],
-            "chunks": [2, 3],
-            "dtype": "<i2",
-            "compressor": null,
-            "fill_value": -12345,
-            "order": "C",
-            "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(root.join("v/.zattrs"), attrs.to_string()).unwrap();
-    std::fs::write(root.join("v/0.0"), i16_le(data)).unwrap();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .coord_f64("x", &[0.5, 1.5, 2.5], json!({}))
+        .coord_f64("y", &[1.5, 0.5], json!({}))
+        .array_meta("v", &[2, 3], &[2, 3], "<i2", &["y", "x"], json!(-12345), attrs)
+        .chunk("v", &[0, 0], i16_le(data))
+        .write_to_dir(root);
 }
 
 #[tokio::test]

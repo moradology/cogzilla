@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cogzilla_server::engine::TileEngine;
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, decode_png_rgba, get, get_hdrs, get_ok_json};
 use hyper::StatusCode;
 use serde_json::json;
@@ -46,173 +47,23 @@ fn write_json(path: &Path, val: &serde_json::Value) {
     fs::write(path, serde_json::to_vec(val).unwrap()).unwrap();
 }
 
-/// Build a 2-D `[lat=4, lon=4]` global EPSG:4326 local Zarr v2 store (consolidated or not)
-/// and return the path to the data chunk file `v/0.0`.
-fn build_2d_zarr_v2(root: &Path, consolidated: bool, value: f32) -> PathBuf {
+/// Build a 2-D `[lat=4, lon=4]` global EPSG:4326 local Zarr v2/v3 store (consolidated or not)
+/// and return the path to the data chunk file (`v/0.0` or `v/c/0/0`).
+fn build_2d_zarr(root: &Path, is_v3: bool, consolidated: bool, value: f32) -> PathBuf {
     let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
     let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
-
-    let zgroup = json!({ "zarr_format": 2 });
-    let root_attrs = json!({});
-    let lat_zarray = json!({
-        "zarr_format": 2,
-        "shape": [4],
-        "chunks": [4],
-        "dtype": "<f8",
-        "fill_value": "NaN",
-        "order": "C",
-        "dimension_separator": ".",
-        "filters": null,
-        "compressor": null
-    });
-    let lat_zattrs = json!({
-        "_ARRAY_DIMENSIONS": ["lat"],
-        "standard_name": "latitude",
-        "units": "degrees_north"
-    });
-    let lon_zarray = json!({
-        "zarr_format": 2,
-        "shape": [4],
-        "chunks": [4],
-        "dtype": "<f8",
-        "fill_value": "NaN",
-        "order": "C",
-        "dimension_separator": ".",
-        "filters": null,
-        "compressor": null
-    });
-    let lon_zattrs = json!({
-        "_ARRAY_DIMENSIONS": ["lon"],
-        "standard_name": "longitude",
-        "units": "degrees_east"
-    });
-    let v_zarray = json!({
-        "zarr_format": 2,
-        "shape": [4, 4],
-        "chunks": [4, 4],
-        "dtype": "<f4",
-        "fill_value": "NaN",
-        "order": "C",
-        "dimension_separator": ".",
-        "filters": null,
-        "compressor": null
-    });
-    let v_zattrs = json!({ "_ARRAY_DIMENSIONS": ["lat", "lon"] });
-
-    write_json(&root.join(".zgroup"), &zgroup);
-    write_json(&root.join(".zattrs"), &root_attrs);
-    write_json(&root.join("lat/.zarray"), &lat_zarray);
-    write_json(&root.join("lat/.zattrs"), &lat_zattrs);
-    fs::write(root.join("lat/0"), f64_le(&lats)).unwrap();
-    write_json(&root.join("lon/.zarray"), &lon_zarray);
-    write_json(&root.join("lon/.zattrs"), &lon_zattrs);
-    fs::write(root.join("lon/0"), f64_le(&lons)).unwrap();
-    write_json(&root.join("v/.zarray"), &v_zarray);
-    write_json(&root.join("v/.zattrs"), &v_zattrs);
-    let chunk_path = root.join("v/0.0");
-    fs::write(&chunk_path, f32_le(&[value; 16])).unwrap();
-
-    if consolidated {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": zgroup,
-                ".zattrs": root_attrs,
-                "lat/.zarray": lat_zarray,
-                "lat/.zattrs": lat_zattrs,
-                "lon/.zarray": lon_zarray,
-                "lon/.zattrs": lon_zattrs,
-                "v/.zarray": v_zarray,
-                "v/.zattrs": v_zattrs
-            }
-        });
-        write_json(&root.join(".zmetadata"), &zmeta);
-    }
-
-    chunk_path
-}
-
-/// Build a 2-D `[lat=4, lon=4]` global EPSG:4326 local Zarr v3 store (consolidated or not)
-/// and return the path to the data chunk file `v/c/0/0`.
-fn build_2d_zarr_v3(root: &Path, consolidated: bool, value: f32) -> PathBuf {
-    let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
-    let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
-
-    let lat_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4],
-        "data_type": "float64",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["lat"],
-        "attributes": { "standard_name": "latitude", "units": "degrees_north" }
-    });
-    let lon_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4],
-        "data_type": "float64",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["lon"],
-        "attributes": { "standard_name": "longitude", "units": "degrees_east" }
-    });
-    let v_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [4, 4],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4, 4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["lat", "lon"],
-        "attributes": {}
-    });
-
-    let root_meta = if consolidated {
-        json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": {
-                    "lat": lat_meta,
-                    "lon": lon_meta,
-                    "v": v_meta
-                }
-            }
-        })
+    let (b, dtype, chunk_rel) = if is_v3 {
+        (ZarrFixtureBuilder::v3(), "float32", "v/c/0/0")
     } else {
-        json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {}
-        })
+        (ZarrFixtureBuilder::v2(), "<f4", "v/0.0")
     };
-
-    write_json(&root.join("zarr.json"), &root_meta);
-    write_json(&root.join("lat/zarr.json"), &lat_meta);
-    fs::create_dir_all(root.join("lat/c")).unwrap();
-    fs::write(root.join("lat/c/0"), f64_le(&lats)).unwrap();
-
-    write_json(&root.join("lon/zarr.json"), &lon_meta);
-    fs::create_dir_all(root.join("lon/c")).unwrap();
-    fs::write(root.join("lon/c/0"), f64_le(&lons)).unwrap();
-
-    write_json(&root.join("v/zarr.json"), &v_meta);
-    fs::create_dir_all(root.join("v/c/0")).unwrap();
-    let chunk_path = root.join("v/c/0/0");
-    fs::write(&chunk_path, f32_le(&[value; 16])).unwrap();
-
-    chunk_path
+    b.consolidated(consolidated)
+        .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta("v", &[4, 4], &[4, 4], dtype, &["lat", "lon"], json!("NaN"), json!({}))
+        .chunk("v", &[0, 0], f32_le(&[value; 16]))
+        .write_to_dir(root);
+    root.join(chunk_rel)
 }
 
 fn write_zarr_stac_item(path: &Path, zarr_root: &Path) {
@@ -252,11 +103,7 @@ async fn local_zarr_chunk_only_writes_bypass_tile_cache_for_zarr_and_stac_tiles(
 
     for (label, is_v3, consolidated) in cases {
         let store_dir = dir.join(format!("{label}.zarr"));
-        let chunk_path = if is_v3 {
-            build_2d_zarr_v3(&store_dir, consolidated, 10.0)
-        } else {
-            build_2d_zarr_v2(&store_dir, consolidated, 10.0)
-        };
+        let chunk_path = build_2d_zarr(&store_dir, is_v3, consolidated, 10.0);
         let item_path = dir.join(format!("{label}_item.json"));
         write_zarr_stac_item(&item_path, &store_dir);
 
@@ -309,98 +156,35 @@ async fn local_zarr_chunk_only_writes_bypass_tile_cache_for_zarr_and_stac_tiles(
     }
 }
 
-/// Build an unconsolidated 3-D `[time=2, lat=4, lon=4]` local Zarr v2 store.
-fn build_3d_unconsolidated_v2(root: &Path) {
+fn build_3d_unconsolidated(root: &Path, is_v3: bool) {
     let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
     let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
+    let (b, f8, f4) = if is_v3 {
+        (ZarrFixtureBuilder::v3(), "float64", "float32")
+    } else {
+        (ZarrFixtureBuilder::v2(), "<f8", "<f4")
+    };
+    b.array_meta(
+        "time",
+        &[2],
+        &[10],
+        f8,
+        &["time"],
+        json!("NaN"),
+        json!({"units": "days since 2020-01-01", "calendar": "proleptic_gregorian"}),
+    )
+    .chunk("time", &[0], f64_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
+    .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
+    .array_meta("v", &[2, 4, 4], &[1, 4, 4], f4, &["time", "lat", "lon"], json!("NaN"), json!({}))
+    .chunk("v", &[0, 0, 0], f32_le(&[20.0; 16]))
+    .chunk("v", &[1, 0, 0], f32_le(&[80.0; 16]))
+    .write_to_dir(root);
+}
 
-    write_json(&root.join(".zgroup"), &json!({ "zarr_format": 2 }));
-    write_json(&root.join(".zattrs"), &json!({}));
-
-    write_json(
-        &root.join("time/.zarray"),
-        &json!({
-            "zarr_format": 2,
-            "shape": [2],
-            "chunks": [10],
-            "dtype": "<f8",
-            "fill_value": "NaN",
-            "order": "C",
-            "dimension_separator": ".",
-            "filters": null,
-            "compressor": null
-        }),
-    );
-    write_json(
-        &root.join("time/.zattrs"),
-        &json!({
-            "_ARRAY_DIMENSIONS": ["time"],
-            "units": "days since 2020-01-01",
-            "calendar": "proleptic_gregorian"
-        }),
-    );
-    fs::write(root.join("time/0"), f64_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])).unwrap();
-
-    write_json(
-        &root.join("lat/.zarray"),
-        &json!({
-            "zarr_format": 2,
-            "shape": [4],
-            "chunks": [4],
-            "dtype": "<f8",
-            "fill_value": "NaN",
-            "order": "C",
-            "dimension_separator": ".",
-            "filters": null,
-            "compressor": null
-        }),
-    );
-    write_json(
-        &root.join("lat/.zattrs"),
-        &json!({ "_ARRAY_DIMENSIONS": ["lat"], "standard_name": "latitude", "units": "degrees_north" }),
-    );
-    fs::write(root.join("lat/0"), f64_le(&lats)).unwrap();
-
-    write_json(
-        &root.join("lon/.zarray"),
-        &json!({
-            "zarr_format": 2,
-            "shape": [4],
-            "chunks": [4],
-            "dtype": "<f8",
-            "fill_value": "NaN",
-            "order": "C",
-            "dimension_separator": ".",
-            "filters": null,
-            "compressor": null
-        }),
-    );
-    write_json(
-        &root.join("lon/.zattrs"),
-        &json!({ "_ARRAY_DIMENSIONS": ["lon"], "standard_name": "longitude", "units": "degrees_east" }),
-    );
-    fs::write(root.join("lon/0"), f64_le(&lons)).unwrap();
-
-    write_json(
-        &root.join("v/.zarray"),
-        &json!({
-            "zarr_format": 2,
-            "shape": [2, 4, 4],
-            "chunks": [1, 4, 4],
-            "dtype": "<f4",
-            "fill_value": "NaN",
-            "order": "C",
-            "dimension_separator": ".",
-            "filters": null,
-            "compressor": null
-        }),
-    );
-    write_json(
-        &root.join("v/.zattrs"),
-        &json!({ "_ARRAY_DIMENSIONS": ["time", "lat", "lon"] }),
-    );
-    fs::write(root.join("v/0.0.0"), f32_le(&[20.0; 16])).unwrap();
-    fs::write(root.join("v/1.0.0"), f32_le(&[80.0; 16])).unwrap();
+/// Build an unconsolidated 3-D `[time=2, lat=4, lon=4]` local Zarr v2 store.
+fn build_3d_unconsolidated_v2(root: &Path) {
+    build_3d_unconsolidated(root, false);
 }
 
 /// Resize the unconsolidated v2 store from `time=2` to `time=3` WITHOUT touching root `.zgroup`.
@@ -447,86 +231,7 @@ fn resize_3d_unconsolidated_v2(root: &Path) {
 
 /// Build an unconsolidated 3-D `[time=2, lat=4, lon=4]` local Zarr v3 store.
 fn build_3d_unconsolidated_v3(root: &Path) {
-    let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
-    let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
-
-    write_json(
-        &root.join("zarr.json"),
-        &json!({ "zarr_format": 3, "node_type": "group", "attributes": {} }),
-    );
-    write_json(
-        &root.join("time/zarr.json"),
-        &json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [10] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": ["time"],
-            "attributes": { "units": "days since 2020-01-01", "calendar": "proleptic_gregorian" }
-        }),
-    );
-    fs::create_dir_all(root.join("time/c")).unwrap();
-    fs::write(root.join("time/c/0"), f64_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])).unwrap();
-
-    write_json(
-        &root.join("lat/zarr.json"),
-        &json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4],
-            "data_type": "float64",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": ["lat"],
-            "attributes": { "standard_name": "latitude", "units": "degrees_north" }
-        }),
-    );
-    fs::create_dir_all(root.join("lat/c")).unwrap();
-    fs::write(root.join("lat/c/0"), f64_le(&lats)).unwrap();
-
-    write_json(
-        &root.join("lon/zarr.json"),
-        &json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4],
-            "data_type": "float64",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": ["lon"],
-            "attributes": { "standard_name": "longitude", "units": "degrees_east" }
-        }),
-    );
-    fs::create_dir_all(root.join("lon/c")).unwrap();
-    fs::write(root.join("lon/c/0"), f64_le(&lons)).unwrap();
-
-    write_json(
-        &root.join("v/zarr.json"),
-        &json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2, 4, 4],
-            "data_type": "float32",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4, 4] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": ["time", "lat", "lon"],
-            "attributes": {}
-        }),
-    );
-    fs::create_dir_all(root.join("v/c/0/0")).unwrap();
-    fs::create_dir_all(root.join("v/c/1/0")).unwrap();
-    fs::write(root.join("v/c/0/0/0"), f32_le(&[20.0; 16])).unwrap();
-    fs::write(root.join("v/c/1/0/0"), f32_le(&[80.0; 16])).unwrap();
+    build_3d_unconsolidated(root, true);
 }
 
 /// Resize the unconsolidated v3 store from `time=2` to `time=3` WITHOUT touching root `zarr.json`.
