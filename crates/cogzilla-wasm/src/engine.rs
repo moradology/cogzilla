@@ -855,6 +855,72 @@ impl WasmEngine {
             .await
     }
 
+    pub(crate) fn resolve_urls(&self, url: &str, extra_urls: &[String]) -> Vec<String> {
+        std::iter::once(url)
+            .chain(extra_urls.iter().map(String::as_str))
+            .map(|u| self.resolve_uri(u))
+            .collect()
+    }
+
+    pub(crate) fn build_mosaic_reader(
+        &self,
+        resolved_urls: &[String],
+        opened_cogs: &[Arc<OpenedCog>],
+        method: cogzilla_tiler::Selection,
+    ) -> MosaicReader<WasmByteStore> {
+        let total = opened_cogs.len();
+        let entries: Vec<SceneEntry> = resolved_urls
+            .iter()
+            .zip(opened_cogs.iter())
+            .enumerate()
+            .map(|(i, (uri, cog))| {
+                let reader = CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog));
+                SceneEntry {
+                    uri: uri.clone(),
+                    bbox_3857: wgs84_bbox_to_3857(reader.info().bounds_wgs84),
+                    priority: (total - i) as i64,
+                }
+            })
+            .collect();
+        MosaicReader::new(
+            Arc::clone(&self.ctx),
+            Arc::new(InMemoryCatalog::new(entries)),
+            MosaicQuery {
+                pixel_selection: method,
+                max_scenes: total.max(1),
+                ..MosaicQuery::default()
+            },
+        )
+    }
+
+    async fn render_with_source_changed_retry<F, Fut>(
+        &self,
+        resolved_urls: &[String],
+        mut render_once: F,
+    ) -> Result<Bytes, WasmError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
+    {
+        for attempt in 0..2 {
+            match render_once().await {
+                Ok(bytes) => {
+                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
+                Err(err) if err.is_source_changed() => {
+                    self.invalidate_source_changed_uris(resolved_urls, &err);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(WasmError::from(err));
+                }
+                Err(err) => return Err(WasmError::from(err)),
+            }
+        }
+        unreachable!("SourceChanged retry loop always returns")
+    }
+
     async fn render_geobox_with_format(
         &self,
         url: &str,
@@ -881,169 +947,56 @@ impl WasmEngine {
                 parsed_cmap_owned.as_ref()
             }
         };
+        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
+            let mut plan =
+                build_render_plan(opts, band_count, asset_count).map_err(WasmError::bad_request)?;
+            attach_custom_colormap(&mut plan, custom_colormap)?;
+            plan.format = TilerOutputFormat::Raster(format);
+            Ok(plan)
+        };
 
-        // 0. Multi-scene mosaic path (`pixel_selection` + `extra_urls`) via `MosaicReader`.
-        if let Some(method) = pixel_selection
-            && !opts.extra_urls.is_empty()
-        {
-            let mut all_urls = Vec::with_capacity(1 + opts.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(opts.extra_urls.iter().cloned());
-
-            let resolved_urls: Vec<String> =
-                all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-            for attempt in 0..2 {
-                let opened_cogs: Vec<Arc<OpenedCog>> = match try_join_all(
-                    resolved_urls.iter().map(|u| self.ctx.open_cog(u)),
-                )
-                .await
-                {
-                    Ok(cogs) => cogs,
-                    Err(err) if attempt == 0 && err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        continue;
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                };
-
-                let band_count = opened_cogs
-                    .first()
-                    .map(|c| c.index.full_res().samples_per_pixel)
-                    .unwrap_or(3);
-                let total = opened_cogs.len();
-                let entries: Vec<SceneEntry> = resolved_urls
-                    .iter()
-                    .zip(opened_cogs.iter())
-                    .enumerate()
-                    .map(|(i, (uri, cog))| {
-                        let reader = CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog));
-                        let bbox_3857 = wgs84_bbox_to_3857(reader.info().bounds_wgs84);
-                        SceneEntry {
-                            uri: uri.clone(),
-                            bbox_3857,
-                            priority: (total - i) as i64,
-                        }
-                    })
-                    .collect();
-
-                let catalog = Arc::new(InMemoryCatalog::new(entries));
-                let query = MosaicQuery {
-                    pixel_selection: method,
-                    max_scenes: total.max(1),
-                    ..MosaicQuery::default()
-                };
-                let mut plan =
-                    build_render_plan(opts, band_count, 1).map_err(WasmError::bad_request)?;
-                attach_custom_colormap(&mut plan, custom_colormap)?;
-                plan.format = TilerOutputFormat::Raster(format);
-                let mosaic = MosaicReader::new(Arc::clone(&self.ctx), catalog, query);
-                match mosaic.render(&geobox, &plan).await {
-                    Ok(out) => {
-                        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                        return Ok(out.bytes);
-                    }
-                    Err(err) if err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Err(WasmError::from(err));
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                }
-            }
-            unreachable!("mosaic SourceChanged retry loop always returns");
-        }
-
-        // 1. Multi-COG expression / `sar_rgb` path (`extra_urls` without `pixel_selection`).
+        // 0 & 1. Multi-URL paths: mosaic (`pixel_selection` + `extra_urls`) or multi-COG expression/SAR.
         if !opts.extra_urls.is_empty() {
-            let mut all_urls = Vec::with_capacity(1 + opts.extra_urls.len());
-            all_urls.push(url.to_string());
-            all_urls.extend(opts.extra_urls.iter().cloned());
-
-            let resolved_urls: Vec<String> =
-                all_urls.iter().map(|u| self.resolve_uri(u)).collect();
-            for attempt in 0..2 {
-                let cogs: Vec<Arc<OpenedCog>> = match try_join_all(
-                    resolved_urls.iter().map(|u| self.ctx.open_cog(u)),
-                )
-                .await
-                {
-                    Ok(cogs) => cogs,
-                    Err(err) if attempt == 0 && err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        continue;
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                };
-
-                let band_count = cogs
-                    .first()
-                    .map(|c| c.index.full_res().samples_per_pixel)
-                    .unwrap_or(1);
-                let mut plan = build_render_plan(opts, band_count, cogs.len())
-                    .map_err(WasmError::bad_request)?;
-                attach_custom_colormap(&mut plan, custom_colormap)?;
-                plan.format = TilerOutputFormat::Raster(format);
-                match MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                    .render(&geobox, &plan)
-                    .await
-                {
-                    Ok(out) => {
-                        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                        return Ok(out.bytes);
-                    }
-                    Err(err) if err.is_source_changed() => {
-                        self.invalidate_source_changed_uris(&resolved_urls, &err);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Err(WasmError::from(err));
-                    }
-                    Err(err) => return Err(WasmError::from(err)),
-                }
-            }
-            unreachable!("multi-COG SourceChanged retry loop always returns");
+            let resolved_urls = self.resolve_urls(url, &opts.extra_urls);
+            return self
+                .render_with_source_changed_retry(&resolved_urls, || async {
+                    let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
+                    let band_count = cogs
+                        .first()
+                        .map(|c| c.index.full_res().samples_per_pixel)
+                        .unwrap_or(if pixel_selection.is_some() { 3 } else { 1 });
+                    let asset_count = if pixel_selection.is_some() { 1 } else { cogs.len() };
+                    let plan = make_plan(band_count, asset_count)
+                        .map_err(|e| TilerError::BadRequest(e.message))?;
+                    let out = if let Some(method) = pixel_selection {
+                        self.build_mosaic_reader(&resolved_urls, &cogs, method)
+                            .render(&geobox, &plan)
+                            .await?
+                    } else {
+                        MultiCogReader::new(Arc::clone(&self.ctx), cogs)
+                            .render(&geobox, &plan)
+                            .await?
+                    };
+                    Ok(out.bytes)
+                })
+                .await;
         }
 
         // 2. Single-COG path via `CogReader::render`.
-        let resolved = self.resolve_uri(url);
-        for attempt in 0..2 {
-            let reader = match CogReader::open(Arc::clone(&self.ctx), &resolved).await {
-                Ok(r) => r,
-                Err(err) if attempt == 0 && err.is_source_changed() => {
-                    self.invalidate_cog_uri(&resolved);
-                    continue;
-                }
-                Err(err) => return Err(WasmError::from(err)),
-            };
-            let info = reader.info();
-            let mut plan =
-                build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
-            attach_custom_colormap(&mut plan, custom_colormap)?;
+        let resolved = [self.resolve_uri(url)];
+        self.render_with_source_changed_retry(&resolved, || async {
+            let reader = CogReader::open(Arc::clone(&self.ctx), &resolved[0]).await?;
+            let mut plan = make_plan(reader.info().band_count, 1)
+                .map_err(|e| TilerError::BadRequest(e.message))?;
             apply_embedded_palette_if_applicable(
                 &mut plan,
                 opts,
                 format,
                 reader.cog.index.color_map.as_deref(),
             );
-            plan.format = TilerOutputFormat::Raster(format);
-            match reader.render(&geobox, &plan).await {
-                Ok(out) => {
-                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-                    return Ok(out.bytes);
-                }
-                Err(err) if err.is_source_changed() => {
-                    self.invalidate_cog_uri(&resolved);
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(WasmError::from(err));
-                }
-                Err(err) => return Err(WasmError::from(err)),
-            }
-        }
-        unreachable!("single-COG SourceChanged retry loop always returns")
+            Ok(reader.render(&geobox, &plan).await?.bytes)
+        })
+        .await
     }
 
     async fn get_or_open_zarr(
