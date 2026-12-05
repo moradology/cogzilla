@@ -383,68 +383,23 @@ fn parse_sample_type(dtype: &str) -> Result<SampleType, WasmError> {
 }
 
 fn bytes_to_raster_planes(raw: &[u8], sample_type: SampleType, expected_samples: usize) -> Result<RasterPlanes, WasmError> {
-    let elem_bytes = match sample_type {
-        SampleType::Uint8 | SampleType::Int8 => 1,
-        SampleType::Uint16 | SampleType::Int16 => 2,
-        SampleType::Uint32 | SampleType::Int32 | SampleType::Float32 => 4,
-        SampleType::Float64 => 8,
-        other => {
-            return Err(WasmError::unsupported(format!(
-                "unsupported GeoTIFF encode dtype {other:?}"
-            )));
-        }
-    };
-    let expected_bytes = expected_samples
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| WasmError::bad_request("raster buffer byte size overflow"))?;
-    if raw.len() != expected_bytes {
-        return Err(WasmError::bad_request(format!(
-            "buffer byte length mismatch: expected {expected_bytes} bytes for {expected_samples} {:?} samples, got {}",
-            sample_type,
-            raw.len()
+    if !matches!(
+        sample_type,
+        SampleType::Uint8
+            | SampleType::Int8
+            | SampleType::Uint16
+            | SampleType::Int16
+            | SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Float32
+            | SampleType::Float64
+    ) {
+        return Err(WasmError::unsupported(format!(
+            "unsupported GeoTIFF encode dtype {sample_type:?}"
         )));
     }
-    Ok(match sample_type {
-        SampleType::Uint8 => RasterPlanes::U8(raw.to_vec()),
-        SampleType::Int8 => RasterPlanes::I8(raw.iter().map(|&b| b as i8).collect()),
-        SampleType::Uint16 => RasterPlanes::U16(
-            raw.chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        ),
-        SampleType::Int16 => RasterPlanes::I16(
-            raw.chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        ),
-        SampleType::Uint32 => RasterPlanes::U32(
-            raw.chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
-        SampleType::Int32 => RasterPlanes::I32(
-            raw.chunks_exact(4)
-                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        ),
-        SampleType::Float32 => {
-            let mut slab = AlignedF32Slab::new_uninit(expected_samples);
-            for (dst, chunk) in slab.as_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
-                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            RasterPlanes::F32(slab)
-        }
-        SampleType::Float64 => RasterPlanes::F64(
-            raw.chunks_exact(8)
-                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect(),
-        ),
-        other => {
-            return Err(WasmError::unsupported(format!(
-                "unsupported GeoTIFF encode dtype {other:?}"
-            )));
-        }
-    })
+    RasterPlanes::from_le_bytes(raw, sample_type, expected_samples)
+        .map_err(|e| WasmError::bad_request(e.to_string()))
 }
 
 /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes) into a lossless,
@@ -559,17 +514,9 @@ pub fn encode_cog_buffer(
 /// Convert a resampled `RasterBuffer` (typically `F32` from `CogReader::read`) back to the
 /// source's native `SampleType` for plain crops (`#1872`), preserving `nodata` on masked pixels.
 fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> RasterBuffer {
-    if matches!(
-        (&buf.storage, target),
-        (RasterStorage::ContiguousChw { data: RasterPlanes::U8(_), .. }, SampleType::Uint8)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I8(_), .. }, SampleType::Int8)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::U16(_), .. }, SampleType::Uint16)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I16(_), .. }, SampleType::Int16)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::U32(_), .. }, SampleType::Uint32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::I32(_), .. }, SampleType::Int32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::F32(_), .. }, SampleType::Float32)
-            | (RasterStorage::ContiguousChw { data: RasterPlanes::F64(_), .. }, SampleType::Float64)
-    ) {
+    if let RasterStorage::ContiguousChw { ref data, .. } = buf.storage
+        && data.sample_type() == target
+    {
         return buf;
     }
 
