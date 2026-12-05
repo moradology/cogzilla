@@ -1632,25 +1632,21 @@ mod tests {
 
     #[tokio::test]
     async fn v3_consolidated_opens_in_exactly_one_get() {
-        let mut store = MemoryStore::new();
-        let mut meta_obj = serde_json::Map::new();
+        let mut b = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(serde_json::json!({"title": "many"}));
         for i in 0..20 {
-            meta_obj.insert(
-                format!("var_{i:02}"),
-                serde_json::from_slice(sample_v3_array_json()).unwrap(),
+            b = b.array_meta(
+                &format!("var_{i:02}"),
+                &[16, 32],
+                &[16, 32],
+                "float32",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
             );
         }
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"title": "many"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": meta_obj,
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = b.build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         assert_eq!(h.version, ZarrVersion::V3);
@@ -1665,25 +1661,21 @@ mod tests {
 
     #[tokio::test]
     async fn v2_consolidated_opens_in_one_metadata_hit() {
-        let mut store = MemoryStore::new();
-        let mut meta = serde_json::Map::new();
-        meta.insert(".zgroup".into(), serde_json::json!({"zarr_format": 2}));
-        meta.insert(".zattrs".into(), serde_json::json!({"title": "v2"}));
+        let mut b = crate::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .group_attrs(serde_json::json!({"title": "v2"}));
         for i in 0..15 {
-            meta.insert(
-                format!("v{i}/.zarray"),
-                serde_json::from_slice(sample_v2_array_json()).unwrap(),
-            );
-            meta.insert(
-                format!("v{i}/.zattrs"),
-                serde_json::json!({"_ARRAY_DIMENSIONS": ["y", "x"]}),
+            b = b.array_meta(
+                &format!("v{i}"),
+                &[16, 32],
+                &[16, 32],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
             );
         }
-        let zmeta = serde_json::json!({
-            "zarr_consolidated_format": 1,
-            "metadata": meta,
-        });
-        store.insert(".zmetadata", serde_json::to_vec(&zmeta).unwrap());
+        let store = b.build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         assert_eq!(h.version, ZarrVersion::V2);
@@ -1695,14 +1687,10 @@ mod tests {
     #[tokio::test]
     async fn v2_and_v3_unconsolidated_walk_nested_groups() {
         // v2 nested
-        let mut s2 = MemoryStore::new();
-        s2.insert(".zgroup", br#"{"zarr_format":2}"#.as_slice());
-        s2.insert("sub/.zgroup", br#"{"zarr_format":2}"#.as_slice());
-        s2.insert("sub/temp/.zarray", sample_v2_array_json());
-        s2.insert(
-            "sub/temp/.zattrs",
-            br#"{"_ARRAY_DIMENSIONS":["y","x"]}"#.as_slice(),
-        );
+        let s2 = crate::fixture::ZarrFixtureBuilder::v2()
+            .group("sub", serde_json::json!({}))
+            .array_meta("sub/temp", &[16, 32], &[16, 32], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h2 = ZarrHierarchy::open(&s2).await.unwrap();
         assert_eq!(h2.open_mode, OpenMode::V2Walked);
         assert_eq!(h2.group(None).unwrap().subgroups(), vec!["sub"]);
@@ -1711,16 +1699,10 @@ mod tests {
         assert_eq!(sub2.child_prefix("temp"), "sub/temp");
 
         // v3 nested
-        let mut s3 = MemoryStore::new();
-        s3.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.as_slice(),
-        );
-        s3.insert(
-            "level0/zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{"scale":1}}"#.as_slice(),
-        );
-        s3.insert("level0/band/zarr.json", sample_v3_array_json());
+        let s3 = crate::fixture::ZarrFixtureBuilder::v3()
+            .group("level0", serde_json::json!({"scale": 1}))
+            .array_meta("level0/band", &[16, 32], &[16, 32], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h3 = ZarrHierarchy::open(&s3).await.unwrap();
         assert_eq!(h3.open_mode, OpenMode::V3Walked);
         let g = h3.group(Some("/level0/")).unwrap();
