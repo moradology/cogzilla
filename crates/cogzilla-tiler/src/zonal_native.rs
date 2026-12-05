@@ -243,7 +243,7 @@ pub(crate) fn scale_offset(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<
 }
 
 pub(crate) fn scale_offset_f64(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<(f64, f64)> {
-    scale_offset(cog, b0, unscale).map(|(sc, off)| (f64::from(sc), f64::from(off)))
+    unscale.then(|| (cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0)))
 }
 
 pub(crate) fn band_description(cog: &OpenedCog, b1: u16) -> String {
@@ -733,6 +733,11 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         }
     }
 
+    // A scale/offset that f32 cannot hold keeps the band on the f64 planes, as for f64 samples.
+    let unscale_needs_f64 = unscale
+        && sel_bands
+            .iter()
+            .any(|&b1| crate::statistics::band_unscale_needs_f64(cog, usize::from(b1 - 1)));
     // Reserve peak working memory (pinned decoded source tiles + retained stitched planes +
     // polygon coverage mask) BEFORE issuing bulk COG tile fetches (#1755, #1759).
     let total_est_bytes = estimate_native_zonal_working_bytes(
@@ -741,7 +746,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         block_mult,
         sel_bands.len(),
         stream_chunky,
-        opts.expressions.is_some(),
+        (opts.expressions.is_none() && ifd.sample_type.needs_f64()) || unscale_needs_f64,
     )
     .ok_or_else(|| {
         TilerError::Work(engine.working_mem.reject_too_large_at(
@@ -770,7 +775,8 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
             )
         })
     });
-    let use_f64 = opts.expressions.is_none() && (ifd.sample_type.needs_f64() || has_f64_band);
+    let use_f64 =
+        opts.expressions.is_none() && (ifd.sample_type.needs_f64() || has_f64_band || unscale_needs_f64);
     let eff_nodata_f64 = nodata_override
         .or(cog.index.nodata_f64)
         .or_else(|| cog.index.nodata.map(f64::from));
@@ -798,7 +804,9 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     } else {
         Vec::new()
     };
-    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if use_f64 {
+    // Expressions stay on f32 planes; a band whose scale/offset f32 cannot hold is unscaled
+    // in f64 there and then narrowed, as `/statistics` expressions do.
+    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if use_f64 || unscale_needs_f64 {
         sel_bands.iter().map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale)).collect()
     } else {
         Vec::new()
@@ -851,6 +859,19 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                 } else {
                     (&all_tiles[..], b0)
                 };
+                if let Some(&Some((sc, off))) = band_scale_offs_f64.get(bi)
+                    && crate::statistics::scale_offset_needs_f64(sc, off)
+                {
+                    let px = win.stitch_tiles_f64(
+                        slice,
+                        band_in_tile,
+                        win.tw,
+                        win.th,
+                        eff_nodata_f64,
+                        Some((sc, off)),
+                    );
+                    return (b1, px.into_iter().map(|v| v as f32).collect());
+                }
                 (
                     b1,
                     win.stitch_tiles(
@@ -955,14 +976,10 @@ fn estimate_native_zonal_working_bytes(
     block_mult: usize,
     sel_band_count: usize,
     stream_chunky: bool,
-    has_expressions: bool,
+    f64_planes: bool,
 ) -> Option<u64> {
     let is_planar_est = matches!(ifd.planar_config, PlanarConfig::Planar);
-    let elem_bytes_est: usize = if !has_expressions && ifd.sample_type.needs_f64() {
-        8
-    } else {
-        4
-    };
+    let elem_bytes_est: usize = if f64_planes { 8 } else { 4 };
     let tile_px_est = (ifd.tile_width as usize).checked_mul(ifd.tile_height as usize)?;
     let tile_bands_est = if is_planar_est {
         1

@@ -31,6 +31,19 @@ use self::cpu::{CpuStatsParams, compute_statistics_cpu};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
 
+/// Returns `true` when `scale` or `offset` cannot be represented without precision loss in `f32`,
+/// requiring the exact `f64` CPU statistics path instead of `f32` GPU/CPU fast paths.
+#[inline]
+pub(crate) fn scale_offset_needs_f64(scale: f64, offset: f64) -> bool {
+    scale != f64::from(scale as f32) || offset != f64::from(offset as f32)
+}
+
+/// Whether unscaling 0-based band `b0` of `cog` needs `f64` (see [`scale_offset_needs_f64`]).
+#[inline]
+pub(crate) fn band_unscale_needs_f64(cog: &OpenedCog, b0: usize) -> bool {
+    scale_offset_needs_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0))
+}
+
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
 /// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
 /// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).

@@ -95,42 +95,48 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
             )
         })
         .collect();
+    // A scale/offset f32 cannot hold keeps the unscaled band values in f64 (band math runs in
+    // f32 either way); every other read stays on f32.
+    let wide = unscale
+        && opts.expressions.is_none()
+        && scales.iter().any(|&(sc, off)| super::scale_offset_needs_f64(sc, off));
     let compute = move || -> serde_json::Value {
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
-        let planes: Vec<Vec<f32>> = raw
-            .chunks_exact(n_px * 4)
-            .take(read_bands.len())
-            .zip(&scales)
-            .map(|(plane, &(scale, offset))| {
-                plane
-                    .chunks_exact(4)
-                    .map(|c| {
-                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        let v = match whole {
-                            Some((lo, hi)) if v.is_finite() => {
-                                let r = f64::from(v).round().clamp(lo, hi);
-                                if nodata == Some(r) { f32::NAN } else { r as f32 }
-                            }
-                            _ => v,
-                        };
-                        if unscale && v.is_finite() { (f64::from(v) * scale + offset) as f32 } else { v }
-                    })
-                    .collect()
-            })
-            .collect();
+        let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
+            let v = f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let v = match whole {
+                Some((lo, hi)) if v.is_finite() => {
+                    let r = v.round().clamp(lo, hi);
+                    if nodata == Some(r) { f64::NAN } else { r }
+                }
+                _ => v,
+            };
+            if unscale && v.is_finite() { v * scale + offset } else { v }
+        };
+        let planes: Vec<Vec<f32>> = if wide {
+            Vec::new()
+        } else {
+            raw.chunks_exact(n_px * 4)
+                .take(read_bands.len())
+                .zip(&scales)
+                .map(|(plane, &so)| plane.chunks_exact(4).map(|c| value(c, so) as f32).collect())
+                .collect()
+        };
         let band_dtype = HistDtype::for_sample_type(sample_type, unscale);
-        let finish = |values: Vec<f32>, desc: &str, dtype: HistDtype| {
+        let finish = |acc: BandStatsAcc, desc: &str, dtype: HistDtype| {
+            acc.finalize(&BandStatsFinalize {
+                denom_pixels: n_px,
+                unscale: false,
+                scale: 1.0,
+                offset: 0.0,
+                nodata_override: None,
+                description: desc,
+                opts: &opts,
+                dtype: Some(opts.hist_dtype.unwrap_or(dtype)),
+            })
+        };
+        let floats = |values: Vec<f32>| {
             BandStatsAcc::Floats(values.into_iter().filter(|v| v.is_finite()).collect())
-                .finalize(&BandStatsFinalize {
-                    denom_pixels: n_px,
-                    unscale: false,
-                    scale: 1.0,
-                    offset: 0.0,
-                    nodata_override: None,
-                    description: desc,
-                    opts: &opts,
-                    dtype: Some(opts.hist_dtype.unwrap_or(dtype)),
-                })
         };
         let mut out = serde_json::Map::new();
         if let Some(exprs) = &opts.expressions {
@@ -151,12 +157,19 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                     })
                     .collect();
                 let dtype = HistDtype::for_expression(expr_str, band_dtype);
-                out.insert(format!("b{}", i + 1), finish(values, expr_str, dtype));
+                out.insert(format!("b{}", i + 1), finish(floats(values), expr_str, dtype));
+            }
+        } else if wide {
+            for ((plane, &so), &b) in raw.chunks_exact(n_px * 4).zip(&scales).zip(&read_bands) {
+                let name = format!("b{b}");
+                let vals = plane.chunks_exact(4).map(|c| value(c, so)).filter(|v| v.is_finite());
+                let val = finish(BandStatsAcc::Floats64(vals.collect()), &name, band_dtype);
+                out.insert(name, val);
             }
         } else {
             for (plane, &b) in planes.into_iter().zip(&read_bands) {
                 let name = format!("b{b}");
-                let val = finish(plane, &name, band_dtype);
+                let val = finish(floats(plane), &name, band_dtype);
                 out.insert(name, val);
             }
         }
@@ -991,6 +1004,32 @@ mod tests {
         .unwrap();
         assert_eq!(expr_json["b1"]["valid_pixels"].as_u64(), Some(8));
         assert!((expr_json["b1"]["mean"].as_f64().unwrap() - 35.0).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
+        let (scale, offset) = (1.000_000_1, 100_000_000.25);
+        let bytes = build_scaled_u16_geotiff(8, 8, 1, &[1000; 64], &[(scale, offset)], None);
+        let (ctx, cog) = open_cog_bytes("mem://resampled_unscale_f64.tif", bytes).await;
+        let crs = ctx.get_or_build_crs(&cog).unwrap();
+        let opts = StatsOptions { resample: ResampleMode::Bilinear, ..StatsOptions::default() };
+        let json = compute_resampled_statistics(
+            &ctx,
+            &ResampledStatsParams {
+                cog: &cog,
+                crs: &crs,
+                out_w: 4,
+                out_h: 4,
+                unscale: true,
+                nodata_override: None,
+                opts: &opts,
+            },
+        )
+        .await
+        .unwrap();
+        let expected = 1000.0 * scale + offset;
+        assert_eq!(json["b1"]["min"].as_f64(), Some(expected));
+        assert_eq!(json["b1"]["max"].as_f64(), Some(expected));
     }
 
     #[tokio::test]
