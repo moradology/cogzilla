@@ -98,7 +98,10 @@ pub(crate) fn finalize_stats(any_valid: bool, any_nodata: bool, min: f32, max: f
     }
 }
 
-/// Per-band running min/max/validity accumulator replacing 4 parallel `Vec`s in tile loops.
+/// Per-band running min/max/validity accumulator for tile reconstruction loops.
+///
+/// Reconstructors walk each row band-outer and copy the band's accumulator into a local for the
+/// run, so it stays in registers across the slab writes instead of being reloaded per sample.
 #[derive(Clone, Copy)]
 pub(super) struct BandStatAcc<T> {
     pub any_valid: bool,
@@ -107,16 +110,19 @@ pub(super) struct BandStatAcc<T> {
     pub max: T,
 }
 
-impl BandStatAcc<f32> {
-    pub(super) const EMPTY: Self = Self {
-        any_valid: false,
-        any_nodata: false,
-        min: f32::INFINITY,
-        max: f32::NEG_INFINITY,
-    };
+impl<T: Copy + PartialOrd> BandStatAcc<T> {
+    /// Empty accumulator whose running `min`/`max` start at `init_min`/`init_max`.
+    pub(super) const fn new(init_min: T, init_max: T) -> Self {
+        Self {
+            any_valid: false,
+            any_nodata: false,
+            min: init_min,
+            max: init_max,
+        }
+    }
 
     #[inline(always)]
-    pub(super) fn record(&mut self, v: f32, is_nd: bool) {
+    pub(super) fn record(&mut self, v: T, is_nd: bool) {
         if is_nd {
             self.any_nodata = true;
         } else {
@@ -129,6 +135,10 @@ impl BandStatAcc<f32> {
             }
         }
     }
+}
+
+impl BandStatAcc<f32> {
+    pub(super) const EMPTY: Self = Self::new(f32::INFINITY, f32::NEG_INFINITY);
 
     #[inline(always)]
     pub(super) fn finalize(self) -> BlockStats {
@@ -137,27 +147,7 @@ impl BandStatAcc<f32> {
 }
 
 impl BandStatAcc<f64> {
-    pub(super) const EMPTY: Self = Self {
-        any_valid: false,
-        any_nodata: false,
-        min: f64::INFINITY,
-        max: f64::NEG_INFINITY,
-    };
-
-    #[inline(always)]
-    pub(super) fn record(&mut self, v: f64, is_nd: bool) {
-        if is_nd {
-            self.any_nodata = true;
-        } else {
-            self.any_valid = true;
-            if v < self.min {
-                self.min = v;
-            }
-            if v > self.max {
-                self.max = v;
-            }
-        }
-    }
+    pub(super) const EMPTY: Self = Self::new(f64::INFINITY, f64::NEG_INFINITY);
 
     #[inline(always)]
     pub(super) fn finalize(self) -> BlockStats {

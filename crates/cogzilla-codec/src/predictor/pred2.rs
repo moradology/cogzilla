@@ -563,59 +563,47 @@ fn reconstruct_compact_uint<T: Copy + Default + Ord>(
     let mut slabs: Vec<Box<[T]>> = (0..bands_in_tile)
         .map(|_| vec![T::default(); pixels].into_boxed_slice())
         .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_u = vec![init_min; bands_in_tile];
-    let mut max_u = vec![init_max; bands_in_tile];
-    let mut acc = vec![T::default(); bands_in_tile];
+    let mut stats = vec![BandStatAcc::new(init_min, init_max); bands_in_tile];
 
     for y in 0..h {
-        if horizontal_diff {
-            acc.fill(T::default());
-        }
         let row_off = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_off..row_off + w];
+            let mut s = *stat;
+            let mut acc = T::default();
+            for (x, out) in dst.iter_mut().enumerate() {
                 let sample = read_sample(raw, (row_off + x) * bands_in_tile + b);
                 let val = if horizontal_diff {
-                    acc[b] = wrapping_add(acc[b], sample);
-                    acc[b]
+                    acc = wrapping_add(acc, sample);
+                    acc
                 } else {
                     sample
                 };
-                slabs[b][row_off + x] = val;
-                if nd == Some(val) {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if val < min_u[b] {
-                        min_u[b] = val;
-                    }
-                    if val > max_u[b] {
-                        max_u[b] = val;
-                    }
-                }
+                *out = val;
+                s.record(val, nd == Some(val));
             }
+            *stat = s;
         }
     }
 
     slabs
         .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
+        .zip(stats)
+        .map(|(data, s)| DecodedBand {
             data: into_band(data, nd),
             width: tile_w,
             height: tile_h,
             stats: finalize_stats(
-                any_valid[b],
-                any_nodata[b],
-                if any_valid[b] {
-                    to_f32(min_u[b])
+                s.any_valid,
+                s.any_nodata,
+                if s.any_valid {
+                    to_f32(s.min)
                 } else {
                     f32::INFINITY
                 },
-                if any_valid[b] {
-                    to_f32(max_u[b])
+                if s.any_valid {
+                    to_f32(s.max)
                 } else {
                     f32::NEG_INFINITY
                 },
@@ -661,24 +649,25 @@ fn reconstruct_int_to_float<T: Copy + Default, F: Copy, S: std::ops::DerefMut<Ta
 
     let mut slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
     let mut stats = vec![empty_stat; bands_in_tile];
-    let mut acc = vec![T::default(); bands_in_tile];
 
     for y in 0..h {
-        if horizontal_diff {
-            acc.fill(T::default());
-        }
         let row_off = y * w;
-        for x in 0..w {
-            for b in 0..bands_in_tile {
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_off..row_off + w];
+            let mut s = *stat;
+            let mut acc = T::default();
+            for (x, out) in dst.iter_mut().enumerate() {
                 let sample = read_sample(raw, (row_off + x) * bands_in_tile + b);
                 let val = if horizontal_diff {
-                    acc[b] = wrapping_add(acc[b], sample);
-                    acc[b]
+                    acc = wrapping_add(acc, sample);
+                    acc
                 } else {
                     sample
                 };
-                slabs[b][row_off + x] = convert_and_record(val, &mut stats[b]);
+                *out = convert_and_record(val, &mut s);
             }
+            *stat = s;
         }
     }
 
@@ -919,65 +908,52 @@ fn reconstruct_64bit_int<T: Copy + Default + Ord>(
     let mut datas: Vec<Vec<T>> = (0..bands_in_tile)
         .map(|_| vec![T::default(); pixels])
         .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![init_min; bands_in_tile];
-    let mut max_val = vec![init_max; bands_in_tile];
-    let mut acc = vec![0u64; bands_in_tile];
+    let mut stats = vec![BandStatAcc::new(init_min, init_max); bands_in_tile];
 
     for row in 0..h {
-        if horizontal_diff {
-            acc.fill(0);
-        }
         let row_px = row * w;
-        for col in 0..w {
-            let p = row_px + col;
-            let base = p * bands_in_tile;
-            for b in 0..bands_in_tile {
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in datas.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_px..row_px + w];
+            let mut s = *stat;
+            let mut acc = 0u64;
+            for (col, out) in dst.iter_mut().enumerate() {
+                let chunk = chunks[(row_px + col) * bands_in_tile + b];
                 let raw_u64 = match byte_order {
-                    ByteOrder::Little => u64::from_le_bytes(chunks[base + b]),
-                    ByteOrder::Big => u64::from_be_bytes(chunks[base + b]),
+                    ByteOrder::Little => u64::from_le_bytes(chunk),
+                    ByteOrder::Big => u64::from_be_bytes(chunk),
                 };
                 let bits = if horizontal_diff {
-                    acc[b] = acc[b].wrapping_add(raw_u64);
-                    acc[b]
+                    acc = acc.wrapping_add(raw_u64);
+                    acc
                 } else {
                     raw_u64
                 };
                 let v = from_bits(bits);
-                datas[b][p] = v;
-                if nodata == Some(v) {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if v < min_val[b] {
-                        min_val[b] = v;
-                    }
-                    if v > max_val[b] {
-                        max_val[b] = v;
-                    }
-                }
+                *out = v;
+                s.record(v, nodata == Some(v));
             }
+            *stat = s;
         }
     }
 
     datas
         .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
+        .zip(stats)
+        .map(|(data, s)| DecodedBand {
             data: into_band(data.into_boxed_slice(), nodata),
             width: tile_w,
             height: tile_h,
             stats: crate::slab::BlockStats {
-                all_nodata: !any_valid[b],
-                no_nodata: !any_nodata[b],
-                min: if any_valid[b] {
-                    to_stat_f32(min_val[b])
+                all_nodata: !s.any_valid,
+                no_nodata: !s.any_nodata,
+                min: if s.any_valid {
+                    to_stat_f32(s.min)
                 } else {
                     f32::NAN
                 },
-                max: if any_valid[b] {
-                    to_stat_f32(max_val[b])
+                max: if s.any_valid {
+                    to_stat_f32(s.max)
                 } else {
                     f32::NAN
                 },
