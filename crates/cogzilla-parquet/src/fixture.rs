@@ -3,6 +3,15 @@
 use crate::compact::{CompactType, CompactWriter};
 use crate::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
 
+/// Logical type annotation for [`FixtureSchema::TypedLeaf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureLogicalType {
+    None,
+    Integer { bit_width: u8, is_signed: bool },
+    Json,
+    Uuid,
+}
+
 /// Schema element descriptor for [`ParquetFixtureBuilder`].
 #[derive(Debug, Clone)]
 pub enum FixtureSchema {
@@ -16,6 +25,14 @@ pub enum FixtureSchema {
         pt: PhysicalType,
         rep: Repetition,
         timestamp_millis: bool,
+    },
+    TypedLeaf {
+        name: String,
+        pt: PhysicalType,
+        rep: Repetition,
+        type_length: Option<i32>,
+        converted_type: Option<i32>,
+        logical_type: FixtureLogicalType,
     },
 }
 
@@ -51,6 +68,26 @@ impl FixtureSchema {
             timestamp_millis: true,
         }
     }
+
+    /// Physical leaf with optional `type_length`, `converted_type`, and `logical_type`.
+    #[must_use]
+    pub fn typed_leaf(
+        name: impl Into<String>,
+        pt: PhysicalType,
+        rep: Repetition,
+        type_length: Option<i32>,
+        converted_type: Option<i32>,
+        logical_type: FixtureLogicalType,
+    ) -> Self {
+        Self::TypedLeaf {
+            name: name.into(),
+            pt,
+            rep,
+            type_length,
+            converted_type,
+            logical_type,
+        }
+    }
 }
 
 /// Column chunk written into a [`ParquetFixtureBuilder`] row group.
@@ -80,6 +117,8 @@ pub enum FixtureColumnOrders {
 #[derive(Debug, Clone)]
 struct RowGroupRecord {
     chunks: Vec<FixtureChunk>,
+    dict_offsets: Vec<Option<i64>>,
+    encodings_override: Vec<Vec<Encoding>>,
     num_rows: i64,
     total_byte_size: i64,
 }
@@ -108,6 +147,19 @@ impl ParquetFixtureBuilder {
     pub fn new() -> Self {
         Self {
             buf: Vec::from(*PARQUET_MAGIC),
+            schema: Vec::new(),
+            row_groups: Vec::new(),
+            rg_spans: Vec::new(),
+            kv_meta: Vec::new(),
+            column_orders: FixtureColumnOrders::Omit,
+        }
+    }
+
+    /// Wrap an already-assembled data prefix (starting with `PAR1`) so only the footer is emitted.
+    #[must_use]
+    pub fn from_prefix(buf: Vec<u8>) -> Self {
+        Self {
+            buf,
             schema: Vec::new(),
             row_groups: Vec::new(),
             rg_spans: Vec::new(),
@@ -154,9 +206,25 @@ impl ParquetFixtureBuilder {
         self.rg_spans.push((start_offset, self.buf.len()));
         self.row_groups.push(RowGroupRecord {
             chunks,
+            dict_offsets: Vec::new(),
+            encodings_override: Vec::new(),
             num_rows,
             total_byte_size,
         });
+    }
+
+    /// Attach per-column dictionary page offsets (Thrift field 11) to the most recently pushed row group.
+    pub fn with_last_rg_dict_offsets(&mut self, offsets: Vec<Option<i64>>) {
+        if let Some(rg) = self.row_groups.last_mut() {
+            rg.dict_offsets = offsets;
+        }
+    }
+
+    /// Override per-column encoding lists (Thrift field 2) on the most recently pushed row group.
+    pub fn with_last_rg_encodings(&mut self, encodings: Vec<Vec<Encoding>>) {
+        if let Some(rg) = self.row_groups.last_mut() {
+            rg.encodings_override = encodings;
+        }
     }
 
     /// Current byte offset of the data buffer.
@@ -218,6 +286,55 @@ impl ParquetFixtureBuilder {
                         fmd.write_stop();
                     }
                 }
+                FixtureSchema::TypedLeaf {
+                    name,
+                    pt,
+                    rep,
+                    type_length,
+                    converted_type,
+                    logical_type,
+                } => {
+                    fmd.write_i32_field(&mut l, 1, *pt as i32);
+                    if let Some(tl) = *type_length {
+                        fmd.write_i32_field(&mut l, 2, tl);
+                    }
+                    fmd.write_i32_field(&mut l, 3, *rep as i32);
+                    fmd.write_str_field(&mut l, 4, name);
+                    if let Some(ct) = *converted_type {
+                        fmd.write_i32_field(&mut l, 6, ct);
+                    }
+                    match *logical_type {
+                        FixtureLogicalType::None => {}
+                        FixtureLogicalType::Integer {
+                            bit_width,
+                            is_signed,
+                        } => {
+                            fmd.write_field_hdr(&mut l, 10, CompactType::Struct);
+                            let mut lt = 0i16;
+                            fmd.write_field_hdr(&mut lt, 10, CompactType::Struct); // INTEGER
+                            let mut il = 0i16;
+                            fmd.write_field_hdr(&mut il, 1, CompactType::Byte);
+                            fmd.buf.push(bit_width);
+                            fmd.write_bool_field(&mut il, 2, is_signed);
+                            fmd.write_stop();
+                            fmd.write_stop();
+                        }
+                        FixtureLogicalType::Json => {
+                            fmd.write_field_hdr(&mut l, 10, CompactType::Struct);
+                            let mut lt = 0i16;
+                            fmd.write_field_hdr(&mut lt, 12, CompactType::Struct); // JSON
+                            fmd.write_stop();
+                            fmd.write_stop();
+                        }
+                        FixtureLogicalType::Uuid => {
+                            fmd.write_field_hdr(&mut l, 10, CompactType::Struct);
+                            let mut lt = 0i16;
+                            fmd.write_field_hdr(&mut lt, 14, CompactType::Struct); // UUID
+                            fmd.write_stop();
+                            fmd.write_stop();
+                        }
+                    }
+                }
             }
             fmd.write_stop();
         }
@@ -232,15 +349,23 @@ impl ParquetFixtureBuilder {
             let mut rl = 0i16;
             fmd.write_field_hdr(&mut rl, 1, CompactType::List);
             fmd.write_list_header(CompactType::Struct, rg.chunks.len());
-            for ch in &rg.chunks {
+            for (ci, ch) in rg.chunks.iter().enumerate() {
+                let dict_off = rg.dict_offsets.get(ci).copied().flatten();
                 let mut cc = 0i16;
-                fmd.write_i64_field(&mut cc, 2, ch.offset);
+                fmd.write_i64_field(&mut cc, 2, dict_off.unwrap_or(ch.offset));
                 fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
                 let mut cm = 0i16;
                 fmd.write_i32_field(&mut cm, 1, ch.pt as i32);
                 fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                fmd.write_list_header(CompactType::I32, 1);
-                fmd.write_i32(ch.encoding as i32);
+                if let Some(encs) = rg.encodings_override.get(ci).filter(|e| !e.is_empty()) {
+                    fmd.write_list_header(CompactType::I32, encs.len());
+                    for &enc in encs {
+                        fmd.write_i32(enc as i32);
+                    }
+                } else {
+                    fmd.write_list_header(CompactType::I32, 1);
+                    fmd.write_i32(ch.encoding as i32);
+                }
                 fmd.write_field_hdr(&mut cm, 3, CompactType::List);
                 fmd.write_list_header(CompactType::Binary, ch.path.len());
                 for seg in &ch.path {
@@ -251,9 +376,12 @@ impl ParquetFixtureBuilder {
                 fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
                 fmd.write_i64_field(&mut cm, 7, ch.comp as i64);
                 fmd.write_i64_field(&mut cm, 9, ch.offset);
+                if let Some(doff) = dict_off {
+                    fmd.write_i64_field(&mut cm, 11, doff);
+                }
                 if ch.min_value.is_some()
                     || ch.max_value.is_some()
-                    || ch.null_count.is_some_and(|n| n > 0)
+                    || ch.null_count.is_some()
                 {
                     fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
                     let mut st = 0i16;
