@@ -2245,7 +2245,7 @@ impl WorkerGpu {
         });
         let expr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-expr-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::EXPR_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::EXPR_WGSL.as_str().into()),
         });
 
         // 6-binding layout shared by colormap.wgsl and speckle.wgsl:

@@ -568,8 +568,40 @@ pub enum Op {
     Var(u8),
 }
 
-macro_rules! gpu_wire_ops {
-    ($( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)?) => {
+macro_rules! gpu_wire_ops_with_pilots {
+    (
+        [ $( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)? ]
+        $($p_variant:ident: $p_name:literal, [$($p_alias:literal),*], $p_arity:ident, $p_result_kind:ident, $p_point_plain:literal,
+            $p_point_kind:ident($($p_point_arg:tt)*), $p_vm_scalar:ident, $p_vm_row_kind:ident($($p_vm_row_arg:tt)*), $p_wire:literal, $p_wgsl_fn:literal;)*
+    ) => {
+        const GPU_WIRE_OPCODE_COUNT: usize =
+            0usize $( + { let _ = $id; 1usize } )* $( + { let _ = $p_wire; 1usize } )*;
+
+        const GPU_WIRE_OPCODES_SORTED: [(&str, u32); GPU_WIRE_OPCODE_COUNT] = {
+            let unsorted: [(&str, u32); GPU_WIRE_OPCODE_COUNT] = [
+                $( (stringify!($variant), $id), )*
+                $( (stringify!($p_variant), $p_wire), )*
+            ];
+            let mut out: [(&str, u32); GPU_WIRE_OPCODE_COUNT] = [("", 0); GPU_WIRE_OPCODE_COUNT];
+            let mut seen: [bool; GPU_WIRE_OPCODE_COUNT] = [false; GPU_WIRE_OPCODE_COUNT];
+            let mut i = 0;
+            while i < GPU_WIRE_OPCODE_COUNT {
+                let (name, id) = unsorted[i];
+                let slot = id as usize;
+                assert!(slot < GPU_WIRE_OPCODE_COUNT, "GPU wire opcode out of dense range");
+                assert!(!seen[slot], "duplicate GPU wire opcode");
+                seen[slot] = true;
+                out[slot] = (name, id);
+                i += 1;
+            }
+            let mut j = 0;
+            while j < GPU_WIRE_OPCODE_COUNT {
+                assert!(seen[j], "gap in dense GPU wire opcode table");
+                j += 1;
+            }
+            out
+        };
+
         impl Op {
             /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
             ///
@@ -578,6 +610,7 @@ macro_rules! gpu_wire_ops {
             pub const fn wire_opcode(self) -> Option<u32> {
                 Some(match self {
                     $( Self::$variant $( ( $($pat)* ) )? => $id, )*
+                    $( Self::$p_variant => $p_wire, )*
                     Self::IsFinite
                     | Self::IsNan
                     | Self::IsInf
@@ -594,14 +627,23 @@ macro_rules! gpu_wire_ops {
             }
 
             /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
-            /// verified against `common_expr_vm.wgsl` by unit tests.
-            pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &[
-                $( (stringify!($variant), $id), )*
-            ];
+            /// in ascending wire-ID order and verified against `common_expr_vm.wgsl` by unit tests.
+            pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &GPU_WIRE_OPCODES_SORTED;
         }
     };
 }
 
+macro_rules! gpu_wire_ops {
+    ($( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)?) => {
+        crate::expr_ops::with_pilot_expr_ops!(
+            gpu_wire_ops_with_pilots,
+            $( $variant $( ( $($pat)* ) )? => $id, )*
+        );
+    };
+}
+
+// Non-pilot GPU wire opcodes; pilot ops (`Sqrt = 13`, `BitAnd = 33`, `Arctan2 = 42`) are
+// merged directly from `crate::expr_ops::with_pilot_expr_ops!`.
 gpu_wire_ops! {
     PushConst(_) => 0,
     LoadBand(_) => 1,
@@ -616,7 +658,6 @@ gpu_wire_ops! {
     Log2 => 10,
     Db => 11,
     Exp => 12,
-    Sqrt => 13,
     Abs => 14,
     Sin => 15,
     Cos => 16,
@@ -636,7 +677,6 @@ gpu_wire_ops! {
     Round => 30,
     Mod => 31,
     ModPow2(_) => 32,
-    BitAnd => 33,
     BitOr => 34,
     BitNot => 35,
     Log1p => 36,
@@ -645,7 +685,6 @@ gpu_wire_ops! {
     Arcsin => 39,
     Arccos => 40,
     Arctan => 41,
-    Arctan2 => 42,
     Sinh => 43,
     Cosh => 44,
     Tanh => 45,
@@ -657,6 +696,152 @@ gpu_wire_ops! {
     Bit => 51,
     In(_) => 52,
 }
+
+#[inline(always)]
+fn eval_sqrt_f32(x: f32) -> f32 {
+    if x >= 0.0 { x.sqrt() } else { f32::NAN }
+}
+
+#[inline(always)]
+fn eval_bitand_f32(a: f32, b: f32) -> f32 {
+    eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y)
+}
+
+#[inline(always)]
+fn eval_arctan2_scalar_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { f32::NAN } else { a.atan2(b) }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn eval_arctan2_row_scalar_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { f32::NAN } else { fast_atan2_f32(a, b) }
+}
+
+macro_rules! pilot_scalar_arm_body {
+    (Unary, $vm_scalar:ident, $stack:ident, $sp:ident) => {{
+        $stack[$sp - 1] = $vm_scalar($stack[$sp - 1]);
+    }};
+    (Binary, $vm_scalar:ident, $stack:ident, $sp:ident) => {{
+        $sp -= 1;
+        let a = $stack[$sp - 1];
+        let b = $stack[$sp];
+        $stack[$sp - 1] = $vm_scalar(a, b);
+    }};
+}
+
+macro_rules! dispatch_vm_scalar_inner {
+    (
+        [ $op:expr, $stack:ident, $sp:ident, { $($rest:tt)* } ]
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
+    ) => {
+        match $op {
+            $(
+                Op::$variant => pilot_scalar_arm_body!($arity, $vm_scalar, $stack, $sp),
+            )*
+            $($rest)*
+        }
+    };
+}
+
+macro_rules! dispatch_vm_scalar {
+    ($op:expr, $stack:ident, $sp:ident, { $($rest:tt)* }) => {
+        crate::expr_ops::with_pilot_expr_ops!(
+            dispatch_vm_scalar_inner,
+            $op, $stack, $sp, { $($rest)* }
+        )
+    };
+}
+
+macro_rules! pilot_row_arm_body {
+    (Unary, Elementwise($func:ident), $stack:ident, $sp:ident, $n:ident) => {{
+        let s = &mut $stack[$sp - 1];
+        for i in 0..$n {
+            s[i] = $func(s[i]);
+        }
+    }};
+    (Binary, Elementwise($func:ident), $stack:ident, $sp:ident, $n:ident) => {{
+        $sp -= 1;
+        let (lo, hi) = $stack.split_at_mut($sp);
+        let lhs = &mut lo[$sp - 1];
+        let rhs = &hi[0];
+        for i in 0..$n {
+            lhs[i] = $func(lhs[i], rhs[i]);
+        }
+    }};
+    (
+        Binary,
+        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:ident $(,)?),
+        $stack:ident,
+        $sp:ident,
+        $n:ident
+    ) => {{
+        $sp -= 1;
+        let (lo, hi) = $stack.split_at_mut($sp);
+        let lhs = &mut lo[$sp - 1];
+        let rhs = &hi[0];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        $wasm_fn(lhs, rhs);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        for i in 0..$n {
+            lhs[i] = $fallback_fn(lhs[i], rhs[i]);
+        }
+    }};
+}
+
+macro_rules! dispatch_vm_row_inner {
+    (
+        [ $op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* } ]
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
+    ) => {
+        match $op {
+            $(
+                Op::$variant => pilot_row_arm_body!(
+                    $arity,
+                    $vm_row_kind($($vm_row_arg)*),
+                    $stack,
+                    $sp,
+                    $n
+                ),
+            )*
+            $($rest)*
+        }
+    };
+}
+
+macro_rules! dispatch_vm_row {
+    ($op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* }) => {
+        crate::expr_ops::with_pilot_expr_ops!(
+            dispatch_vm_row_inner,
+            $op, $stack, $sp, $n, { $($rest)* }
+        )
+    };
+}
+
+macro_rules! define_pilot_vm_lowering {
+    (
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
+    ) => {
+        const fn lower_pilot_vm_call(resolved: ResolvedCall) -> Option<Op> {
+            match resolved {
+                $( ResolvedCall::$variant => Some(Op::$variant), )*
+                _ => None,
+            }
+        }
+
+        const fn pilot_stack_pop_delta(op: Op) -> Option<usize> {
+            match op {
+                $( Op::$variant => Some(crate::expr_ops::pilot_arity_count!($arity) - 1), )*
+                _ => None,
+            }
+        }
+    };
+}
+
+crate::expr_ops::with_pilot_expr_ops!(define_pilot_vm_lowering);
 
 #[inline(always)]
 fn eval_pow_f32(a: f32, b: f32) -> f32 {
@@ -821,6 +1006,10 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
     let mut max_depth = 0usize;
     let mut depth = 0usize;
     for &op in ops {
+        if let Some(pop_delta) = pilot_stack_pop_delta(op) {
+            depth = depth.saturating_sub(pop_delta);
+            continue;
+        }
         match op {
             Op::PushConst(_) | Op::LoadBand(_) | Op::LoadStage(_) => {
                 depth += 1;
@@ -832,13 +1021,11 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
             | Op::Div
             | Op::Mod
             | Op::Pow
-            | Op::BitAnd
             | Op::BitOr
             | Op::BitXor
             | Op::Shl
             | Op::Shr
             | Op::Bit
-            | Op::Arctan2
             | Op::Min
             | Op::Max
             | Op::Lt
@@ -1338,7 +1525,7 @@ fn eval_ops_scalar(
     let mut stack = [0.0f32; MAX_VM_STACK];
     let mut sp = 0usize;
     for &op in ops {
-        match op {
+        dispatch_vm_scalar!(op, stack, sp, {
             Op::PushConst(c) => {
                 stack[sp] = c;
                 sp += 1;
@@ -1397,12 +1584,6 @@ fn eval_ops_scalar(
                     let a = stack[sp - 1];
                     let b = stack[sp];
                     stack[sp - 1] = eval_pow_f32(a, b);
-                }
-                Op::BitAnd => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y);
                 }
                 Op::BitOr => {
                     sp -= 1;
@@ -1491,10 +1672,6 @@ fn eval_ops_scalar(
                 Op::Expm1 => {
                     stack[sp - 1] = stack[sp - 1].exp_m1();
                 }
-                Op::Sqrt => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x >= 0.0 { x.sqrt() } else { f32::NAN };
-                }
                 Op::Abs => {
                     stack[sp - 1] = stack[sp - 1].abs();
                 }
@@ -1529,12 +1706,6 @@ fn eval_ops_scalar(
                 }
                 Op::Arctan => {
                     stack[sp - 1] = stack[sp - 1].atan();
-                }
-                Op::Arctan2 => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else { a.atan2(b) };
                 }
                 Op::Sinh => {
                     stack[sp - 1] = stack[sp - 1].sinh();
@@ -1691,8 +1862,8 @@ fn eval_ops_scalar(
                         }
                     };
                 }
-            }
-        }
+        });
+    }
         if sp > 0 { stack[sp - 1] } else { f32::NAN }
 }
 
@@ -2011,7 +2182,7 @@ fn eval_ops_row_with_slice<const N: usize>(
             continue;
         }
         pc += 1;
-        match op {
+        dispatch_vm_row!(op, stack, sp, N, {
             Op::PushConst(c) => {
                 stack[sp].fill(c);
                 sp += 1;
@@ -2126,15 +2297,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
-                    }
-                }
-                Op::BitAnd => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a & b, |a, b| a & b);
                     }
                 }
                 Op::BitOr => {
@@ -2290,13 +2452,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = s[i].exp_m1();
                     }
                 }
-                Op::Sqrt => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x >= 0.0 { x.sqrt() } else { f32::NAN };
-                    }
-                }
                 Op::Abs => {
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
@@ -2360,20 +2515,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
                         s[i] = fast_atan_f32(s[i]);
-                    }
-                }
-                Op::Arctan2 => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_atan2_row_wasm(lhs, rhs);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() { f32::NAN } else { fast_atan2_f32(a, b) };
                     }
                 }
                 Op::Sinh => {
@@ -2620,8 +2761,8 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                     sp = base + 1;
                 }
-            }
-        }
+        });
+    }
 
         if sp > 0 {
             *out = stack[sp - 1];
@@ -2711,13 +2852,19 @@ impl VmCompiler {
                         }
                     }
                     BinaryOp::Pow => Op::Pow,
-                    BinaryOp::BitAnd => Op::BitAnd,
+                    BinaryOp::BitAnd => {
+                        let Some(pilot_op) = lower_pilot_vm_call(ResolvedCall::BitAnd) else {
+                            unreachable!("BitAnd is declared in expr_ops::with_pilot_expr_ops!");
+                        };
+                        self.ops.push(pilot_op);
+                        return Ok(ResolvedCall::BitAnd.returns_bool(&[lhs_bool, rhs_bool]));
+                    }
                     BinaryOp::BitOr => Op::BitOr,
                     BinaryOp::Shl => Op::Shl,
                     BinaryOp::Shr => Op::Shr,
                 };
                 self.ops.push(vm_op);
-                Ok(matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr) && lhs_bool && rhs_bool)
+                Ok(matches!(op, BinaryOp::BitOr) && lhs_bool && rhs_bool)
             }
             Expr::Cmp { op, lhs, rhs } => {
                 self.lower(lhs)?;
@@ -2755,63 +2902,67 @@ impl VmCompiler {
                         arg_bools[i] = b;
                     }
                 }
-                let op = match resolved {
-                    ResolvedCall::Log10 => Op::Log10,
-                    ResolvedCall::Ln => Op::Ln,
-                    ResolvedCall::Log2 => Op::Log2,
-                    ResolvedCall::Log1p => Op::Log1p,
-                    ResolvedCall::Db => Op::Db,
-                    ResolvedCall::Exp => Op::Exp,
-                    ResolvedCall::Expm1 => Op::Expm1,
-                    ResolvedCall::Sqrt => Op::Sqrt,
-                    ResolvedCall::Abs => Op::Abs,
-                    ResolvedCall::Sign => Op::Sign,
-                    ResolvedCall::Sin => Op::Sin,
-                    ResolvedCall::Cos => Op::Cos,
-                    ResolvedCall::Tan => Op::Tan,
-                    ResolvedCall::Arcsin => Op::Arcsin,
-                    ResolvedCall::Arccos => Op::Arccos,
-                    ResolvedCall::Arctan => Op::Arctan,
-                    ResolvedCall::Arctan2 => Op::Arctan2,
-                    ResolvedCall::Sinh => Op::Sinh,
-                    ResolvedCall::Cosh => Op::Cosh,
-                    ResolvedCall::Tanh => Op::Tanh,
-                    ResolvedCall::Ceil => Op::Ceil,
-                    ResolvedCall::Floor => Op::Floor,
-                    ResolvedCall::Round => Op::Round,
-                    ResolvedCall::Trunc => Op::Trunc,
-                    ResolvedCall::IsFinite => Op::IsFinite,
-                    ResolvedCall::IsNan => Op::IsNan,
-                    ResolvedCall::IsInf => Op::IsInf,
-                    ResolvedCall::Minimum => Op::Min,
-                    ResolvedCall::Maximum => Op::Max,
-                    ResolvedCall::Clip => Op::Clip,
-                    ResolvedCall::Where => Op::Where,
-                    ResolvedCall::BitAnd => Op::BitAnd,
-                    ResolvedCall::BitOr => Op::BitOr,
-                    ResolvedCall::BitXor => Op::BitXor,
-                    ResolvedCall::BitNotInt => Op::BitNotInt,
-                    ResolvedCall::Shl => Op::Shl,
-                    ResolvedCall::Shr => Op::Shr,
-                    ResolvedCall::Bit => Op::Bit,
-                    ResolvedCall::In(n) => Op::In(n),
-                    ResolvedCall::Median(n) => Op::Median(n),
-                    ResolvedCall::Std(n) => Op::Std(n),
-                    ResolvedCall::Var(n) => Op::Var(n),
-                    ResolvedCall::FocalMax
-                    | ResolvedCall::FocalMin
-                    | ResolvedCall::FocalMean
-                    | ResolvedCall::FocalStd
-                    | ResolvedCall::Dx
-                    | ResolvedCall::Dy
-                    | ResolvedCall::Grad
-                    | ResolvedCall::Fmod
-                    | ResolvedCall::Arcsinh
-                    | ResolvedCall::Arccosh
-                    | ResolvedCall::Arctanh
-                    | ResolvedCall::Real
-                    | ResolvedCall::OnesLike => {
-                        unreachable!("handled above or rejected by ExprDialect::TileF32")
+                let op = if let Some(pilot_op) = lower_pilot_vm_call(resolved) {
+                    pilot_op
+                } else {
+                    match resolved {
+                        ResolvedCall::Log10 => Op::Log10,
+                        ResolvedCall::Ln => Op::Ln,
+                        ResolvedCall::Log2 => Op::Log2,
+                        ResolvedCall::Log1p => Op::Log1p,
+                        ResolvedCall::Db => Op::Db,
+                        ResolvedCall::Exp => Op::Exp,
+                        ResolvedCall::Expm1 => Op::Expm1,
+                        ResolvedCall::Abs => Op::Abs,
+                        ResolvedCall::Sign => Op::Sign,
+                        ResolvedCall::Sin => Op::Sin,
+                        ResolvedCall::Cos => Op::Cos,
+                        ResolvedCall::Tan => Op::Tan,
+                        ResolvedCall::Arcsin => Op::Arcsin,
+                        ResolvedCall::Arccos => Op::Arccos,
+                        ResolvedCall::Arctan => Op::Arctan,
+                        ResolvedCall::Sinh => Op::Sinh,
+                        ResolvedCall::Cosh => Op::Cosh,
+                        ResolvedCall::Tanh => Op::Tanh,
+                        ResolvedCall::Ceil => Op::Ceil,
+                        ResolvedCall::Floor => Op::Floor,
+                        ResolvedCall::Round => Op::Round,
+                        ResolvedCall::Trunc => Op::Trunc,
+                        ResolvedCall::IsFinite => Op::IsFinite,
+                        ResolvedCall::IsNan => Op::IsNan,
+                        ResolvedCall::IsInf => Op::IsInf,
+                        ResolvedCall::Minimum => Op::Min,
+                        ResolvedCall::Maximum => Op::Max,
+                        ResolvedCall::Clip => Op::Clip,
+                        ResolvedCall::Where => Op::Where,
+                        ResolvedCall::BitOr => Op::BitOr,
+                        ResolvedCall::BitXor => Op::BitXor,
+                        ResolvedCall::BitNotInt => Op::BitNotInt,
+                        ResolvedCall::Shl => Op::Shl,
+                        ResolvedCall::Shr => Op::Shr,
+                        ResolvedCall::Bit => Op::Bit,
+                        ResolvedCall::In(n) => Op::In(n),
+                        ResolvedCall::Median(n) => Op::Median(n),
+                        ResolvedCall::Std(n) => Op::Std(n),
+                        ResolvedCall::Var(n) => Op::Var(n),
+                        ResolvedCall::Sqrt
+                        | ResolvedCall::BitAnd
+                        | ResolvedCall::Arctan2
+                        | ResolvedCall::FocalMax
+                        | ResolvedCall::FocalMin
+                        | ResolvedCall::FocalMean
+                        | ResolvedCall::FocalStd
+                        | ResolvedCall::Dx
+                        | ResolvedCall::Dy
+                        | ResolvedCall::Grad
+                        | ResolvedCall::Fmod
+                        | ResolvedCall::Arcsinh
+                        | ResolvedCall::Arccosh
+                        | ResolvedCall::Arctanh
+                        | ResolvedCall::Real
+                        | ResolvedCall::OnesLike => {
+                            unreachable!("handled above or rejected by ExprDialect::TileF32")
+                        }
                     }
                 };
                 self.ops.push(op);

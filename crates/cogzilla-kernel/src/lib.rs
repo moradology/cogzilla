@@ -129,6 +129,7 @@ pub mod colormap;
 pub mod colormap_catalog;
 pub mod expr_ast;
 pub mod expr_focal;
+pub mod expr_ops;
 pub mod expr_vm;
 pub mod jpeg_fast;
 pub mod pixel_selection;

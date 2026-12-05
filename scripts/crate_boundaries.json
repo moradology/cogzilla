@@ -33,6 +33,7 @@
       "cogzilla-raster"
     ],
     "cogzilla-gpu": [
+      "cogzilla-kernel",
       "cogzilla-raster"
     ],
     "cogzilla-io": [
