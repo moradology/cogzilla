@@ -32,5 +32,8 @@ parking_lot.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+cogzilla-tiler = { workspace = true, features = ["server-compat", "test-util"] }
+
 [lints]
 workspace = true

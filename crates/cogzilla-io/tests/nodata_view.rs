@@ -59,10 +59,10 @@ async fn nodata_view_shares_the_parent_and_keeps_its_source() {
     assert_eq!(after.source_id, cog.id);
 }
 
-/// A tiled uint16 TIFF of two 16x16 tiles with `GDAL_NODATA=0`: the first left unwritten
+/// A tiled uint16 TIFF of two 16x16 tiles with optional `GDAL_NODATA=0`: the first left unwritten
 /// (`TileByteCounts` 0), the second all 7s.
-fn write_sparse_u16(path: &std::path::Path) {
-    let entries: [(u16, u16, u32, u32); 12] = [
+fn write_sparse_u16(path: &std::path::Path, with_nodata: bool) {
+    let mut entries: Vec<(u16, u16, u32, u32)> = vec![
         (256, 3, 1, 32),  // ImageWidth
         (257, 3, 1, 16),  // ImageLength
         (258, 3, 1, 16),  // BitsPerSample
@@ -74,8 +74,10 @@ fn write_sparse_u16(path: &std::path::Path) {
         (323, 3, 1, 16),  // TileLength
         (324, 4, 2, 0),   // TileOffsets (filled below)
         (325, 4, 2, 0),   // TileByteCounts (filled below)
-        (42113, 2, 2, u32::from_le_bytes([b'0', 0, 0, 0])), // GDAL_NODATA "0"
     ];
+    if with_nodata {
+        entries.push((42113, 2, 2, u32::from_le_bytes([b'0', 0, 0, 0]))); // GDAL_NODATA "0"
+    }
     let ifd_len = 2 + entries.len() * 12 + 4;
     let offsets_at = 8 + ifd_len as u32;
     let counts_at = offsets_at + 8;
@@ -113,7 +115,7 @@ async fn nodata_view_reads_unwritten_tiles_as_the_files_nodata() {
     let dir = std::env::temp_dir().join(format!("cogzilla_sparse_view_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sparse_u16.tif");
-    write_sparse_u16(&path);
+    write_sparse_u16(&path, true);
     let store = CogStore::new(16 * 1024 * 1024);
     let cog = store.register_local("sparse", &path).unwrap();
     let tiles = [Some(0), Some(1)];
@@ -142,7 +144,7 @@ async fn nodata_views_share_one_fill_tile() {
     let dir = std::env::temp_dir().join(format!("cogzilla_sparse_share_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sparse_u16.tif");
-    write_sparse_u16(&path);
+    write_sparse_u16(&path, true);
     let store = CogStore::new(16 * 1024 * 1024);
     let cog = store.register_local("sparse", &path).unwrap();
     let a = store.get_blocks(&store.with_nodata(&cog, Some(7.0)), 0, &[Some(0)]).await.unwrap();
@@ -159,47 +161,7 @@ async fn sparse_tiff_without_nodata_reads_unwritten_tiles_as_valid_zeros() {
     let dir = std::env::temp_dir().join(format!("cogzilla_sparse_no_nd_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sparse_u16_no_nd.tif");
-    let entries: [(u16, u16, u32, u32); 11] = [
-        (256, 3, 1, 32), // ImageWidth
-        (257, 3, 1, 16), // ImageLength
-        (258, 3, 1, 16), // BitsPerSample
-        (259, 3, 1, 1),  // Compression: none
-        (262, 3, 1, 1),  // MinIsBlack
-        (277, 3, 1, 1),  // SamplesPerPixel
-        (284, 3, 1, 1),  // PlanarConfiguration: chunky
-        (322, 3, 1, 16), // TileWidth
-        (323, 3, 1, 16), // TileLength
-        (324, 4, 2, 0),  // TileOffsets
-        (325, 4, 2, 0),  // TileByteCounts
-    ];
-    let ifd_len = 2 + entries.len() * 12 + 4;
-    let offsets_at = 8 + ifd_len as u32;
-    let counts_at = offsets_at + 8;
-    let data_at = counts_at + 8;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, count, val) in entries {
-        let val = match tag {
-            324 => offsets_at,
-            325 => counts_at,
-            _ => val,
-        };
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&ty.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    for v in [0u32, data_at, 0, 16 * 16 * 2] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for _ in 0..16 * 16 {
-        buf.extend_from_slice(&7u16.to_le_bytes());
-    }
-    std::fs::write(&path, buf).unwrap();
+    write_sparse_u16(&path, false);
 
     let store = CogStore::new(16 * 1024 * 1024);
     let cog = store.register_local("sparse_no_nd", &path).unwrap();
@@ -222,36 +184,25 @@ async fn sparse_tiff_without_nodata_reads_unwritten_tiles_as_valid_zeros() {
 /// Write a single-tile 16x16 uncompressed 32-bit integer TIFF (sample_format=1 for UInt32,
 /// sample_format=2 for Int32) with no GDAL_NODATA tag.
 fn write_16x16_32bit_tiff(path: &std::path::Path, sample_format: u16, raw_pixels: &[u32; 256]) {
-    let entries: [(u16, u16, u32, u32); 11] = [
-        (256, 4, 1, 16),                  // ImageWidth
-        (257, 4, 1, 16),                  // ImageLength
-        (258, 3, 1, 32),                  // BitsPerSample = 32
-        (259, 3, 1, 1),                   // Compression = None
-        (262, 3, 1, 1),                   // Photometric = MinIsBlack
-        (277, 3, 1, 1),                   // SamplesPerPixel = 1
-        (322, 4, 1, 16),                  // TileWidth
-        (323, 4, 1, 16),                  // TileLength
-        (324, 4, 1, 0),                   // TileOffsets (patched)
-        (325, 4, 1, 16 * 16 * 4),         // TileByteCounts
-        (339, 3, 1, u32::from(sample_format)), // SampleFormat (1=uint, 2=int)
-    ];
-    let data_at = 8 + 2 + entries.len() as u32 * 12 + 4;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, count, val) in entries {
-        let val = if tag == 324 { data_at } else { val };
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&ty.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    for &px in raw_pixels {
-        buf.extend_from_slice(&px.to_le_bytes());
-    }
+    use cogzilla_tiff::SampleType;
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    let (sample_type, vals): (SampleType, Vec<f64>) = if sample_format == 2 {
+        (
+            SampleType::Int32,
+            raw_pixels.iter().map(|&v| f64::from(v as i32)).collect(),
+        )
+    } else {
+        (
+            SampleType::Uint32,
+            raw_pixels.iter().map(|&v| f64::from(v)).collect(),
+        )
+    };
+    let buf = write_geotiff_typed_f64(
+        &vals,
+        1,
+        sample_type,
+        GeoTiffGridSpec::uncompressed(16, 16, [0.0, 0.0, 16.0, 16.0], 4326, false),
+    );
     std::fs::write(path, buf).unwrap();
 }
 
