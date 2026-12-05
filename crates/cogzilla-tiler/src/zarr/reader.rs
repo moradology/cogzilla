@@ -19,16 +19,13 @@ use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+use crate::output::product::ValidatedProduct;
+use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPlan, RenderStyle,
 };
 use crate::reader::{DatasetReader, json_to_band_stats};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::vector::{
-    ContourExtractSpec as VecContourSpec, VectorExtractMode as VecExtractMode,
-    extract_vector_geojson, extract_vector_mvt,
-};
 
 use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
 use super::cache::{ZarrCaches, ZarrGeoResolveParams};
@@ -406,6 +403,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     async fn read_impl(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        let grid = ValidatedGrid::try_new(geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::read")?;
+
         match &opts.bands {
             BandSelection::ExprMulti(_) => {
                 return Err(TilerError::NotImplemented(
@@ -422,20 +422,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
-            BandSelection::Speckle { post: Some(_), .. } => {
-                return Err(TilerError::NotImplemented(
-                    "ZarrReader::read does not support post-speckle spectral presets".into(),
-                ));
+            BandSelection::Speckle { bands_1based, algorithm, post } => {
+                validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
             BandSelection::All
             | BandSelection::Indices(_)
             | BandSelection::Expr(_)
-            | BandSelection::Complex { .. }
-            | BandSelection::Speckle { post: None, .. } => {}
+            | BandSelection::Complex { .. } => {}
         }
 
-        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-        let north_up = grid.require_north_up("ZarrReader::read")?;
         let out_w = grid.width();
         let out_h = grid.height();
         let halo = opts.bands.halo_pixels();
@@ -582,125 +577,105 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn render_vector_impl(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+        geojson_crs: Option<&CrsModel>,
+    ) -> Result<EncodedOutput, TilerError> {
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+        ValidatedGrid::try_new(&target_geobox)?.require_north_up("ZarrReader::render")?;
+        let RenderStyle::Vector {
+            math,
+            mode,
+            spec,
+            mvt_buffer,
+            corner_lattice,
+            ..
+        } = &plan.style
+        else {
+            return Err(TilerError::BadRequest(
+                "render_vector_in_crs requires RenderStyle::Vector".into(),
+            ));
+        };
+        let sample_geobox =
+            crate::cog_reader::vector_sample_geobox(&target_geobox, *mode, *corner_lattice)?;
+        let (plane, render_spec, _) = self
+            .render_scalar_plane(
+                &sample_geobox.crs,
+                sample_geobox.bounds(),
+                sample_geobox.width,
+                sample_geobox.height,
+                &ZarrRenderOpts {
+                    unscale: plan.unscale,
+                    nodata: plan.nodata_override,
+                    resample: plan.resample,
+                    return_mask: plan.return_mask,
+                    ..ZarrRenderOpts::default()
+                },
+                ZarrRenderSpec {
+                    expr: math.clone(),
+                    ..ZarrRenderSpec::default()
+                },
+                None,
+            )
+            .await
+            .map_err(TilerError::Zarr)?;
+        let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+        crate::cog_reader::encode_vector_grid(
+            vals,
+            &crate::cog_reader::EncodeVectorGridParams {
+                target_geobox: &target_geobox,
+                clip_bbox: geobox.bounds(),
+                grid_w: sample_geobox.width,
+                grid_h: sample_geobox.height,
+                mode: *mode,
+                spec,
+                mvt_buffer: *mvt_buffer,
+                corner_lattice: *corner_lattice,
+                format: &plan.format,
+                geojson_crs,
+            },
+        )
+    }
+
+    /// Render a [`RenderStyle::Vector`] plan, encoding GeoJSON coordinates in `geojson_crs`
+    /// instead of the default RFC 7946 WGS84 (`EPSG:4326`) used by [`DatasetReader::render`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn render_vector_in_crs(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+        geojson_crs: &CrsModel,
+    ) -> Result<EncodedOutput, TilerError> {
+        self.render_vector_impl(geobox, plan, Some(geojson_crs)).await
+    }
+
     async fn render_impl(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
-        let target_geobox = if plan.buffer_px > 0 {
-            geobox
-                .pad_pixels(plan.buffer_px)
-                .unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
-        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+        let grid = ValidatedGrid::try_new(&target_geobox)?;
+        // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
+        if matches!(
+            product,
+            ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+        ) {
+            #[cfg(target_arch = "wasm32")]
+            return Err(TilerError::NotImplemented(
+                "vector tile extraction is not enabled on wasm32".into(),
+            ));
+            #[cfg(not(target_arch = "wasm32"))]
+            return self.render_vector_impl(geobox, plan, None).await;
+        }
         let north_up = grid.require_north_up("ZarrReader::render")?;
         let dst_bounds = north_up.bbox();
         let out_w = grid.width();
         let out_h = grid.height();
-
-        // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
-        #[cfg(target_arch = "wasm32")]
-        if matches!(plan.style, RenderStyle::Vector { .. }) {
-            return Err(TilerError::NotImplemented(
-                "vector tile extraction is not enabled on wasm32".into(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let RenderStyle::Vector {
-            math,
-            mode,
-            spec,
-            mvt_buffer,
-            ..
-        } = &plan.style
-        {
-            let render_opts = ZarrRenderOpts {
-                unscale: plan.unscale,
-                nodata: plan.nodata_override,
-                resample: plan.resample,
-                return_mask: plan.return_mask,
-                ..ZarrRenderOpts::default()
-            };
-            let render_spec = ZarrRenderSpec {
-                expr: math.clone(),
-                ..ZarrRenderSpec::default()
-            };
-            let sel_var = self.asset.selected_variable();
-            let (plane, render_spec, _) =
-                crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
-                    ZarrRectScalarParams {
-                        store: &self.asset.store,
-                        caches: &self.asset.caches,
-                        sel_var: &sel_var,
-                        geo: &self.asset.geo,
-                        selection: &self.selection,
-                        dst_crs: &target_geobox.crs,
-                        dst_bounds,
-                        out_w,
-                        out_h,
-                        opts: &render_opts,
-                        spec: render_spec,
-                        mode_override: None,
-                        gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-                    },
-                    &self.asset.caps,
-                )
-                .await
-                .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-            let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
-                dst_bounds,
-                out_w as usize,
-                out_h as usize,
-                vals,
-            )
-            .map_err(TilerError::BadRequest)?;
-            let vec_mode = match mode {
-                crate::plan::VectorExtractMode::Contours => VecExtractMode::Contours,
-                crate::plan::VectorExtractMode::Isobands => VecExtractMode::Isobands,
-                crate::plan::VectorExtractMode::Polygonize => VecExtractMode::Polygonize,
-            };
-            let vec_spec = VecContourSpec::from_opts(
-                Some(f64::from(spec.increment)),
-                spec.minz.map(f64::from),
-                spec.maxz.map(f64::from),
-            )?;
-            return match plan.format {
-                TilerOutputFormat::Mvt => {
-                    let bytes = extract_vector_mvt(
-                        &grid,
-                        dst_bounds,
-                        vec_mode,
-                        &vec_spec,
-                        *mvt_buffer,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/vnd.mapbox-vector-tile",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                TilerOutputFormat::GeoJson => {
-                    let bytes = extract_vector_geojson(
-                        &grid,
-                        &target_geobox.crs,
-                        &target_geobox.crs,
-                        vec_mode,
-                        &vec_spec,
-                    )?;
-                    Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(bytes),
-                        content_type: "application/geo+json",
-                        path: crate::plan::RenderPath::FusedCpu,
-                    })
-                }
-                _ => Err(TilerError::BadRequest(
-                    "vector style requires MVT or GeoJSON output format".into(),
-                )),
-            };
-        }
 
         let mut opts = ZarrRenderOpts {
             unscale: plan.unscale,
@@ -764,13 +739,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 spec.alg = Some(ZarrAlg::TerrainRgb(*algorithm));
             }
             RenderStyle::Speckle {
+                bands_1based,
                 algorithm,
+                post,
                 rescale_min,
                 rescale_max,
                 colormap,
-                ..
             } => {
-                spec.alg = Some(ZarrAlg::Speckle(*algorithm));
+                let alg = validate_zarr_speckle(bands_1based, *algorithm, *post)?;
+                spec.alg = Some(ZarrAlg::Speckle(alg));
                 opts.rescale = Some((rescale_min[0], rescale_max[0]));
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
@@ -803,10 +780,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         }
 
-        if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
-            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() { 4326 } else { 0 }
-            });
+        let dst_epsg = if matches!(product, ValidatedProduct::GeoTiff(_)) {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)?
+        } else {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)
+                .unwrap_or_else(|_| if target_geobox.crs.is_geographic() { 4326 } else { 0 })
+        };
+        if matches!(product, ValidatedProduct::Numeric(OutputFormat::RawF32)) {
             let bytes = self
                 .render_raw_f32(&target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, spec)
                 .await
@@ -823,34 +803,21 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             });
         }
 
-        let (fmt, content_type, requires_geotiff_epsg) = match &plan.format {
-            TilerOutputFormat::GeoTiff(topt) => {
-                opts.tiff_options = *topt;
-                (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
+        let (fmt, content_type) = match product {
+            ValidatedProduct::GeoTiff(topt) => {
+                opts.tiff_options = topt;
+                (OutputFormat::RawF32, "image/tiff; application=geotiff")
             }
-            TilerOutputFormat::Raster(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
+            ValidatedProduct::Numeric(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
                 return Err(TilerError::NotImplemented(format!(
                     "Zarr render does not support format '{f:?}' directly; use GeoTIFF or NPY"
                 )));
             }
-            TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f), false),
-            TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
-            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-                return Err(TilerError::BadRequest(
-                    "vector output format requires a vector style".into(),
-                ));
+            ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => {
+                (f, raster_content_type(f))
             }
-        };
-        let dst_epsg = if requires_geotiff_epsg {
-            crate::reader::geobox_geotiff_epsg(&target_geobox)?
-        } else {
-            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() {
-                    4326
-                } else {
-                    0
-                }
-            })
+            ValidatedProduct::AutoVisual => (OutputFormat::Png, "image/png"),
+            ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => unreachable!(),
         };
 
         self.render_rect(
@@ -1320,9 +1287,29 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     }
 }
 
+/// Validate single-band Zarr speckle (`bands_1based == [1]`, `post: None`).
+fn validate_zarr_speckle(
+    bands_1based: &[u16],
+    algorithm: cogzilla_kernel::SpeckleAlgorithm,
+    post: Option<cogzilla_kernel::SpectralExpr>,
+) -> Result<cogzilla_kernel::SpeckleAlgorithm, TilerError> {
+    if let Some(post) = post {
+        return Err(TilerError::NotImplemented(format!(
+            "ZarrReader does not support post-speckle spectral preset {post:?}"
+        )));
+    }
+    if bands_1based != [1] {
+        return Err(TilerError::BadRequest(format!(
+            "ZarrReader speckle requires bands_1based == [1], got {bands_1based:?}"
+        )));
+    }
+    Ok(algorithm)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::plan::TilerOutputFormat;
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
 
@@ -1839,6 +1826,25 @@ mod tests {
         assert!((union_read[row_y2 * 8 + 4] - expected_5_2).abs() < 1e-4);
         assert!((left_render[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
         assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
+
+        let speckle_read = |bands: &[u16], post| ReadOpts {
+            bands: BandSelection::Speckle { bands_1based: bands.to_vec(), algorithm: alg, post },
+            ..ReadOpts::default()
+        };
+        let speckle_render = |bands: &[u16], post, fmt| RenderPlan::new(
+            RenderStyle::Speckle {
+                bands_1based: bands.to_vec(), algorithm: alg, post,
+                rescale_min: [0.0; 3], rescale_max: [500.0; 3], colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(fmt),
+        );
+        for bad in [&[][..], &[2], &[1, 2]] {
+            assert!(matches!(reader.read(&left_gb, &speckle_read(bad, None)).await, Err(TilerError::BadRequest(_))));
+            assert!(matches!(reader.render(&left_gb, &speckle_render(bad, None, OutputFormat::RawF32)).await, Err(TilerError::BadRequest(_))));
+        }
+        let sar = Some(cogzilla_kernel::SpectralExpr::SarRgb);
+        assert!(matches!(reader.read(&left_gb, &speckle_read(&[1, 2], sar)).await, Err(TilerError::NotImplemented(_))));
+        assert!(matches!(reader.render(&left_gb, &speckle_render(&[1, 2], sar, OutputFormat::Png)).await, Err(TilerError::NotImplemented(_))));
     }
 
     #[tokio::test]
@@ -1905,6 +1911,74 @@ mod tests {
             chunks_before,
             "unsupported BandSelection rejection must perform zero chunk reads"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
+        use crate::plan::{ContourExtractSpec, VectorExtractMode};
+
+        let mem = MemoryByteStore::new();
+        insert_speckle_10x5_store(&mem, "mem://vec_3857.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+        let reader = ZarrReader::open(
+            &mem, &caches, None, None, "mem://vec_3857.zarr", Some("amp"), None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .unwrap();
+
+        let proj = |lon, lat| CrsModel::Geographic.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let ((x0, y0), (xm, _), (x1, y1)) = (proj(1.0, 1.0), proj(5.0, 1.0), proj(9.0, 4.0));
+        let left_gb = GeoBox::from_bbox([x0, y0, xm, y1], CrsModel::Epsg3857, 16, 16).unwrap();
+        let right_gb = GeoBox::from_bbox([xm, y0, x1, y1], CrsModel::Epsg3857, 16, 16).unwrap();
+
+        let mut plan = RenderPlan::new(
+            RenderStyle::Vector {
+                band_1based: 1, math: None, mode: VectorExtractMode::Contours,
+                spec: ContourExtractSpec { increment: 2.0, minz: Some(14.0), maxz: Some(22.0), max_levels: 128 },
+                mvt_extent: 4096, mvt_buffer: 64, corner_lattice: true,
+            },
+            TilerOutputFormat::GeoJson,
+        );
+        plan.resample = ResampleMode::Bilinear;
+
+        let edge_crossings = |bytes: &[u8], lon_lo: f64, lon_hi: f64| -> BTreeMap<i64, Vec<f64>> {
+            let fc: Value = serde_json::from_slice(bytes).unwrap();
+            let feats = fc["features"].as_array().unwrap();
+            assert!(!feats.is_empty());
+            let mut by_level: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+            for f in feats {
+                let elev = f["properties"]["elevation"].as_f64().or_else(|| f["properties"]["level"].as_f64()).unwrap();
+                let key = (elev * 1000.0).round() as i64;
+                let coords = f["geometry"]["coordinates"].as_array().unwrap();
+                let pts: Vec<&Value> = match f["geometry"]["type"].as_str().unwrap() {
+                    "LineString" => coords.iter().collect(),
+                    "MultiLineString" => coords.iter().flat_map(|l| l.as_array().unwrap()).collect(),
+                    other => panic!("unexpected geometry type {other}"),
+                };
+                for pt in pts {
+                    let (lon, lat) = (pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap());
+                    assert!((lon_lo - 1e-5..=lon_hi + 1e-5).contains(&lon), "lon {lon} outside [{lon_lo}, {lon_hi}]");
+                    assert!((1.0 - 1e-5..=4.0 + 1e-5).contains(&lat), "lat {lat} outside [1.0, 4.0]");
+                    if (lon - 5.0).abs() < 1e-5 {
+                        by_level.entry(key).or_default().push(lat);
+                    }
+                }
+            }
+            by_level.values_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            by_level
+        };
+
+        let left = edge_crossings(&reader.render(&left_gb, &plan).await.unwrap().bytes, 1.0, 5.0);
+        let right = edge_crossings(&reader.render(&right_gb, &plan).await.unwrap().bytes, 5.0, 9.0);
+        assert!(!left.is_empty(), "expected crossings on shared edge lon=5.0");
+        assert_eq!(left.keys().collect::<Vec<_>>(), right.keys().collect::<Vec<_>>());
+        for (lvl, ls) in &left {
+            let rs = &right[lvl];
+            assert_eq!(ls.len(), rs.len());
+            assert!(ls.iter().zip(rs).all(|(a, b)| (a - b).abs() < 1e-5), "mismatch at {lvl}: {ls:?} vs {rs:?}");
+        }
     }
 }
 

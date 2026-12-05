@@ -221,6 +221,30 @@ fn assert_rgba_parity(
     }
 }
 
+/// Terrarium / Terrain-RGB compared by decoded height, within one encoding step. Per-channel
+/// tolerance cannot work here: a one-ulp elevation difference at a whole metre flips Terrarium's
+/// blue byte between 0 and 255 while the heights stay 1/256 m apart (#2109).
+fn assert_terrain_height_parity(gpu: &[u8], cpu: &[u8], alg: DemAlgorithm, ctx: &str) {
+    let (decode, step): (fn(&[u8]) -> f64, f64) = match alg {
+        DemAlgorithm::Terrarium { .. } => (
+            |p| f64::from(p[0]) * 256.0 + f64::from(p[1]) + f64::from(p[2]) / 256.0 - 32768.0,
+            1.0 / 256.0,
+        ),
+        _ => (
+            |p| (f64::from(p[0]) * 65536.0 + f64::from(p[1]) * 256.0 + f64::from(p[2])) * 0.1 - 10000.0,
+            0.1,
+        ),
+    };
+    assert_eq!(gpu.len(), cpu.len(), "{ctx}: RGBA length mismatch");
+    for (i, (g, c)) in gpu.chunks_exact(4).zip(cpu.chunks_exact(4)).enumerate() {
+        assert_eq!(g[3], c[3], "{ctx}: alpha/nodata flip at {i}: gpu_rgba={g:?} cpu_rgba={c:?}");
+        if c[3] > 0 {
+            let d = (decode(g) - decode(c)).abs();
+            assert!(d <= step + 1e-9, "{ctx}: height drift {d} > {step} at {i}: gpu_rgba={g:?} cpu_rgba={c:?}");
+        }
+    }
+}
+
 fn assert_f32_parity(
     gpu: &[f32],
     cpu: &[f32],
@@ -910,7 +934,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                 ResampleMode::Bilinear,
                 OutputFormat::RawRgba,
             );
-            assert_rgba_parity(&gpu_rgba, &cpu_rgba, DEM_N, DEM_N, 1, &ctx);
+            assert_terrain_height_parity(&gpu_rgba, &cpu_rgba, alg, &ctx);
         } else if matches!(alg, DemAlgorithm::Hillshade { .. }) {
             let style = SingleBandStyle {
                 rescale_min: 0.0,

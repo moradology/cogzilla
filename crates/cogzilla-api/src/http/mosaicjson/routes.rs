@@ -19,7 +19,7 @@ use crate::http::ogc::{OgcTilesetParams, TileRequestParams, apply_point_filters,
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
-use crate::http::responses::{attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
+use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
 use crate::tile_cache::{TileHeaders, attach_cached_headers};
@@ -296,13 +296,6 @@ where
 {
     let raw = validate_mosaicjson_bytes(&read_limited_body(req.into_body()).await?)?;
     Ok((Bytes::from(strip_null_object_fields(raw).to_string()), "application/json"))
-}
-
-#[derive(Default)]
-pub(super) struct MosaicResponseMeta {
-    pub(super) geo_meta: Option<([f64; 4], Option<u16>, bool)>,
-    pub(super) x_assets: Vec<String>,
-    pub(super) failed_assets: Vec<String>,
 }
 
 struct MosaicCompositeReq<'a> {

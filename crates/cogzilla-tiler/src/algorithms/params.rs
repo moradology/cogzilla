@@ -8,7 +8,8 @@
 use serde_json::Value;
 
 use crate::algorithms::{
-    DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, ParamDef, ParamKind, lookup_algorithm,
+    DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, DEFAULT_LUPTON_Q, DEFAULT_LUPTON_STRETCH, ParamDef,
+    ParamKind, lookup_algorithm,
 };
 
 /// A value as Python writes it in pydantic's messages, and the name of its type.
@@ -287,6 +288,28 @@ pub fn float_list(params: &serde_json::Map<String, Value>, key: &str) -> Option<
         out.push(f as f32);
     }
     Some(out)
+}
+
+/// Resolve [`cogzilla_kernel::LuptonParams`] from optional `algorithm_params`, preferring
+/// canonical keys (`q` before `Q`, `minimum` before `min`) and broadcasting scalar `minimum`.
+pub(crate) fn lupton_params(
+    map: Option<&serde_json::Map<String, Value>>,
+) -> cogzilla_kernel::LuptonParams {
+    let Some(map) = map else {
+        return cogzilla_kernel::LuptonParams {
+            q: DEFAULT_LUPTON_Q as f32,
+            stretch: DEFAULT_LUPTON_STRETCH as f32,
+            minimum: [0.0; 3],
+        };
+    };
+    let q = number(map, "q")
+        .or_else(|| number(map, "Q"))
+        .unwrap_or(DEFAULT_LUPTON_Q) as f32;
+    let stretch = number(map, "stretch").unwrap_or(DEFAULT_LUPTON_STRETCH) as f32;
+    let minimum = float3(map, "minimum")
+        .or_else(|| float3(map, "min"))
+        .unwrap_or([0.0; 3]);
+    cogzilla_kernel::LuptonParams { q, stretch, minimum }
 }
 
 #[cfg(test)]

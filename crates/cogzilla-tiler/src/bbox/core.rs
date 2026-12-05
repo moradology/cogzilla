@@ -9,6 +9,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
+use crate::dispatch::{ExecutionReceipt, GpuDecision};
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
@@ -67,13 +68,13 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
 
 /// Render a single-COG or same-grid multi-COG bbox with an optional non-north-up destination
 /// affine (`Some(aff)` for south-up/rotated/sheared `GeoBox`, `None` for north-up `bbox`),
-/// returning both the encoded bytes and the executed [`crate::plan::RenderPath`].
+/// returning both the encoded bytes and the executed [`ExecutionReceipt`].
 pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
-) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+) -> Result<(Bytes, ExecutionReceipt), TilerError> {
     match Box::pin(render_bbox_core_with_ortho_inner(
         engine,
         cogs,
@@ -84,7 +85,7 @@ pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore
     ))
     .await?
     {
-        BboxRenderOutput::Bytes(b, p) => Ok((b, p)),
+        BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt)),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -287,19 +288,14 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             ));
         }
     }
-    let exact_f64_bands: Option<Vec<u16>> = if dst_affine.is_none()
+    let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
         && !cogs.is_empty()
         && !unscale
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
-        match bands {
-            RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
-            RenderStyle::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
-            RenderStyle::MultiBand { bands_1based } => Some(bands_1based.clone()),
-            _ => None,
-        }
+        bands.direct_band_indices()
     } else {
         None
     };
@@ -366,7 +362,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                         width,
                         height,
                         poly_mask,
-                        bands_1based: &b1,
+                        bands_1based: b1,
                         resample,
                         nodata_override,
                         unscale,
@@ -378,14 +374,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                     },
                 )
                 .await
-                .map(|b| BboxRenderOutput::Bytes(b, crate::plan::RenderPath::FusedCpu));
+                .map(|b| {
+                    BboxRenderOutput::Bytes(b, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted))
+                });
             }
             let w_us = width.clamp(1, 4096) as usize;
             let h_us = height.clamp(1, 4096) as usize;
             let n_px = w_us * h_us;
             let mut vals = Vec::with_capacity(b1.len() * n_px);
             let mut dtype_rule = crate::array_type::DtypeRule::empty();
-            for &band_1 in &b1 {
+            for &band_1 in b1 {
                 let slot = crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
                     .as_usize();
                 let cog = &cogs[slot];
@@ -426,7 +424,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 }
                 return Ok(BboxRenderOutput::Bytes(
                     out.freeze(),
-                    crate::plan::RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ));
             }
             let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
@@ -453,7 +451,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                     return_mask,
                     |v| round.map_or(v, |f| f(v)),
                 ),
-                crate::plan::RenderPath::FusedCpu,
+                ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
             ));
         }
     }

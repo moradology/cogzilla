@@ -9,14 +9,13 @@ use cogzilla_proj::CoordPlan;
 pub use cogzilla_raster::SpeckleAlgorithm;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
-use crate::png_fast::{encode_filtered_png, filter_sub_rgba_row};
 use crate::source::BandSource;
 
 use super::dem::sample_halo_plane_into;
 use super::expr::render_plane_single;
 use super::{
-    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes,
-    encode_rgba_or_rgb_tail, rescale_u8, safe_rescale_denom,
+    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes, rescale_u8,
+    safe_rescale_denom,
 };
 
 #[inline(always)]
@@ -740,19 +739,8 @@ fn encode_rgb_planes<const N: usize>(
             }
             out.freeze()
         }
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            let stride = 1 + N * 4;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N * 4 {
-                sc.row_buf.resize(N * 4, 0);
-            }
-            for py in 0..N {
-                let row_rgba = &mut sc.row_buf[..N * 4];
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                 let off0 = py * N;
                 for px in 0..N {
                     let r = r_plane[off0 + px];
@@ -770,36 +758,6 @@ fn encode_rgb_planes<const N: usize>(
                         row_rgba[off + 3] = 255;
                     }
                 }
-                filter_sub_rgba_row(row_rgba, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
-        }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for i in 0..npix {
-                    let r = r_plane[i];
-                    let g = g_plane[i];
-                    let b = b_plane[i];
-                    let off = i * 4;
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        buf[off..off + 4].fill(0);
-                    } else {
-                        buf[off] = if r.is_nan() { 0 } else { rescale_u8(r, inv[0], mins[0]) };
-                        buf[off + 1] =
-                            if g.is_nan() { 0 } else { rescale_u8(g, inv[1], mins[1]) };
-                        buf[off + 2] =
-                            if b.is_nan() { 0 } else { rescale_u8(b, inv[2], mins[2]) };
-                        buf[off + 3] = 255;
-                    }
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
             })
         }
     }

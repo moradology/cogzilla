@@ -661,13 +661,10 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     {
         return Ok(None);
     }
-    let bands_1based: Vec<u16> = match req.style {
-        RenderStyle::SingleBand { band_1based, .. } => vec![*band_1based],
-        RenderStyle::Rgb { bands_1based, .. } => bands_1based.to_vec(),
-        RenderStyle::MultiBand { bands_1based } => bands_1based.clone(),
-        _ => return Ok(None),
+    let Some(bands_1based) = req.style.direct_band_indices() else {
+        return Ok(None);
     };
-    for &b1 in &bands_1based {
+    for &b1 in bands_1based {
         if b1 == 0 || (b1 as usize) > cogs.len() {
             return Err(TilerError::BadRequest(format!(
                 "band {b1} out of range (dataset has {} assets)",
@@ -712,7 +709,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
 
     let mut vals = Vec::with_capacity(bands_1based.len() * n_px);
     let mut dtype_rule = crate::array_type::DtypeRule::empty();
-    for &band_1 in &bands_1based {
+    for &band_1 in bands_1based {
         let slot = (band_1 - 1) as usize;
         let cog = &cogs[slot];
         let src_band = slot_band_at(asset_bands, band_1);

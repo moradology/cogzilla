@@ -19,7 +19,8 @@ use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::error::{TilerError, asset_fetch_error};
+use crate::error::TilerError;
+use crate::mosaic::fold::SceneErrorTracker;
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -33,6 +34,8 @@ pub use crate::plan::TemporalWindow;
 pub struct TemporalComposite {
     pub selected: Selected,
     pub used_assets: Vec<String>,
+    /// `t{k}:{url}` labels of scenes skipped as unreadable (non-fatal I/O) while compositing.
+    pub failed_assets: Vec<String>,
     pub expr_descs: Vec<String>,
 }
 
@@ -252,6 +255,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
 
     let mut per_window: Vec<Option<Selected>> = Vec::with_capacity(n_epochs);
     let mut used_assets = Vec::new();
+    let mut failed_assets = Vec::new();
     let mut ref_bands: Option<usize> = None;
 
     for (w_idx, win) in windows.iter().enumerate() {
@@ -263,26 +267,21 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
         }
         let mut fold: Option<Fold> = None;
         let mut taken = 0usize;
-        let mut any_ok = false;
-        let mut last_err: Option<TilerError> = None;
+        let mut tracker = SceneErrorTracker::default();
 
         for (scene_i, u) in urls.iter().enumerate() {
             if scene_i > 0 {
                 tokio::task::consume_budget().await;
             }
+            let scene = std::slice::from_ref(u);
             let cog = match ctx
                 .open_cog(u)
                 .await
                 .map(|c| ctx.store.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(e),
-                Err(TilerError::Io(e)) => {
-                    last_err = Some(asset_fetch_error(u, e));
-                    continue;
-                }
                 Err(e) => {
-                    last_err = Some(e);
+                    tracker.record_open_error(scene, e, true, false)?;
                     continue;
                 }
             };
@@ -310,7 +309,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                 apply_unscale_for_cog(&mut scene_bands, &cogs);
             }
             let resample = resolve_resample_for_cog(&cogs[0]);
-            let raw = match render_crs_bbox_style_with_ortho(
+            let rendered = render_crs_bbox_style_with_ortho(
                 ctx,
                 &cogs,
                 bbox,
@@ -328,13 +327,10 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                 opts.unscale,
                 &OrthoOptions::default(),
             )
-            .await
-            {
-                Ok(b) => b,
-                Err(TilerError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            .await;
+            let Some(raw) = tracker.observe_render(rendered, scene, true)? else {
+                continue;
             };
-            any_ok = true;
             if total_px == 0 || raw.len() % (total_px * 4) != 0 {
                 continue;
             }
@@ -393,11 +389,12 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             }
         }
 
-        if !any_ok
-            && let Some(err) = last_err
+        if !tracker.rendered_any
+            && let Some(err) = tracker.last_err
         {
             return Err(err);
         }
+        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
         let finished = fold.and_then(Fold::finish);
         if let Some(ref sel) = finished {
             ref_bands.get_or_insert(sel.bands);
@@ -450,11 +447,13 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             values: out_vals,
         },
         used_assets,
+        failed_assets,
         expr_descs: orig_parts.into_iter().map(str::to_string).collect(),
     })
 }
 
-/// Compute polygon zonal statistics for a multi-window temporal mosaic.
+/// Compute polygon zonal statistics for a multi-window temporal mosaic, returning
+/// `(stats_json, used_assets, failed_assets)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -469,12 +468,13 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-) -> Result<(Value, Vec<String>), TilerError> {
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     validate_temporal_assets(opts.assets)?;
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     if mask.is_empty() {
         return Ok((
             crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
+            Vec::new(),
             Vec::new(),
         ));
     }
@@ -515,10 +515,11 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         mask,
         stats_opts,
     )?;
-    Ok((stats, comp.used_assets))
+    Ok((stats, comp.used_assets, comp.failed_assets))
 }
 
-/// Compute global statistics for a multi-window temporal mosaic over `wgs_bbox`.
+/// Compute global statistics for a multi-window temporal mosaic over `wgs_bbox`, returning
+/// `(stats_json, used_assets, failed_assets)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -532,7 +533,7 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-) -> Result<(Value, Vec<String>), TilerError> {
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
     let window_urls = query_catalog_windows_with_assets_wgs84(
@@ -579,7 +580,7 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
             ),
         );
     }
-    Ok((Value::Object(map), comp.used_assets))
+    Ok((Value::Object(map), comp.used_assets, comp.failed_assets))
 }
 
 /// Compute exact zonal polygon statistics over a temporal composite [`Selected`] buffer.
@@ -1483,6 +1484,7 @@ mod tests {
         .await
         .expect("missing scene should be skipped when fallback succeeds");
         assert!((comp.selected.values[0] - 10.0).abs() < 1e-4);
+        assert_eq!(comp.failed_assets, vec!["t1:mem://bitemp/does_not_exist.tif"]);
 
         // 6. All scenes in a window fail to open -> surfaces error.
         let urls_all_missing = vec![
@@ -1538,7 +1540,7 @@ mod tests {
         let stats_opts = StatsOptions::default();
 
         // Empty polygon mask returns empty stats without querying catalog.
-        let (empty_stats, empty_assets) = compute_temporal_mask_stats_native(
+        let (empty_stats, empty_assets, _) = compute_temporal_mask_stats_native(
             &ctx,
             &UnsupportedDatetimeCatalog,
             &windows,
@@ -1559,7 +1561,7 @@ mod tests {
 
         // Non-empty polygon mask computes zonal difference stats.
         let mask = square_mask(-10.0, 40.0, -9.0, 41.0);
-        let (mask_stats, mask_assets) = compute_temporal_mask_stats_native(
+        let (mask_stats, mask_assets, _) = compute_temporal_mask_stats_native(
             &ctx,
             &cat,
             &windows,
@@ -1582,7 +1584,7 @@ mod tests {
 
         // Global stats over multi-part expression.
         let opts_multi = make_default_opts("t2_b1 - t1_b1; t2_b1 + t1_b1");
-        let (global_stats, global_assets) = compute_temporal_global_stats_native(
+        let (global_stats, global_assets, _) = compute_temporal_global_stats_native(
             &ctx,
             &cat,
             &windows,

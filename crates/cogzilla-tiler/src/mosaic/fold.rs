@@ -6,7 +6,6 @@
 //! `Selection::First` hits 100% pixel coverage), no further scenes can be pushed into the fold,
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
-use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Sample};
 #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 use cogzilla_kernel::pixel_selection::Selection;
@@ -439,12 +438,12 @@ impl SceneErrorTracker {
         }
     }
 
-    pub(crate) fn observe_render(
+    pub(crate) fn observe_render<T>(
         &mut self,
-        res: Result<Bytes, TilerError>,
+        res: Result<T, TilerError>,
         scene: &[String],
         tolerate_failure: bool,
-    ) -> Result<Option<Bytes>, TilerError> {
+    ) -> Result<Option<T>, TilerError> {
         match res {
             Ok(bytes) => {
                 self.rendered_any = true;
@@ -600,7 +599,7 @@ mod tests {
         t.record_open_error(&s, crate::error::TilerError::NotFound("x".into()), true, false).unwrap();
         assert!(!t.any_ok() && t.last_err.is_some() && t.failed_assets == s);
         let mut t = super::SceneErrorTracker::default();
-        assert!(t.observe_render(Err(crate::error::TilerError::NotFound("oob".into())), &s, false).unwrap().is_none());
+        assert!(t.observe_render(Err::<(), _>(crate::error::TilerError::NotFound("oob".into())), &s, false).unwrap().is_none());
         assert!(t.any_ok() && !t.rendered_any && t.failed_assets.is_empty());
     }
 

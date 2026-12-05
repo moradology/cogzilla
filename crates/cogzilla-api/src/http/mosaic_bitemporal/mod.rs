@@ -37,7 +37,7 @@ use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body, resolve_custom_lut_opt};
-use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
+use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, finish_mosaic_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
@@ -201,6 +201,7 @@ pub(super) async fn render_temporal_mosaic_tile(
         };
         let mut extra_headers = TileHeaders::new();
         extra_headers.push_assets(&used);
+        extra_headers.push_failed_assets(&comp.failed_assets);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
         let (bytes, out_ct) = encode_temporal_selected_output(
             comp.selected,
@@ -235,7 +236,8 @@ async fn render_temporal_mosaic_bbox(
     catalog: &dyn SceneCatalog,
     target: &TemporalBboxTarget<'_>,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str, Vec<String>), EngineError> {
+    meta: &mut MosaicResponseMeta,
+) -> Result<(Bytes, &'static str), EngineError> {
     let TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask, ext } = *target;
     let windows = parse_window_specs(pq)?;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
@@ -261,7 +263,10 @@ async fn render_temporal_mosaic_bbox(
         &TemporalOutputSpec { out_w, out_h, bbox: out_bbox, epsg: dst_epsg, fmt: eff_fmt, ct, auto_fmt: false },
         pq,
     )?;
-    Ok((bytes, ct, comp.used_assets))
+    meta.x_assets = comp.used_assets;
+    meta.failed_assets = comp.failed_assets;
+    meta.geo_meta = Some((out_bbox, Some(dst_epsg), false));
+    Ok((bytes, ct))
 }
 
 pub(super) async fn handle_catalog_subroute<B>(
@@ -282,43 +287,39 @@ where
         return stats::handle_temporal_mosaic_statistics(&engine, &method, pq, catalog, req).await.unwrap_or_else(|e| crate::http::responses::error_to_http_response(&e));
     }
 
-    let (mut geo_meta, mut x_assets) = (None, Vec::new());
+    let mut meta = MosaicResponseMeta::default();
     let res: Result<(Bytes, &'static str), EngineError> = match (&method, sub) {
-        (&Method::GET, ["point", coord]) => points::handle_temporal_mosaic_point(&engine, catalog.as_ref(), coord, &pq).await.map(|(b, ct, u)| { x_assets = u; (b, ct) }),
+        (&Method::GET, ["point", coord]) => points::handle_temporal_mosaic_point(&engine, catalog.as_ref(), coord, &pq, &mut meta).await,
         (&Method::POST, ["points"]) => async {
-            let (b, ct, u) = points::handle_temporal_mosaic_points(&engine, &pq, catalog.as_ref(), &read_limited_body(req.into_body()).await?).await?;
-            x_assets = u; Ok((b, ct))
+            points::handle_temporal_mosaic_points(&engine, &pq, catalog.as_ref(), &read_limited_body(req.into_body()).await?, &mut meta).await
         }.await,
         (&Method::POST, ["profile"]) => async {
-            let (b, ct, u) = points::handle_temporal_mosaic_profile(&engine, &pq, catalog.as_ref(), raw_query, &read_limited_body(req.into_body()).await?).await?;
-            x_assets = u; Ok((b, ct))
+            points::handle_temporal_mosaic_profile(&engine, &pq, catalog.as_ref(), raw_query, &read_limited_body(req.into_body()).await?, &mut meta).await
         }.await,
         (&Method::GET, ["bbox", bbox_seg]) | (&Method::GET, ["bbox", bbox_seg, _]) => async {
             let Some((raw_bbox, bbox_ext)) = crate::http::parsing::parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
             let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(sub.get(2).copied(), bbox_ext)?);
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.coord_crs_epsg, pq.coord_crs_3857, explicit_dims, pq.max_size, pq.width, pq.height)?;
-            let (b, ct, used) = render_temporal_mosaic_bbox(
+            render_temporal_mosaic_bbox(
                 &engine,
                 catalog.as_ref(),
                 &TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: None, ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png") },
                 &pq,
-            ).await?;
-            x_assets = used; geo_meta = Some((out_bbox, Some(dst_epsg), false)); Ok((b, ct))
+                &mut meta,
+            ).await
         }.await,
-        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (None, s.strip_prefix("feature.")), req, &mut geo_meta, &mut x_assets).await,
-        (&Method::POST, ["feature", dims_ext]) => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (Some(dims_ext), None), req, &mut geo_meta, &mut x_assets).await,
+        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (None, s.strip_prefix("feature.")), req, &mut meta).await,
+        (&Method::POST, ["feature", dims_ext]) => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (Some(dims_ext), None), req, &mut meta).await,
         _ => Err(EngineError::NotFound(path.to_string())),
     };
-    let mut resp = to_http_response(&engine, res, if_none_match);
-    super::responses::attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
-    resp
+    finish_mosaic_response(&engine, res, if_none_match, meta)
 }
 
 async fn handle_temporal_feature<B>(
     engine: &TileEngine, catalog: &dyn SceneCatalog, pq: &ParsedQuery,
     (dims_ext_opt, feat_ext_opt): (Option<&str>, Option<&str>), req: hyper::Request<B>,
-    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
+    meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), EngineError>
 where
     B: hyper::body::Body,
@@ -328,14 +329,13 @@ where
     let geojson: serde_json::Value = serde_json::from_slice(&read_limited_body(req.into_body()).await?).map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(&mask, bbox, resolve_bbox_dst_crs(pq), pq.coord_crs_epsg, explicit_dims, pq.max_size, pq.width, pq.height)?;
-    let (b, ct, used) = render_temporal_mosaic_bbox(
+    render_temporal_mosaic_bbox(
         engine,
         catalog,
         &TemporalBboxTarget { out_bbox, wgs_bbox: bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: pq.shape_mask.then_some(&mask), ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png") },
         pq,
-    ).await?;
-    *x_assets = used; *geo_meta = Some((out_bbox, Some(dst_epsg), false));
-    Ok((b, ct))
+        meta,
+    ).await
 }
 
 #[cfg(test)]
