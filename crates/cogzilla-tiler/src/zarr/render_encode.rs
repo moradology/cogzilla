@@ -7,9 +7,9 @@ use cogzilla_tiff::geotiff::{
     write_geotiff_typed_f64_with_nodata_and_options,
 };
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, DemStencil3x3, OutputFormat, ResampleMode,
-    encode_npy_header, encode_npy_typed, encode_npy_typed_f64, encode_terrain_pixel,
-    eval_dem_stencil, eval_tpi_windowed,
+    BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_header,
+    encode_npy_typed, encode_npy_typed_f64, encode_terrain_plane_rgba, eval_dem_scalar_plane,
+    eval_shaded_relief_plane_rgba,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -474,8 +474,6 @@ fn eval_zarr_plane_with_halo<'a>(
 ) -> ZarrEvaluatedPlane<'a> {
     let w = out_w as usize;
     let h = out_h as usize;
-    let rw = w + 2 * halo;
-    let rh = h + 2 * halo;
 
     let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
         if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
@@ -540,7 +538,11 @@ fn eval_zarr_plane_with_halo<'a>(
             ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
         };
         let lut_rgb = &cmap.lut().rgb;
-        let mut rgba = vec![0u8; w * h * 4];
+        let (dx, dy) = if alg.uses_horizon_lighting() {
+            zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6)
+        } else {
+            (1.0, 1.0)
+        };
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
             min_val: rmin,
             inv_range,
@@ -548,47 +550,17 @@ fn eval_zarr_plane_with_halo<'a>(
             custom: spec.custom_cmap.as_ref(),
             alg,
         };
-        if alg.uses_horizon_lighting() {
-            let (dx, dy) = zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6);
-            let all_fin = base_plane.iter().all(|v| v.is_finite());
-            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                &base_plane,
-                cogzilla_kernel::HorizonPlaneGrid {
-                    w,
-                    h,
-                    halo,
-                    dx_m: dx as f32,
-                    dy_m: dy as f32,
-                },
-                sr_style,
-                all_fin,
-            );
-            for (idx, px) in h_rgba.into_iter().enumerate() {
-                rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
-            }
-        } else {
-            for row in 0..h {
-                let rg = row + halo;
-                let rm = rg.saturating_sub(1);
-                let rp = (rg + 1).min(rh.saturating_sub(1));
-                for col in 0..w {
-                    let cg = col + halo;
-                    let cm = cg.saturating_sub(1);
-                    let cp = (cg + 1).min(rw.saturating_sub(1));
-                    let zc = base_plane[rg * rw + cg];
-                    let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
-                    let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
-                    let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
-                    let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
-                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                        [n, west, zc, east, s],
-                        sr_style,
-                    );
-                    let idx = row * w + col;
-                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
-                }
-            }
-        }
+        let mut rgba = eval_shaded_relief_plane_rgba(
+            &base_plane,
+            DemPlaneGrid {
+                w,
+                h,
+                halo,
+                dx_m: dx as f32,
+                dy_m: dy as f32,
+            },
+            sr_style,
+        );
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
@@ -608,79 +580,24 @@ fn eval_zarr_plane_with_halo<'a>(
         }) => {
             let (raw_dx, raw_dy) =
                 zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, false, 1e-12);
-            let alg = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
-            if let DemAlgorithm::Tpi {
-                radius, normalize, ..
-            } = alg
-                && radius > 1
-            {
-                let r = usize::from(radius);
-                let mut out = if halo == r {
-                    eval_tpi_windowed(&base_plane, w, h, r)
-                } else {
-                    let (pad_w, pad_h) = (w + 2 * r, h + 2 * r);
-                    let mut padded = vec![f32::NAN; pad_w * pad_h];
-                    for row in 0..h {
-                        for col in 0..w {
-                            padded[(row + r) * pad_w + (col + r)] =
-                                base_plane[(row + halo) * rw + (col + halo)];
-                        }
-                    }
-                    eval_tpi_windowed(&padded, w, h, r)
-                };
-                if normalize {
-                    let inv_r =
-                        (1.0 / ((radius as f64) * (0.5 * (raw_dx + raw_dy)).max(1e-9))) as f32;
-                    for v in &mut out {
-                        *v *= inv_r;
-                    }
-                }
-                (Some(out), default_rescale, default_cmap)
+            let resolved = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
+            let (dx, dy) = if resolved.uses_ground_meters() {
+                zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-9)
             } else {
-                let (dx, dy) = zarr_ground_meters_dxy(
-                    dst_bounds,
-                    dst_epsg,
-                    out_w,
-                    out_h,
-                    alg.uses_ground_meters(),
-                    1e-9,
-                );
-                if alg.is_horizon() {
-                    let out = cogzilla_kernel::eval_horizon_plane(
-                        &base_plane, w, h, halo, dx as f32, dy as f32, alg,
-                    );
-                    (Some(out), default_rescale, default_cmap)
-                } else {
-                    let (inv_dx, inv_dy) = ((1.0 / dx) as f32, (1.0 / dy) as f32);
-                    let mut out = vec![f32::NAN; w * h];
-                    let at = |r: usize, c: usize, ok: bool| -> f32 {
-                        if ok { base_plane[r * rw + c] } else { f32::NAN }
-                    };
-                    for row in 0..h {
-                        let rg = row + halo;
-                        let rm = rg.saturating_sub(1);
-                        let rp = (rg + 1).min(rh.saturating_sub(1));
-                        for col in 0..w {
-                            let cg = col + halo;
-                            let cm = cg.saturating_sub(1);
-                            let cp = (cg + 1).min(rw.saturating_sub(1));
-                            let stencil = DemStencil3x3::new(
-                                at(rm, cm, rg > 0 && cg > 0),
-                                at(rm, cg, rg > 0),
-                                at(rm, cp, rg > 0 && cg + 1 < rw),
-                                at(rg, cm, cg > 0),
-                                base_plane[rg * rw + cg],
-                                at(rg, cp, cg + 1 < rw),
-                                at(rp, cm, rg + 1 < rh && cg > 0),
-                                at(rp, cg, rg + 1 < rh),
-                                at(rp, cp, rg + 1 < rh && cg + 1 < rw),
-                            );
-                            out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
-                        }
-                    }
-                    (Some(out), default_rescale, default_cmap)
-                }
-            }
+                (raw_dx.max(1e-9), raw_dy.max(1e-9))
+            };
+            let out = eval_dem_scalar_plane(
+                &base_plane,
+                DemPlaneGrid {
+                    w,
+                    h,
+                    halo,
+                    dx_m: dx as f32,
+                    dy_m: dy as f32,
+                },
+                resolved,
+            );
+            (Some(out), default_rescale, default_cmap)
         }
         Some(ZarrAlg::Ceil) => (
             Some(
@@ -738,18 +655,7 @@ fn eval_zarr_plane_with_halo<'a>(
     };
 
     if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
-        let mut rgba = vec![0u8; final_plane.len() * 4];
-        for (i, &val) in final_plane.iter().enumerate() {
-            if val.is_finite() {
-                let [r, g, b] = encode_terrain_pixel(alg, val);
-                rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-        }
-        // A `nodata_height` is written as data where there was no sample.
-        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
-        if fill[3] == 255 {
-            crate::encode::fill_clear_pixels(&mut rgba, fill);
-        }
+        let mut rgba = encode_terrain_plane_rgba(&final_plane, alg);
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
@@ -898,7 +804,9 @@ pub fn encode_zarr_plane_with_halo_typed(
 mod tests {
     use super::*;
     use crate::zarr::selection::TemporalPlan;
-    use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, SpeckleAlgorithm};
+    use cogzilla_kernel::{
+        ColorFormula, CustomColormap, DemAlgorithm, ExprProgram, SpeckleAlgorithm,
+    };
     use cogzilla_raster::{BandData, BlockStats, DecodedBand};
     use cogzilla_zarr::{ChunkWindow, TemporalOp, TemporalParams};
 
