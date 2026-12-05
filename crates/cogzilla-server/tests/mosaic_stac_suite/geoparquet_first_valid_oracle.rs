@@ -6,7 +6,7 @@ use crate::common;
 use std::sync::Arc;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-use common::{MockHttpRangeServer, get, post_json};
+use common::{MockHttpRangeServer, decode_npy_f32_2band, get, post_json};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -37,34 +37,6 @@ fn mk_quadrant_cog(bbox: [f64; 4], w: u32, h: u32, is_scene_a: bool) -> Vec<u8> 
         .nodata("-9999")
         .pixels_f32(&pixels)
         .build()
-}
-
-/// Minimal `.npy` decoder for `(2, H, W)` `<f4` (band 0 = data, band 1 = mask).
-fn decode_npy_f32_2band(bytes: &[u8], expected_h: usize, expected_w: usize) -> (Vec<f32>, Vec<f32>) {
-    assert!(bytes.len() > 10 && &bytes[0..6] == b"\x93NUMPY", "not a valid NPY payload");
-    let major = bytes[6];
-    let (hdr_len, hdr_start) = if major == 1 {
-        (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
-    } else {
-        (
-            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
-            12,
-        )
-    };
-    let hdr = std::str::from_utf8(&bytes[hdr_start..hdr_start + hdr_len]).unwrap();
-    let expected_shape = format!("(2, {expected_h}, {expected_w})");
-    assert!(
-        hdr.contains(&expected_shape) && hdr.contains("<f4"),
-        "unexpected NPY header: {hdr}"
-    );
-    let data_bytes = &bytes[hdr_start + hdr_len..];
-    let plane_len = expected_h * expected_w;
-    assert_eq!(data_bytes.len(), 2 * plane_len * 4);
-    let vals: Vec<f32> = data_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    (vals[..plane_len].to_vec(), vals[plane_len..].to_vec())
 }
 
 fn run_on_large_stack<F>(f: F)

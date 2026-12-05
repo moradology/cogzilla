@@ -24,7 +24,7 @@ use std::time::Duration;
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{GeoTiffBuilder, get, get_hdrs};
+use common::{GeoTiffBuilder, get, get_hdrs, parse_npy};
 use hyper::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -50,29 +50,25 @@ fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
 /// Strict NPY decoder: validates magic, `(2, H, W)` shape, `|u1` dtype, exact payload length,
 /// and non-empty valid mask before returning band 0.
 fn parse_u8_npy_band0(npy: &[u8], expected_h: usize, expected_w: usize) -> Vec<u8> {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("UTF-8 NPY header");
-    let expected_shape = format!("(2, {expected_h}, {expected_w})");
+    let parsed = parse_npy(npy);
     assert!(
-        hdr.contains(&expected_shape) && hdr.contains("|u1"),
-        "unexpected NPY header: {hdr}"
+        parsed.shape == [2, expected_h, expected_w] && parsed.descr == "|u1",
+        "unexpected NPY header: {}",
+        parsed.header
     );
     let plane_len = expected_h * expected_w;
-    let body = &npy[10 + hdr_len..];
     assert_eq!(
-        body.len(),
+        parsed.body.len(),
         2 * plane_len,
         "NPY payload length mismatch: got {}, expected {}",
-        body.len(),
+        parsed.body.len(),
         2 * plane_len
     );
-    let mask = &body[plane_len..];
     assert!(
-        mask.iter().all(|&m| m > 0),
+        parsed.body[plane_len..].iter().all(|&m| m > 0),
         "expected all pixels valid in mask plane"
     );
-    body[..plane_len].to_vec()
+    parsed.body[..plane_len].to_vec()
 }
 
 struct BarrierArm {

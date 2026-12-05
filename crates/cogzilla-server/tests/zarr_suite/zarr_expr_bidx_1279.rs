@@ -8,32 +8,13 @@
 //! - unsupported parameters on Zarr routes return 4xx instead of being silently ignored.
 
 use crate::common;
-use common::{GeoTiffBuilder, TempDir, get, post_json, test_engine};
+use common::{GeoTiffBuilder, TempDir, get, parse_npy as parse_npy_common, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
 fn parse_npy(bytes: &[u8]) -> (String, Vec<usize>, &[u8]) {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "not an NPY file");
-    let hdr_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    let data_start = 10 + hdr_len;
-    let hdr = std::str::from_utf8(&bytes[10..data_start]).expect("UTF-8 NPY header");
-
-    let descr_key = "'descr': '";
-    let d0 = hdr.find(descr_key).expect("descr in NPY header") + descr_key.len();
-    let d1 = hdr[d0..].find('\'').expect("closing quote for descr") + d0;
-    let descr = hdr[d0..d1].to_string();
-
-    let shape_key = "'shape': (";
-    let s0 = hdr.find(shape_key).expect("shape in NPY header") + shape_key.len();
-    let s1 = hdr[s0..].find(')').expect("closing paren for shape") + s0;
-    let shape: Vec<usize> = hdr[s0..s1]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("integer dim"))
-        .collect();
-
-    (descr, shape, &bytes[data_start..])
+    let npy = parse_npy_common(bytes);
+    (npy.descr, npy.shape, npy.body)
 }
 
 /// Write a Zarr v2 store with:
