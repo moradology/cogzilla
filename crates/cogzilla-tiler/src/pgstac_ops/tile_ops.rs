@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::wider_type;
+use crate::array_type::{SceneRounding, wider_type};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{
@@ -351,21 +351,18 @@ where
             let integer = (cb.reads_whole_numbers)(&treq.bands, full.sample_type);
             let bands = value_bands(&treq.bands);
             let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
-            if array && integer {
-                let pixels = bands * dim * dim * 4;
-                tiler
-                    .mosaic_scene_values(p.scenes, &treq, |scene| {
-                        if scene.len() == pixels {
-                            fold.add(
-                                scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()),
-                                true,
-                            );
-                        }
-                    })
-                    .await?;
-            } else {
-                tiler.mosaic_scene_values(p.scenes, &treq, |scene| fold.add_le_bytes(scene, integer)).await?;
-            }
+            let round = SceneRounding::of(integer, full.sample_type, treq.resample);
+            let pixels = bands * dim * dim * 4;
+            tiler
+                .mosaic_scene_values(p.scenes, &treq, |scene| match round {
+                    Some(r) if scene.len() == pixels => fold.add(
+                        scene.as_chunks::<4>().0.iter().map(|&c| r.apply_to(f32::from_le_bytes(c))),
+                        integer,
+                    ),
+                    Some(_) => {}
+                    None => fold.add_le_bytes(scene, integer),
+                })
+                .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
             if array {
                 let mut kind = full.sample_type;
@@ -908,6 +905,46 @@ mod tests {
         let hdr_len = u16::from_le_bytes([npy_rs[8], npy_rs[9]]) as usize;
         let hdr = std::str::from_utf8(&npy_rs[10..10 + hdr_len]).unwrap();
         assert!(hdr.contains("|u1"), "expected |u1 dtype in header: {hdr}");
+    }
+
+    /// #2059: each resampled integer scene rounds as read before the pixel selection.
+    #[tokio::test]
+    async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
+        let tile = TileCoord { z: 2, x: 1, y: 1 };
+        let (w, s, e, _) = tile_bounds_3857(tile);
+        let res = (e - w) / 256.0;
+        // 0.3 of a pixel off the tile's grid: columns of 18 and 20 read as 18.6 and 19.4.
+        let bbox = [w - 4.3 * res, s - 4.0 * res, w + 259.7 * res, s + 260.0 * res];
+        let store = MemoryByteStore::new();
+        let uris = ["mem://tile_ops_2059_a.tif", "mem://tile_ops_2059_b.tif"];
+        for (uri, low) in uris.into_iter().zip([18.0, 20.0]) {
+            let column = |_, x: u32, _| low + 2.0 * f64::from(x % 2);
+            store.insert(uri, make_cog(1, 264, 264, bbox, 3857, SampleType::Uint8, None, column));
+        }
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes: Vec<Vec<String>> = uris.iter().map(|u| vec![u.to_string()]).collect();
+        let specs = vec![AssetSpec { name: "data".into(), indexes: None, expression: None }];
+        let mut p = base_params(&scenes, &specs, tile);
+        p.selection = Some(Selection::Mean);
+        p.resampling = ResampleMode::Bilinear;
+        p.return_mask = false;
+        for (explicit, fmt, ct) in [("png", OutputFormat::Png, "image/png"), ("npy", OutputFormat::Npy, "application/x-binary")] {
+            p.explicit = explicit;
+            let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p, make_callbacks(tile, 256, fmt, ct, true))
+                .await
+                .unwrap();
+            let got: Vec<u8> = if fmt == OutputFormat::Png {
+                let (_, _, rgba) = cogzilla_codec::png::decode_png_rgba(&out).unwrap();
+                rgba.iter().step_by(4).copied().collect()
+            } else {
+                let body = 10 + usize::from(u16::from_le_bytes([out[8], out[9]]));
+                assert!(std::str::from_utf8(&out[10..body]).unwrap().contains("'|u1'"));
+                out[body..].to_vec()
+            };
+            // Each scene rounds to 19 and 21: a mean of 20, not 19 from 19.6.
+            let off = got.iter().filter(|&&v| v != 20).count();
+            assert_eq!(off, 0, "{explicit}: {:?}", &got[..4]);
+        }
     }
 
     #[tokio::test]
