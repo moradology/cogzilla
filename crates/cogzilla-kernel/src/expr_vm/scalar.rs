@@ -143,6 +143,21 @@ pub(super) fn eval_bit(x: Scalar, k: Scalar) -> Scalar {
 }
 
 #[inline(always)]
+pub(super) fn eval_sqrt_scalar(x: Scalar) -> Scalar {
+    if x >= 0.0 { x.sqrt() } else { Scalar::NAN }
+}
+
+#[inline(always)]
+pub(super) fn eval_bitand_scalar(a: Scalar, b: Scalar) -> Scalar {
+    eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y)
+}
+
+#[inline(always)]
+pub(super) fn eval_arctan2_scalar(a: Scalar, b: Scalar) -> Scalar {
+    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.atan2(b) }
+}
+
+#[inline(always)]
 pub(super) fn eval_ops_scalar(
     ops: &[Op],
     get_band: impl Fn(u8) -> Scalar,
@@ -151,7 +166,7 @@ pub(super) fn eval_ops_scalar(
     let mut stack = [0.0 as Scalar; MAX_VM_STACK];
     let mut sp = 0usize;
     for &op in ops {
-        match op {
+        dispatch_vm_scalar!(op, stack, sp, {
             Op::PushConst(c) => {
                 stack[sp] = Scalar::from(c);
                 sp += 1;
@@ -211,12 +226,6 @@ pub(super) fn eval_ops_scalar(
                 let a = stack[sp - 1];
                 let b = stack[sp];
                 stack[sp - 1] = eval_pow(a, b);
-            }
-            Op::BitAnd => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y);
             }
             Op::BitOr => {
                 sp -= 1;
@@ -305,10 +314,6 @@ pub(super) fn eval_ops_scalar(
             Op::Expm1 => {
                 stack[sp - 1] = stack[sp - 1].exp_m1();
             }
-            Op::Sqrt => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x >= 0.0 { x.sqrt() } else { Scalar::NAN };
-            }
             Op::Abs => {
                 stack[sp - 1] = stack[sp - 1].abs();
             }
@@ -343,12 +348,6 @@ pub(super) fn eval_ops_scalar(
             }
             Op::Arctan => {
                 stack[sp - 1] = stack[sp - 1].atan();
-            }
-            Op::Arctan2 => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.atan2(b) };
             }
             Op::Sinh => {
                 stack[sp - 1] = stack[sp - 1].sinh();
@@ -505,7 +504,7 @@ pub(super) fn eval_ops_scalar(
                     }
                 };
             }
-        }
+        });
     }
     if sp > 0 { stack[sp - 1] } else { Scalar::NAN }
 }

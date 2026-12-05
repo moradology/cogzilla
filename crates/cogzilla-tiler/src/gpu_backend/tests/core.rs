@@ -246,6 +246,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
     let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
 
     for expr in [
+        "sqrt(b1)",
         "b2 % 3.0",
         "b1 % 3.0",
         "b2 % 4",

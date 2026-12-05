@@ -251,7 +251,7 @@ impl GpuWeightedStatsReducer {
 
         let expr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-weighted-expr-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::WEIGHTED_EXPR_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::WEIGHTED_EXPR_WGSL.as_str().into()),
         });
         let expr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("weighted-expr-bgl"),
