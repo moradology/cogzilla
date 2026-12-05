@@ -312,6 +312,27 @@ fn well_known_special_geographic_epsg(code: u16) -> Option<CrsModel> {
     }
 }
 
+/// Parse a CF/PROJ/WKT projected linear unit name (case-, underscore-, and hyphen-insensitive)
+/// into metres per unit, returning `None` for unknown or angular units.
+pub fn parse_linear_unit_metres(raw: &str) -> Option<f64> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+    let norm: String = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    match norm.as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => Some(1.0),
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => Some(1000.0),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(0.01),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(0.001),
+        "dm" | "decimeter" | "decimeters" | "decimetre" | "decimetres" => Some(0.1),
+        "ft" | "foot" | "feet" | "international foot" | "international feet"
+        | "foot international" => Some(0.3048),
+        "ftus" | "us survey foot" | "us survey feet" | "survey foot" | "survey feet"
+        | "foot us" | "us foot" | "us feet" | "us ft" | "ft us" => Some(1200.0 / 3937.0),
+        "mi" | "mile" | "miles" | "statute mile" | "international mile" => Some(1609.344),
+        "yd" | "yard" | "yards" | "international yard" => Some(0.9144),
+        _ => None,
+    }
+}
+
 impl CrsModel {
     /// Returns `true` for geographic (degree-based) CRSes, including datum-shifted geographic
     /// CRSes such as NAD27 (`EPSG:4267`), OSGB36 (`EPSG:4277`), Amersfoort (`EPSG:4289`), and
@@ -461,26 +482,64 @@ impl CrsModel {
     /// `0.3048` / `1200/3937` for international/US survey foot projected CRSes).
     #[inline]
     pub fn linear_unit_metres(&self) -> f64 {
-        match self {
-            Self::TransverseMercator(p) => p.unit,
-            Self::Albers(p) => p.unit,
-            Self::LambertConformalConic(p) => p.unit,
-            Self::PolarStereographic(p) => p.unit,
-            Self::Laea(p) => p.unit,
-            Self::Sinusoidal(p) => p.unit,
-            Self::CylindricalEqualArea(p) => p.unit,
-            Self::EqualEarth(p) => p.unit,
-            Self::Mollweide(p) => p.unit,
-            Self::Equirectangular(p) => p.unit,
-            Self::Mercator(p) => p.unit,
-            Self::ObliqueStereographic(p) => p.unit,
-            Self::SwissObliqueMercator(p) => p.unit,
-            Self::Geostationary(p) => p.unit,
-            Self::HotineObliqueMercator(p) => p.unit,
-            Self::Krovak(p) => p.unit,
-            Self::DatumShifted { inner, .. } => inner.linear_unit_metres(),
-            Self::Epsg3857 | Self::WorldMercator | Self::Geographic | Self::RotatedPole(_) => 1.0,
+        macro_rules! unit_of {
+            ($($V:ident),+ $(,)?) => {
+                match self {
+                    $(Self::$V(p) => p.unit,)+
+                    Self::DatumShifted { inner, .. } => inner.linear_unit_metres(),
+                    Self::Epsg3857 | Self::WorldMercator | Self::Geographic | Self::RotatedPole(_) => 1.0,
+                }
+            };
         }
+        unit_of!(
+            TransverseMercator, Albers, LambertConformalConic, PolarStereographic, Laea,
+            Sinusoidal, CylindricalEqualArea, EqualEarth, Mollweide, Equirectangular,
+            Mercator, ObliqueStereographic, SwissObliqueMercator, Geostationary,
+            HotineObliqueMercator, Krovak,
+        )
+    }
+
+    /// Return a copy of this CRS rescaled to `new_unit` metres per projected coordinate unit,
+    /// converting `false_easting` and `false_northing` proportionally. Geographic and rotated-pole
+    /// CRSes are returned unchanged.
+    pub fn with_linear_unit(self, new_unit: f64) -> Self {
+        let scale = |fe: &mut f64, fn_: &mut f64, old_unit: &mut f64| {
+            let ratio = *old_unit / new_unit;
+            *fe *= ratio;
+            *fn_ *= ratio;
+            *old_unit = new_unit;
+        };
+        macro_rules! rescale {
+            ($($V:ident),+ $(,)?) => {
+                match self {
+                    Self::Epsg3857 if (new_unit - 1.0).abs() >= 1e-9 => {
+                        let mut m = Mercator::new_1sp(Ellipsoid::sphere(6_378_137.0), 0.0, 1.0, 0.0, 0.0);
+                        m.unit = new_unit;
+                        Self::Mercator(m)
+                    }
+                    Self::WorldMercator if (new_unit - 1.0).abs() >= 1e-9 => {
+                        let mut m = Mercator::new_1sp(Ellipsoid::WGS84, 0.0, 1.0, 0.0, 0.0);
+                        m.unit = new_unit;
+                        Self::Mercator(m)
+                    }
+                    Self::Epsg3857 | Self::WorldMercator | Self::Geographic | Self::RotatedPole(_) => self,
+                    $(Self::$V(mut p) => {
+                        scale(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
+                        Self::$V(p)
+                    })+
+                    Self::DatumShifted { inner, helmert } => Self::DatumShifted {
+                        inner: Box::new(inner.with_linear_unit(new_unit)),
+                        helmert,
+                    },
+                }
+            };
+        }
+        rescale!(
+            TransverseMercator, Albers, LambertConformalConic, PolarStereographic, Laea,
+            Sinusoidal, CylindricalEqualArea, EqualEarth, Mollweide, Equirectangular,
+            Mercator, ObliqueStereographic, SwissObliqueMercator, Geostationary,
+            HotineObliqueMercator, Krovak,
+        )
     }
 
     /// Anything this crate cannot place correctly is an error. Coordinates are
