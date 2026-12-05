@@ -816,7 +816,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         .n_px
         .saturating_mul(sel_bands.len().max(1))
         .saturating_mul(if use_f64 { 8 } else { 4 });
-    let gpu_opt = engine.gpu.as_ref().map(Arc::clone);
+    let gpu_opt = engine.gpu.cloned();
     let gpu_stats_counter = Arc::clone(&engine.stats);
     let gcp_poly = ifd.gcp_poly.clone();
     let compute_cpu = move || -> Result<serde_json::Value, ZonalError> {

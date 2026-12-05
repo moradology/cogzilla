@@ -697,7 +697,7 @@ mod tests {
     }
 
     fn make_tiler(store: MockBlockStore) -> TilerContext<MockBlockStore> {
-        TilerContext::new_with_gpu(store, 1024 * 1024, None)
+        TilerContext::new_with_gpu(store, 1024 * 1024, crate::gpu::GpuSlot::none())
     }
 
     // -----------------------------------------------------------------------

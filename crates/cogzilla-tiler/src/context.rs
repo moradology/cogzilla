@@ -534,7 +534,8 @@ pub struct TilerContext<S: CogBlockStore> {
     #[cfg(feature = "pmtiles")]
     pub pmtiles: Arc<crate::pmtiles::PmTilesState>,
     pub stats: Arc<EngineStats>,
-    pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
+    /// GPU backend slot: empty until background init finishes (or for good without a GPU).
+    pub gpu: crate::gpu::GpuSlot,
     #[cfg(any(feature = "stac", feature = "mosaic"))]
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -634,18 +635,22 @@ impl<S: CogBlockStore> TilerContext<S> {
         block_cache: Arc<SingleflightBlockCache>,
         raw_block_cache: Arc<RawBlockCache>,
     ) -> Self {
-        let gpu = crate::gpu::GpuBackend::try_init(256 * 1024 * 1024);
+        // Wait (bounded) so a warm init is done before the context is used: a process that
+        // exits while init is still in the driver can crash at exit. An init that runs past the
+        // wait is kept, and the context moves from CPU to GPU when it finishes.
+        let gpu = crate::gpu::GpuBackend::init_in_background(256 * 1024 * 1024);
+        gpu.wait(crate::gpu::DEFAULT_GPU_INIT_TIMEOUT);
         Self::with_caches_and_gpu(store, block_cache, raw_block_cache, gpu)
     }
 
-    /// [`Self::new`] with the GPU backend chosen by the caller: `None` for CPU only, or a
-    /// backend shared with another context. No backend is initialised here, so a caller that
-    /// would replace [`Self::gpu`] anyway does not pay for building and dropping one.
+    /// [`Self::new`] with the GPU backend chosen by the caller: [`crate::gpu::GpuSlot::none`]
+    /// for CPU only, or a slot shared with another context. No backend is initialised here,
+    /// so a caller that would replace [`Self::gpu`] anyway does not pay for building one.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new_with_gpu(
         store: S,
         cache_max_bytes: usize,
-        gpu: Option<Arc<crate::gpu::GpuBackend>>,
+        gpu: crate::gpu::GpuSlot,
     ) -> Self {
         let block_cache = Arc::new(SingleflightBlockCache::new(cache_max_bytes));
         let raw_block_cache = Arc::new(RawBlockCache::new(32 * 1024 * 1024));
@@ -658,7 +663,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         store: S,
         block_cache: Arc<SingleflightBlockCache>,
         raw_block_cache: Arc<RawBlockCache>,
-        gpu: Option<Arc<crate::gpu::GpuBackend>>,
+        gpu: crate::gpu::GpuSlot,
     ) -> Self {
         Self {
             store,
@@ -812,7 +817,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
         self.cog_cache.remove(uri);
         self.crs_cache.remove(&dataset_id);
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.gpu.get() {
             gpu.slab_cache.evict_dataset(dataset_id);
             gpu.multi_slab_cache.evict_dataset(dataset_id);
         }
@@ -825,7 +830,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             return false;
         };
         self.crs_cache.remove(&cog.id);
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.gpu.get() {
             gpu.slab_cache.evict_dataset(cog.id);
             gpu.multi_slab_cache.evict_dataset(cog.id);
         }
@@ -990,9 +995,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.gpu.as_deref()
     }
 
-    /// Force `PolicyOverride::Always` on this context's GPU backend when exclusively owned.
+    /// Force `PolicyOverride::Always` on this context's GPU backend when exclusively owned,
+    /// first waiting for a background init to finish (giving up if init stalls). An init still
+    /// running after the wait is dropped from this context, so it stays on CPU instead of later
+    /// picking up a GPU without the override.
     pub fn force_gpu_always(&mut self) {
-        if let Some(gpu_arc) = self.gpu.as_mut()
+        self.gpu.wait_unless_stalled(crate::gpu::DEFAULT_GPU_INIT_TIMEOUT);
+        if self.gpu.is_pending() {
+            self.gpu = crate::gpu::GpuSlot::none();
+        }
+        if let Some(gpu_arc) = self.gpu.get_mut()
             && let Some(gpu) = Arc::get_mut(gpu_arc)
         {
             gpu.set_policy_always();
@@ -1001,7 +1013,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Synchronously clear all GPU VRAM slab caches.
     pub fn clear_gpu_caches(&self) {
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.gpu.get() {
             gpu.slab_cache.clear();
             gpu.multi_slab_cache.clear();
         }

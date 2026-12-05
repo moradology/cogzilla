@@ -362,7 +362,7 @@ fn make_engine(cog_path: &std::path::Path, use_gpu: bool, aimd: AimdLimiter) -> 
         {
             let mut engine = TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd);
             if !use_gpu {
-                engine.gpu = None;
+                engine.gpu = cogzilla_tiler::GpuSlot::none();
             }
             engine
         }

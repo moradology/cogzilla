@@ -343,7 +343,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         (None, false)
     };
 
-    let gpu_ctx = engine.gpu.as_ref().filter(|_| !widen_kernel).map(|g| {
+    let gpu_ctx = engine.gpu.get().filter(|_| !widen_kernel).map(|g| {
         let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
         (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
     });

@@ -495,7 +495,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         if reqs.len() >= 2
             && cog.index.has_geo_transform
-            && let Some(ref gpu) = self.gpu
+            && let Some(gpu) = self.gpu.get()
             && let Ok(crs) = self.get_or_build_crs_arc(cog)
         {
             #[derive(Hash, PartialEq, Eq)]

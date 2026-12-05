@@ -289,7 +289,7 @@ where
             let reader = ZarrReader::open(
                 &ctx.store,
                 &zarr_caches,
-                None,
+                cogzilla_tiler::GpuSlot::none(),
                 None,
                 &spec.uri,
                 spec.variable.as_deref(),

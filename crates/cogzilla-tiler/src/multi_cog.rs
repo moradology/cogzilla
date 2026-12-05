@@ -337,7 +337,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let cid = cogs[band_1based.saturating_sub(1) as usize].id;
                     if let Some(bytes) = gpu
                         .try_render_single_band::<N>(
@@ -366,7 +366,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 math,
             } => {
                 if let Some(prog) = math {
-                    if let Some(gpu) = self.gpu.as_ref() {
+                    if let Some(gpu) = self.gpu.get() {
                         let srcs = math_srcs(prog)?;
                         if let Some(bytes) = gpu
                             .try_render_terrain_from_expr::<N>(
@@ -398,7 +398,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }).await, RenderPath::FusedCpu));
                 }
                 let src = make_src(*band_1based)?;
-                if let Some(gpu) = self.gpu.as_ref() {
+                if let Some(gpu) = self.gpu.get() {
                     let source_id = Some(crate::gpu_types::CogBandSourceId {
                         cog_id: cogs[band_1based.saturating_sub(1) as usize].id,
                         ifd_idx,
@@ -446,7 +446,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 if let Some(prog) = math {
-                    if let Some(gpu) = self.gpu.as_ref() {
+                    if let Some(gpu) = self.gpu.get() {
                         let srcs = math_srcs(prog)?;
                         if let Some(bytes) = gpu
                             .try_render_dem_from_expr::<N>(
@@ -478,7 +478,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }).await, RenderPath::FusedCpu));
                 }
                 let src = make_src(*band_1based)?;
-                if let Some(gpu) = self.gpu.as_ref() {
+                if let Some(gpu) = self.gpu.get() {
                     let source_id = Some(crate::gpu_types::CogBandSourceId {
                         cog_id: cogs[band_1based.saturating_sub(1) as usize].id,
                         ifd_idx,
@@ -524,7 +524,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let sid = scene_cog_id(active);
                     let seq_bands: Vec<u16> = (1..=nb as u16).collect();
                     if let Some(bytes) = gpu
@@ -559,7 +559,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     make_src(bands_1based[1])?,
                     make_src(bands_1based[2])?,
                 ];
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let sid = scene_cog_id(bands_1based);
                     if let Some(bytes) = gpu
                         .try_render_lupton_rgb::<N>(
@@ -597,7 +597,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let sid = scene_cog_id(bands_1based);
                     if let Some(bytes) = gpu
                         .try_render_sar_rgb::<N>(sid, ifd_idx, [1, 2], &plan, &srcs, &style)
@@ -627,7 +627,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let sid = scene_cog_id(bands_1based);
                     if let Some(bytes) = gpu
                         .try_render_rgb::<N>(sid, ifd_idx, [1, 2, 3], &plan, &srcs, &style)
@@ -664,7 +664,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 for &b in &prog.used_bands {
                     ordered.push(make_src(b)?);
                 }
-                if let Some(gpu) = &self.gpu {
+                if let Some(gpu) = self.gpu.get() {
                     let sid = scene_cog_id(&prog.used_bands);
                     if let Some(bytes) = gpu
                         .try_render_expr::<N>(sid, ifd_idx, &plan, &ordered, prog, &style)
@@ -704,7 +704,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(ref gpu) = self.gpu
+                if let Some(gpu) = self.gpu.get()
                     && let Some(bytes) = gpu
                         .try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
