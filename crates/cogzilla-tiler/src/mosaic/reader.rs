@@ -3261,17 +3261,14 @@ mod tests {
             "expected NotImplemented for south-up First render, got {err:?}"
         );
 
-        // MultiCogReader envelope-only read and render paths also reject south-up GeoBox.
+        // MultiCogReader read and render paths preserve south-up GeoBox affine & pixel orientation (#1903).
         let opened = ctx.open_cog("mem://south_up/ramp.tif").await.unwrap();
         let multi = crate::multi_cog::MultiCogReader::new(ctx, vec![opened]);
-        assert!(matches!(
-            multi.read(&south_up, &ReadOpts::default()).await.unwrap_err(),
-            TilerError::NotImplemented(_)
-        ));
-        assert!(matches!(
-            multi.render(&south_up, &plan).await.unwrap_err(),
-            TilerError::NotImplemented(_)
-        ));
+        let mbuf = multi.read(&south_up, &ReadOpts::default()).await.unwrap();
+        assert_eq!(mbuf.geobox.affine, south_up.affine);
+        let mp = mbuf.band_to_f32(0).unwrap();
+        assert!((mp[0] - 70.0).abs() < 1e-4 && (mp[7 * 8] - 0.0).abs() < 1e-4);
+        assert!(multi.render(&south_up, &plan).await.is_ok());
     }
 
     #[tokio::test]

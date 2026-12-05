@@ -307,8 +307,7 @@ pub(crate) fn prepare_render_target(
 }
 
 /// Encode raw little-endian CHW `f32` bytes into a GeoTIFF [`EncodedOutput`], preserving
-/// affine georeferencing when `use_affine` is `true` (e.g. `CogReader`) or north-up bbox
-/// georeferencing when `false` (`MultiCogReader`, `StacReader`).
+/// affine georeferencing from `geobox.affine`.
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_geotiff_f32_chw_output(
@@ -320,7 +319,6 @@ pub(crate) fn encode_geotiff_f32_chw_output(
     nodata: Option<f64>,
     return_mask: bool,
     options: GeoTiffWriteOptions,
-    use_affine: bool,
     path: RenderPath,
 ) -> Result<EncodedOutput, TilerError> {
     let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
@@ -331,39 +329,28 @@ pub(crate) fn encode_geotiff_f32_chw_output(
         return_mask,
         options,
     };
-    let bytes = if use_affine {
-        let plane_bytes = (geobox.width as usize)
-            .saturating_mul(geobox.height as usize)
-            .saturating_mul(4);
-        if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
-            return Err(TilerError::BadRequest(format!(
-                "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
-                raw.len(),
-                geobox.width,
-                geobox.height
-            )));
-        }
-        let aff = geobox.affine;
-        cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options(
-            raw,
-            sample_type,
-            None,
-            nodata,
-            |v| v,
-            grid_spec,
-            [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
-        )
-        .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?
-    } else {
-        cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
-            raw,
-            sample_type,
-            None,
-            nodata,
-            |v| v,
-            grid_spec,
-        )
-    };
+    let plane_bytes = (geobox.width as usize)
+        .saturating_mul(geobox.height as usize)
+        .saturating_mul(4);
+    if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
+        return Err(TilerError::BadRequest(format!(
+            "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
+            raw.len(),
+            geobox.width,
+            geobox.height
+        )));
+    }
+    let aff = geobox.affine;
+    let bytes = cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options(
+        raw,
+        sample_type,
+        None,
+        nodata,
+        |v| v,
+        grid_spec,
+        [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
+    )
+    .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
     Ok(EncodedOutput {
         bytes,
         content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
@@ -498,8 +485,7 @@ pub(crate) fn encode_vector_from_buffer(
     )
 }
 
-/// Reject GeoTIFF render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+/// Reject render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
 pub(crate) fn check_geotiff_render_dims(geobox: &GeoBox) -> Result<(), TilerError> {
     if geobox.width > MAX_GEOTIFF_RENDER_DIM || geobox.height > MAX_GEOTIFF_RENDER_DIM {
         return Err(TilerError::BadRequest(format!(
