@@ -338,15 +338,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 | RenderStyle::Speckle { .. }
         )
     {
-        color_formula.map(|cf| {
-            let mut t = [0u8; 256];
-            for i in 0..256 {
-                let mut px = [i as u8, i as u8, i as u8, 255];
-                cf.apply_buffer_in_place(&mut px, 4);
-                t[i] = px[0];
-            }
-            t
-        })
+        color_formula.map(crate::style::paint::formula_levels)
     } else {
         None
     };

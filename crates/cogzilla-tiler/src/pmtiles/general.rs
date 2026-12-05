@@ -80,6 +80,35 @@ pub struct PmTilesRasterGrid<'a> {
     pub continuous_alpha: bool,
 }
 
+fn colorize_scalar_rounded(
+    plane: &[f32],
+    rescale: (f32, f32),
+    colormap: ColormapName,
+    custom_cmap: Option<&CustomColormap>,
+) -> Vec<u8> {
+    let mut rgba = vec![0u8; plane.len() * 4];
+    let (rmin, rmax) = rescale;
+    let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+    if let Some(custom) = custom_cmap {
+        let inv_range = 255.0 / denom;
+        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
+            if val.is_finite() {
+                px.copy_from_slice(&custom.lookup(val, rmin, inv_range));
+            }
+        }
+    } else {
+        let lut = colormap.lut();
+        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
+            if val.is_finite() {
+                let idx = (((val - rmin) / denom) * 255.0).round().clamp(0.0, 255.0) as usize;
+                let c = lut.rgb[idx];
+                px.copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+    }
+    rgba
+}
+
 pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,
     bands: &BandRequest,
@@ -242,33 +271,7 @@ pub fn render_pmtiles_general_terrain(
     let mut rgba = if let Some(alg) = is_terrain_rgb_alg {
         encode_terrain_plane_rgba(&out_plane, alg)
     } else {
-        let mut rgba = vec![0u8; w * h * 4];
-        let (rmin, rmax) = default_rescale;
-        let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-        if let Some(custom) = custom_cmap {
-            let inv_range = 255.0 / denom;
-            for (i, &val) in out_plane.iter().enumerate() {
-                if val.is_finite() {
-                    let c = custom.lookup(val, rmin, inv_range);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
-                }
-            }
-        } else {
-            let lut = default_cmap.lut();
-            for (i, &val) in out_plane.iter().enumerate() {
-                if val.is_finite() {
-                    let idx = (((val - rmin) / denom) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as usize;
-                    let c = lut.rgb[idx];
-                    rgba[i * 4] = c[0];
-                    rgba[i * 4 + 1] = c[1];
-                    rgba[i * 4 + 2] = c[2];
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
-        }
-        rgba
+        colorize_scalar_rounded(&out_plane, default_rescale, default_cmap, custom_cmap)
     };
     if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
@@ -410,31 +413,7 @@ pub fn render_pmtiles_general_raster(
                     raw_b
                 });
             }
-            let mut rgba = vec![0u8; w * h * 4];
-            let denom = cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-            if let Some(custom) = custom_cmap {
-                let inv_r = 255.0 / denom;
-                for (i, &val) in p.iter().enumerate() {
-                    if val.is_finite() {
-                        let c = custom.lookup(val, rescale.0, inv_r);
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
-                    }
-                }
-            } else {
-                let lut = colormap.lut();
-                for (i, &val) in p.iter().enumerate() {
-                    if val.is_finite() {
-                        let idx = (((val - rescale.0) / denom) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as usize;
-                        let c = lut.rgb[idx];
-                        rgba[i * 4] = c[0];
-                        rgba[i * 4 + 1] = c[1];
-                        rgba[i * 4 + 2] = c[2];
-                        rgba[i * 4 + 3] = 255;
-                    }
-                }
-            }
+            let mut rgba = colorize_scalar_rounded(&p, *rescale, *colormap, custom_cmap);
             if let Some(a) = sample_alpha_plane() {
                 apply_continuous_alpha_to_rgba(&mut rgba, &a);
             }
