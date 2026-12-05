@@ -8,7 +8,6 @@ use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, encode_npy_header, f32_npy_shape,
-    safe_rescale_denom,
 };
 use cogzilla_raster::SampleType;
 
@@ -17,7 +16,7 @@ use crate::array_type::{ArrayRule, ArrayRuleQuery};
 use crate::output::select::{
     StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
 };
-use crate::style::paint::{self, Paint};
+use crate::style::paint;
 
 /// What a `/cog`, `/stac`, or `/mosaicjson` array is decided by.
 #[derive(Debug, Clone)]
