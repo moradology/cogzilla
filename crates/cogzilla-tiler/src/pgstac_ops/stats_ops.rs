@@ -6,7 +6,7 @@ use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
+use cogzilla_raster::{SampleType, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ use crate::array_type::DtypeRule;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
+use crate::mosaic::fold::{FoldStep, OpenFold, scene_absent_f64};
 use crate::work::resize_lease_checked;
 
 use super::algorithms::BandAlgorithm;
@@ -116,7 +117,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     let mut whole = false;
     let mut used: Vec<String> = Vec::new();
     let (mut width, mut height, mut bounds) = (0usize, 0usize, params.bbox);
-    let mut fold: Option<Fold<f64>> = None;
+    let mut fold: Option<FoldStep<f64>> = None;
     let mut work_lease = WorkingMemoryLease::inert();
     let mut retained_bytes = 0u64;
     let mut taken = 0usize;
@@ -368,7 +369,16 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         false,
                     )?
                 };
-                fold = Some(new.absent_as(params.nodata.map_or(0.0, f64::from)));
+                let absent = cogs.last().map_or_else(
+                    || params.nodata.unwrap_or(0.0),
+                    |c| scene_absent_f64(params.nodata, c),
+                );
+                let first_st = scene_dtype_rule.resolve().unwrap_or(SampleType::Float64);
+                fold = Some(FoldStep::Continue(OpenFold::new(
+                    new.absent_as(absent),
+                    first_st,
+                    scene_dtype_rule,
+                )));
             } else {
                 canvas = vec![vec![f64::NAN; width * height]; canvas_bands];
             }
@@ -445,17 +455,22 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             }
             None => planes,
         };
-        if let Some(fold) = &mut fold {
+        if let Some(FoldStep::Continue(open)) = fold.take() {
             let values = bands
                 .iter()
                 .flatten()
                 .map(|v| if v.is_finite() { *v } else { f64::NAN });
-            if let Some(ref score_flat) = score_planes_opt {
-                fold.add_with_score_planes(values, score_flat, scene_integer);
+            let step = if let Some(ref score_flat) = score_planes_opt {
+                open.push_scene_with_score_planes(values, score_flat, scene_dtype_rule, scene_integer)
             } else {
-                fold.add(values, scene_integer);
-            }
+                open.push_scene(values, scene_dtype_rule, scene_integer)
+            };
+            let done = step.is_done();
+            fold = Some(step);
             used.push(name);
+            if done {
+                break;
+            }
             continue;
         }
         for (band, plane) in canvas.iter_mut().zip(&bands) {
@@ -473,7 +488,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     if canvas_bands == 0 {
         return Ok(None);
     }
-    if let Some(selected) = fold.and_then(Fold::finish) {
+    if let Some(selected) = fold.and_then(|s| s.into_closed().into_parts().0.finish()) {
         let bools = program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
         let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
         canvas = selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect();
@@ -944,5 +959,87 @@ mod tests {
         assert_eq!(big.snapshot().live_bytes, 12 * 1024 * 1024);
         drop(all);
         assert_eq!(big.snapshot().live_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
+        use cogzilla_io::MemoryByteStore;
+
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        for (uri, nd, val) in [
+            ("mem://s_front.tif", None, 11.0),
+            ("mem://sa_data.tif", Some(0.0), 100.0),
+            ("mem://sa_qual.tif", Some(-9999.0), -9999.0),
+            ("mem://sb_data.tif", Some(0.0), 42.0),
+            ("mem://sb_qual.tif", Some(-9999.0), -5.0),
+        ] {
+            store.insert(
+                uri.to_string(),
+                GeoTiffBuilder::new(4, 4).bounds(bbox).nodata(nd).build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| val),
+            );
+        }
+        let tiler = TilerContext::new(store, 0);
+        let (poly, _) = PolygonMask::from_geojson(&json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        }))
+        .unwrap();
+        let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
+        let make_params = |assets, selection| StatsPlanesParams {
+            assets,
+            asset_as_band: false,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            selection: Some(selection),
+            quality_expr: None,
+            size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+            bbox,
+            mercator: false,
+            expression: None,
+            single: false,
+            algorithm: None,
+            unscale: false,
+            nodata: None,
+            cover_scale: 1,
+        };
+
+        // 1. Explicit Selection::First breaks before opening missing rear scene.
+        let one_asset = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+        let res = compute_feature_stats_planes(
+            &tiler,
+            vec![
+                ("s0".into(), vec!["mem://s_front.tif".into()]),
+                ("s1".into(), vec!["mem://never_opened_rear.tif".into()]),
+            ],
+            &poly,
+            &make_params(&one_asset, Selection::First),
+            dummy_burn,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.used, vec!["s0"]);
+        assert!(res.canvas[0].iter().all(|&v| (v - 11.0).abs() < 1e-4));
+
+        // 2. LastBandHigh seeds absent_as from trailing quality asset nodata (-9999 < -5 -> 42.0 wins).
+        let two_assets = [
+            AssetSpec { name: "data".into(), indexes: None, expression: None },
+            AssetSpec { name: "qual".into(), indexes: None, expression: None },
+        ];
+        let res_abs = compute_feature_stats_planes(
+            &tiler,
+            vec![
+                ("a".into(), vec!["mem://sa_data.tif".into(), "mem://sa_qual.tif".into()]),
+                ("b".into(), vec!["mem://sb_data.tif".into(), "mem://sb_qual.tif".into()]),
+            ],
+            &poly,
+            &make_params(&two_assets, Selection::LastBandHigh),
+            dummy_burn,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(res_abs.canvas[0].iter().all(|&v| (v - 42.0).abs() < 1e-4), "got {:?}", &res_abs.canvas[0][..4]);
     }
 }

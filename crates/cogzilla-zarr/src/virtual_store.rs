@@ -16,8 +16,20 @@ pub use crate::store::{
 };
 use crate::store::{
     BoxFuture, RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
-    ZarrStore,
+    ZarrStore, checked_range_end,
 };
+
+/// Reject a virtual `offset + length` byte range that overflows `u64`.
+fn check_virtual_range(chunk_key: &str, offset: u64, length: u64) -> Result<(), ZarrError> {
+    if offset.checked_add(length).is_none() {
+        return Err(ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!("virtual byte range {offset}+{length} overflows u64"),
+        });
+    }
+    Ok(())
+}
 
 /// Construct an error for a virtual chunk reference that exists in the manifest but whose target
 /// cannot be read (e.g. HTTP 404, ENOENT, I/O failure, or `Ok(None)` from a backing store).
@@ -145,13 +157,7 @@ pub fn fetch_chunk_payloads<'a>(
                             cap: MAX_DECODED_CHUNK_BYTES,
                         });
                     }
-                    if offset.checked_add(length).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "byte_range".into(),
-                            chunk_key: orig_key.clone(),
-                            detail: format!("virtual byte range {offset}+{length} overflows u64"),
-                        });
-                    }
+                    check_virtual_range(orig_key, offset, length)?;
                     if !range_groups.contains_key(&uri) {
                         store.check_external_uri(&uri)?;
                     }
@@ -324,13 +330,7 @@ fn translate_slice_range(
     start: u64,
     end: u64,
 ) -> Result<(u64, u64), ZarrError> {
-    if base_offset.checked_add(slice_len).is_none() {
-        return Err(ZarrError::Codec {
-            codec: "byte_range".into(),
-            chunk_key: logical_key.to_string(),
-            detail: format!("virtual byte range {base_offset}+{slice_len} overflows u64"),
-        });
-    }
+    check_virtual_range(logical_key, base_offset, slice_len)?;
     if start > end || end > slice_len {
         return Err(ZarrError::Io {
             key: logical_key.to_string(),
@@ -358,10 +358,7 @@ fn translate_slice_ranges(
 ) -> Result<Vec<(u64, u64)>, ZarrError> {
     let mut out = Vec::with_capacity(ranges.len());
     for &(rel_off, len) in ranges {
-        let rel_end = rel_off.checked_add(len).ok_or_else(|| ZarrError::Io {
-            key: logical_key.to_string(),
-            message: format!("range {rel_off}+{len} overflows u64"),
-        })?;
+        let rel_end = checked_range_end(logical_key, rel_off, len)?;
         let (abs_start, _) =
             translate_slice_range(logical_key, base_offset, slice_len, rel_off, rel_end)?;
         out.push((abs_start, len));
@@ -387,10 +384,7 @@ fn slice_inline_ranges(
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
     let mut out = Vec::with_capacity(ranges.len());
     for &(off, len) in ranges {
-        let end = off.checked_add(len).ok_or_else(|| ZarrError::Io {
-            key: logical_key.to_string(),
-            message: format!("range {off}+{len} overflows u64"),
-        })?;
+        let end = checked_range_end(logical_key, off, len)?;
         out.push(Some(slice_inline(logical_key, bytes, off, end)?));
     }
     Ok(out)
@@ -436,13 +430,7 @@ async fn fetch_single_external_range(
             cap: MAX_DECODED_CHUNK_BYTES,
         });
     }
-    if abs_start.checked_add(req_len).is_none() {
-        return Err(ZarrError::Codec {
-            codec: "byte_range".into(),
-            chunk_key: logical_key.to_string(),
-            detail: format!("virtual byte range {abs_start}+{req_len} overflows u64"),
-        });
-    }
+    check_virtual_range(logical_key, abs_start, req_len)?;
     if req_len == 0 {
         return Ok(Vec::new());
     }
@@ -457,12 +445,7 @@ async fn fetch_single_external_range(
 /// Validate `(offset, len)` range spans for `u64` overflow when a key is absent.
 pub fn check_ranges_overflow(logical_key: &str, ranges: &[(u64, u64)]) -> Result<(), ZarrError> {
     for &(offset, len) in ranges {
-        if offset.checked_add(len).is_none() {
-            return Err(ZarrError::Io {
-                key: logical_key.to_string(),
-                message: format!("range {offset}+{len} overflows u64"),
-            });
-        }
+        checked_range_end(logical_key, offset, len)?;
     }
     Ok(())
 }
@@ -525,13 +508,7 @@ pub async fn fetch_target_size(
         ChunkTarget::Inline(bytes) => Ok(Some(bytes.len() as u64)),
         ChunkTarget::StoreKey(k) => inner.size(&k).await,
         ChunkTarget::StoreByteRange { offset, length, .. } => {
-            if offset.checked_add(length).is_none() {
-                return Err(ZarrError::Codec {
-                    codec: "byte_range".into(),
-                    chunk_key: logical_key.to_string(),
-                    detail: format!("virtual byte range {offset}+{length} overflows u64"),
-                });
-            }
+            check_virtual_range(logical_key, offset, length)?;
             Ok(Some(length))
         }
         ChunkTarget::ExternalByteRange {
@@ -540,13 +517,7 @@ pub async fn fetch_target_size(
             length,
         } => {
             outer.check_external_uri(&uri)?;
-            if offset.checked_add(length).is_none() {
-                return Err(ZarrError::Codec {
-                    codec: "byte_range".into(),
-                    chunk_key: logical_key.to_string(),
-                    detail: format!("virtual byte range {offset}+{length} overflows u64"),
-                });
-            }
+            check_virtual_range(logical_key, offset, length)?;
             Ok(Some(length))
         }
         ChunkTarget::ExternalWholeObject { uri } => fetch_target_get(
@@ -850,12 +821,7 @@ pub async fn fetch_target_ranges_for_key(
                         cap: MAX_DECODED_CHUNK_BYTES,
                     });
                 }
-                if off.checked_add(len).is_none() {
-                    return Err(ZarrError::Io {
-                        key: logical_key.to_string(),
-                        message: format!("range {off}+{len} overflows u64"),
-                    });
-                }
+                checked_range_end(logical_key, off, len)?;
             }
             let Some(all) = fetch_target_get(
                 outer,

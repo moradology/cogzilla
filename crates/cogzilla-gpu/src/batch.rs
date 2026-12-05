@@ -256,8 +256,8 @@ impl GpuTileBatcher {
             let (mut sx, mut sy) = (1.0f32, 1.0f32);
             for t in tiles {
                 let (dx, dy) = crate::coalesce::separable_coord_scale(t.u_coords, t.v_coords);
-                let tx = crate::coalesce::snap_widened_scale(dx);
-                let ty = crate::coalesce::snap_widened_scale(dy);
+                let tx = crate::coalesce::gdal_kernel_scale(dx);
+                let ty = crate::coalesce::gdal_kernel_scale(dy);
                 if tx > crate::coalesce::MAX_GPU_WIDENED_SCALE
                     || ty > crate::coalesce::MAX_GPU_WIDENED_SCALE
                 {
@@ -648,8 +648,8 @@ mod tests {
         let u: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
         let v: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
         let (dx, dy) = crate::coalesce::separable_coord_scale(&u, &v);
-        assert_eq!(crate::coalesce::snap_widened_scale(dx), 1.0);
-        assert_eq!(crate::coalesce::snap_widened_scale(dy), 1.0);
+        assert_eq!(crate::coalesce::gdal_kernel_scale(dx), 1.0);
+        assert_eq!(crate::coalesce::gdal_kernel_scale(dy), 1.0);
     }
 
     #[test]
@@ -657,8 +657,8 @@ mod tests {
         let u: Vec<f32> = (0..16).map(|i| i as f32 * 2.5).collect();
         let v: Vec<f32> = (0..16).map(|i| i as f32 * 3.0).collect();
         let (dx, dy) = crate::coalesce::separable_coord_scale(&u, &v);
-        assert!(crate::coalesce::snap_widened_scale(dx) > 1.0);
-        assert!(crate::coalesce::snap_widened_scale(dy) > 1.0);
+        assert!(crate::coalesce::gdal_kernel_scale(dx) > 1.0);
+        assert!(crate::coalesce::gdal_kernel_scale(dy) > 1.0);
     }
 
     #[test]

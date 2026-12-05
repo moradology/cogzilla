@@ -6,7 +6,7 @@
 //! `Selection::First` hits 100% pixel coverage), no further scenes can be pushed into the fold,
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
@@ -40,7 +40,6 @@ use crate::plan::RenderStyle;
 ///   read amplification 4× vs. eager 8 on full-coverage tiles, then ramping `2 -> 4 -> 8` via
 ///   [`ramp_mosaic_ahead`] if still incomplete.
 /// - Reducers that require every scene open up to `max_ahead` eagerly on small tiles.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn initial_mosaic_ahead(
     selection: Selection,
@@ -77,6 +76,42 @@ pub(crate) enum FoldStep<T: Sample> {
     Done(ClosedFold<T>),
 }
 
+impl<T: Sample> FoldStep<T> {
+    /// Whether this fold has already reached completion.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    /// Consume this step into a [`ClosedFold<T>`], closing it if still open.
+    #[inline]
+    pub(crate) fn into_closed(self) -> ClosedFold<T> {
+        match self {
+            Self::Continue(open) => open.close(),
+            Self::Done(closed) => closed,
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn fold_ref(&self) -> &Fold<T> {
+        match self {
+            Self::Continue(open) => &open.fold,
+            Self::Done(closed) => &closed.fold,
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn widest_sample_type(&self) -> SampleType {
+        match self {
+            Self::Continue(open) => open.dtype_rule.resolve().unwrap_or(open.first_st),
+            Self::Done(closed) => closed.widest_st,
+        }
+    }
+}
+
 /// Open mosaic pixel-selection fold accepting scenes in catalog order.
 pub(crate) struct OpenFold<T: Sample> {
     fold: Fold<T>,
@@ -93,16 +128,11 @@ pub(crate) struct ClosedFold<T: Sample> {
 
 impl<T: Sample> OpenFold<T> {
     /// Wrap a newly constructed [`Fold<T>`] seeded with the first scene's [`SampleType`] and
-    /// uncollapsed [`DtypeRule`] bitset.
+    /// uncollapsed [`DtypeRule`] bitset (stored unchanged so resolved intermediates are never
+    /// reinserted into the associative bitset).
     #[inline]
     pub(crate) fn new(fold: Fold<T>, first_st: SampleType, dtype_rule: DtypeRule) -> Self {
-        let mut rule = DtypeRule::of(first_st);
-        rule = rule.merge(dtype_rule);
-        Self {
-            fold,
-            first_st,
-            dtype_rule: rule,
-        }
+        Self { fold, first_st, dtype_rule }
     }
 
     /// Expected band count for incoming scenes.
@@ -767,13 +797,12 @@ pub(crate) fn feed_f64_or_widened_f32_to_fold(
     }
 }
 
-/// Unified typed (`f32` or `f64`) pixel-selection fold state, tracking associative [`DtypeRule`]
-/// promotion and scene count across `composite_ops` and `render_ops`.
+/// Unified typed (`f32` or `f64`) pixel-selection fold state backed by [`FoldStep`], tracking
+/// associative [`DtypeRule`] promotion and scene count across `composite_ops` and `render_ops`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) struct MosaicFoldState {
-    fold_f32: Option<Fold<f32>>,
-    fold_f64: Option<Fold<f64>>,
-    dtype_rule: DtypeRule,
+    fold_f32: Option<FoldStep<f32>>,
+    fold_f64: Option<FoldStep<f64>>,
     taken: usize,
 }
 
@@ -782,22 +811,15 @@ pub(crate) struct MosaicFoldState {
 impl MosaicFoldState {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self {
-            fold_f32: None,
-            fold_f64: None,
-            dtype_rule: DtypeRule::empty(),
-            taken: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn merge_dtype(&mut self, rule: DtypeRule) {
-        self.dtype_rule = self.dtype_rule.merge(rule);
+        Self { fold_f32: None, fold_f64: None, taken: 0 }
     }
 
     #[inline]
     pub(crate) fn widest_sample_type(&self) -> Option<SampleType> {
-        self.dtype_rule.resolve()
+        self.fold_f64
+            .as_ref()
+            .map(FoldStep::widest_sample_type)
+            .or_else(|| self.fold_f32.as_ref().map(FoldStep::widest_sample_type))
     }
 
     #[inline]
@@ -812,20 +834,21 @@ impl MosaicFoldState {
 
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
-        self.fold_f32.as_ref().is_some_and(Fold::is_done)
-            || self.fold_f64.as_ref().is_some_and(Fold::is_done)
+        self.fold_f32.as_ref().is_some_and(FoldStep::is_done)
+            || self.fold_f64.as_ref().is_some_and(FoldStep::is_done)
     }
 
-    pub(crate) fn push_f32(&mut self, p: &RawSceneFoldParams<'_, f32>) -> Result<bool, TilerError> {
-        push_raw_f32_scene_to_fold(&mut self.fold_f32, &mut self.taken, p)
-    }
-
-    pub(crate) fn push_f64(
+    pub(crate) fn push_raw(
         &mut self,
-        expected_nb: usize,
-        p: &RawSceneFoldParams<'_, f64>,
+        use_f64: bool,
+        expected_f64_nb: usize,
+        p: &RawSceneFoldParams<'_>,
     ) -> Result<bool, TilerError> {
-        push_raw_f64_scene_to_fold(&mut self.fold_f64, &mut self.taken, expected_nb, p)
+        if use_f64 {
+            push_raw_f64_scene_to_fold(&mut self.fold_f64, &mut self.taken, expected_f64_nb, p)
+        } else {
+            push_raw_f32_scene_to_fold(&mut self.fold_f32, &mut self.taken, p)
+        }
     }
 
     pub(crate) fn try_gpu_composite<S: CogBlockStore>(
@@ -836,7 +859,7 @@ impl MosaicFoldState {
     ) -> Option<Selected<f32>> {
         self.fold_f32
             .as_ref()
-            .and_then(|f| f.try_gpu_composite(tiler, out_w, out_h))
+            .and_then(|s| s.fold_ref().try_gpu_composite(tiler, out_w, out_h))
     }
 
     pub(crate) fn finish_f32(
@@ -847,7 +870,7 @@ impl MosaicFoldState {
         empty_fill: f32,
     ) -> Selected<f32> {
         gpu_selected
-            .or_else(|| self.fold_f32.and_then(Fold::finish))
+            .or_else(|| self.fold_f32.and_then(|s| s.into_closed().into_parts().0.finish()))
             .unwrap_or_else(|| Selected {
                 bands: default_bands,
                 values: vec![empty_fill; default_bands * n_px],
@@ -861,7 +884,7 @@ impl MosaicFoldState {
         empty_fill: f64,
     ) -> Selected<f64> {
         self.fold_f64
-            .and_then(Fold::finish)
+            .and_then(|s| s.into_closed().into_parts().0.finish())
             .unwrap_or_else(|| Selected {
                 bands: default_bands,
                 values: vec![empty_fill; default_bands * n_px],
@@ -948,28 +971,8 @@ pub(crate) fn resolve_f64_npy_sample_type(
     }
 }
 
-/// Pack a slice of `f64` values as little-endian bytes.
-#[allow(dead_code)]
-pub(crate) fn f64_slice_to_le_bytes(values: &[f64]) -> Bytes {
-    let mut out = BytesMut::with_capacity(values.len() * 8);
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.freeze()
-}
-
-/// Pack a slice of `f32` values as little-endian bytes.
-#[allow(dead_code)]
-pub(crate) fn f32_slice_to_le_bytes(values: &[f32]) -> Bytes {
-    let mut out = BytesMut::with_capacity(values.len() * 4);
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.freeze()
-}
-
 /// Encode an `f64` CHW buffer as either `OutputFormat::NpyF64` (typed) or raw `f64` LE bytes.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_f64_raw_or_npy(
     values: &[f64],
     bands: usize,
@@ -991,7 +994,7 @@ pub(crate) fn encode_f64_raw_or_npy(
             return_mask,
         )
     } else {
-        f64_slice_to_le_bytes(values)
+        crate::encode::f64_slice_to_le_bytes(values)
     }
 }
 
@@ -1007,7 +1010,7 @@ pub(crate) fn encode_f32_raw_or_npy(
     alpha_mask: Option<&[f32]>,
     return_mask: bool,
 ) -> Bytes {
-    let raw = f32_slice_to_le_bytes(values);
+    let raw = crate::encode::f32_slice_to_le_bytes(values);
     if matches!(fmt, OutputFormat::Npy) {
         cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(raw, bands, height, width, alpha_mask, return_mask)
     } else {
@@ -1049,7 +1052,9 @@ mod tests {
         let fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
         let mut s1_rule = DtypeRule::of(SampleType::Uint16);
         s1_rule.insert(SampleType::Int16);
-        let open = OpenFold::new(fold, SampleType::Uint16, s1_rule);
+        // Seeding with resolved Int32 must not inject a synthetic Int32 into the associative bitset
+        // (otherwise a later Float32 scene would promote to Float64 instead of Float32).
+        let open = OpenFold::new(fold, s1_rule.resolve().unwrap(), s1_rule);
 
         // Partial scene (2 of 4 valid) with mixed [Uint16, Int16] stays Continue.
         let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), s1_rule, true) {
@@ -1068,7 +1073,7 @@ mod tests {
         };
 
         let (sel, first_st, widest_st) = closed.finish().unwrap();
-        assert_eq!(first_st, SampleType::Uint16);
+        assert_eq!(first_st, SampleType::Int32);
         // Associative DtypeRule across grouped scenes: ([Uint16, Int16]) + [Float32] -> Float32!
         assert_eq!(widest_st, SampleType::Float32);
         assert_eq!(sel.values, vec![10.0, 20.0, 30.0, 40.0]);

@@ -1,17 +1,15 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
-use std::borrow::{Borrow, Cow};
-use std::hash::Hash;
+use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::SyncMap;
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
-use crate::algorithms::{AlgorithmId, AlgorithmKind, DemParams, lookup_algorithm, resolve_dem_spec};
+use crate::algorithms::{AlgorithmDef, AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
+use crate::context::BoundedLruMap;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
@@ -23,111 +21,42 @@ use crate::algorithms::params as algorithm_params;
 /// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
 const MAX_EXPR_CACHE_ENTRIES: usize = 512;
 
-struct CachedExpr {
-    prog: ExprProgram,
-    stamp: AtomicU64,
-}
-
-/// Bounded concurrent LRU cache of compiled [`ExprProgram`]s backed by [`SyncMap`].
-///
-/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
-/// `DashMap`), and inserts at capacity evict only the least-recently-used entry.
-struct BoundedExprCache<K> {
-    map: SyncMap<K, CachedExpr>,
-    clock: AtomicU64,
-    cap: usize,
-}
-
-impl<K: Eq + Hash + Clone> BoundedExprCache<K> {
-    fn new(cap: usize) -> Self {
-        Self {
-            map: SyncMap::new(),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
-        }
-    }
-
-    #[inline]
-    fn get<Q>(&self, key: &Q) -> Option<ExprProgram>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            entry.prog.clone()
-        })
-    }
-
-    fn insert(&self, key: K, prog: ExprProgram) {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let Some(oldest) = self
-                .map
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-            else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedExpr {
-                prog,
-                stamp: AtomicU64::new(ts),
-            },
-        );
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[cfg(test)]
-    fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(key)
-    }
-}
+/// Bounded LRU cache of compiled [`ExprProgram`]s.
+type ExprCache<K> = BoundedLruMap<K, ExprProgram>;
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_DEFAULT_CACHE: OnceLock<BoundedExprCache<String>> = OnceLock::new();
+static EXPR_DEFAULT_CACHE: OnceLock<ExprCache<String>> = OnceLock::new();
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_BUDGET_CACHE: OnceLock<BoundedExprCache<(usize, String)>> = OnceLock::new();
+static EXPR_BUDGET_CACHE: OnceLock<ExprCache<(usize, String)>> = OnceLock::new();
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 thread_local! {
-    static EXPR_DEFAULT_CACHE: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
-    static EXPR_BUDGET_CACHE: BoundedExprCache<(usize, String)> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_DEFAULT_CACHE: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_BUDGET_CACHE: ExprCache<(usize, String)> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
 }
 
 #[inline]
-fn with_default_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<String>) -> R) -> R {
+fn with_default_expr_cache<R>(f: impl FnOnce(&ExprCache<String>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_DEFAULT_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
 
 #[inline]
-fn with_budget_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<(usize, String)>) -> R) -> R {
+fn with_budget_expr_cache<R>(f: impl FnOnce(&ExprCache<(usize, String)>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_BUDGET_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_BUDGET_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
@@ -146,13 +75,24 @@ fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
 
 /// Resolve a spectral preset name (`ndvi`, `ndwi`, `sar_rgb`, `db`, etc.), trimming
 /// surrounding whitespace so all callers match presets consistently.
-fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
+pub(crate) fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
     SpectralExpr::from_str_opt(raw.trim())
+}
+
+/// Lower a single-output [`SpectralExpr`] preset into a compiled [`ExprProgram`].
+/// Returns `None` for multi-output presets (e.g. `SarRgb`).
+pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
+    let ops = preset.to_ops()?;
+    Some(ExprProgram::from_pointwise_ops(
+        ops.to_vec(),
+        (1..=preset.required_bands() as u16).collect(),
+        16,
+    ))
 }
 
 /// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,
 /// rejecting empty inputs or expressions exceeding `max_outputs`.
-fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
+pub(crate) fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
     let parts: Vec<&str> = expression_parts(raw).collect();
     if parts.is_empty() {
         return Err(TilerError::BadRequest("empty expression".into()));
@@ -168,7 +108,7 @@ fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, 
 
 /// Compile `expr` with `max_ops`, reusing a bounded process-wide LRU cache of compiled
 /// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
-fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
+pub(crate) fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
     let effective_max_ops = max_ops.max(ExprProgram::MAX_OPS);
     if effective_max_ops == ExprProgram::MAX_OPS {
         return with_default_expr_cache(|cache| {
@@ -442,6 +382,103 @@ fn ensure_single_rescale(
     Ok(())
 }
 
+/// Bind a DEM / terrain [`AlgorithmDef`] and optional pre-DEM math expression into
+/// [`RenderStyle::Terrain`] or [`RenderStyle::Dem`]. Returns `Ok(None)` if `def` is not a DEM algorithm.
+pub(crate) fn resolve_dem_style(
+    def: &AlgorithmDef,
+    dem_params: &DemParams,
+    band_1based: u16,
+    expr_raw: Option<&str>,
+    explicit_rescale: Option<(f32, f32)>,
+    explicit_colormap: Option<ColormapName>,
+    default_colormap: ColormapName,
+) -> Result<Option<RenderStyle>, TilerError> {
+    let Some((algorithm, defaults)) = resolve_dem_spec(def.id, dem_params) else {
+        return Ok(None);
+    };
+    let math = match expr_raw
+        .filter(|expr| resolve_expression_preset(expr).is_none())
+        .and_then(|expr| expression_parts(expr).next())
+    {
+        Some(first) => {
+            let prog = compile_expr_cached(first, ExprProgram::MAX_OPS)?;
+            if prog.used_bands.is_empty() {
+                return Err(TilerError::BadRequest(format!(
+                    "a terrain algorithm's expression must read a band: '{first}'"
+                )));
+            }
+            if prog.halo_pixels() > 0 {
+                return Err(TilerError::BadRequest(format!(
+                    "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
+                    prog.first_spatial_op_name().unwrap_or("focal"),
+                    def.name
+                )));
+            }
+            Some(prog)
+        }
+        None => None,
+    };
+    if let cogzilla_raster::DemAlgorithm::Contours { minz, maxz, .. } = algorithm
+        && (!minz.is_finite() || !maxz.is_finite() || minz >= maxz)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
+        )));
+    }
+    if defaults.is_direct_terrain {
+        return Ok(Some(RenderStyle::Terrain {
+            band_1based,
+            algorithm,
+            math,
+        }));
+    }
+    let rescale = explicit_rescale.unwrap_or(defaults.rescale);
+    let colormap =
+        explicit_colormap.unwrap_or_else(|| defaults.colormap.unwrap_or(default_colormap));
+    Ok(Some(RenderStyle::Dem {
+        band_1based,
+        algorithm,
+        rescale,
+        colormap,
+        math,
+    }))
+}
+
+/// Resolve speckle input bands and optional post-speckle [`SpectralExpr`] preset.
+pub(crate) fn bind_speckle_inputs(
+    def_name: &str,
+    bands: &[u16],
+    expr_raw: Option<&str>,
+) -> Result<(Vec<u16>, Option<SpectralExpr>), TilerError> {
+    let post = match expr_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(resolve_expression_preset(raw).ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "algorithm '{def_name}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'"
+            ))
+        })?),
+        None => None,
+    };
+    let bands_1based = match post {
+        Some(preset) => {
+            let need = preset.required_bands();
+            if bands.is_empty() {
+                (1..=need as u16).collect()
+            } else if bands.len() < need {
+                return Err(TilerError::BadRequest(format!(
+                    "algorithm '{def_name}' with post-expression '{}' requires at least {need} bands, got {}",
+                    expr_raw.unwrap_or("").trim(),
+                    bands.len()
+                )));
+            } else {
+                bands[..need].to_vec()
+            }
+        }
+        None if !bands.is_empty() => bands.to_vec(),
+        None => vec![1],
+    };
+    Ok((bands_1based, post))
+}
+
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
     default_bands: u16,
@@ -477,58 +514,16 @@ pub fn build_render_style(
         .map_err(|e| TilerError::BadRequest(e.as_ref().to_owned()))?;
     if let Some(def) = pq.algorithm.and_then(lookup_algorithm) {
         let band_1based = pq.bidx.first().copied().unwrap_or(1);
-        let dem_math = match pq
-            .expr_raw
-            .filter(|_| def.kind == AlgorithmKind::Dem)
-            .filter(|expr| resolve_expression_preset(expr).is_none())
-            .and_then(|expr| expression_parts(expr).next())
-        {
-            Some(first) => {
-                let prog = compile_expr_cached(first, ExprProgram::MAX_OPS)?;
-                if prog.used_bands.is_empty() {
-                    return Err(TilerError::BadRequest(format!(
-                        "a terrain algorithm's expression must read a band: '{first}'"
-                    )));
-                }
-                if prog.halo_pixels() > 0 {
-                    return Err(TilerError::BadRequest(format!(
-                        "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
-                        prog.first_spatial_op_name().unwrap_or("focal"),
-                        def.name
-                    )));
-                }
-                Some(prog)
-            }
-            None => None,
-        };
-        if let Some((algorithm, defaults)) = resolve_dem_spec(def.id, &pq.dem_params) {
-            if let cogzilla_raster::DemAlgorithm::Contours { minz, maxz, .. } = algorithm
-                && (!minz.is_finite() || !maxz.is_finite() || minz >= maxz)
-            {
-                return Err(TilerError::BadRequest(format!(
-                    "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
-                )));
-            }
-            if defaults.is_direct_terrain {
-                return Ok(RenderStyle::Terrain {
-                    band_1based,
-                    algorithm,
-                    math: dem_math,
-                });
-            }
-            let rescale = rescale_vals.first().copied().unwrap_or(defaults.rescale);
-            let colormap = if pq.colormap_explicit {
-                pq.colormap
-            } else {
-                defaults.colormap.unwrap_or(pq.colormap)
-            };
-            return Ok(RenderStyle::Dem {
-                band_1based,
-                algorithm,
-                rescale,
-                colormap,
-                math: dem_math,
-            });
+        if let Some(style) = resolve_dem_style(
+            def,
+            &pq.dem_params,
+            band_1based,
+            pq.expr_raw,
+            rescale_vals.first().copied(),
+            pq.colormap_explicit.then_some(pq.colormap),
+            pq.colormap,
+        )? {
+            return Ok(style);
         }
         match def.id {
             AlgorithmId::Hillshade
@@ -564,43 +559,7 @@ pub fn build_render_style(
                         def.name
                     )));
                 };
-                let post = match pq.expr_raw {
-                    Some(raw) => {
-                        let Some(preset) = resolve_expression_preset(raw) else {
-                            return Err(TilerError::BadRequest(format!(
-                                "algorithm '{}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'",
-                                def.name
-                            )));
-                        };
-                        Some(preset)
-                    }
-                    None => None,
-                };
-                let bands_1based: Vec<u16> = match post {
-                    Some(SpectralExpr::Db) => vec![pq.bidx.first().copied().unwrap_or(1)],
-                    Some(SpectralExpr::SarRgb) => {
-                        if pq.bidx.len() >= 2 {
-                            vec![pq.bidx[0], pq.bidx[1]]
-                        } else {
-                            vec![1, 2]
-                        }
-                    }
-                    Some(other) => {
-                        let need = other.required_bands();
-                        if pq.bidx.len() >= need {
-                            pq.bidx[..need].to_vec()
-                        } else {
-                            (1..=need as u16).collect()
-                        }
-                    }
-                    None => {
-                        if !pq.bidx.is_empty() {
-                            pq.bidx.to_vec()
-                        } else {
-                            vec![1]
-                        }
-                    }
-                };
+                let (bands_1based, post) = bind_speckle_inputs(def.name, pq.bidx, pq.expr_raw)?;
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
                     sar_rgb_rescale(rescale_vals)?
                 } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
@@ -1438,7 +1397,7 @@ mod tests {
 
     #[test]
     fn expr_cache_evicts_lru_without_clear_all_storm() {
-        let cache: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+        let cache: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
         for i in 0..MAX_EXPR_CACHE_ENTRIES {
             let expr = format!("b1 + {i}");
             let prog = ExprProgram::compile(&expr).unwrap();

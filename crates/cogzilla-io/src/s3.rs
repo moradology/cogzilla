@@ -48,6 +48,35 @@ pub(crate) fn format_reqwest_error(e: reqwest::Error) -> String {
     }
 }
 
+/// `[request, status, body]` stage names for [`fetch_credential_text`].
+pub(crate) const CREDENTIAL_FETCH_STAGES: [&str; 3] = ["request", "status", "body"];
+
+/// Send a credential-endpoint request and return its body text, mapping send failures, non-2xx
+/// status (`"{endpoint} returned HTTP {code}"`), and body-read failures to `CredentialError`s
+/// tagged with `provider` and the matching entry of `stages` (`[request, status, body]`).
+pub(crate) async fn fetch_credential_text(
+    req: reqwest::RequestBuilder,
+    provider: &'static str,
+    stages: [&'static str; 3],
+    endpoint: &str,
+) -> Result<String, CredentialError> {
+    let [request_stage, status_stage, body_stage] = stages;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CredentialError::new(provider, request_stage, format_reqwest_error(e)))?;
+    if !resp.status().is_success() {
+        return Err(CredentialError::new(
+            provider,
+            status_stage,
+            format!("{endpoint} returned HTTP {}", resp.status().as_u16()),
+        ));
+    }
+    resp.text()
+        .await
+        .map_err(|e| CredentialError::new(provider, body_stage, format_reqwest_error(e)))
+}
+
 /// Attach a prior dynamic credential lookup error to an anonymous 401/403 `IoError::HttpStatus`
 /// so callers see why credential acquisition fell back to anonymous access.
 pub(crate) fn attach_credential_diagnostic(
@@ -416,21 +445,13 @@ pub async fn fetch_ecs_credentials(
     if let Some(tok) = read_container_auth_token(tok_env.as_deref(), tok_file.as_deref())? {
         req = req.header("Authorization", tok);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| CredentialError::new("aws-ecs", "request", format_reqwest_error(e)))?;
-    if !resp.status().is_success() {
-        return Err(CredentialError::new(
-            "aws-ecs",
-            "status",
-            format!("ECS metadata endpoint returned HTTP {}", resp.status().as_u16()),
-        ));
-    }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CredentialError::new("aws-ecs", "body", format_reqwest_error(e)))?;
+    let body = fetch_credential_text(
+        req,
+        "aws-ecs",
+        CREDENTIAL_FETCH_STAGES,
+        "ECS metadata endpoint",
+    )
+    .await?;
     parse_aws_json_credentials(&body).ok_or_else(|| {
         CredentialError::new(
             "aws-ecs",
@@ -598,45 +619,27 @@ pub fn parse_sts_xml_credentials(xml: &str) -> Option<AwsCredentials> {
 async fn fetch_imds_v2_credentials(
     client: &reqwest::Client,
 ) -> Result<AwsCredentials, CredentialError> {
-    let token_resp = client
-        .put("http://169.254.169.254/latest/api/token")
-        .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await
-        .map_err(|e| {
-            CredentialError::new("aws-imds", "imds_token_request", format_reqwest_error(e))
-        })?;
-    if !token_resp.status().is_success() {
-        return Err(CredentialError::new(
-            "aws-imds",
-            "imds_token_status",
-            format!("IMDSv2 token endpoint returned HTTP {}", token_resp.status().as_u16()),
-        ));
-    }
-    let imds_token = token_resp.text().await.map_err(|e| {
-        CredentialError::new("aws-imds", "imds_token_body", format_reqwest_error(e))
-    })?;
+    let imds_token = fetch_credential_text(
+        client
+            .put("http://169.254.169.254/latest/api/token")
+            .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+            .timeout(Duration::from_millis(500)),
+        "aws-imds",
+        ["imds_token_request", "imds_token_status", "imds_token_body"],
+        "IMDSv2 token endpoint",
+    )
+    .await?;
 
-    let role_resp = client
-        .get("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
-        .header("X-aws-ec2-metadata-token", &imds_token)
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await
-        .map_err(|e| {
-            CredentialError::new("aws-imds", "imds_role_request", format_reqwest_error(e))
-        })?;
-    if !role_resp.status().is_success() {
-        return Err(CredentialError::new(
-            "aws-imds",
-            "imds_role_status",
-            format!("IMDSv2 role endpoint returned HTTP {}", role_resp.status().as_u16()),
-        ));
-    }
-    let role_text = role_resp.text().await.map_err(|e| {
-        CredentialError::new("aws-imds", "imds_role_body", format_reqwest_error(e))
-    })?;
+    let role_text = fetch_credential_text(
+        client
+            .get("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
+            .header("X-aws-ec2-metadata-token", &imds_token)
+            .timeout(Duration::from_millis(500)),
+        "aws-imds",
+        ["imds_role_request", "imds_role_status", "imds_role_body"],
+        "IMDSv2 role endpoint",
+    )
+    .await?;
     let role = role_text
         .lines()
         .next()
@@ -646,27 +649,18 @@ async fn fetch_imds_v2_credentials(
             CredentialError::new("aws-imds", "imds_role_parse", "empty IAM role name from IMDSv2")
         })?;
 
-    let creds_resp = client
-        .get(format!(
-            "http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"
-        ))
-        .header("X-aws-ec2-metadata-token", &imds_token)
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await
-        .map_err(|e| {
-            CredentialError::new("aws-imds", "imds_creds_request", format_reqwest_error(e))
-        })?;
-    if !creds_resp.status().is_success() {
-        return Err(CredentialError::new(
-            "aws-imds",
-            "imds_creds_status",
-            format!("IMDSv2 credentials endpoint returned HTTP {}", creds_resp.status().as_u16()),
-        ));
-    }
-    let body = creds_resp.text().await.map_err(|e| {
-        CredentialError::new("aws-imds", "imds_creds_body", format_reqwest_error(e))
-    })?;
+    let body = fetch_credential_text(
+        client
+            .get(format!(
+                "http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"
+            ))
+            .header("X-aws-ec2-metadata-token", &imds_token)
+            .timeout(Duration::from_millis(500)),
+        "aws-imds",
+        ["imds_creds_request", "imds_creds_status", "imds_creds_body"],
+        "IMDSv2 credentials endpoint",
+    )
+    .await?;
     parse_aws_json_credentials(&body).ok_or_else(|| {
         CredentialError::new(
             "aws-imds",

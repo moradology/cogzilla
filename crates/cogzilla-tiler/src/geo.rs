@@ -46,17 +46,16 @@ pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4
             "bounds could not be projected to target CRS".into(),
         ));
     }
-    if dst.is_wgs84_degrees() {
-        return Ok(wgs84);
-    }
-    project_wgs84_envelope(wgs84, dst).ok_or_else(|| {
+    project_wgs84_bounds(wgs84, dst).ok_or_else(|| {
         TilerError::BadRequest("bounds could not be projected to target CRS".into())
     })
 }
 
-/// Sample the boundary and interior after the caller handles its WGS84 identity case.
-#[inline]
-pub(crate) fn project_wgs84_envelope(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f64; 4]> {
+/// Shared core of [`reproject_wgs84_bounds`]; `None` when the envelope cannot be projected.
+pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f64; 4]> {
+    if dst.is_wgs84_degrees() {
+        return Some(wgs84);
+    }
     let [w, mut s, e, mut n] = wgs84;
     if matches!(dst, CrsModel::TransverseMercator(_)) {
         const MAX_TM_LAT: f64 = 89.35;
@@ -229,14 +228,17 @@ pub fn bbox_to_wgs84(
             TilerError::NotFound(format!("bbox {bbox:?} is outside Mollweide projection domain"))
         });
     }
-    sample_wgs84_envelope(bbox, crs).ok_or_else(|| {
+    unproject_bbox_to_wgs84(bbox, crs).ok_or_else(|| {
         TilerError::BadRequest("bbox coordinates could not be transformed to WGS84".into())
     })
 }
 
-/// Bound the corners and edge midpoints in longitude/latitude, including enclosed poles.
-#[inline]
-pub(crate) fn sample_wgs84_envelope(bbox: [f64; 4], crs: &CrsModel) -> Option<[f64; 4]> {
+/// Shared core of [`bbox_to_wgs84`]: 8-point edge sampling with longitude unwrapping plus pole
+/// containment; `None` when no finite, non-degenerate envelope results.
+pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<[f64; 4]> {
+    if crs.is_wgs84_degrees() {
+        return Some(bbox);
+    }
     let [x0, y0, x1, y1] = bbox;
     let mx = 0.5 * (x0 + x1);
     let my = 0.5 * (y0 + y1);

@@ -161,6 +161,43 @@ pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
         || trimmed.starts_with("/vsiaz/"))
 }
 
+/// Return `offset + len`, or the `range {offset}+{len} overflows u64` I/O error for `key`.
+pub(crate) fn checked_range_end(key: &str, offset: u64, len: u64) -> Result<u64, ZarrError> {
+    offset.checked_add(len).ok_or_else(|| ZarrError::Io {
+        key: key.to_string(),
+        message: format!("range {offset}+{len} overflows u64"),
+    })
+}
+
+/// Convert `(offset, len)` ranges into half-open `(offset, end)` spans, rejecting `u64` overflow.
+fn checked_spans(key: &str, ranges: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, ZarrError> {
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(offset, len) in ranges {
+        spans.push((offset, checked_range_end(key, offset, len)?));
+    }
+    Ok(spans)
+}
+
+/// Fetch `spans` with bounded concurrency, returning results in span order.
+async fn fetch_spans_buffered<'a, F>(
+    spans: Vec<(u64, u64)>,
+    fetch: F,
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError>
+where
+    F: FnMut((u64, u64)) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>,
+{
+    const DEFAULT_RANGE_CONCURRENCY: usize = 4;
+    let len = spans.len();
+    let mut results = stream::iter(spans)
+        .map(fetch)
+        .buffered(DEFAULT_RANGE_CONCURRENCY);
+    let mut out = Vec::with_capacity(len);
+    while let Some(res) = results.next().await {
+        out.push(res?);
+    }
+    Ok(out)
+}
+
 /// Normalize a local path or `file://` URI into a plain OS path string.
 /// Returns `Err` for non-local `file://host/...` URIs.
 pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
@@ -338,25 +375,8 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         Box::pin(async move {
-            use futures_util::stream::{self, StreamExt};
-
-            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
-            let mut spans = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {offset}+{len} overflows u64"),
-                })?;
-                spans.push((offset, end));
-            }
-            let mut results = stream::iter(spans)
-                .map(|(offset, end)| self.get_range(key, offset, end))
-                .buffered(DEFAULT_RANGE_CONCURRENCY);
-            let mut out = Vec::with_capacity(ranges.len());
-            while let Some(res) = results.next().await {
-                out.push(res?);
-            }
-            Ok(out)
+            let spans = checked_spans(key, ranges)?;
+            fetch_spans_buffered(spans, |(offset, end)| self.get_range(key, offset, end)).await
         })
     }
 
@@ -374,25 +394,11 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             return self.get_ranges_for_key(key, ranges);
         };
         Box::pin(async move {
-            use futures_util::stream::{self, StreamExt};
-
-            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
-            let mut spans = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {offset}+{len} overflows u64"),
-                })?;
-                spans.push((offset, end));
-            }
-            let mut results = stream::iter(spans)
-                .map(|(offset, end)| self.get_range_validated(key, offset, end, Some(val)))
-                .buffered(DEFAULT_RANGE_CONCURRENCY);
-            let mut out = Vec::with_capacity(ranges.len());
-            while let Some(res) = results.next().await {
-                out.push(res?);
-            }
-            Ok(out)
+            let spans = checked_spans(key, ranges)?;
+            fetch_spans_buffered(spans, |(offset, end)| {
+                self.get_range_validated(key, offset, end, Some(val))
+            })
+            .await
         })
     }
 

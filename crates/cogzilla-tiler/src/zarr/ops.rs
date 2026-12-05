@@ -269,20 +269,14 @@ pub fn parse_lon_lat_pair(coords: &str, route_hint: &str) -> Result<(f64, f64), 
 
 /// Reproject a bounding box from `src_crs` to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
 pub fn zarr_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Result<[f64; 4], ZarrError> {
-    if crs.is_wgs84_degrees() {
-        return Ok(bbox);
-    }
-    crate::geo::sample_wgs84_envelope(bbox, crs).ok_or_else(|| ZarrError::InvalidSelection {
+    crate::geo::unproject_bbox_to_wgs84(bbox, crs).ok_or_else(|| ZarrError::InvalidSelection {
         detail: "bbox coordinates could not be transformed to WGS84".into(),
     })
 }
 
 /// Reproject a WGS84 bounding box into `dst`.
 pub fn reproject_zarr_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4], ZarrError> {
-    if dst.is_wgs84_degrees() {
-        return Ok(wgs84);
-    }
-    crate::geo::project_wgs84_envelope(wgs84, dst).ok_or_else(|| ZarrError::InvalidSelection {
+    crate::geo::project_wgs84_bounds(wgs84, dst).ok_or_else(|| ZarrError::InvalidSelection {
         detail: "bounds could not be projected to target CRS".into(),
     })
 }
