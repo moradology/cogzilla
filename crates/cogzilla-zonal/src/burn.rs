@@ -11,8 +11,8 @@ use cogzilla_raster::Affine2D;
 
 use crate::ZonalError;
 use crate::coverage::{
-    COV_EPS, RingToPixelOpts, densify_ring_lonlat_to_pixel, rasterize_exact_coverage, ring_area_px,
-    traverse_segment_dda,
+    COV_EPS, RingToPixelOpts, densify_ring_lonlat_to_pixel, point_lon_shift,
+    rasterize_exact_coverage, ring_area_px, ring_lon_shifts_tol, traverse_segment_dda,
 };
 
 /// Default memory cap (512 MiB) for burned label tensors.
@@ -517,6 +517,14 @@ impl<'a> BurnContext<'a> {
         let win_w = c1 - c0;
         let win_h = r1 - r0;
 
+        let window = RasterWindow {
+            c0,
+            r0,
+            win_w,
+            win_h,
+            width: self.width,
+            height: self.height,
+        };
         match (&mut self.target, label) {
             (BurnTarget::FractionalF32 { data, .. }, FeatureLabel::ClassIdx(class_idx)) => {
                 if projected.polys_px.is_empty() {
@@ -547,19 +555,9 @@ impl<'a> BurnContext<'a> {
                 FeatureLabel::I32(val),
             ) => {
                 let (w, merge) = (self.width, *merge);
-                rasterize_discrete(
-                    &projected,
-                    RasterWindow {
-                        c0,
-                        r0,
-                        win_w,
-                        win_h,
-                        width: w,
-                        height: self.height,
-                    },
-                    *all_touched,
-                    &mut |col, row| write_discrete(data, occupied.as_mut(), row * w + col, val, merge),
-                );
+                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                    write_discrete(data, occupied.as_mut(), row * w + col, val, merge)
+                });
             }
             (
                 BurnTarget::U32 {
@@ -572,21 +570,9 @@ impl<'a> BurnContext<'a> {
                 FeatureLabel::Instance,
             ) => {
                 let (w, merge) = (self.width, *merge);
-                rasterize_discrete(
-                    &projected,
-                    RasterWindow {
-                        c0,
-                        r0,
-                        win_w,
-                        win_h,
-                        width: w,
-                        height: self.height,
-                    },
-                    *all_touched,
-                    &mut |col, row| {
-                        write_discrete(data, occupied.as_mut(), row * w + col, instance_id, merge)
-                    },
-                );
+                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                    write_discrete(data, occupied.as_mut(), row * w + col, instance_id, merge)
+                });
             }
             _ => unreachable!(),
         }
@@ -624,30 +610,9 @@ impl<'a> BurnContext<'a> {
     }
 
     fn lon_shifts_for_ring(&self, lonlat: &[(f64, f64)]) -> Vec<f64> {
-        let Some((w, e)) = self.grid_lon_bounds else {
-            return vec![0.0];
-        };
-        let mut rmin = f64::INFINITY;
-        let mut rmax = f64::NEG_INFINITY;
-        for &(lon, _) in lonlat {
-            if lon.is_finite() {
-                rmin = rmin.min(lon);
-                rmax = rmax.max(lon);
-            }
-        }
-        if !rmin.is_finite() {
-            return vec![0.0];
-        }
-        let mut shifts = Vec::new();
-        for s in [-360.0_f64, 0.0, 360.0] {
-            if rmax + s >= w - 1e-9 && rmin + s <= e + 1e-9 {
-                shifts.push(s);
-            }
-        }
-        if shifts.is_empty() {
-            shifts.push(0.0);
-        }
-        shifts
+        self.grid_lon_bounds
+            .map(|bounds| ring_lon_shifts_tol(lonlat, bounds, 1e-9))
+            .unwrap_or_else(|| vec![0.0])
     }
 
     fn project_polygon(
@@ -814,17 +779,10 @@ impl<'a> BurnContext<'a> {
             return;
         }
         let (tx, ty) = if self.is_target_geo {
-            let adj_lon = if let Some((w, e)) = self.grid_lon_bounds {
-                if lon < w && lon + 360.0 <= e {
-                    lon + 360.0
-                } else if lon > e && lon - 360.0 >= w {
-                    lon - 360.0
-                } else {
-                    lon
-                }
-            } else {
-                lon
-            };
+            let adj_lon = self
+                .grid_lon_bounds
+                .map(|bounds| point_lon_shift(lon, bounds))
+                .unwrap_or(lon);
             (adj_lon, lat)
         } else {
             self.target_crs.from_lonlat_deg(lon, lat)
