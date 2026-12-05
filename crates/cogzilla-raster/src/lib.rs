@@ -63,6 +63,7 @@
 //! ```
 
 pub mod dem;
+pub mod flatbuffers;
 pub mod fs_identity;
 pub mod georef;
 pub mod mercator;

@@ -169,242 +169,10 @@ fn read_array_at<const N: usize>(buf: &[u8], offset: usize, err: &str) -> Result
         .ok_or_else(|| IoError::InvalidZone(err.into()))
 }
 
-#[derive(Clone, Copy)]
-struct FbTable<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    vtable: usize,
-    vtable_len: usize,
-}
+use cogzilla_raster::flatbuffers::{FbError, FbTable};
 
-impl<'a> FbTable<'a> {
-    fn root(buf: &'a [u8]) -> Result<Self, IoError> {
-        if buf.len() < 8 {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers payload truncated before root offset".into(),
-            ));
-        }
-        let root_off = u32::from_le_bytes(read_array_at::<4>(
-            buf,
-            0,
-            "FlatBuffers payload truncated before root offset",
-        )?) as usize;
-        Self::at(buf, root_off)
-    }
-
-    fn at(buf: &'a [u8], pos: usize) -> Result<Self, IoError> {
-        let soff_bytes = pos
-            .checked_add(4)
-            .and_then(|end| buf.get(pos..end))
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            .ok_or_else(|| {
-                IoError::InvalidZone(format!(
-                    "FlatBuffers table offset {pos} out of bounds ({})",
-                    buf.len()
-                ))
-            })?;
-        let soff = i32::from_le_bytes(soff_bytes);
-        let vtable_isize = (pos as isize).checked_sub(soff as isize).ok_or_else(|| {
-            IoError::InvalidZone("FlatBuffers vtable offset underflow".into())
-        })?;
-        let vtable = usize::try_from(vtable_isize).map_err(|_| {
-            IoError::InvalidZone("FlatBuffers vtable before buffer start".into())
-        })?;
-        if vtable.checked_add(4).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers vtable header out of bounds".into(),
-            ));
-        }
-        let vtable_len = u16::from_le_bytes(read_array_at::<2>(
-            buf,
-            vtable,
-            "FlatBuffers vtable header out of bounds",
-        )?) as usize;
-        if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers vtable length out of bounds".into(),
-            ));
-        }
-        Ok(Self {
-            buf,
-            pos,
-            vtable,
-            vtable_len,
-        })
-    }
-
-    fn field_pos(&self, slot: usize) -> Option<usize> {
-        let entry = 4 + slot * 2;
-        if entry + 2 > self.vtable_len {
-            return None;
-        }
-        let voff = self
-            .buf
-            .get(self.vtable + entry..self.vtable + entry + 2)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .map(u16::from_le_bytes)? as usize;
-        if voff == 0 {
-            return None;
-        }
-        let p = self.pos.checked_add(voff)?;
-        (p < self.buf.len()).then_some(p)
-    }
-
-    fn get_u8(&self, slot: usize, default: u8) -> Result<u8, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        self.buf
-            .get(p)
-            .copied()
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u8 out of bounds".into()))
-    }
-
-    fn get_bool(&self, slot: usize, default: bool) -> Result<bool, IoError> {
-        Ok(self.get_u8(slot, u8::from(default))? != 0)
-    }
-
-    fn get_u16(&self, slot: usize, default: u16) -> Result<u16, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(u16::from_le_bytes(read_array_at::<2>(
-            self.buf,
-            p,
-            "FlatBuffers u16 out of bounds",
-        )?))
-    }
-
-    fn get_i32(&self, slot: usize, default: i32) -> Result<i32, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(i32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            p,
-            "FlatBuffers i32 out of bounds",
-        )?))
-    }
-
-    fn get_u64(&self, slot: usize, default: u64) -> Result<u64, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(default);
-        };
-        Ok(u64::from_le_bytes(read_array_at::<8>(
-            self.buf,
-            p,
-            "FlatBuffers u64 out of bounds",
-        )?))
-    }
-
-    fn follow_uoffset(&self, slot: usize) -> Result<Option<usize>, IoError> {
-        let Some(p) = self.field_pos(slot) else {
-            return Ok(None);
-        };
-        let off = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            p,
-            "FlatBuffers uoffset out of bounds",
-        )?) as usize;
-        let target = p
-            .checked_add(off)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset overflow".into()))?;
-        if target > self.buf.len() {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers indirect offset out of bounds".into(),
-            ));
-        }
-        Ok(Some(target))
-    }
-
-    fn follow_vec_bytes(
-        &self,
-        slot: usize,
-        elem_size: usize,
-        kind: &str,
-    ) -> Result<Option<(usize, &'a [u8])>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
-            return Ok(None);
-        };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers vector length out of bounds",
-        )?) as usize;
-        let byte_len = len
-            .checked_mul(elem_size)
-            .ok_or_else(|| IoError::InvalidZone(format!("FlatBuffers {kind} overflow")))?;
-        let base = target + 4;
-        let slice = base
-            .checked_add(byte_len)
-            .and_then(|end| self.buf.get(base..end))
-            .ok_or_else(|| {
-                IoError::InvalidZone(format!("FlatBuffers {kind} payload out of bounds"))
-            })?;
-        Ok(Some((base, slice)))
-    }
-
-    fn get_str(&self, slot: usize) -> Result<Option<String>, IoError> {
-        let Some((_, bytes)) = self.follow_vec_bytes(slot, 1, "string")? else {
-            return Ok(None);
-        };
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| IoError::InvalidZone("FlatBuffers string is not valid UTF-8".into()))?;
-        Ok(Some(s.to_string()))
-    }
-
-    fn get_table(&self, slot: usize) -> Result<Option<FbTable<'a>>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
-            return Ok(None);
-        };
-        Self::at(self.buf, target).map(Some)
-    }
-
-    fn get_bytes_vec(&self, slot: usize) -> Result<Option<&'a [u8]>, IoError> {
-        Ok(self.follow_vec_bytes(slot, 1, "byte vector")?.map(|(_, s)| s))
-    }
-
-    fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, IoError> {
-        let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect())
-    }
-
-    fn get_f64_vec(&self, slot: usize) -> Result<Vec<f64>, IoError> {
-        let Some((_, slice)) = self.follow_vec_bytes(slot, 8, "f64 vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .copied()
-            .map(f64::from_le_bytes)
-            .collect())
-    }
-
-    fn get_table_vec(&self, slot: usize) -> Result<Vec<FbTable<'a>>, IoError> {
-        let Some((base, elem_slice)) = self.follow_vec_bytes(slot, 4, "table vec")? else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(elem_slice.len() / 4);
-        for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
-            let elem_pos = base + i * 4;
-            let rel = u32::from_le_bytes(rel_bytes) as usize;
-            let tbl_pos = elem_pos
-                .checked_add(rel)
-                .ok_or_else(|| IoError::InvalidZone("FlatBuffers element offset overflow".into()))?;
-            out.push(Self::at(self.buf, tbl_pos)?);
-        }
-        Ok(out)
-    }
+fn fb_to_io(err: FbError) -> IoError {
+    IoError::InvalidZone(err.into_detail())
 }
 
 // ============================================================================
@@ -447,10 +215,10 @@ pub fn packed_rtree_level_bounds(
     Ok(bounds)
 }
 
-fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, IoError> {
+fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, FbError> {
     let mut cols = Vec::with_capacity(tables.len());
     for t in tables {
-        let name = t.get_str(0)?.unwrap_or_default();
+        let name = t.get_string(0)?.unwrap_or_default();
         let col_type = t.get_u8(1, ColumnType::String as u8)?;
         cols.push(ZoneColumn { name, col_type });
     }
@@ -462,30 +230,43 @@ fn parse_header_bytes(
     index_offset: u64,
     total_size: Option<u64>,
 ) -> Result<ZoneHeader, IoError> {
-    let tbl = FbTable::root(hdr_buf)?;
-    let name = tbl.get_str(0)?;
-    let env_vec = tbl.get_f64_vec(1)?;
-    let envelope = (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
-    let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
-    let _has_z = tbl.get_bool(3, false)?;
-    let _has_m = tbl.get_bool(4, false)?;
-    let _has_t = tbl.get_bool(5, false)?;
-    let _has_tm = tbl.get_bool(6, false)?;
-    let col_tables = tbl.get_table_vec(7)?;
-    let columns = parse_columns(&col_tables)?;
-    let features_count = tbl.get_u64(8, 0)?;
-    let index_node_size = tbl.get_u16(9, 16)?;
-    let crs = if let Some(ct) = tbl.get_table(10)? {
-        Some(ZoneCrsMeta {
-            org: ct.get_str(0)?,
-            code: ct.get_i32(1, 0)?,
-            name: ct.get_str(2)?,
-            wkt: ct.get_str(4)?,
-            code_string: ct.get_str(5)?,
-        })
-    } else {
-        None
-    };
+    let (name, envelope, geometry_type, columns, features_count, index_node_size, crs) =
+        (|| -> Result<_, FbError> {
+            let tbl = FbTable::root(hdr_buf)?;
+            let name = tbl.get_string(0)?;
+            let env_vec = tbl.get_f64_vec(1)?;
+            let envelope =
+                (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
+            let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
+            let _has_z = tbl.get_bool(3, false)?;
+            let _has_m = tbl.get_bool(4, false)?;
+            let _has_t = tbl.get_bool(5, false)?;
+            let _has_tm = tbl.get_bool(6, false)?;
+            let columns = parse_columns(&tbl.get_table_vec(7)?)?;
+            let features_count = tbl.get_u64(8, 0)?;
+            let index_node_size = tbl.get_u16(9, 16)?;
+            let crs = if let Some(ct) = tbl.get_table(10)? {
+                Some(ZoneCrsMeta {
+                    org: ct.get_string(0)?,
+                    code: ct.get_i32(1, 0)?,
+                    name: ct.get_string(2)?,
+                    wkt: ct.get_string(4)?,
+                    code_string: ct.get_string(5)?,
+                })
+            } else {
+                None
+            };
+            Ok((
+                name,
+                envelope,
+                geometry_type,
+                columns,
+                features_count,
+                index_node_size,
+                crs,
+            ))
+        })()
+        .map_err(fb_to_io)?;
 
     let tree_nodes = packed_rtree_level_bounds(features_count, index_node_size)?
         .last()
@@ -664,16 +445,16 @@ fn parse_geometry(tbl: FbTable<'_>, default_type: GeometryType, depth: usize) ->
         ));
     }
     let gtype = {
-        let raw_t = tbl.get_u8(6, 0)?;
+        let raw_t = tbl.get_u8(6, 0).map_err(fb_to_io)?;
         if raw_t == 0 {
             default_type
         } else {
             GeometryType::from_u8(raw_t)
         }
     };
-    let ends = tbl.get_u32_vec(0)?;
-    let xy = tbl.get_f64_vec(1)?;
-    let parts = tbl.get_table_vec(7)?;
+    let ends = tbl.get_u32_vec(0).map_err(fb_to_io)?;
+    let xy = tbl.get_f64_vec(1).map_err(fb_to_io)?;
+    let parts = tbl.get_table_vec(7).map_err(fb_to_io)?;
 
     match gtype {
         GeometryType::Point => {
@@ -738,19 +519,19 @@ fn parse_feature_bytes(
     header: &ZoneHeader,
     id_field: Option<&str>,
 ) -> Result<ZoneFeature, IoError> {
-    let tbl = FbTable::root(feat_buf)?;
-    let geom = match tbl.get_table(0)? {
+    let tbl = FbTable::root(feat_buf).map_err(fb_to_io)?;
+    let geom = match tbl.get_table(0).map_err(fb_to_io)? {
         Some(gt) => parse_geometry(gt, header.geometry_type, 0)?,
         None => ZoneGeometry::Null,
     };
-    let feat_cols_tbls = tbl.get_table_vec(2)?;
+    let feat_cols_tbls = tbl.get_table_vec(2).map_err(fb_to_io)?;
     let cols_owned: Option<Vec<ZoneColumn>> = if !feat_cols_tbls.is_empty() {
-        Some(parse_columns(&feat_cols_tbls)?)
+        Some(parse_columns(&feat_cols_tbls).map_err(fb_to_io)?)
     } else {
         None
     };
     let cols: &[ZoneColumn] = cols_owned.as_deref().unwrap_or(&header.columns);
-    let properties = match tbl.get_bytes_vec(1)? {
+    let properties = match tbl.get_bytes_vec(1).map_err(fb_to_io)? {
         Some(raw_props) => parse_properties(raw_props, cols)?,
         None => BTreeMap::new(),
     };
@@ -3631,19 +3412,13 @@ mod zones_unit_tests {
 
     #[test]
     fn fb_table_root_rejects_buffer_shorter_than_8_bytes() {
-        assert!(matches!(
-            FbTable::root(&[0u8; 7]),
-            Err(IoError::InvalidZone(_))
-        ));
+        assert!(FbTable::root(&[0u8; 7]).is_err());
     }
 
     #[test]
     fn fb_table_at_rejects_out_of_bounds_offset() {
         let buf = [0u8; 16];
-        assert!(matches!(
-            FbTable::at(&buf, 14),
-            Err(IoError::InvalidZone(_))
-        ));
+        assert!(FbTable::at(&buf, 14).is_err());
     }
 
     #[test]
@@ -3652,7 +3427,7 @@ mod zones_unit_tests {
         let mut buf = vec![0u8; 12];
         buf[0..4].copy_from_slice(&4u32.to_le_bytes());
         buf[4..8].copy_from_slice(&100i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
@@ -3662,7 +3437,7 @@ mod zones_unit_tests {
         buf[0..4].copy_from_slice(&8u32.to_le_bytes());
         buf[4..6].copy_from_slice(&2u16.to_le_bytes());
         buf[8..12].copy_from_slice(&4i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
@@ -3671,7 +3446,7 @@ mod zones_unit_tests {
         buf[0..4].copy_from_slice(&8u32.to_le_bytes());
         buf[4..6].copy_from_slice(&64u16.to_le_bytes()); // 4 + 64 > 16
         buf[8..12].copy_from_slice(&4i32.to_le_bytes());
-        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+        assert!(FbTable::root(&buf).is_err());
     }
 
     #[test]
@@ -3682,7 +3457,7 @@ mod zones_unit_tests {
         });
         let bytes = fb.finish(root);
         let tbl = FbTable::root(&bytes).unwrap();
-        assert!(matches!(tbl.get_str(0), Err(IoError::InvalidZone(_))));
+        assert!(tbl.get_str(0).is_err());
     }
 
     #[test]
