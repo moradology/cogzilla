@@ -66,14 +66,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_multi_cog_tile_style_with_ortho_and_path(cogs, dispatch, ortho).await?.0)
     }
 
@@ -142,11 +135,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             }
             if req.format == OutputFormat::RawF64 {
-                let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
-                for v in vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                return Ok((out.freeze(), RenderPath::FusedCpu));
+                return Ok((crate::encode::f64_slice_to_le_bytes(&vals), RenderPath::FusedCpu));
             }
             let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
             return Ok((
@@ -941,9 +930,9 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
-            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
-                .require_north_up("MultiCogReader::read")?;
-            let bbox = geobox.bounds();
+            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+            crate::reader::check_geotiff_render_dims(&geobox)?;
+            let bbox = grid.envelope();
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
@@ -951,7 +940,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .iter()
                 .map(|c| ctx.store.with_nodata(c, opts.nodata_override))
                 .collect();
-            let nodata_f32: Option<f64> = None;
 
             let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
                 &opts.bands,
@@ -959,23 +947,27 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 |indices| meta_builder.build_band_meta(indices),
             )?;
 
-            let raw = crate::bbox::render_crs_bbox_style_with_ortho(
+            let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
                 &ctx,
                 &cogs,
-                bbox,
-                &geobox.crs,
-                w,
-                h,
-                None,
-                &style,
-                opts.resample,
-                OutputFormat::RawF32,
-                nodata_f32,
-                None,
-                None,
-                opts.return_mask,
-                opts.unscale,
-                &opts.ortho,
+                &crate::bbox::BboxRenderRequest {
+                    bbox,
+                    dst_crs: &geobox.crs,
+                    native_preview: false,
+                    width: w,
+                    height: h,
+                    poly_mask: None,
+                    style: &style,
+                    resample: opts.resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: None,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                    ortho: &opts.ortho,
+                },
+                grid.general_affine(),
             )
             .await?;
 
@@ -3117,10 +3109,92 @@ mod tests {
             );
         }
 
-        // Raster render still rejects south-up grids.
+        // Raster render now supports south-up grids on all-COG MultiCogReader.
         let raster_plan = RenderPlan::new(RenderStyle::default(), TilerOutputFormat::Raster(OutputFormat::Png));
-        let err = reader.render(&south_up, &raster_plan).await.unwrap_err();
-        assert!(matches!(err, TilerError::NotImplemented(_)), "got {err:?}");
+        let png_out = reader.render(&south_up, &raster_plan).await.unwrap();
+        assert!(png_out.bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[tokio::test]
+    async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids() {
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+        let bounds = [0.0, 0.0, 4.0, 4.0];
+        let store = MemoryByteStore::new();
+        let insert_ramp = |uri: &str, dim: u32, f: fn(usize, u32, u32) -> f64| {
+            store.insert(
+                uri,
+                GeoTiffBuilder::new(dim, dim).bounds(bounds).build_typed_f64_fn(SampleType::Float32, 1, f),
+            );
+        };
+        insert_ramp("mem://r4a.tif", 4, |_, c, r| (r * 10 + c) as f64);
+        insert_ramp("mem://r4b.tif", 4, |_, c, r| (100 + r * 10 + c) as f64);
+        insert_ramp("mem://r8.tif", 8, |_, c, r| (100 + (r / 2) * 10 + (c / 2)) as f64);
+
+        let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
+        let c4a = ctx.open_cog("mem://r4a.tif").await.unwrap();
+        let c4b = ctx.open_cog("mem://r4b.tif").await.unwrap();
+        let c8 = ctx.open_cog("mem://r8.tif").await.unwrap();
+
+        let geobox_4x4 = |a, b, c, d, e, f| {
+            GeoBox::new(CrsModel::Geographic, Affine2D { a, b, c, d, e, f }, 4, 4).unwrap()
+        };
+        let south_up = geobox_4x4(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let rotated = geobox_4x4(0.0, 1.0, 0.0, -1.0, 0.0, 4.0);
+        let nu_gb = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+        let nearest = ReadOpts { resample: cogzilla_kernel::ResampleMode::Nearest, ..ReadOpts::default() };
+
+        let assert_two_bands = |buf: &crate::RasterBuffer, exp_at: fn(usize, usize) -> f32, tag: &str| {
+            let (b0, b1) = (buf.band_f32_slice(0).unwrap(), buf.band_f32_slice(1).unwrap());
+            for r in 0..4 {
+                for c in 0..4 {
+                    let exp = exp_at(r, c);
+                    assert!((b0[r * 4 + c] - exp).abs() < 1e-4, "{tag} b0 ({c},{r})");
+                    assert!((b1[r * 4 + c] - (exp + 100.0)).abs() < 1e-4, "{tag} b1 ({c},{r})");
+                }
+            }
+        };
+        let assert_affine_close = |got: Affine2D, exp: Affine2D, tag: &str| {
+            let diffs = [got.a - exp.a, got.b - exp.b, got.c - exp.c, got.d - exp.d, got.e - exp.e, got.f - exp.f];
+            assert!(diffs.iter().all(|d| d.abs() < 1e-6), "{tag}: expected {exp:?}, got {got:?}");
+        };
+
+        let mut gt_plan = RenderPlan::new(
+            RenderStyle::MultiBand { bands_1based: vec![1, 2] },
+            TilerOutputFormat::GeoTiff(Default::default()),
+        );
+        gt_plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+
+        for (label, cogs) in [("same_grid", vec![Arc::clone(&c4a), c4b]), ("mixed_grid", vec![c4a, c8])] {
+            let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
+            for (glabel, gb, expected_at) in [
+                ("south_up", &south_up, (|r, c| ((3 - r) * 10 + c) as f32) as fn(usize, usize) -> f32),
+                ("rotated", &rotated, (|r, c| (c * 10 + r) as f32) as fn(usize, usize) -> f32),
+            ] {
+                let tag = format!("{label}/{glabel}");
+                let buf = reader.read(gb, &nearest).await.unwrap();
+                assert_eq!(buf.geobox.affine, gb.affine);
+                assert_two_bands(&buf, expected_at, &tag);
+
+                // Render GeoTIFF, verify affine survives round-trip, and re-read on canonical north-up GeoBox.
+                let gt = reader.render(gb, &gt_plan).await.unwrap();
+                let uri = format!("mem://out_{label}_{glabel}.tif");
+                store.insert(&uri, gt.bytes.to_vec());
+                let reopened = ctx.open_cog(&uri).await.unwrap();
+                assert_affine_close(reopened.index.full_res().pixel_to_crs, gb.affine, &tag);
+                let rt = crate::CogReader::from_opened(Arc::clone(&ctx), reopened)
+                    .read(&nu_gb, &nearest)
+                    .await
+                    .unwrap();
+                assert_two_bands(&rt, |r, c| (r * 10 + c) as f32, &format!("{tag} rt"));
+            }
+
+            // >4096px GeoBox fails fast with BadRequest before I/O.
+            let huge = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4097, 2).unwrap();
+            let err = reader.read(&huge, &ReadOpts::default()).await.unwrap_err();
+            assert!(matches!(err, TilerError::BadRequest(_)), "{label}: got {err:?}");
+        }
     }
 
     #[tokio::test]

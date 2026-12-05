@@ -175,6 +175,8 @@ pub use backend::{
     coalesce_ranges, parse_content_range_total_str, redact_http_url,
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use error::find_forbidden_source;
 pub use error::{UriFreshness, redact_urls_in_text};
 pub use range_classify::{
     PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,

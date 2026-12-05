@@ -969,7 +969,7 @@ mod tests {
     use crate::profile::{DEFAULT_PROFILE_SAMPLES, ProfileParams, ProfileSampling};
     #[cfg(feature = "stac")]
     use crate::stac::{AssetFormat, EpochFootprintMode};
-    use crate::vector::{VectorExtractMode as VecExtractMode, VectorTileFormat};
+    use crate::vector::VectorTileFormat;
     #[cfg(feature = "zarr")]
     use crate::zarr::{ZarrCaches, ZarrOpenOpts};
     use crate::zonal_grid::Bins;
@@ -1029,15 +1029,6 @@ mod tests {
             assert_eq!(mode.to_string().parse::<VectorExtractMode>().unwrap(), mode);
         }
         assert!("bogus".parse::<VectorExtractMode>().unwrap_err().to_string().contains("contours"));
-
-        for mode in [
-            VecExtractMode::Contours,
-            VecExtractMode::Isobands,
-            VecExtractMode::Polygonize,
-        ] {
-            assert_eq!(mode.to_string().parse::<VecExtractMode>().unwrap(), mode);
-        }
-        assert!("bogus".parse::<VecExtractMode>().unwrap_err().to_string().contains("contours"));
 
         for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
             assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);

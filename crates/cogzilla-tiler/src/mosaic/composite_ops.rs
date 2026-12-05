@@ -19,16 +19,17 @@ use crate::array_type::{DtypeRule, SceneRounding, wider_type};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::encode::GEOTIFF_CONTENT_TYPE;
+use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
 use crate::error::TilerError;
 use crate::mosaic::fold::{
     FirstAccumulator, MosaicFoldState, SceneErrorTracker, any_later_scene_needs_f64,
-    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, f32_slice_to_le_bytes,
-    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
+    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    resolve_f64_npy_sample_type, scene_absent_f64,
 };
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams, default_raw_band_count,
-    reads_whole_numbers, render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
+    reads_whole_numbers, render_scene_crs_bbox, render_scene_with_optional_score_raw,
+    scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 
@@ -173,6 +174,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         };
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let scene_rule: DtypeRule = cogs
+            .iter()
+            .map(|c| c.index.full_res().sample_type)
+            .collect();
         let format_st = prescanned_widest_st.map_or(sample_type, |w| wider_type(w, sample_type));
         let mut bands = build_bands(data_bands, format_st)?;
         let scene_fmt = *eff_fmt.get_or_insert_with(|| resolve_scene_fmt(&cogs[0], &bands, format_st));
@@ -255,9 +260,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 tracker.failed_assets,
             ));
         }
-        if method == Selection::First
-            && matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
-        {
+        let use_f64 = matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64);
+        if method == Selection::First && use_f64 {
             let planned_nb = default_raw_band_count(&bands, method).max(1);
             preflight_mosaic_scene_working_budget(
                 Selection::First,
@@ -268,12 +272,6 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 MAX_FIRST_F64_WORKING_BYTES,
                 "width, height, or band count",
             )?;
-            let scene_rule: DtypeRule = cogs
-                .iter()
-                .map(|c| c.index.full_res().sample_type)
-                .collect();
-            let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
-            acc.merge_dtype(scene_rule);
             let Some(raw) = tracker.observe_render(
                 render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF64, false, true)).await,
                 scene,
@@ -281,95 +279,69 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )? else {
                 continue;
             };
-            tracker.used_assets.extend(scene.iter().cloned());
+            let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
             let expected_nb = bands.output_bands().max(1);
-            let round = SceneRounding::of(reads_whole_numbers(opts.unscale, &bands, sample_type), sample_type, resample);
+            let integer =
+                reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
+            let round = SceneRounding::of(integer, sample_type, resample);
             acc.push_f64_bytes_exact(&raw, expected_nb, out_h as usize, out_w as usize, round)?;
+            acc.merge_dtype(scene_rule);
+            tracker.used_assets.extend(scene.iter().cloned());
             if acc.is_complete() {
                 break;
             }
             continue;
         }
-        if matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+        if use_f64 || is_float_out || method != Selection::First {
             let planned_nb = default_raw_band_count(&bands, method).max(1);
             preflight_mosaic_scene_working_budget(
                 method,
                 planned_nb,
                 total_px,
-                true,
+                use_f64,
                 false,
                 MAX_MEDIAN_BUFFER_BYTES,
                 "width, height, or band count",
             )?;
-            let scene_rule: DtypeRule = cogs
-                .iter()
-                .map(|c| c.index.full_res().sample_type)
-                .collect();
-            fold_state.merge_dtype(scene_rule);
-            let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF64, false, true)).await,
+            let raw_fmt = if use_f64 { OutputFormat::RawF64 } else { OutputFormat::RawF32 };
+            let raw_params = make_scene_params(raw_fmt, false, true);
+            let Some((raw, score_raw)) = tracker.observe_render(
+                render_scene_with_optional_score_raw(
+                    tiler,
+                    opts.has_expr,
+                    method,
+                    data_bands,
+                    &raw_params,
+                )
+                .await,
                 scene,
                 true,
             )? else {
                 continue;
             };
-            let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-            let absent = scene_absent_f64(opts.nodata, &cogs[0]);
-            if !fold_state.push_f64(
+            let integer =
+                reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
+            let round = SceneRounding::of(integer, sample_type, resample);
+            let score_round =
+                SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, resample);
+            let absent = scene_absent_f64(opts.nodata, cogs.last().unwrap_or(&cogs[0]));
+            if !fold_state.push_raw(
+                use_f64,
                 bands.output_bands().max(1),
                 &RawSceneFoldParams {
                     raw: &raw,
-                    score_raw: None,
+                    score_raw: score_raw.as_deref(),
                     n_px: total_px,
                     method,
+                    dtype_rule: scene_rule,
                     integer,
                     absent,
                     quality_expr: opts.quality_expr,
                     limit_hint: "width, height, or band count",
-                    round: SceneRounding::of(integer, sample_type, resample),
-                    score_round: None,
+                    round,
+                    score_round,
                 },
             )? {
-                continue;
-            }
-            tracker.used_assets.extend(scene.iter().cloned());
-            if fold_state.is_done() {
-                break;
-            }
-            continue;
-        }
-        if is_float_out || method != Selection::First {
-            let planned_nb = default_raw_band_count(&bands, method).max(1);
-            preflight_mosaic_scene_working_budget(
-                method,
-                planned_nb,
-                total_px,
-                false,
-                false,
-                MAX_MEDIAN_BUFFER_BYTES,
-                "width, height, or band count",
-            )?;
-            let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF32, false, true)).await,
-                scene,
-                true,
-            )? else {
-                continue;
-            };
-            let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-            let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
-            if !fold_state.push_f32(&RawSceneFoldParams {
-                raw: &raw,
-                score_raw: None,
-                n_px: total_px,
-                method,
-                integer,
-                absent,
-                quality_expr: opts.quality_expr,
-                limit_hint: "width, height, or band count",
-                round: SceneRounding::of(integer, sample_type, resample),
-                score_round: None,
-            })? {
                 continue;
             }
             tracker.used_assets.extend(scene.iter().cloned());
@@ -766,29 +738,29 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             stats_cap,
             "max_size, width, height, or band count",
         )?;
-        let Some(raw) = tracker.observe_render(
-            render_scene_crs_bbox(
+        let stats_params = SceneCrsBboxParams {
+            cogs: &cogs,
+            bbox: eff_bbox,
+            dst_crs: &dst_crs,
+            out_w,
+            out_h,
+            poly_mask: None,
+            bands: &bands,
+            resample: opts.resample,
+            fmt: if scene_use_f64 { OutputFormat::RawF64 } else { OutputFormat::RawF32 },
+            nodata: None,
+            custom_lut: None,
+            cf: None,
+            return_mask: true,
+            unscale: opts.unscale,
+        };
+        let Some((raw, score_raw)) = tracker.observe_render(
+            render_scene_with_optional_score_raw(
                 tiler,
-                &SceneCrsBboxParams {
-                    cogs: &cogs,
-                    bbox: eff_bbox,
-                    dst_crs: &dst_crs,
-                    out_w,
-                    out_h,
-                    poly_mask: None,
-                    bands: &bands,
-                    resample: opts.resample,
-                    fmt: if scene_use_f64 {
-                        OutputFormat::RawF64
-                    } else {
-                        OutputFormat::RawF32
-                    },
-                    nodata: None,
-                    custom_lut: None,
-                    cf: None,
-                    return_mask: true,
-                    unscale: opts.unscale,
-                },
+                opts.expr_raw.is_some(),
+                method,
+                data_bands,
+                &stats_params,
             )
             .await,
             scene,
@@ -796,45 +768,33 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         )? else {
             continue;
         };
-        let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-        if scene_use_f64 {
-            let absent = scene_absent_f64(opts.nodata, &cogs[0]);
-            if !fold_state.push_f64(
-                bands.output_bands().max(1),
-                &RawSceneFoldParams {
-                    raw: &raw,
-                    score_raw: None,
-                    n_px: total_px,
-                    method,
-                    integer,
-                    absent,
-                    quality_expr: opts.quality_expr,
-                    limit_hint: "max_size, width, height, or band count",
-                    round: SceneRounding::of(integer, sample_type, opts.resample),
-                    score_round: None,
-                },
-            )? {
-                continue;
-            }
-            tracker.used_assets.extend(scene.iter().cloned());
-            if fold_state.is_done() {
-                break;
-            }
-            continue;
-        }
-        let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
-        if !fold_state.push_f32(&RawSceneFoldParams {
-            raw: &raw,
-            score_raw: None,
-            n_px: total_px,
-            method,
-            integer,
-            absent,
-            quality_expr: opts.quality_expr,
-            limit_hint: "max_size, width, height, or band count",
-            round: SceneRounding::of(integer, sample_type, opts.resample),
-            score_round: None,
-        })? {
+        let scene_rule: DtypeRule = cogs
+            .iter()
+            .map(|c| c.index.full_res().sample_type)
+            .collect();
+        let integer =
+            reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
+        let round = SceneRounding::of(integer, sample_type, opts.resample);
+        let score_round =
+            SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, opts.resample);
+        let absent = scene_absent_f64(opts.nodata, cogs.last().unwrap_or(&cogs[0]));
+        if !fold_state.push_raw(
+            scene_use_f64,
+            bands.output_bands().max(1),
+            &RawSceneFoldParams {
+                raw: &raw,
+                score_raw: score_raw.as_deref(),
+                n_px: total_px,
+                method,
+                dtype_rule: scene_rule,
+                integer,
+                absent,
+                quality_expr: opts.quality_expr,
+                limit_hint: "max_size, width, height, or band count",
+                round,
+                score_round,
+            },
+        )? {
             continue;
         }
         tracker.used_assets.extend(scene.iter().cloned());
@@ -2710,5 +2670,126 @@ mod tests {
         let obj = v_def.as_object().unwrap();
         assert_eq!(obj.len(), 1);
         assert_eq!(obj["b1"]["description"], "b1");
+    }
+
+    #[tokio::test]
+    async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset_absent_1902() {
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+        async fn run_bbox_4x4(
+            tiler: &TilerContext<MemoryByteStore>,
+            scenes: &[Vec<String>],
+            bbox: [f64; 4],
+            opts: &MosaicBboxCompositeOpts<'_>,
+            fmt: OutputFormat,
+            style: RenderStyle,
+        ) -> bytes::Bytes {
+            let ct = if matches!(fmt, OutputFormat::NpyF64) { "application/x-npy" } else { "application/octet-stream" };
+            render_mosaic_scenes_bbox_composite(
+                tiler, scenes, bbox, &CrsModel::Geographic, 4, 4, None, opts, fmt, ct,
+                |_, _| Ok(style.clone()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
+                |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            )
+            .await
+            .unwrap()
+            .0
+        }
+
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let oob_bbox = [20.0, 20.0, 21.0, 21.0];
+        let put_const = |uri: &str, b: [f64; 4], st: SampleType, nd: Option<f64>, v: f64| {
+            store.insert(
+                uri.to_string(),
+                GeoTiffBuilder::new(4, 4).bounds(b).nodata(nd).build_typed_f64_fn(st, 1, |_, _, _| v),
+            );
+        };
+        let tiler = TilerContext::new(store.clone(), 0);
+
+        // 1. Raw quality_expr + expression parity (narrowing b1/b2 + equal-band-count 100-b1 + plain bidx).
+        store.insert("mem://q_a.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[20.0, 90.0]));
+        store.insert("mem://q_b.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[80.0, 10.0]));
+        let q_scenes = vec![vec!["mem://q_a.tif".to_string()], vec!["mem://q_b.tif".to_string()]];
+        let expr_style = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("100 - b1").unwrap(),
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let b2_style = RenderStyle::SingleBand {
+            band_1based: 2,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+
+        for (label, has_expr, style, qexpr, want) in [
+            ("narrowing", true, single_band_style(), "b2", 20.0f32),
+            ("equal-count", true, expr_style.clone(), "b1", 20.0f32),
+            ("plain-bidx", false, b2_style, "b1", 90.0f32),
+        ] {
+            let mut opts = default_bbox_opts(Selection::QualityHigh);
+            opts.has_expr = has_expr;
+            opts.quality_expr = Some(qexpr);
+            let vals = decode_f32_le(&run_bbox_4x4(&tiler, &q_scenes, bbox, &opts, OutputFormat::RawF32, style).await);
+            assert!(vals.iter().all(|&v| (v - want).abs() < 1e-4), "bbox {label}: got {:?}", &vals[..4]);
+        }
+
+        // Same narrowing + equal-count parity through fallback mosaic statistics (forced via expr_raw).
+        let stats_opts = StatsOptions::default();
+        let mask = rect_polygon_mask(bbox);
+        for (label, expr_raw, style, qexpr, want) in [
+            ("stats-narrowing", "b1", single_band_style(), "b2", 20.0f64),
+            ("stats-equal-count", "100 - b1", expr_style, "b1", 20.0f64),
+        ] {
+            let mut sopts = default_stats_opts(Selection::QualityHigh);
+            sopts.expr_raw = Some(expr_raw);
+            sopts.orig_expr_raw = Some(expr_raw);
+            sopts.quality_expr = Some(qexpr);
+            let (json, _, _) = compute_mosaic_scenes_statistics_with_fold(
+                &tiler, &q_scenes, bbox, Some(&mask), &sopts, &stats_opts,
+                |_, _| Ok(style.clone()), |_, _, _| (4, 4),
+            )
+            .await
+            .unwrap();
+            let mean = json["b1"]["mean"].as_f64().unwrap();
+            assert!((mean - want).abs() < 1e-4, "{label}: expected {want}, got {mean}");
+        }
+
+        // 2. Mixed-dtype [Uint16, Float32] same-scene Mean preserves fractional mean (2.5),
+        //    and an OOB Float64 scene does not pollute accepted-scene Uint32 NPY dtype.
+        put_const("mem://m_u16.tif", bbox, SampleType::Uint16, None, 1.0);
+        put_const("mem://m_f32.tif", bbox, SampleType::Float32, None, 2.5);
+        let mixed_scenes = vec![
+            vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
+            vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
+        ];
+        let mb12 = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+        let mvals = decode_f32_le(
+            &run_bbox_4x4(&tiler, &mixed_scenes, bbox, &default_bbox_opts(Selection::Mean), OutputFormat::RawF32, mb12.clone()).await,
+        );
+        assert!(mvals[16..].iter().all(|&v| (v - 2.5).abs() < 1e-4), "mixed f32 band: {:?}", &mvals[16..20]);
+
+        put_const("mem://m_u32.tif", bbox, SampleType::Uint32, None, 7.0);
+        put_const("mem://oob_f64.tif", oob_bbox, SampleType::Float64, None, 9.5);
+        let oob_scenes = vec![vec!["mem://oob_f64.tif".to_string()], vec!["mem://m_u32.tif".to_string()]];
+        let npy_out = run_bbox_4x4(
+            &tiler, &oob_scenes, bbox, &default_bbox_opts(Selection::Highest), OutputFormat::NpyF64, single_band_style(),
+        )
+        .await;
+        let hdr = std::str::from_utf8(&npy_out[10..80]).unwrap_or("");
+        assert!(hdr.contains("<u4"), "OOB Float64 must not promote Uint32 NPY dtype: {hdr}");
+
+        // 3. Last-asset absent_as: data nodata=0, quality nodata=-9999; missing quality loses to -5.
+        put_const("mem://a_data.tif", bbox, SampleType::Float32, Some(0.0), 100.0);
+        put_const("mem://a_qual_missing.tif", bbox, SampleType::Float32, Some(-9999.0), -9999.0);
+        put_const("mem://b_data.tif", bbox, SampleType::Float32, Some(0.0), 42.0);
+        put_const("mem://b_qual_neg.tif", bbox, SampleType::Float32, Some(-9999.0), -5.0);
+        let abs_scenes = vec![
+            vec!["mem://a_data.tif".to_string(), "mem://a_qual_missing.tif".to_string()],
+            vec!["mem://b_data.tif".to_string(), "mem://b_qual_neg.tif".to_string()],
+        ];
+        let avals = decode_f32_le(
+            &run_bbox_4x4(&tiler, &abs_scenes, bbox, &default_bbox_opts(Selection::LastBandHigh), OutputFormat::RawF32, mb12).await,
+        );
+        assert!(avals.iter().all(|&v| (v - 42.0).abs() < 1e-4), "last-asset absent_as: {:?}", &avals[..4]);
     }
 }

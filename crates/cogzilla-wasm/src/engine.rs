@@ -1222,8 +1222,7 @@ impl WasmEngine {
             let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
                 Vec::new()
             } else {
-                parse_sel_params(&parsed_sel.explicit_sel)
-                    .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?
+                parse_sel_params(&parsed_sel.explicit_sel)?
             };
             let selectable: Vec<&str> = reader
                 .asset
@@ -1313,8 +1312,7 @@ impl WasmEngine {
                     } else {
                         None
                     };
-                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())
-                        .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?;
+                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
                     if idxs.len() != 1 {
                         return Err(WasmError::bad_request(format!(
                             "dimension {:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
@@ -1891,11 +1889,12 @@ mod tests {
             e_split.ctx.zarr_caches.remote_chunks.get("raw/0").is_none(),
             "raw Zarr chunk cache must decline retention on WASM32"
         );
-        e_split
-            .ctx
-            .zarr_caches
-            .decoded_chunks
-            .put("dec/0".into(), Arc::new(vec![1u8; 1024]));
+        e_split.ctx.zarr_caches.decoded_chunks.put(
+            "dec/0".into(),
+            Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(
+                vec![1u8; 1024],
+            )),
+        );
         assert!(
             e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
             "decoded Zarr chunk cache must retain entries within budget"
@@ -2037,7 +2036,10 @@ mod tests {
         engine.register_local_cog("local://keep.tif".to_string(), Bytes::from_static(b"II*\0"));
 
         // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
-        let big = Arc::new(vec![42u8; 768 * 1024]);
+        let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(vec![
+            42u8;
+            768 * 1024
+        ]));
         engine
             .ctx
             .zarr_caches
@@ -2107,6 +2109,13 @@ mod tests {
             limit: 256,
         }));
         assert_eq!(busy.code, WasmError::BAD_REQUEST);
+
+        let cap = WasmError::from(ZarrError::CapExceeded {
+            kind: "chunks",
+            computed: 1000,
+            cap: 256,
+        });
+        assert_eq!(cap.code, WasmError::BAD_REQUEST);
     }
 
     #[test]

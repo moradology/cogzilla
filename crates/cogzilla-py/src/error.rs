@@ -92,8 +92,8 @@ fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
         ErrorKind::LimitExceeded => LimitError::new_err(msg),
         ErrorKind::Timeout => TimeoutError::new_err(msg),
         ErrorKind::Forbidden | ErrorKind::Upstream | ErrorKind::Io => IoError::new_err(msg),
-        ErrorKind::Corrupt | ErrorKind::Internal | _ if fallback_is_io => IoError::new_err(msg),
-        ErrorKind::Corrupt | ErrorKind::Internal | _ => CogzillaError::new_err(msg),
+        _ if fallback_is_io => IoError::new_err(msg),
+        _ => CogzillaError::new_err(msg),
     }
 }
 

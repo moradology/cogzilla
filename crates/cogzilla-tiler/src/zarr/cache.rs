@@ -1293,7 +1293,7 @@ impl ZarrShardIndexCache {
 /// both sharded inner chunks and unsharded chunks). Prevents repeated gzip/zstd/blosc
 /// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
-    inner: SingleflightLruCache<Arc<Vec<u8>>>,
+    inner: SingleflightLruCache<Arc<cogzilla_zarr::ValidatedChunkEntry>>,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -1327,22 +1327,27 @@ impl ZarrDecodedChunkCache {
         self.inner.set_max_bytes(max_bytes);
     }
 
-    pub fn get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn get(&self, key: &str) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
         self.inner.get(key)
     }
 
-    pub fn put(&self, key: Arc<str>, bytes: Arc<Vec<u8>>) {
-        let len = bytes.len() as u64;
-        self.inner.put(key, bytes, len);
+    pub fn put(&self, key: Arc<str>, entry: Arc<cogzilla_zarr::ValidatedChunkEntry>) {
+        let len = entry.byte_len();
+        self.inner.put(key, entry, len);
     }
 
     pub fn clear_epoch(&self) -> u64 {
         self.inner.clear_epoch()
     }
 
-    pub fn put_if_epoch(&self, key: Arc<str>, bytes: Arc<Vec<u8>>, expected_epoch: u64) {
-        let len = bytes.len() as u64;
-        self.inner.put_if_epoch(key, bytes, len, expected_epoch);
+    pub fn put_if_epoch(
+        &self,
+        key: Arc<str>,
+        entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
+        expected_epoch: u64,
+    ) {
+        let len = entry.byte_len();
+        self.inner.put_if_epoch(key, entry, len, expected_epoch);
     }
 
     pub fn clear(&self) {
@@ -1857,23 +1862,37 @@ mod tests {
 
     #[test]
     fn decoded_chunk_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        use cogzilla_zarr::ValidatedChunkEntry;
+
         let cache = ZarrDecodedChunkCache::new(256);
         for name in ["c_a", "c_b", "c_c", "c_d"] {
-            cache.put(Arc::from(name), Arc::new(vec![3u8; 64]));
+            cache.put(
+                Arc::from(name),
+                Arc::new(ValidatedChunkEntry::unvalidated(vec![3u8; 64])),
+            );
         }
         assert_eq!(cache.current_bytes(), 256);
         assert_eq!(cache.len(), 4);
 
-        // Touch c_a so c_b is evicted when c_e is inserted.
+        // Touch c_a so c_b is evicted when c_e (with validator byte weight) is inserted.
         assert!(cache.get("c_a").is_some());
-        cache.put(Arc::from("c_e"), Arc::new(vec![4u8; 64]));
-        assert!(cache.current_bytes() <= 256);
+        cache.put(
+            Arc::from("c_e"),
+            Arc::new(ValidatedChunkEntry::new(vec![4u8; 56], Some("etag-123".into()))),
+        );
+        assert_eq!(cache.current_bytes(), 256);
         assert!(cache.get("c_b").is_none());
         assert!(cache.get("c_a").is_some());
-        assert!(cache.get("c_e").is_some());
+        assert_eq!(
+            cache.get("c_e").as_deref().and_then(|e| e.validator.as_deref()),
+            Some("etag-123")
+        );
 
         // Entries larger than the per-entry cap (16 MiB) are skipped without evicting warm items.
-        cache.put(Arc::from("huge"), Arc::new(vec![0u8; 16 * 1024 * 1024 + 1]));
+        cache.put(
+            Arc::from("huge"),
+            Arc::new(ValidatedChunkEntry::unvalidated(vec![0u8; 16 * 1024 * 1024 + 1])),
+        );
         assert!(cache.get("huge").is_none());
         assert!(cache.get("c_a").is_some());
 

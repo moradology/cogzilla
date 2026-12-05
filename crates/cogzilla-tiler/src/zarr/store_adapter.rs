@@ -15,7 +15,7 @@ use cogzilla_io::{
 use cogzilla_zarr::hierarchy::BoxFuture;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_zarr::FsStore;
-use cogzilla_zarr::{DecodedChunkToken, ZarrError, ZarrStore};
+use cogzilla_zarr::{DecodedChunkToken, ValidatedChunkEntry, ZarrError, ZarrStore};
 
 use crate::error::TilerError;
 use crate::zarr::cache::{ZarrCaches, ZarrSourceRevision};
@@ -104,27 +104,7 @@ pub trait ZarrByteStore: ByteStore {
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
-        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
-            .iter()
-            .enumerate()
-            .map(|(slot, &(offset, len))| {
-                if offset.checked_add(len).is_none() {
-                    return Err(IoError::InvalidUri(format!(
-                        "byte range {offset}+{len} overflows u64 for {}",
-                        cogzilla_io::redact_http_url(&uri_owned)
-                    )));
-                }
-                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
-                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-                    actual: Some(len),
-                })?;
-                Ok(TileByteReq {
-                    slot,
-                    offset,
-                    len: len32,
-                })
-            })
-            .collect();
+        let reqs_res = tile_byte_reqs(&uri_owned, ranges);
         async move {
             let reqs = reqs_res?;
             store.get_ranges(&uri_owned, &reqs, 16).await
@@ -144,27 +124,7 @@ pub trait ZarrByteStore: ByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
-            .iter()
-            .enumerate()
-            .map(|(slot, &(offset, len))| {
-                if offset.checked_add(len).is_none() {
-                    return Err(IoError::InvalidUri(format!(
-                        "byte range {offset}+{len} overflows u64 for {}",
-                        cogzilla_io::redact_http_url(&uri_owned)
-                    )));
-                }
-                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
-                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-                    actual: Some(len),
-                })?;
-                Ok(TileByteReq {
-                    slot,
-                    offset,
-                    len: len32,
-                })
-            })
-            .collect();
+        let reqs_res = tile_byte_reqs(&uri_owned, ranges);
         async move {
             let reqs = reqs_res?;
             store
@@ -250,6 +210,31 @@ pub trait ZarrByteStore: ByteStore {
             Ok(resp.bytes)
         }
     }
+}
+
+/// Build `TileByteReq`s from `(offset, len)` ranges, rejecting `u64` overflow and `len > u32::MAX`.
+fn tile_byte_reqs(uri: &str, ranges: &[(u64, u64)]) -> Result<Vec<TileByteReq>, IoError> {
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(slot, &(offset, len))| {
+            if offset.checked_add(len).is_none() {
+                return Err(IoError::InvalidUri(format!(
+                    "byte range {offset}+{len} overflows u64 for {}",
+                    cogzilla_io::redact_http_url(uri)
+                )));
+            }
+            let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
+                limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                actual: Some(len),
+            })?;
+            Ok(TileByteReq {
+                slot,
+                offset,
+                len: len32,
+            })
+        })
+        .collect()
 }
 
 impl ZarrByteStore for MemoryByteStore {}
@@ -580,10 +565,9 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
                 "unsupported codec {codec:?} on chunk '{safe}' (supported: {supported})"
             ))
         }
-        ZarrError::UnsupportedOperation { detail } => {
-            TilerError::NotImplemented(format!("unsupported store operation: {detail}"))
+        e @ (ZarrError::UnsupportedOperation { .. } | ZarrError::UnsupportedCodecId { .. }) => {
+            TilerError::NotImplemented(e.to_string())
         }
-        e @ ZarrError::UnsupportedCodecId { .. } => TilerError::NotImplemented(e.to_string()),
         ZarrError::MissingChunk { chunk_key } => {
             let safe = cogzilla_io::redact_http_url(&chunk_key);
             TilerError::BadGateway(format!(
@@ -1718,10 +1702,18 @@ impl<S: ZarrByteStore> super::kerchunk_parquet::ParquetKeyValidator for ParquetR
 impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
     fn has_decoded_chunk_cache(&self) -> bool { self.0.has_decoded_chunk_cache() }
     fn decoded_chunk_token(&self) -> DecodedChunkToken { self.0.decoded_chunk_token() }
-    fn get_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken) -> Option<Arc<Vec<u8>>> { self.0.get_decoded_chunk_at(key, token) }
-    fn put_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken, bytes: Arc<Vec<u8>>) { self.0.put_decoded_chunk_at(key, token, bytes); }
+    fn get_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken) -> Option<Arc<ValidatedChunkEntry>> { self.0.get_decoded_chunk_at(key, token) }
+    fn put_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken, entry: Arc<ValidatedChunkEntry>) { self.0.put_decoded_chunk_at(key, token, entry); }
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> { self.0.get(key) }
     fn get_range<'a>(&'a self, key: &'a str, start: u64, end: u64) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> { self.get_range_validated(key, start, end, None) }
+    fn get_range_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::RangeWithValidator>, ZarrError>> {
+        self.0.get_range_with_validator(key, start, end)
+    }
 
     fn get_range_validated<'a>(
         &'a self,
@@ -1890,7 +1882,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn get_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken) -> Option<Arc<Vec<u8>>> {
+    fn get_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken) -> Option<Arc<ValidatedChunkEntry>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => None,
@@ -1912,7 +1904,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn put_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken, bytes: Arc<Vec<u8>>) {
+    fn put_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken, entry: Arc<ValidatedChunkEntry>) {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => {}
@@ -1927,9 +1919,9 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let cache_key = scoped_cache_key(&uri, scope.as_deref());
                 caches
                     .decoded_chunks
-                    .put_if_epoch(Arc::from(cache_key), bytes, token.clear_epoch);
+                    .put_if_epoch(Arc::from(cache_key), entry, token.clear_epoch);
             }
-            Self::Virtual(vs) => vs.put_decoded_chunk_at(key, token, bytes),
+            Self::Virtual(vs) => vs.put_decoded_chunk_at(key, token, entry),
         }
     }
 
@@ -2435,6 +2427,9 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
         if cogzilla_io::check_uri_allowed(uri).is_err() {
             return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(uri)));
+        }
+        if let Self::Virtual(vs) = self {
+            vs.check_external_uri(uri)?;
         }
         Ok(())
     }
@@ -3564,7 +3559,7 @@ mod tests {
         adapter.put_decoded_chunk_at(
             "c/0/0",
             pre_clear_decoded_tok,
-            Arc::new(b"STALE_DECODED".to_vec()),
+            Arc::new(ValidatedChunkEntry::unvalidated(b"STALE_DECODED".to_vec())),
         );
         assert!(adapter.get_decoded_chunk("c/0/0").is_none());
         let post_clear_tok = adapter.decoded_chunk_token();
@@ -3572,13 +3567,13 @@ mod tests {
         adapter.put_decoded_chunk_at(
             "c/0/0",
             post_clear_tok,
-            Arc::new(b"FRESH_DECODED".to_vec()),
+            Arc::new(ValidatedChunkEntry::unvalidated(b"FRESH_DECODED".to_vec())),
         );
         assert_eq!(
             adapter
                 .get_decoded_chunk_at("c/0/0", post_clear_tok)
                 .as_deref()
-                .map(Vec::as_slice),
+                .map(|e| e.payload.as_slice()),
             Some(b"FRESH_DECODED".as_slice())
         );
     }
@@ -4033,7 +4028,11 @@ mod tests {
         let worker = tokio::spawn(async move {
             entered_t.notify_one();
             release_t.notified().await;
-            a1_task.put_decoded_chunk_at("c/0/0", tok_before_clear, Arc::new(b"OLD_EPOCH".to_vec()));
+            a1_task.put_decoded_chunk_at(
+                "c/0/0",
+                tok_before_clear,
+                Arc::new(ValidatedChunkEntry::unvalidated(b"OLD_EPOCH".to_vec())),
+            );
         });
         entered.notified().await;
         caches.decoded_chunks.clear();
@@ -4049,11 +4048,59 @@ mod tests {
         let tok_r1 = a1.decoded_chunk_token();
         let tok_r2 = a2.decoded_chunk_token();
         assert_eq!(tok_r1.clear_epoch, tok_r2.clear_epoch);
-        a1.put_decoded_chunk_at("c/0/0", tok_r1, Arc::new(b"REV1_BYTES".to_vec()));
+        a1.put_decoded_chunk_at(
+            "c/0/0",
+            tok_r1,
+            Arc::new(ValidatedChunkEntry::unvalidated(b"REV1_BYTES".to_vec())),
+        );
         assert_eq!(caches.decoded_chunks.clear_epoch(), epoch_before);
         assert!(
             a2.get_decoded_chunk_at("c/0/0", tok_r2).is_none(),
             "rev1 decoded publication must not become visible in rev2"
         );
+    }
+
+    #[tokio::test]
+    async fn parquet_inner_adapter_forwards_range_validator_and_virtual_preflight_delegates() {
+        struct PolicyValidatedStore;
+        impl ZarrStore for PolicyValidatedStore {
+            fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_range_with_validator<'a>(
+                &'a self,
+                _key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::RangeWithValidator>, ZarrError>>
+            {
+                let slice = b"0123456789"[start as usize..end as usize].to_vec();
+                Box::pin(async move { Ok(Some((slice, Some("etag-v1".into())))) })
+            }
+            fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+                if uri.starts_with("https://allowed.example/") {
+                    Ok(())
+                } else {
+                    Err(ZarrError::Forbidden(uri.to_string()))
+                }
+            }
+        }
+
+        let virtual_adapter: ByteStoreZarrAdapter<MemoryByteStore> =
+            ByteStoreZarrAdapter::Virtual(Arc::new(PolicyValidatedStore));
+        assert!(virtual_adapter.check_external_uri("https://allowed.example/a.nc").is_ok());
+        assert!(matches!(
+            virtual_adapter.check_external_uri("https://blocked.example/a.nc"),
+            Err(ZarrError::Forbidden(_))
+        ));
+
+        let parq_inner = ParquetRefInnerAdapter(virtual_adapter);
+        let (bytes, validator) = parq_inner
+            .get_range_with_validator("c/0/0", 2, 6)
+            .await
+            .unwrap()
+            .expect("range bytes");
+        assert_eq!(bytes, b"2345");
+        assert_eq!(validator.as_deref(), Some("etag-v1"));
     }
 }

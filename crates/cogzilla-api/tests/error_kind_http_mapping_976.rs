@@ -590,412 +590,226 @@ async fn method_not_allowed_maps_to_405_with_allow_header() {
 // 2. Cross-crate `ErrorKind` alignment matrix test
 // ============================================================================
 
-/// Canonical semantic error-kind taxonomy shared across all Cogzilla library crates (#976).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SemanticKind {
-    InvalidInput,
-    NotFound,
-    OutOfBounds,
-    Forbidden,
-    Unsupported,
-    LimitExceeded,
-    Upstream,
-    Timeout,
-    Corrupt,
-    Io,
-    Internal,
-}
-
-fn from_io_kind(k: IoErrorKind) -> SemanticKind {
-    match k {
-        IoErrorKind::InvalidInput => SemanticKind::InvalidInput,
-        IoErrorKind::NotFound => SemanticKind::NotFound,
-        IoErrorKind::OutOfBounds => SemanticKind::OutOfBounds,
-        IoErrorKind::Forbidden => SemanticKind::Forbidden,
-        IoErrorKind::Unsupported => SemanticKind::Unsupported,
-        IoErrorKind::LimitExceeded => SemanticKind::LimitExceeded,
-        IoErrorKind::Upstream => SemanticKind::Upstream,
-        IoErrorKind::Timeout => SemanticKind::Timeout,
-        IoErrorKind::Corrupt => SemanticKind::Corrupt,
-        IoErrorKind::Io => SemanticKind::Io,
-        IoErrorKind::Internal => SemanticKind::Internal,
-        _ => panic!("unhandled IoErrorKind variant: {k:?}"),
-    }
-}
-
-fn from_zarr_kind(k: ZarrErrorKind) -> SemanticKind {
-    match k {
-        ZarrErrorKind::InvalidInput => SemanticKind::InvalidInput,
-        ZarrErrorKind::NotFound => SemanticKind::NotFound,
-        ZarrErrorKind::OutOfBounds => SemanticKind::OutOfBounds,
-        ZarrErrorKind::Forbidden => SemanticKind::Forbidden,
-        ZarrErrorKind::Unsupported => SemanticKind::Unsupported,
-        ZarrErrorKind::LimitExceeded => SemanticKind::LimitExceeded,
-        ZarrErrorKind::Upstream => SemanticKind::Upstream,
-        ZarrErrorKind::Timeout => SemanticKind::Timeout,
-        ZarrErrorKind::Corrupt => SemanticKind::Corrupt,
-        ZarrErrorKind::Io => SemanticKind::Io,
-        ZarrErrorKind::Internal => SemanticKind::Internal,
-        _ => panic!("unhandled ZarrErrorKind variant: {k:?}"),
-    }
-}
-
-fn from_tms_kind(k: TmsErrorKind) -> SemanticKind {
-    match k {
-        TmsErrorKind::InvalidInput => SemanticKind::InvalidInput,
-        TmsErrorKind::NotFound => SemanticKind::NotFound,
-        TmsErrorKind::OutOfBounds => SemanticKind::OutOfBounds,
-        TmsErrorKind::Forbidden => SemanticKind::Forbidden,
-        TmsErrorKind::Unsupported => SemanticKind::Unsupported,
-        TmsErrorKind::LimitExceeded => SemanticKind::LimitExceeded,
-        TmsErrorKind::Upstream => SemanticKind::Upstream,
-        TmsErrorKind::Timeout => SemanticKind::Timeout,
-        TmsErrorKind::Corrupt => SemanticKind::Corrupt,
-        TmsErrorKind::Io => SemanticKind::Io,
-        TmsErrorKind::Internal => SemanticKind::Internal,
-        _ => panic!("unhandled TmsErrorKind variant: {k:?}"),
-    }
-}
-
-fn from_pmtiles_kind(k: PmTilesErrorKind) -> SemanticKind {
-    match k {
-        PmTilesErrorKind::InvalidInput => SemanticKind::InvalidInput,
-        PmTilesErrorKind::NotFound => SemanticKind::NotFound,
-        PmTilesErrorKind::OutOfBounds => SemanticKind::OutOfBounds,
-        PmTilesErrorKind::Forbidden => SemanticKind::Forbidden,
-        PmTilesErrorKind::Unsupported => SemanticKind::Unsupported,
-        PmTilesErrorKind::LimitExceeded => SemanticKind::LimitExceeded,
-        PmTilesErrorKind::Upstream => SemanticKind::Upstream,
-        PmTilesErrorKind::Timeout => SemanticKind::Timeout,
-        PmTilesErrorKind::Corrupt => SemanticKind::Corrupt,
-        PmTilesErrorKind::Io => SemanticKind::Io,
-        PmTilesErrorKind::Internal => SemanticKind::Internal,
-        _ => panic!("unhandled PmTilesErrorKind variant: {k:?}"),
-    }
-}
-
-#[cfg(feature = "pgstac")]
-fn from_pgstac_kind(k: cogzilla_pgstac::ErrorKind) -> SemanticKind {
-    use cogzilla_pgstac::ErrorKind as PgKind;
-    match k {
-        PgKind::InvalidInput => SemanticKind::InvalidInput,
-        PgKind::NotFound => SemanticKind::NotFound,
-        PgKind::OutOfBounds => SemanticKind::OutOfBounds,
-        PgKind::Forbidden => SemanticKind::Forbidden,
-        PgKind::Unsupported => SemanticKind::Unsupported,
-        PgKind::LimitExceeded => SemanticKind::LimitExceeded,
-        PgKind::Upstream => SemanticKind::Upstream,
-        PgKind::Timeout => SemanticKind::Timeout,
-        PgKind::Corrupt => SemanticKind::Corrupt,
-        PgKind::Io => SemanticKind::Io,
-        PgKind::Internal => SemanticKind::Internal,
-        _ => panic!("unhandled cogzilla_pgstac::ErrorKind variant: {k:?}"),
-    }
-}
-
 #[test]
 fn error_kind_alignment_matrix_across_crates() {
-    // 1. Type identity: tiler, catalog, and zonal re-export `cogzilla_io::ErrorKind` directly.
-    let _: TilerErrorKind = IoErrorKind::InvalidInput;
-    let _: cogzilla_tiler::deps::catalog::ErrorKind = IoErrorKind::NotFound;
-    let _: ZonalErrorKind = IoErrorKind::LimitExceeded;
+    use cogzilla_tiler::deps::raster::ErrorKind;
+
+    // 1. Type identity: every crate re-exports canonical `cogzilla_raster::ErrorKind`.
+    let _: IoErrorKind = ErrorKind::InvalidInput;
+    let _: TilerErrorKind = ErrorKind::InvalidInput;
+    let _: ZarrErrorKind = ErrorKind::NotFound;
+    let _: cogzilla_tiler::deps::catalog::ErrorKind = ErrorKind::NotFound;
+    let _: ZonalErrorKind = ErrorKind::LimitExceeded;
+    let _: TmsErrorKind = ErrorKind::OutOfBounds;
+    let _: PmTilesErrorKind = ErrorKind::Corrupt;
+    #[cfg(feature = "pgstac")]
+    let _: cogzilla_pgstac::ErrorKind = ErrorKind::Forbidden;
 
     // 2. InvalidInput alignment across crates.
-    assert_eq!(from_io_kind(IoError::InvalidUri("bad://".into()).kind()), SemanticKind::InvalidInput);
-    assert_eq!(from_io_kind(TilerError::BadRequest("bad".into()).kind()), SemanticKind::InvalidInput);
+    assert_eq!(IoError::InvalidUri("bad://".into()).kind(), ErrorKind::InvalidInput);
+    assert_eq!(TilerError::BadRequest("bad".into()).kind(), ErrorKind::InvalidInput);
     assert_eq!(
-        from_zarr_kind(ZarrError::InvalidSelection { detail: "bad".into() }.kind()),
-        SemanticKind::InvalidInput
+        ZarrError::InvalidSelection { detail: "bad".into() }.kind(),
+        ErrorKind::InvalidInput
     );
-    assert_eq!(
-        from_io_kind(CatalogError::InvalidCql2("bad filter".into()).kind()),
-        SemanticKind::InvalidInput
-    );
-    assert_eq!(from_io_kind(ZonalError::SingularTransform.kind()), SemanticKind::InvalidInput);
-    assert_eq!(
-        from_tms_kind(TmsError::InvalidGeoBox("degenerate".into()).kind()),
-        SemanticKind::InvalidInput
-    );
+    assert_eq!(CatalogError::InvalidCql2("bad filter".into()).kind(), ErrorKind::InvalidInput);
+    assert_eq!(ZonalError::SingularTransform.kind(), ErrorKind::InvalidInput);
+    assert_eq!(TmsError::InvalidGeoBox("degenerate".into()).kind(), ErrorKind::InvalidInput);
     #[cfg(feature = "pgstac")]
     assert_eq!(
-        from_pgstac_kind(cogzilla_pgstac::PgStacError::Config("bad dsn".into()).kind()),
-        SemanticKind::InvalidInput
+        cogzilla_pgstac::PgStacError::Config("bad dsn".into()).kind(),
+        ErrorKind::InvalidInput
     );
 
     // 3. NotFound alignment across crates.
     assert_eq!(
-        from_io_kind(
-            IoError::HttpStatus {
-                status: 404,
-                url: "https://example.com/missing.tif".into(),
-            }
-            .kind()
-        ),
-        SemanticKind::NotFound
+        IoError::HttpStatus {
+            status: 404,
+            url: "https://example.com/missing.tif".into(),
+        }
+        .kind(),
+        ErrorKind::NotFound
     );
-    assert_eq!(from_io_kind(TilerError::NotFound("missing".into()).kind()), SemanticKind::NotFound);
+    assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
+    assert_eq!(ZarrError::NotFound { key: "missing".into() }.kind(), ErrorKind::NotFound);
+    assert_eq!(CatalogError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
     assert_eq!(
-        from_zarr_kind(ZarrError::NotFound { key: "missing".into() }.kind()),
-        SemanticKind::NotFound
+        ZonalError::Io(IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )))
+        .kind(),
+        ErrorKind::NotFound
     );
-    assert_eq!(
-        from_io_kind(CatalogError::NotFound("missing".into()).kind()),
-        SemanticKind::NotFound
-    );
-    assert_eq!(
-        from_io_kind(
-            ZonalError::Io(IoError::Fs(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "missing"
-            )))
-            .kind()
-        ),
-        SemanticKind::NotFound
-    );
-    assert_eq!(
-        from_tms_kind(TmsError::UnknownTileMatrixSet("UnknownGrid".into()).kind()),
-        SemanticKind::NotFound
-    );
+    assert_eq!(TmsError::UnknownTileMatrixSet("UnknownGrid".into()).kind(), ErrorKind::NotFound);
 
     // 4. OutOfBounds alignment across crates.
     assert_eq!(
-        from_io_kind(
-            IoError::Tiff(TiffError::TileOutOfRange {
-                tx: 99,
-                ty: 99,
-                band: 0,
-                tiles_across: 1,
-                tiles_down: 1,
-                bands: 1,
-            })
-            .kind()
-        ),
-        SemanticKind::OutOfBounds
+        IoError::Tiff(TiffError::TileOutOfRange {
+            tx: 99,
+            ty: 99,
+            band: 0,
+            tiles_across: 1,
+            tiles_down: 1,
+            bands: 1,
+        })
+        .kind(),
+        ErrorKind::OutOfBounds
     );
-    assert_eq!(from_io_kind(TilerError::NoContent.kind()), SemanticKind::OutOfBounds);
+    assert_eq!(TilerError::NoContent.kind(), ErrorKind::OutOfBounds);
+    assert_eq!(ZarrError::OutOfBounds { detail: "outside".into() }.kind(), ErrorKind::OutOfBounds);
     assert_eq!(
-        from_zarr_kind(ZarrError::OutOfBounds { detail: "outside".into() }.kind()),
-        SemanticKind::OutOfBounds
+        TmsError::InvalidTileCoord {
+            tms: "WebMercatorQuad".into(),
+            z: 0,
+            x: 5,
+            y: 5,
+        }
+        .kind(),
+        ErrorKind::OutOfBounds
     );
-    assert_eq!(
-        from_tms_kind(
-            TmsError::InvalidTileCoord {
-                tms: "WebMercatorQuad".into(),
-                z: 0,
-                x: 5,
-                y: 5,
-            }
-            .kind()
-        ),
-        SemanticKind::OutOfBounds
-    );
-    assert_eq!(
-        from_pmtiles_kind(PmTilesError::InvalidTileCoord("z=99".into()).kind()),
-        SemanticKind::OutOfBounds
-    );
+    assert_eq!(PmTilesError::InvalidTileCoord("z=99".into()).kind(), ErrorKind::OutOfBounds);
 
     // 5. Forbidden alignment across crates.
+    assert_eq!(IoError::Forbidden("https://blocked.example/a.tif".into()).kind(), ErrorKind::Forbidden);
     assert_eq!(
-        from_io_kind(IoError::Forbidden("https://blocked.example/a.tif".into()).kind()),
-        SemanticKind::Forbidden
+        TilerError::Io(IoError::Forbidden("https://blocked.example/a.tif".into())).kind(),
+        ErrorKind::Forbidden
     );
-    assert_eq!(
-        from_io_kind(TilerError::Io(IoError::Forbidden("https://blocked.example/a.tif".into())).kind()),
-        SemanticKind::Forbidden
-    );
-    assert_eq!(
-        from_zarr_kind(ZarrError::Forbidden("blocked".into()).kind()),
-        SemanticKind::Forbidden
-    );
-    assert_eq!(
-        from_io_kind(CatalogError::Io(IoError::Forbidden("blocked".into())).kind()),
-        SemanticKind::Forbidden
-    );
-    assert_eq!(
-        from_io_kind(ZonalError::Io(IoError::Forbidden("blocked".into())).kind()),
-        SemanticKind::Forbidden
-    );
+    assert_eq!(ZarrError::Forbidden("blocked".into()).kind(), ErrorKind::Forbidden);
+    assert_eq!(CatalogError::Io(IoError::Forbidden("blocked".into())).kind(), ErrorKind::Forbidden);
+    assert_eq!(ZonalError::Io(IoError::Forbidden("blocked".into())).kind(), ErrorKind::Forbidden);
     #[cfg(feature = "pgstac")]
-    assert_eq!(
-        from_pgstac_kind(cogzilla_pgstac::PgStacError::ReadOnly.kind()),
-        SemanticKind::Forbidden
-    );
+    assert_eq!(cogzilla_pgstac::PgStacError::ReadOnly.kind(), ErrorKind::Forbidden);
 
     // 6. Unsupported alignment across crates.
     assert_eq!(
-        from_io_kind(IoError::Tiff(TiffError::UnsupportedCompression(34712)).kind()),
-        SemanticKind::Unsupported
+        IoError::Tiff(TiffError::UnsupportedCompression(34712)).kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(TilerError::NotImplemented("todo".into()).kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        ZarrError::UnsupportedCodec {
+            codec: "j2k".into(),
+            chunk_key: "0.0".into(),
+            supported: "gzip, zstd",
+        }
+        .kind(),
+        ErrorKind::Unsupported
     );
     assert_eq!(
-        from_io_kind(TilerError::NotImplemented("todo".into()).kind()),
-        SemanticKind::Unsupported
+        CatalogError::Codec(CodecError::Unsupported("brotli".into())).kind(),
+        ErrorKind::Unsupported
     );
     assert_eq!(
-        from_zarr_kind(
-            ZarrError::UnsupportedCodec {
-                codec: "j2k".into(),
-                chunk_key: "0.0".into(),
-                supported: "gzip, zstd",
-            }
-            .kind()
-        ),
-        SemanticKind::Unsupported
+        ZonalError::UnsupportedGeometry {
+            kind: "Point",
+            mode: "FractionalCoverage",
+        }
+        .kind(),
+        ErrorKind::Unsupported
     );
     assert_eq!(
-        from_io_kind(CatalogError::Codec(CodecError::Unsupported("brotli".into())).kind()),
-        SemanticKind::Unsupported
+        TmsError::UnsupportedCrs {
+            epsg: 9999,
+            source: ProjError::UnsupportedCrs {
+                reason: "unsupported".into(),
+                projected: Some(9999),
+                geographic: None,
+                coord_trans: None,
+            },
+        }
+        .kind(),
+        ErrorKind::Unsupported
     );
     assert_eq!(
-        from_io_kind(
-            ZonalError::UnsupportedGeometry {
-                kind: "Point",
-                mode: "FractionalCoverage",
-            }
-            .kind()
-        ),
-        SemanticKind::Unsupported
-    );
-    assert_eq!(
-        from_tms_kind(
-            TmsError::UnsupportedCrs {
-                epsg: 9999,
-                source: ProjError::UnsupportedCrs {
-                    reason: "unsupported".into(),
-                    projected: Some(9999),
-                    geographic: None,
-                    coord_trans: None,
-                },
-            }
-            .kind()
-        ),
-        SemanticKind::Unsupported
-    );
-    assert_eq!(
-        from_pmtiles_kind(PmTilesError::UnsupportedCompression(PmTilesCompression::Brotli).kind()),
-        SemanticKind::Unsupported
+        PmTilesError::UnsupportedCompression(PmTilesCompression::Brotli).kind(),
+        ErrorKind::Unsupported
     );
 
     // 7. LimitExceeded alignment across crates.
     assert_eq!(
-        from_io_kind(
-            IoError::LimitExceeded {
-                what: "blocks",
-                limit: 512,
-                actual: 513,
-            }
-            .kind()
-        ),
-        SemanticKind::LimitExceeded
+        IoError::LimitExceeded {
+            what: "blocks",
+            limit: 512,
+            actual: 513,
+        }
+        .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(TilerError::PayloadTooLarge("too big".into()).kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        ZarrError::CapExceeded {
+            kind: "pixels",
+            computed: 2048,
+            cap: 1024,
+        }
+        .kind(),
+        ErrorKind::LimitExceeded
     );
     assert_eq!(
-        from_io_kind(TilerError::PayloadTooLarge("too big".into()).kind()),
-        SemanticKind::LimitExceeded
+        CatalogError::Codec(CodecError::OutputLimitExceeded { limit: 1024 }).kind(),
+        ErrorKind::LimitExceeded
     );
     assert_eq!(
-        from_zarr_kind(
-            ZarrError::CapExceeded {
-                kind: "pixels",
-                computed: 2048,
-                cap: 1024,
-            }
-            .kind()
-        ),
-        SemanticKind::LimitExceeded
+        ZonalError::AllocationLimitExceeded {
+            requested_bytes: 2048,
+            max_bytes: 1024,
+        }
+        .kind(),
+        ErrorKind::LimitExceeded
     );
     assert_eq!(
-        from_io_kind(
-            CatalogError::Codec(CodecError::OutputLimitExceeded { limit: 1024 }).kind()
-        ),
-        SemanticKind::LimitExceeded
-    );
-    assert_eq!(
-        from_io_kind(
-            ZonalError::AllocationLimitExceeded {
-                requested_bytes: 2048,
-                max_bytes: 1024,
-            }
-            .kind()
-        ),
-        SemanticKind::LimitExceeded
-    );
-    assert_eq!(
-        from_pmtiles_kind(PmTilesError::SizeCapExceeded { limit: 1024, actual: 2048 }.kind()),
-        SemanticKind::LimitExceeded
+        PmTilesError::SizeCapExceeded { limit: 1024, actual: 2048 }.kind(),
+        ErrorKind::LimitExceeded
     );
 
     // 8. Upstream alignment across crates.
     assert_eq!(
-        from_io_kind(
-            IoError::HttpStatus {
-                status: 503,
-                url: "https://example.com/a.tif".into(),
-            }
-            .kind()
-        ),
-        SemanticKind::Upstream
+        IoError::HttpStatus {
+            status: 503,
+            url: "https://example.com/a.tif".into(),
+        }
+        .kind(),
+        ErrorKind::Upstream
     );
-    assert_eq!(from_io_kind(TilerError::BadGateway("502".into()).kind()), SemanticKind::Upstream);
+    assert_eq!(TilerError::BadGateway("502".into()).kind(), ErrorKind::Upstream);
     assert_eq!(
-        from_zarr_kind(
-            ZarrError::UpstreamError {
-                key: "0.0".into(),
-                detail: "503".into(),
-            }
-            .kind()
-        ),
-        SemanticKind::Upstream
+        ZarrError::UpstreamError {
+            key: "0.0".into(),
+            detail: "503".into(),
+        }
+        .kind(),
+        ErrorKind::Upstream
     );
     #[cfg(feature = "pgstac")]
     assert_eq!(
-        from_pgstac_kind(cogzilla_pgstac::PgStacError::Unavailable("pool closed".into()).kind()),
-        SemanticKind::Upstream
+        cogzilla_pgstac::PgStacError::Unavailable("pool closed".into()).kind(),
+        ErrorKind::Upstream
     );
 
     // 9. Timeout alignment across crates.
+    assert_eq!(IoError::UpstreamTimeout("5s".into()).kind(), ErrorKind::Timeout);
+    assert_eq!(TilerError::RequestTimeout("5s".into()).kind(), ErrorKind::Timeout);
     assert_eq!(
-        from_io_kind(IoError::UpstreamTimeout("5s".into()).kind()),
-        SemanticKind::Timeout
+        ZarrError::UpstreamTimeout {
+            key: "0.0".into(),
+            detail: "5s".into(),
+        }
+        .kind(),
+        ErrorKind::Timeout
     );
-    assert_eq!(
-        from_io_kind(TilerError::RequestTimeout("5s".into()).kind()),
-        SemanticKind::Timeout
-    );
-    assert_eq!(
-        from_zarr_kind(
-            ZarrError::UpstreamTimeout {
-                key: "0.0".into(),
-                detail: "5s".into(),
-            }
-            .kind()
-        ),
-        SemanticKind::Timeout
-    );
-    assert_eq!(
-        from_io_kind(ZonalError::Io(IoError::UpstreamTimeout("5s".into())).kind()),
-        SemanticKind::Timeout
-    );
+    assert_eq!(ZonalError::Io(IoError::UpstreamTimeout("5s".into())).kind(), ErrorKind::Timeout);
 
     // 10. Corrupt alignment across crates.
-    assert_eq!(
-        from_io_kind(IoError::Tiff(TiffError::InvalidHeader).kind()),
-        SemanticKind::Corrupt
-    );
-    assert_eq!(
-        from_io_kind(TilerError::Io(IoError::Tiff(TiffError::InvalidHeader)).kind()),
-        SemanticKind::Corrupt
-    );
-    assert_eq!(
-        from_zarr_kind(ZarrError::MissingField { field: "shape" }.kind()),
-        SemanticKind::Corrupt
-    );
-    assert_eq!(
-        from_pmtiles_kind(PmTilesError::InvalidHeader("bad magic".into()).kind()),
-        SemanticKind::Corrupt
-    );
+    assert_eq!(IoError::Tiff(TiffError::InvalidHeader).kind(), ErrorKind::Corrupt);
+    assert_eq!(TilerError::Io(IoError::Tiff(TiffError::InvalidHeader)).kind(), ErrorKind::Corrupt);
+    assert_eq!(ZarrError::MissingField { field: "shape" }.kind(), ErrorKind::Corrupt);
+    assert_eq!(PmTilesError::InvalidHeader("bad magic".into()).kind(), ErrorKind::Corrupt);
     #[cfg(feature = "pgstac")]
     assert_eq!(
-        from_pgstac_kind(cogzilla_pgstac::PgStacError::Shape("missing column".into()).kind()),
-        SemanticKind::Corrupt
+        cogzilla_pgstac::PgStacError::Shape("missing column".into()).kind(),
+        ErrorKind::Corrupt
     );
 
     // 11. `From` conversions into `EngineError` (`TilerError`) preserve semantic `ErrorKind`.
@@ -1004,15 +818,15 @@ fn error_kind_alignment_matrix_across_crates() {
         max_bytes: 1024,
     }
     .into();
-    assert_eq!(from_zonal_limit.kind(), TilerErrorKind::LimitExceeded);
+    assert_eq!(from_zonal_limit.kind(), ErrorKind::LimitExceeded);
 
     let from_catalog_not_found: EngineError = CatalogError::NotFound("no scene".into()).into();
-    assert_eq!(from_catalog_not_found.kind(), TilerErrorKind::NotFound);
+    assert_eq!(from_catalog_not_found.kind(), ErrorKind::NotFound);
 
     let from_tms_unknown: EngineError = TmsError::UnknownTileMatrixSet("GhostGrid".into()).into();
-    assert_eq!(from_tms_unknown.kind(), TilerErrorKind::NotFound);
+    assert_eq!(from_tms_unknown.kind(), ErrorKind::NotFound);
 
     let from_zarr_forbidden: EngineError = ZarrError::Forbidden("denied".into()).into();
-    assert_eq!(from_zarr_forbidden.kind(), TilerErrorKind::Forbidden);
+    assert_eq!(from_zarr_forbidden.kind(), ErrorKind::Forbidden);
     assert!(from_zarr_forbidden.is_fatal());
 }

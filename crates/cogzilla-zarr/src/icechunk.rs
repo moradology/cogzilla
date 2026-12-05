@@ -1114,7 +1114,7 @@ impl ZarrStore for IcechunkStore {
         &self,
         key: &str,
         token: crate::DecodedChunkToken,
-    ) -> Option<Arc<Vec<u8>>> {
+    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
         self.backing
             .get_decoded_chunk_at(&self.decoded_cache_key(key), token)
     }
@@ -1123,10 +1123,10 @@ impl ZarrStore for IcechunkStore {
         &self,
         key: &str,
         token: crate::DecodedChunkToken,
-        bytes: Arc<Vec<u8>>,
+        entry: Arc<crate::ValidatedChunkEntry>,
     ) {
         self.backing
-            .put_decoded_chunk_at(&self.decoded_cache_key(key), token, bytes);
+            .put_decoded_chunk_at(&self.decoded_cache_key(key), token, entry);
     }
 
     fn get_resolved_store_key<'a>(

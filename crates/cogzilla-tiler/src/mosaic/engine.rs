@@ -16,7 +16,10 @@ use crate::cog::{
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::bbox::grid::validate_multi_cog_grid;
-use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker, ramp_mosaic_ahead};
+use crate::encode::f32_slice_to_le_bytes;
+use crate::mosaic::fold::{
+    FirstAccumulator, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
+};
 use crate::mosaic::loader::OrderedLoads;
 
 /// Maximum scenes read ahead in parallel during front-to-back mosaic compositing.
@@ -309,14 +312,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.render_mosaic_scenes_style_with_report(scenes, dispatch).await
     }
 
@@ -455,14 +451,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.mosaic_scene_values_style(scenes, dispatch, each).await
     }
 
@@ -506,14 +495,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, 1, true).await?.0)
     }
 
@@ -537,14 +519,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ahead: usize,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
     }
 
@@ -689,32 +664,15 @@ impl<S: CogBlockStore> TilerContext<S> {
             if opened_any {
                 fill_unfilled_planes(&mut canvas, &filled_mask, req.style);
             }
-            if req.format == OutputFormat::NpyF64 {
-                let ts = req.tile_size as usize;
-                let kind = if req.unscale {
-                    cogzilla_raster::SampleType::Float64
-                } else {
-                    sample_type.unwrap_or(cogzilla_raster::SampleType::Float64)
-                };
-                return Ok((
-                    cogzilla_kernel::encode_npy_typed_f64(
-                        &canvas,
-                        f32_bands,
-                        ts,
-                        ts,
-                        kind,
-                        None,
-                        true,
-                    ),
-                    tracker.failed_assets,
-                    RenderPath::FusedCpu,
-                ));
-            }
-            let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 8);
-            for v in canvas {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            return Ok((out.freeze(), tracker.failed_assets, RenderPath::FusedCpu));
+            let ts = req.tile_size as usize;
+            let kind = if req.unscale {
+                cogzilla_raster::SampleType::Float64
+            } else {
+                sample_type.unwrap_or(cogzilla_raster::SampleType::Float64)
+            };
+            let bytes =
+                encode_f64_raw_or_npy(&canvas, f32_bands, ts, ts, req.format, kind, None, true);
+            return Ok((bytes, tracker.failed_assets, RenderPath::FusedCpu));
         }
 
         // RawF32 / Npy mosaic path.
@@ -763,11 +721,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     RenderPath::FusedCpu,
                 ));
             }
-            let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 4);
-            for v in canvas {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            let raw = out.freeze();
+            let raw = f32_slice_to_le_bytes(&canvas);
             return Ok((
                 format_float_tile(raw, f32_bands, req.tile_size, req.format),
                 tracker.failed_assets,

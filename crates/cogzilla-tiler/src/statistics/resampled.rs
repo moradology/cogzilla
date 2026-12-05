@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
+use cogzilla_raster::{WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
@@ -11,6 +12,7 @@ use crate::bbox::render_native_preview;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
+use crate::work::{Admitted, acquire_lease_checked};
 
 pub(super) struct ResampledStatsParams<'a> {
     pub(super) cog: &'a Arc<OpenedCog>,
@@ -43,17 +45,13 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         opts,
     } = *p;
     let full = cog.index.full_res();
-    let count = full.samples_per_pixel;
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
     let read_bands: Vec<u16> = if let Some(exprs) = &opts.expressions {
         let mut used: Vec<u16> = exprs.iter().flat_map(|(_, prog)| prog.used_bands.iter().copied()).collect();
         used.sort_unstable();
         used.dedup();
         used
-    } else if let Some(bidx) = opts.bidx.as_ref().filter(|b| !b.is_empty()) {
-        bidx.clone()
     } else {
-        (1..=count).filter(|&b| Some((b - 1) as usize) != alpha_idx).collect()
+        crate::zonal_native::select_default_bands(full, opts.bidx.as_deref())
     };
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
@@ -100,7 +98,21 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     let wide = unscale
         && opts.expressions.is_none()
         && scales.iter().any(|&(sc, off)| super::scale_offset_needs_f64(sc, off));
+    let worker_est = if wide {
+        checked_working_bytes(&[n_px, 16])
+    } else {
+        let extra = if opts.categorical { 4 } else { 2 };
+        checked_working_bytes(&[n_px, read_bands.len().saturating_add(extra), 4])
+    }
+    .and_then(|b| (raw.len() as u64).checked_add(b));
+    let work_lease = acquire_lease_checked(
+        &engine.working_mem,
+        WorkingMemorySite::StatisticsPolygonPlanes,
+        worker_est,
+    )?;
+    let admitted_raw = Admitted::with_lease(raw, work_lease);
     let compute = move || -> serde_json::Value {
+        let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
             let v = f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));

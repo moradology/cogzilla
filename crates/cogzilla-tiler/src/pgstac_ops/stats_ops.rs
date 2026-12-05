@@ -6,6 +6,7 @@ use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
+use cogzilla_raster::{SampleType, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
@@ -13,6 +14,8 @@ use crate::array_type::DtypeRule;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
+use crate::mosaic::fold::{FoldStep, OpenFold, scene_absent_f64};
+use crate::work::resize_lease_checked;
 
 use super::algorithms::BandAlgorithm;
 use super::warp_io::{
@@ -20,9 +23,9 @@ use super::warp_io::{
     warp_nearest_f64,
 };
 use super::warp_math::{
-    AssetSpec, PartSize, WarpPath, asset_bands, fold_within_limits,
-    fold_within_limits_with_score_bands, in_raster_type, in_raster_type_f64, part_dims,
-    resize_nearest, warped_grid,
+    AssetSpec, MAX_HELD_BYTES, PartSize, WarpPath, asset_bands, check_working_bytes,
+    fold_within_limits, fold_within_limits_with_score_bands, in_raster_type, in_raster_type_f64,
+    part_dims, resize_nearest, warped_grid,
 };
 
 /// The most pixels one feature's statistics may read.
@@ -61,6 +64,7 @@ pub struct StatsPlanes {
     pub height: usize,
     pub bounds: [f64; 4],
     pub used: Vec<String>,
+    _work_lease: WorkingMemoryLease,
 }
 
 /// A feature whose geometry is a GeometryCollection of polygons alone, rewritten as one MultiPolygon.
@@ -106,15 +110,20 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     let assets = params.assets;
     let mercator = params.mercator;
     let mut canvas: Vec<Vec<f64>> = Vec::new();
+    let mut canvas_bands = 0usize;
     let mut descriptions: Vec<String> = Vec::new();
     let mut program: Option<Program> = None;
     let mut program_bands = 0;
     let mut whole = false;
     let mut used: Vec<String> = Vec::new();
     let (mut width, mut height, mut bounds) = (0usize, 0usize, params.bbox);
-    let mut fold: Option<Fold<f64>> = None;
+    let mut fold: Option<FoldStep<f64>> = None;
+    let mut work_lease = WorkingMemoryLease::inert();
+    let mut retained_bytes = 0u64;
+    let mut taken = 0usize;
     let scene_count = scenes.len();
     let pad = params.algorithm.map_or(0, BandAlgorithm::buffer);
+    let site = WorkingMemorySite::StatisticsPolygonPlanes;
 
     for (name, hrefs) in scenes {
         let mut cogs = Vec::with_capacity(hrefs.len());
@@ -158,6 +167,11 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 _ => params.reproject,
             };
             let all = usize::from(cog.index.full_res().samples_per_pixel);
+            let read_elem = if cog.index.full_res().sample_type.needs_f64() && !params.unscale { 8 } else { 4 };
+            let pre_est = checked_working_bytes(&[all, size.0, size.1, read_elem])
+                .and_then(|r| r.checked_add(checked_working_bytes(&[planes.len().saturating_add(all), width, height, 8])?))
+                .and_then(|s| s.checked_add(retained_bytes));
+            resize_lease_checked(&tiler.working_mem, &mut work_lease, site, pre_est)?;
             let path = match &asset.indexes {
                 Some(indexes) if asset.expression.is_none() && indexes.len() != all => WarpPath::Blocks,
                 _ => WarpPath::Direct,
@@ -281,7 +295,23 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         let scene_whole = !params.unscale
             && assets.iter().all(|a| a.expression.is_none())
             && scene_dtype_rule.is_all_integer();
-        if canvas.is_empty() {
+        let scene_peak = |scenes_taken: usize, n_planes: usize, n_canvas: usize, has_prog: bool| -> Option<u64> {
+            let n_px = width.checked_mul(height)?;
+            let mut total = checked_working_bytes(&[n_planes, n_px, 8])?;
+            if let Some(method) = params.selection {
+                total = total
+                    .checked_add(Fold::<f64>::working_bytes(method, n_canvas, n_px) as u64)?
+                    .checked_add(Fold::<f64>::held_bytes(method, scenes_taken.max(1), n_canvas, n_px) as u64)?;
+            } else {
+                total = total.checked_add(checked_working_bytes(&[n_canvas, n_px, 8])?)?;
+            }
+            if has_prog {
+                let score_n = usize::from(params.selection.is_some_and(Selection::accepts_quality_expr)) * n_planes;
+                total = total.checked_add(checked_working_bytes(&[n_canvas.checked_add(score_n)?, n_px, 8])?)?;
+            }
+            Some(total)
+        };
+        if canvas_bands == 0 {
             if let Some(expression) = params.expression {
                 let parsed = Program::parse(expression, planes.len()).map_err(TilerError::BadRequest)?;
                 program_bands = planes.len();
@@ -296,20 +326,35 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                     "{bands} bands at {width}x{height} pixels are too many to hold; pass max_size, or width and height"
                 )));
             }
-            canvas = vec![vec![f64::NAN; width * height]; descriptions.len()];
+            canvas_bands = descriptions.len();
             whole = scene_whole;
             if let Some(method) = params.selection {
-                if method.by_last_band() && canvas.len() < 2 {
+                if method.by_last_band() && canvas_bands < 2 {
                     return Err(TilerError::BadRequest(
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
+                if Fold::<f64>::held_bytes(method, scene_count, canvas_bands, width * height) > MAX_HELD_BYTES {
+                    return Err(TilerError::BadRequest(format!(
+                        "{scene_count} items are too many for pixel_selection={} at this size; narrow the search, lower items_limit or pass max_size",
+                        method.name()
+                    )));
+                }
+                check_working_bytes(Fold::<f64>::working_bytes(method, canvas_bands, width * height))?;
+            }
+            resize_lease_checked(
+                &tiler.working_mem,
+                &mut work_lease,
+                site,
+                scene_peak(1, planes.len(), canvas_bands, program.is_some()),
+            )?;
+            if let Some(method) = params.selection {
                 let new = if program.is_some() && method.accepts_quality_expr() {
                     fold_within_limits_with_score_bands::<f64>(
                         method,
                         params.quality_expr,
                         scene_count,
-                        canvas.len(),
+                        canvas_bands,
                         program_bands,
                         width * height,
                         false,
@@ -319,12 +364,23 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         method,
                         params.quality_expr,
                         scene_count,
-                        canvas.len(),
+                        canvas_bands,
                         width * height,
                         false,
                     )?
                 };
-                fold = Some(new.absent_as(params.nodata.map_or(0.0, f64::from)));
+                let absent = cogs.last().map_or_else(
+                    || params.nodata.unwrap_or(0.0),
+                    |c| scene_absent_f64(params.nodata, c),
+                );
+                let first_st = scene_dtype_rule.resolve().unwrap_or(SampleType::Float64);
+                fold = Some(FoldStep::Continue(OpenFold::new(
+                    new.absent_as(absent),
+                    first_st,
+                    scene_dtype_rule,
+                )));
+            } else {
+                canvas = vec![vec![f64::NAN; width * height]; canvas_bands];
             }
         } else {
             whole &= scene_whole;
@@ -334,6 +390,26 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 "the items under the feature do not have the same number of bands".into(),
             ));
         }
+        if program.is_none() && planes.len() != canvas_bands {
+            return Err(TilerError::BadRequest(
+                "the items under the feature do not have the same number of bands".into(),
+            ));
+        }
+        taken += 1;
+        if taken > 1 && params.selection.is_some() {
+            resize_lease_checked(
+                &tiler.working_mem,
+                &mut work_lease,
+                site,
+                scene_peak(taken, planes.len(), canvas_bands, program.is_some()),
+            )?;
+        }
+        retained_bytes = if let Some(method) = params.selection {
+            (Fold::<f64>::working_bytes(method, canvas_bands, width * height) as u64)
+                .saturating_add(Fold::<f64>::held_bytes(method, taken, canvas_bands, width * height) as u64)
+        } else {
+            checked_working_bytes(&[canvas_bands, width, height, 8]).unwrap_or(u64::MAX)
+        };
         let scene_integer = program.as_ref().is_none_or(|p| p.kind() == Kind::Whole) && scene_whole;
         let score_planes_opt: Option<Vec<f64>> =
             if program.is_some() && params.selection.is_some_and(Selection::accepts_quality_expr) {
@@ -350,7 +426,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         let bands: Vec<Vec<f64>> = match &program {
             Some(program) => {
                 let mut bands = if fold.is_some() {
-                    vec![vec![f64::NAN; width * height]; canvas.len()]
+                    vec![vec![f64::NAN; width * height]; canvas_bands]
                 } else {
                     canvas.clone()
                 };
@@ -377,26 +453,24 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 }
                 bands
             }
-            None => {
-                if planes.len() != canvas.len() {
-                    return Err(TilerError::BadRequest(
-                        "the items under the feature do not have the same number of bands".into(),
-                    ));
-                }
-                planes
-            }
+            None => planes,
         };
-        if let Some(fold) = &mut fold {
+        if let Some(FoldStep::Continue(open)) = fold.take() {
             let values = bands
                 .iter()
                 .flatten()
                 .map(|v| if v.is_finite() { *v } else { f64::NAN });
-            if let Some(ref score_flat) = score_planes_opt {
-                fold.add_with_score_planes(values, score_flat, scene_integer);
+            let step = if let Some(ref score_flat) = score_planes_opt {
+                open.push_scene_with_score_planes(values, score_flat, scene_dtype_rule, scene_integer)
             } else {
-                fold.add(values, scene_integer);
-            }
+                open.push_scene(values, scene_dtype_rule, scene_integer)
+            };
+            let done = step.is_done();
+            fold = Some(step);
             used.push(name);
+            if done {
+                break;
+            }
             continue;
         }
         for (band, plane) in canvas.iter_mut().zip(&bands) {
@@ -411,16 +485,28 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             break;
         }
     }
-    if canvas.is_empty() {
+    if canvas_bands == 0 {
         return Ok(None);
     }
-    if let Some(selected) = fold.and_then(Fold::finish) {
+    if let Some(selected) = fold.and_then(|s| s.into_closed().into_parts().0.finish()) {
         let bools = program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
         let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
         canvas = selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect();
         descriptions.truncate(selected.bands);
+    } else if canvas.is_empty() {
+        canvas = vec![vec![f64::NAN; width * height]; canvas_bands];
     }
     if let Some(algorithm) = params.algorithm {
+        let alg_est = checked_working_bytes(&[canvas.len().saturating_add(4), width, height, 8])
+            .and_then(|b| {
+                let mask_b = if algorithm.looks_around() && pad == 0 {
+                    checked_working_bytes(&[width, height, 4])?
+                } else {
+                    0
+                };
+                b.checked_add(mask_b)
+            });
+        resize_lease_checked(&tiler.working_mem, &mut work_lease, site, alg_est)?;
         let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
         let raw_pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
         let alg_pixel = if !mercator {
@@ -458,6 +544,10 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         }
     }
 
+    let reduce_est = checked_working_bytes(&[canvas.len(), width, height, 8])
+        .and_then(|c| c.checked_add(checked_working_bytes(&[width, height, 40])?));
+    resize_lease_checked(&tiler.working_mem, &mut work_lease, site, reduce_est)?;
+
     Ok(Some(StatsPlanes {
         canvas,
         descriptions,
@@ -465,6 +555,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         height,
         bounds,
         used,
+        _work_lease: work_lease,
     }))
 }
 
@@ -773,5 +864,182 @@ mod tests {
                 &res.canvas[0][..4]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904() {
+        use std::sync::Arc;
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let mut scenes = Vec::new();
+        for i in 0..8usize {
+            let url = format!("mem://pg_wm_{i}.tif");
+            store.insert(
+                url.clone(),
+                GeoTiffBuilder::new(8, 8)
+                    .bounds(bbox)
+                    .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| (i + 1) as f64),
+            );
+            scenes.push((format!("s{i}"), vec![url]));
+        }
+        let (poly, _) = PolygonMask::from_geojson(&json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        }))
+        .unwrap();
+        let asset = AssetSpec { name: "data".into(), indexes: None, expression: None };
+        let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
+        let make_params = |selection| StatsPlanesParams {
+            assets: std::slice::from_ref(&asset),
+            asset_as_band: false,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            selection,
+            quality_expr: None,
+            // 512x512 f64 plane = 2 MiB; final reduce_est = 2 + 10 = 12 MiB.
+            size: PartSize::Query { max_size: None, width: Some(512), height: Some(512) },
+            bbox,
+            mercator: false,
+            expression: None,
+            single: false,
+            algorithm: None,
+            unscale: false,
+            nodata: None,
+            cover_scale: 1,
+        };
+
+        // 1. Oversized (10 MiB budget < 12 MiB final reduce_est) -> WorkError::TooLarge, lease released.
+        let tight = Arc::new(WorkingMemoryBudget::new(10 * 1024 * 1024));
+        let t1 = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&tight));
+        let err = compute_feature_stats_planes(&t1, scenes[..1].to_vec(), &poly, &make_params(None), dummy_burn)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::Work(WorkError::TooLarge { .. })), "got {err:?}");
+        assert_eq!(tight.snapshot().live_bytes, 0);
+
+        // 2. Contended (20 MiB budget with 10 MiB held -> 10 MiB free < 12 MiB) -> WorkError::Busy.
+        let shared = Arc::new(WorkingMemoryBudget::new(20 * 1024 * 1024));
+        let t2 = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
+        let held = shared.try_acquire(10 * 1024 * 1024).unwrap();
+        let err_busy = compute_feature_stats_planes(&t2, scenes[..1].to_vec(), &poly, &make_params(None), dummy_burn)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_busy, TilerError::Work(WorkError::Busy { .. })), "got {err_busy:?}");
+        drop(held);
+        assert_eq!(shared.snapshot().live_bytes, 0);
+
+        // 3. Median growth across 8 scenes (scene 2 + held 16 = 18 MiB) exceeds 14 MiB
+        //    budget that fits 1 scene (12 MiB), while 24 MiB budget succeeds and holds lease until drop.
+        let mid = Arc::new(WorkingMemoryBudget::new(14 * 1024 * 1024));
+        let t_mid = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&mid));
+        let one = compute_feature_stats_planes(&t_mid, scenes[..1].to_vec(), &poly, &make_params(Some(Selection::Median)), dummy_burn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid.snapshot().live_bytes, 12 * 1024 * 1024);
+        drop(one);
+        assert_eq!(mid.snapshot().live_bytes, 0);
+
+        let err_grow = compute_feature_stats_planes(&t_mid, scenes.clone(), &poly, &make_params(Some(Selection::Median)), dummy_burn)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_grow, TilerError::Work(WorkError::TooLarge { .. })), "got {err_grow:?}");
+        assert_eq!(mid.snapshot().live_bytes, 0);
+
+        let big = Arc::new(WorkingMemoryBudget::new(24 * 1024 * 1024));
+        let t_big = TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&big));
+        let all = compute_feature_stats_planes(&t_big, scenes, &poly, &make_params(Some(Selection::Median)), dummy_burn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((all.canvas[0][0] - 4.5).abs() < 1e-6);
+        assert_eq!(big.snapshot().live_bytes, 12 * 1024 * 1024);
+        drop(all);
+        assert_eq!(big.snapshot().live_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
+        use cogzilla_io::MemoryByteStore;
+
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        for (uri, nd, val) in [
+            ("mem://s_front.tif", None, 11.0),
+            ("mem://sa_data.tif", Some(0.0), 100.0),
+            ("mem://sa_qual.tif", Some(-9999.0), -9999.0),
+            ("mem://sb_data.tif", Some(0.0), 42.0),
+            ("mem://sb_qual.tif", Some(-9999.0), -5.0),
+        ] {
+            store.insert(
+                uri.to_string(),
+                GeoTiffBuilder::new(4, 4).bounds(bbox).nodata(nd).build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| val),
+            );
+        }
+        let tiler = TilerContext::new(store, 0);
+        let (poly, _) = PolygonMask::from_geojson(&json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        }))
+        .unwrap();
+        let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
+        let make_params = |assets, selection| StatsPlanesParams {
+            assets,
+            asset_as_band: false,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            selection: Some(selection),
+            quality_expr: None,
+            size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+            bbox,
+            mercator: false,
+            expression: None,
+            single: false,
+            algorithm: None,
+            unscale: false,
+            nodata: None,
+            cover_scale: 1,
+        };
+
+        // 1. Explicit Selection::First breaks before opening missing rear scene.
+        let one_asset = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+        let res = compute_feature_stats_planes(
+            &tiler,
+            vec![
+                ("s0".into(), vec!["mem://s_front.tif".into()]),
+                ("s1".into(), vec!["mem://never_opened_rear.tif".into()]),
+            ],
+            &poly,
+            &make_params(&one_asset, Selection::First),
+            dummy_burn,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.used, vec!["s0"]);
+        assert!(res.canvas[0].iter().all(|&v| (v - 11.0).abs() < 1e-4));
+
+        // 2. LastBandHigh seeds absent_as from trailing quality asset nodata (-9999 < -5 -> 42.0 wins).
+        let two_assets = [
+            AssetSpec { name: "data".into(), indexes: None, expression: None },
+            AssetSpec { name: "qual".into(), indexes: None, expression: None },
+        ];
+        let res_abs = compute_feature_stats_planes(
+            &tiler,
+            vec![
+                ("a".into(), vec!["mem://sa_data.tif".into(), "mem://sa_qual.tif".into()]),
+                ("b".into(), vec!["mem://sb_data.tif".into(), "mem://sb_qual.tif".into()]),
+            ],
+            &poly,
+            &make_params(&two_assets, Selection::LastBandHigh),
+            dummy_burn,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(res_abs.canvas[0].iter().all(|&v| (v - 42.0).abs() < 1e-4), "got {:?}", &res_abs.canvas[0][..4]);
     }
 }

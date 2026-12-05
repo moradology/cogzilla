@@ -22,6 +22,33 @@ pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct RefsGeneration(pub u64);
 
+/// Decoded native-endian N-D chunk payload paired with an optional source revision validator
+/// (e.g. shard object `ETag` / `Last-Modified` / `fs:` stamp).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedChunkEntry {
+    pub payload: Vec<u8>,
+    pub validator: Option<String>,
+}
+
+impl ValidatedChunkEntry {
+    pub fn new(payload: Vec<u8>, validator: Option<String>) -> Self {
+        Self { payload, validator }
+    }
+
+    pub fn unvalidated(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            validator: None,
+        }
+    }
+
+    /// Byte weight used for decoded-chunk cache accounting.
+    pub fn byte_len(&self) -> u64 {
+        (self.payload.len() as u64)
+            .saturating_add(self.validator.as_ref().map_or(0, |v| v.len() as u64))
+    }
+}
+
 /// Composable token pinning decoded-chunk cache lookups and publications to both the backing
 /// cache clear epoch and any mutable virtual reference generation.
 ///
@@ -132,6 +159,43 @@ pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
         || trimmed.starts_with("/vsis3/")
         || trimmed.starts_with("/vsigs/")
         || trimmed.starts_with("/vsiaz/"))
+}
+
+/// Return `offset + len`, or the `range {offset}+{len} overflows u64` I/O error for `key`.
+pub(crate) fn checked_range_end(key: &str, offset: u64, len: u64) -> Result<u64, ZarrError> {
+    offset.checked_add(len).ok_or_else(|| ZarrError::Io {
+        key: key.to_string(),
+        message: format!("range {offset}+{len} overflows u64"),
+    })
+}
+
+/// Convert `(offset, len)` ranges into half-open `(offset, end)` spans, rejecting `u64` overflow.
+fn checked_spans(key: &str, ranges: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, ZarrError> {
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(offset, len) in ranges {
+        spans.push((offset, checked_range_end(key, offset, len)?));
+    }
+    Ok(spans)
+}
+
+/// Fetch `spans` with bounded concurrency, returning results in span order.
+async fn fetch_spans_buffered<'a, F>(
+    spans: Vec<(u64, u64)>,
+    fetch: F,
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError>
+where
+    F: FnMut((u64, u64)) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>,
+{
+    const DEFAULT_RANGE_CONCURRENCY: usize = 4;
+    let len = spans.len();
+    let mut results = stream::iter(spans)
+        .map(fetch)
+        .buffered(DEFAULT_RANGE_CONCURRENCY);
+    let mut out = Vec::with_capacity(len);
+    while let Some(res) = results.next().await {
+        out.push(res?);
+    }
+    Ok(out)
 }
 
 /// Normalize a local path or `file://` URI into a plain OS path string.
@@ -311,25 +375,8 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         Box::pin(async move {
-            use futures_util::stream::{self, StreamExt};
-
-            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
-            let mut spans = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {offset}+{len} overflows u64"),
-                })?;
-                spans.push((offset, end));
-            }
-            let mut results = stream::iter(spans)
-                .map(|(offset, end)| self.get_range(key, offset, end))
-                .buffered(DEFAULT_RANGE_CONCURRENCY);
-            let mut out = Vec::with_capacity(ranges.len());
-            while let Some(res) = results.next().await {
-                out.push(res?);
-            }
-            Ok(out)
+            let spans = checked_spans(key, ranges)?;
+            fetch_spans_buffered(spans, |(offset, end)| self.get_range(key, offset, end)).await
         })
     }
 
@@ -347,25 +394,11 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             return self.get_ranges_for_key(key, ranges);
         };
         Box::pin(async move {
-            use futures_util::stream::{self, StreamExt};
-
-            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
-            let mut spans = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {offset}+{len} overflows u64"),
-                })?;
-                spans.push((offset, end));
-            }
-            let mut results = stream::iter(spans)
-                .map(|(offset, end)| self.get_range_validated(key, offset, end, Some(val)))
-                .buffered(DEFAULT_RANGE_CONCURRENCY);
-            let mut out = Vec::with_capacity(ranges.len());
-            while let Some(res) = results.next().await {
-                out.push(res?);
-            }
-            Ok(out)
+            let spans = checked_spans(key, ranges)?;
+            fetch_spans_buffered(spans, |(offset, end)| {
+                self.get_range_validated(key, offset, end, Some(val))
+            })
+            .await
         })
     }
 
@@ -418,42 +451,39 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         DecodedChunkToken::default()
     }
 
-    /// Look up already-decoded native-endian N-D chunk bytes pinned to `token` (obtained from
+    /// Look up an already-decoded native-endian N-D chunk entry pinned to `token` (obtained from
     /// [`Self::decoded_chunk_token`] on this store handle).
     ///
-    /// Entries are treated as opaque byte buffers by the store: readers may append private
-    /// metadata trailers under their own cache-key namespaces (e.g. `#sharded/...` appends a
-    /// shard revision validator trailer). Returns `None` on miss, stale token, or when
-    /// decoded-chunk caching is disabled.
+    /// Returns `None` on miss, stale token, or when decoded-chunk caching is disabled.
     fn get_decoded_chunk_at(
         &self,
         _key: &str,
         _token: DecodedChunkToken,
-    ) -> Option<Arc<Vec<u8>>> {
+    ) -> Option<Arc<ValidatedChunkEntry>> {
         None
     }
 
-    /// Cache decoded native-endian N-D chunk bytes pinned to `token` (obtained from
+    /// Cache a decoded native-endian N-D chunk entry pinned to `token` (obtained from
     /// [`Self::decoded_chunk_token`] on this store handle). Implementations must skip publication
     /// if the store's current clear epoch or reference generation no longer matches `token`.
     fn put_decoded_chunk_at(
         &self,
         _key: &str,
         _token: DecodedChunkToken,
-        _bytes: Arc<Vec<u8>>,
+        _entry: Arc<ValidatedChunkEntry>,
     ) {
     }
 
     /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
     /// [`Self::get_decoded_chunk_at`].
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<ValidatedChunkEntry>> {
         self.get_decoded_chunk_at(key, self.decoded_chunk_token())
     }
 
     /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
     /// [`Self::put_decoded_chunk_at`].
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        self.put_decoded_chunk_at(key, self.decoded_chunk_token(), bytes);
+    fn put_decoded_chunk(&self, key: &str, entry: Arc<ValidatedChunkEntry>) {
+        self.put_decoded_chunk_at(key, self.decoded_chunk_token(), entry);
     }
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.

@@ -27,6 +27,9 @@ use crate::wgpu_util::{
     IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
     safe_unmap, with_error_scopes,
 };
+pub(crate) use cogzilla_raster::coord_scale::{
+    exact_coord_scale, gdal_kernel_scale, grid_coord_scale, separable_coord_scale,
+};
 use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
@@ -324,7 +327,7 @@ impl OwnedCoordPlan {
             return false;
         }
         let is_unit =
-            |(sx, sy): (f32, f32)| (snap_widened_scale(sx), snap_widened_scale(sy)) == (1.0, 1.0);
+            |(sx, sy): (f32, f32)| (gdal_kernel_scale(sx), gdal_kernel_scale(sy)) == (1.0, 1.0);
         match self {
             Self::Separable1D { u, v } => {
                 if v.len() != dst_h {
@@ -430,89 +433,13 @@ type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 /// back to the CPU widened sampler instead of silently clamping on the GPU.
 pub const MAX_GPU_WIDENED_SCALE: f32 = 4.0;
 
-/// Snap near-integer downsampling scale factors to their exact integer (matching `gdal_kernel_scale`
-/// / WGSL shader widening) and clamp upsampling or non-finite scales to `1.0`.
-#[inline]
-pub(crate) fn snap_widened_scale(s: f32) -> f32 {
-    if !s.is_finite() || s <= 1.0 {
-        return 1.0;
-    }
-    let r = s.round();
-    if (s - r).abs() < 0.05 { r } else { s }
-}
-
-/// Canonical separable coordinate scale estimator (mirrors `cogzilla_kernel::separable_coord_scale`).
-#[inline]
-pub(crate) fn separable_coord_scale(u: &[f32], v: &[f32]) -> (f32, f32) {
-    let span = |c: &[f32]| match (c.first(), c.last()) {
-        (Some(a), Some(b)) => (b - a).abs() / (c.len().saturating_sub(1)).max(1) as f32,
-        _ => 1.0,
-    };
-    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
-    (usable(span(u)), usable(span(v)))
-}
-
-/// Canonical 17x17 Grid2D coordinate scale estimator (mirrors `cogzilla_kernel::grid_coord_scale`
-/// using integer cell-step `(dst / 16).max(1)` so GPU and CPU tiler gate agree).
-#[inline]
-fn grid_coord_scale(grid_u: &[f32], grid_v: &[f32], dst_w: usize, dst_h: usize) -> (f32, f32) {
-    let i00 = 8 * 17 + 8;
-    let i10 = i00 + 1;
-    let i01 = 9 * 17 + 8;
-    let cell_x = (dst_w / 16).max(1) as f32;
-    let cell_y = (dst_h / 16).max(1) as f32;
-    let sx = (grid_u[i10] - grid_u[i00]).hypot(grid_v[i10] - grid_v[i00]) / cell_x;
-    let sy = (grid_u[i01] - grid_u[i00]).hypot(grid_v[i01] - grid_v[i00]) / cell_y;
-    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
-    (usable(sx), usable(sy))
-}
-
-/// Canonical dense Exact2D coordinate scale estimator (mirrors `cogzilla_kernel::exact_coord_scale`:
-/// centre first, then coarse 16-step scan, then full scan for the first finite non-degenerate step).
-fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32) {
-    if w <= 1 || h <= 1 || u.len() < w * h || v.len() < w * h {
-        return (1.0, 1.0);
-    }
-    let probe = |py: usize, px: usize| -> Option<(f32, f32)> {
-        let i00 = py * w + px;
-        let i10 = i00 + 1;
-        let i01 = (py + 1) * w + px;
-        let sx = (u[i10] - u[i00]).hypot(v[i10] - v[i00]);
-        let sy = (u[i01] - u[i00]).hypot(v[i01] - v[i00]);
-        if sx.is_finite() && sx > 1e-4 && sy.is_finite() && sy > 1e-4 {
-            Some((sx, sy))
-        } else {
-            None
-        }
-    };
-    if let Some(s) = probe((h / 2).min(h - 2), (w / 2).min(w - 2)) {
-        return s;
-    }
-    let (step_y, step_x) = ((h / 16).max(1), (w / 16).max(1));
-    for py in (0..h - 1).step_by(step_y) {
-        for px in (0..w - 1).step_by(step_x) {
-            if let Some(s) = probe(py, px) {
-                return s;
-            }
-        }
-    }
-    for py in 0..h - 1 {
-        for px in 0..w - 1 {
-            if let Some(s) = probe(py, px) {
-                return s;
-            }
-        }
-    }
-    (1.0, 1.0)
-}
-
 impl OwnedCoordPlan {
     /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`, or `None`
     /// when either axis exceeds [`MAX_GPU_WIDENED_SCALE`] (declining GPU dispatch so callers fall
     /// back to CPU instead of silently clamping in WGSL).
     /// Returns `Some((1.0, 1.0))` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
-    /// Matches `cogzilla_kernel::{separable,grid,exact}_coord_scale` so GPU shader widening agrees
-    /// with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
+    /// Uses the same `cogzilla_raster::coord_scale` estimators as the CPU kernel, so GPU shader
+    /// widening agrees with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
     pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> Option<(f32, f32)> {
         if matches!(mode, GpuColormapMode::Nearest) {
             return Some((1.0, 1.0));
@@ -559,7 +486,7 @@ impl OwnedCoordPlan {
                 }
             }
         };
-        let (sx, sy) = (snap_widened_scale(sx), snap_widened_scale(sy));
+        let (sx, sy) = (gdal_kernel_scale(sx), gdal_kernel_scale(sy));
         if sx > MAX_GPU_WIDENED_SCALE || sy > MAX_GPU_WIDENED_SCALE {
             return None;
         }
@@ -5908,7 +5835,7 @@ mod tests {
         assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), Some((4.0, 2.0)));
 
         // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
-        // recover the true 2.0x downsampling scale (matching `cogzilla_kernel::exact_coord_scale`).
+        // recover the true 2.0x downsampling scale (as `cogzilla_raster::coord_scale::exact_coord_scale` does for the CPU).
         let (w, h) = (8usize, 8usize);
         let mut u = vec![0.0f32; w * h];
         let mut v = vec![0.0f32; w * h];
