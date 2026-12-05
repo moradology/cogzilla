@@ -163,6 +163,21 @@ pub struct TileRequest {
     pub unscale: bool,
 }
 
+impl TileRequest {
+    /// Borrow this request as a [`TileDispatch`] rendering with `style`.
+    #[inline]
+    pub(crate) fn dispatch<'a>(&self, style: &'a crate::plan::RenderStyle) -> TileDispatch<'a> {
+        TileDispatch {
+            tile: self.tile,
+            tile_size: self.tile_size,
+            style,
+            resample: self.resample,
+            format: self.format,
+            unscale: self.unscale,
+        }
+    }
+}
+
 /// Zero-copy internal XYZ tile dispatch parameters operating directly on [`crate::plan::RenderStyle`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TileDispatch<'a> {

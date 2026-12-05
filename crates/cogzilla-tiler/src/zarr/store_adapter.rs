@@ -104,27 +104,7 @@ pub trait ZarrByteStore: ByteStore {
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
-        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
-            .iter()
-            .enumerate()
-            .map(|(slot, &(offset, len))| {
-                if offset.checked_add(len).is_none() {
-                    return Err(IoError::InvalidUri(format!(
-                        "byte range {offset}+{len} overflows u64 for {}",
-                        cogzilla_io::redact_http_url(&uri_owned)
-                    )));
-                }
-                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
-                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-                    actual: Some(len),
-                })?;
-                Ok(TileByteReq {
-                    slot,
-                    offset,
-                    len: len32,
-                })
-            })
-            .collect();
+        let reqs_res = tile_byte_reqs(&uri_owned, ranges);
         async move {
             let reqs = reqs_res?;
             store.get_ranges(&uri_owned, &reqs, 16).await
@@ -144,27 +124,7 @@ pub trait ZarrByteStore: ByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
-            .iter()
-            .enumerate()
-            .map(|(slot, &(offset, len))| {
-                if offset.checked_add(len).is_none() {
-                    return Err(IoError::InvalidUri(format!(
-                        "byte range {offset}+{len} overflows u64 for {}",
-                        cogzilla_io::redact_http_url(&uri_owned)
-                    )));
-                }
-                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
-                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-                    actual: Some(len),
-                })?;
-                Ok(TileByteReq {
-                    slot,
-                    offset,
-                    len: len32,
-                })
-            })
-            .collect();
+        let reqs_res = tile_byte_reqs(&uri_owned, ranges);
         async move {
             let reqs = reqs_res?;
             store
@@ -250,6 +210,31 @@ pub trait ZarrByteStore: ByteStore {
             Ok(resp.bytes)
         }
     }
+}
+
+/// Build `TileByteReq`s from `(offset, len)` ranges, rejecting `u64` overflow and `len > u32::MAX`.
+fn tile_byte_reqs(uri: &str, ranges: &[(u64, u64)]) -> Result<Vec<TileByteReq>, IoError> {
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(slot, &(offset, len))| {
+            if offset.checked_add(len).is_none() {
+                return Err(IoError::InvalidUri(format!(
+                    "byte range {offset}+{len} overflows u64 for {}",
+                    cogzilla_io::redact_http_url(uri)
+                )));
+            }
+            let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
+                limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                actual: Some(len),
+            })?;
+            Ok(TileByteReq {
+                slot,
+                offset,
+                len: len32,
+            })
+        })
+        .collect()
 }
 
 impl ZarrByteStore for MemoryByteStore {}

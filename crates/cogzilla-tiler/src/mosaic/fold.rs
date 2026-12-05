@@ -6,7 +6,7 @@
 //! `Selection::First` hits 100% pixel coverage), no further scenes can be pushed into the fold,
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
@@ -971,28 +971,8 @@ pub(crate) fn resolve_f64_npy_sample_type(
     }
 }
 
-/// Pack a slice of `f64` values as little-endian bytes.
-#[allow(dead_code)]
-pub(crate) fn f64_slice_to_le_bytes(values: &[f64]) -> Bytes {
-    let mut out = BytesMut::with_capacity(values.len() * 8);
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.freeze()
-}
-
-/// Pack a slice of `f32` values as little-endian bytes.
-#[allow(dead_code)]
-pub(crate) fn f32_slice_to_le_bytes(values: &[f32]) -> Bytes {
-    let mut out = BytesMut::with_capacity(values.len() * 4);
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.freeze()
-}
-
 /// Encode an `f64` CHW buffer as either `OutputFormat::NpyF64` (typed) or raw `f64` LE bytes.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_f64_raw_or_npy(
     values: &[f64],
     bands: usize,
@@ -1014,7 +994,7 @@ pub(crate) fn encode_f64_raw_or_npy(
             return_mask,
         )
     } else {
-        f64_slice_to_le_bytes(values)
+        crate::encode::f64_slice_to_le_bytes(values)
     }
 }
 
@@ -1030,7 +1010,7 @@ pub(crate) fn encode_f32_raw_or_npy(
     alpha_mask: Option<&[f32]>,
     return_mask: bool,
 ) -> Bytes {
-    let raw = f32_slice_to_le_bytes(values);
+    let raw = crate::encode::f32_slice_to_le_bytes(values);
     if matches!(fmt, OutputFormat::Npy) {
         cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(raw, bands, height, width, alpha_mask, return_mask)
     } else {

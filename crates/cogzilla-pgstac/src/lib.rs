@@ -1280,19 +1280,8 @@ impl PgStac {
     /// One item's full JSON, as pgSTAC's `get_item` returns it, or `None` when the collection
     /// has no item with that id.
     pub async fn get_item(&self, collection: &str, id: &str) -> Result<Option<Value>, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<Option<Value>, PgStacError> = async {
-            let stmt = client
-                .prepare_cached("SELECT get_item($1::text, $2::text)")
-                .await?;
-            let row = client.query_one(&stmt, &[&id, &collection]).await?;
-            let value: Option<Value> =
-                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-            Ok(value.filter(|v| !v.is_null()))
-        }
-        .await;
-        client.mark_clean();
-        res
+        self.query_json_opt("SELECT get_item($1::text, $2::text)", &[&id, &collection])
+            .await
     }
 
     /// [`Self::get_item`] behind the time-limited cache. Only items that exist are remembered.
@@ -1314,12 +1303,20 @@ impl PgStac {
 
     /// A collection's JSON, or `None` when pgSTAC has no collection with that id.
     pub async fn get_collection(&self, id: &str) -> Result<Option<Value>, PgStacError> {
+        self.query_json_opt("SELECT get_collection($1::text)", &[&id])
+            .await
+    }
+
+    /// The JSON in the one row `sql` answers, or `None` when it is SQL `NULL` or JSON `null`.
+    async fn query_json_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<Value>, PgStacError> {
         let mut client = self.client().await?;
         let res: Result<Option<Value>, PgStacError> = async {
-            let stmt = client
-                .prepare_cached("SELECT get_collection($1::text)")
-                .await?;
-            let row = client.query_one(&stmt, &[&id]).await?;
+            let stmt = client.prepare_cached(sql).await?;
+            let row = client.query_one(&stmt, params).await?;
             let value: Option<Value> =
                 row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
             Ok(value.filter(|v| !v.is_null()))
@@ -1327,6 +1324,19 @@ impl PgStac {
         .await;
         client.mark_clean();
         res
+    }
+
+    /// Whether `lookup` resolves to the lean lookup under this client's configured mode.
+    async fn use_lean(&self, lookup: Lookup) -> bool {
+        match lookup {
+            Lookup::Lean => true,
+            Lookup::Reference => false,
+            Lookup::Configured => match self.lean_mode {
+                LeanMode::On => true,
+                LeanMode::Off => false,
+                LeanMode::Auto => self.lean_checked().await,
+            },
+        }
     }
 
     /// Look a registered search up by its hash.
@@ -1544,16 +1554,7 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let lean = match lookup {
-            Lookup::Lean => true,
-            Lookup::Reference => false,
-            Lookup::Configured => match self.lean_mode {
-                LeanMode::On => true,
-                LeanMode::Off => false,
-                LeanMode::Auto => self.lean_checked().await,
-            },
-        };
-        if !lean {
+        if !self.use_lean(lookup).await {
             return self.items_for_search_geometry(geometry, search, limits).await;
         }
         let load = || async {
@@ -1610,16 +1611,7 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let lean = match lookup {
-            Lookup::Lean => true,
-            Lookup::Reference => false,
-            Lookup::Configured => match self.lean_mode {
-                LeanMode::On => true,
-                LeanMode::Off => false,
-                LeanMode::Auto => self.lean_checked().await,
-            },
-        };
-        if !lean {
+        if !self.use_lean(lookup).await {
             return self.items_for_geometry(geometry, search_hash, limits).await;
         }
         let load = || async {

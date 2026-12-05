@@ -385,11 +385,7 @@ pub(super) async fn handle_tile(
             mode_rs, q.buffer_explicit(), q.common.buffer, vfmt,
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-        let cache_policy = if cache_ready {
-            crate::tile_cache::CachePolicy::CacheAndCoalesce
-        } else {
-            crate::tile_cache::CachePolicy::CoalesceOnly
-        };
+        let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
         let rendered = engine
             .tile_cache
             .get_or_render_with_policy(cache_key, cache_policy, || async {
@@ -420,11 +416,7 @@ pub(super) async fn handle_tile(
         Some(pair) => pair,
         None => parse_output_format(ext_opt, q)?,
     };
-    let cache_policy = if cache_ready {
-        crate::tile_cache::CachePolicy::CacheAndCoalesce
-    } else {
-        crate::tile_cache::CachePolicy::CoalesceOnly
-    };
+    let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag_policy(cache_key, cache_policy, || async {
@@ -511,11 +503,6 @@ pub(super) async fn handle_get_contours(
     } else {
         ResampleMode::Bilinear
     };
-    let plan_mode = match mode_extract {
-        cogzilla_tiler::vector::VectorExtractMode::Contours => cogzilla_tiler::VectorExtractMode::Contours,
-        cogzilla_tiler::vector::VectorExtractMode::Isobands => cogzilla_tiler::VectorExtractMode::Isobands,
-        cogzilla_tiler::vector::VectorExtractMode::Polygonize => cogzilla_tiler::VectorExtractMode::Polygonize,
-    };
     let plan_fmt = match vfmt {
         cogzilla_tiler::vector::VectorTileFormat::GeoJson => TilerOutputFormat::GeoJson,
         cogzilla_tiler::vector::VectorTileFormat::Mvt => TilerOutputFormat::Mvt,
@@ -524,7 +511,7 @@ pub(super) async fn handle_get_contours(
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
     let plan = RenderPlan {
         style: RenderStyle::Vector {
-            band_1based: 1, math: render_spec.expr, mode: plan_mode,
+            band_1based: 1, math: render_spec.expr, mode: mode_extract,
             spec: cogzilla_tiler::ContourExtractSpec {
                 increment: contour_spec.increment as f32,
                 minz: contour_spec.minz.map(|v| v as f32),

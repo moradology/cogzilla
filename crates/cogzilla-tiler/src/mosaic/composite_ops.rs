@@ -19,12 +19,12 @@ use crate::array_type::{DtypeRule, SceneRounding, wider_type};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::encode::GEOTIFF_CONTENT_TYPE;
+use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
 use crate::error::TilerError;
 use crate::mosaic::fold::{
     FirstAccumulator, MosaicFoldState, SceneErrorTracker, any_later_scene_needs_f64,
-    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, f32_slice_to_le_bytes,
-    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
+    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    resolve_f64_npy_sample_type, scene_absent_f64,
 };
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams, default_raw_band_count,
