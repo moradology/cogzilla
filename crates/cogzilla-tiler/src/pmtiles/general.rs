@@ -6,9 +6,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
-    apply_continuous_alpha_to_rgba, eval_dem_stencil, sample_general,
-    wrap_raw_f32_as_npy_with_mask,
+    ColorFormula, ColormapName, CustomColormap, DemPlaneGrid, OutputFormat, ResampleMode,
+    apply_continuous_alpha_to_rgba, encode_terrain_plane_rgba, eval_dem_scalar_plane,
+    eval_shaded_relief_plane_rgba, sample_general, wrap_raw_f32_as_npy_with_mask,
 };
 
 use crate::cog::BandRequest;
@@ -121,10 +121,17 @@ pub fn render_pmtiles_general_terrain(
                         sample_at(px as isize - halo as isize, py as isize - halo as isize);
                 }
             }
+            let d_m = pixel_size_m.max(1e-9);
+            let grid = DemPlaneGrid {
+                w,
+                h,
+                halo,
+                dx_m: d_m,
+                dy_m: d_m,
+            };
             if resolved.is_colorized_rgba() {
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 let lut_rgb = &colormap.lut().rgb;
-                let mut rgba = vec![0u8; w * h * 4];
                 let sr_style = cogzilla_kernel::ShadedReliefStyle {
                     min_val: rescale.0,
                     inv_range: inv,
@@ -132,45 +139,7 @@ pub fn render_pmtiles_general_terrain(
                     custom: custom_cmap,
                     alg: resolved,
                 };
-                if resolved.uses_horizon_lighting() {
-                    let all_fin = padded.iter().all(|v| v.is_finite());
-                    let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                        &padded,
-                        cogzilla_kernel::HorizonPlaneGrid {
-                            w,
-                            h,
-                            halo,
-                            dx_m: pixel_size_m,
-                            dy_m: pixel_size_m,
-                        },
-                        sr_style,
-                        all_fin,
-                    );
-                    for (i, px_rgba) in h_rgba.into_iter().enumerate() {
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
-                    }
-                } else {
-                    for py in 0..h {
-                        let r0 = (py + halo - 1) * pad_w;
-                        let r1 = (py + halo) * pad_w;
-                        let r2 = (py + halo + 1) * pad_w;
-                        for px in 0..w {
-                            let c = px + halo;
-                            let px_rgba = cogzilla_kernel::eval_shaded_relief_pixel(
-                                [
-                                    padded[r0 + c],
-                                    padded[r1 + c - 1],
-                                    padded[r1 + c],
-                                    padded[r1 + c + 1],
-                                    padded[r2 + c],
-                                ],
-                                sr_style,
-                            );
-                            let i = py * w + px;
-                            rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
-                        }
-                    }
-                }
+                let mut rgba = eval_shaded_relief_plane_rgba(&padded, grid, sr_style);
                 if let Some(cf) = color_formula {
                     cf.apply_buffer_in_place(&mut rgba, 4);
                 }
@@ -195,47 +164,8 @@ pub fn render_pmtiles_general_terrain(
                     ));
                 }
                 return Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask));
-            } else if let cogzilla_raster::DemAlgorithm::Tpi {
-                radius, normalize, ..
-            } = resolved
-                && radius > 1
-            {
-                let mut plane = cogzilla_kernel::eval_tpi_windowed(&padded, w, h, halo);
-                if normalize {
-                    let inv_r = 1.0 / ((radius as f32) * pixel_size_m.max(1e-9));
-                    for v in &mut plane {
-                        *v *= inv_r;
-                    }
-                }
-                out_plane = plane;
-            } else if resolved.is_horizon() {
-                out_plane = cogzilla_kernel::eval_horizon_plane(
-                    &padded,
-                    w,
-                    h,
-                    halo,
-                    pixel_size_m,
-                    pixel_size_m,
-                    resolved,
-                );
-            } else {
-                let inv_d = 1.0 / pixel_size_m.max(1e-9);
-                for py in 0..h {
-                    let r0 = (py + halo - 1) * pad_w;
-                    let r1 = (py + halo) * pad_w;
-                    let r2 = (py + halo + 1) * pad_w;
-                    for px in 0..w {
-                        let stencil = cogzilla_kernel::DemStencil3x3::from_ring(
-                            &padded,
-                            r0,
-                            r1,
-                            r2,
-                            px + halo,
-                        );
-                        out_plane[py * w + px] = eval_dem_stencil(stencil, inv_d, inv_d, resolved);
-                    }
-                }
             }
+            out_plane = eval_dem_scalar_plane(&padded, grid, resolved);
             (*rescale, *colormap, None)
         }
         BandRequest::Terrain { algorithm, .. } => {
@@ -309,23 +239,10 @@ pub fn render_pmtiles_general_terrain(
         return Ok(Bytes::from(raw));
     }
 
-    let mut rgba = vec![0u8; w * h * 4];
-    if let Some(alg) = is_terrain_rgb_alg {
-        for (i, &val) in out_plane.iter().enumerate() {
-            if val.is_finite() {
-                let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(alg, val);
-                rgba[i * 4] = r;
-                rgba[i * 4 + 1] = g;
-                rgba[i * 4 + 2] = b;
-                rgba[i * 4 + 3] = 255;
-            }
-        }
-        // A `nodata_height` is written as data where there was no sample.
-        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
-        if fill[3] == 255 {
-            crate::encode::fill_clear_pixels(&mut rgba, fill);
-        }
+    let mut rgba = if let Some(alg) = is_terrain_rgb_alg {
+        encode_terrain_plane_rgba(&out_plane, alg)
     } else {
+        let mut rgba = vec![0u8; w * h * 4];
         let (rmin, rmax) = default_rescale;
         let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);
         if let Some(custom) = custom_cmap {
@@ -351,7 +268,8 @@ pub fn render_pmtiles_general_terrain(
                 }
             }
         }
-    }
+        rgba
+    };
     if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
