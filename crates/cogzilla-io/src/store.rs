@@ -1926,85 +1926,39 @@ where
     Fut: std::future::Future<Output = Result<Option<Arc<DecodedTile>>, IoError>>,
 {
     loop {
-        if let Some(outcome) = flight.take_outcome() {
+        if let Some(outcome) = cache
+            .wait_flight(&key, &flight, || {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                {
+                    crate::allowlist::is_remote_uri(uri)
+                        .then(crate::upstream_wait::track_upstream_wait)
+                }
+            })
+            .await
+        {
             return outcome.map(Some).map_err(IoError::Shared);
         }
-        let switch_to = {
-            let fut = flight.notify.notified();
-            let mut fut = std::pin::pin!(fut);
-            fut.as_mut().enable();
-            if let Some(outcome) = flight.take_outcome() {
-                return outcome.map(Some).map_err(IoError::Shared);
+        match cache.peek_state(&key) {
+            Some(Ok(hit)) => {
+                if let Some(Err(err)) = flight.take_outcome() {
+                    return Err(IoError::Shared(err));
+                }
+                return Ok(Some(hit));
             }
-            match cache.peek_state(&key) {
-                Some(Ok(hit)) => {
-                    if let Some(Err(err)) = flight.take_outcome() {
-                        return Err(IoError::Shared(err));
-                    }
-                    return Ok(Some(hit));
+            Some(Err(live_flight)) => {
+                if let Some(outcome) = flight.take_outcome() {
+                    return outcome.map(Some).map_err(IoError::Shared);
                 }
-                Some(Err(live_flight)) => {
-                    if !Arc::ptr_eq(&flight, &live_flight) {
-                        if let Some(outcome) = flight.take_outcome() {
-                            return outcome.map(Some).map_err(IoError::Shared);
-                        }
-                        Some(live_flight)
-                    } else {
-                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                        let _upstream_wait = crate::allowlist::is_remote_uri(uri)
-                            .then(crate::upstream_wait::track_upstream_wait);
-                        fut.await;
-                        None
-                    }
-                }
-                None => {
-                    if let Some(outcome) = flight.take_outcome() {
-                        return outcome.map(Some).map_err(IoError::Shared);
-                    }
-                    return on_absent().await;
-                }
+                flight = live_flight;
             }
-        };
-        if let Some(next_flight) = switch_to {
-            flight = next_flight;
+            None => {
+                if let Some(outcome) = flight.take_outcome() {
+                    return outcome.map(Some).map_err(IoError::Shared);
+                }
+                return on_absent().await;
+            }
         }
     }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct OpenFlight {
-    notify: tokio::sync::Notify,
-    outcome: std::sync::Mutex<Option<Result<Arc<OpenedCog>, Arc<IoError>>>>,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl OpenFlight {
-    fn new() -> Self {
-        Self {
-            notify: tokio::sync::Notify::new(),
-            outcome: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn take_outcome(&self) -> Option<Result<Arc<OpenedCog>, Arc<IoError>>> {
-        self.outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_outcome(&self, res: Result<Arc<OpenedCog>, Arc<IoError>>) {
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-    }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-enum OpenSlot {
-    Ready {
-        cog: Arc<OpenedCog>,
-        last_used: AtomicU64,
-    },
-    InFlight(Arc<OpenFlight>),
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2077,53 +2031,45 @@ struct ViewCacheEntry {
 /// every warm client's view and invalidating their decoded block cache IDs (#1022).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct BoundedViewCache<K: Eq + std::hash::Hash + Clone> {
-    map: DashMap<K, ViewCacheEntry, ahash::RandomState>,
-    clock: AtomicU64,
-    cap: usize,
+    map: crate::sync_map::SyncMap<K, ViewCacheEntry>,
+    budget: crate::budget::ByteBudget,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
     fn new(cap: usize) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
+            map: crate::sync_map::SyncMap::new(),
+            budget: crate::budget::ByteBudget::new(cap.max(1) as u64),
         }
     }
 
     #[inline]
     fn get(&self, key: &K) -> Option<Arc<OpenedCog>> {
-        self.map.get(key).map(|entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.value().stamp.store(ts, Ordering::Relaxed);
-            Arc::clone(&entry.value().view)
+        self.map.with_value(key, |entry| {
+            self.budget.touch_hit(&entry.stamp);
+            Arc::clone(&entry.view)
         })
     }
 
     fn get_or_insert(&self, key: K, view: Arc<OpenedCog>) -> Arc<OpenedCog> {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let mut oldest: Option<(K, u64)> = None;
-            for entry in self.map.iter() {
-                let s = entry.value().stamp.load(Ordering::Relaxed);
-                if oldest.as_ref().is_none_or(|(_, best)| s < *best) {
-                    oldest = Some((entry.key().clone(), s));
-                }
-            }
-            match oldest {
-                Some((evict_key, _)) => {
-                    self.map.remove(&evict_key);
-                }
-                None => break,
-            }
+        let ts = self.budget.touch();
+        let winner = self.map.entry_or_insert_with(
+            key,
+            || ViewCacheEntry {
+                view,
+                stamp: AtomicU64::new(ts),
+            },
+            |entry, _| {
+                entry.stamp.store(ts, Ordering::Relaxed);
+                Arc::clone(&entry.view)
+            },
+        );
+        if (self.map.len() as u64) > self.budget.max_bytes() {
+            let target = crate::budget::StampedMapEvictTarget::count_bounded(&self.map, |e| &e.stamp);
+            self.budget.evict_to_budget(&target);
         }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let entry = self.map.entry(key).or_insert_with(|| ViewCacheEntry {
-            view,
-            stamp: AtomicU64::new(ts),
-        });
-        entry.stamp.store(ts, Ordering::Relaxed);
-        Arc::clone(&entry.view)
+        winner
     }
 
     fn retain(&self, mut f: impl FnMut(&K, &Arc<OpenedCog>) -> bool) {
@@ -2149,7 +2095,8 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
 struct CogStoreInner {
     store_id: u64,
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
-    datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
+    datasets_by_uri: crate::sync_map::SyncMap<String, ViewCacheEntry>,
+    uri_flights: Arc<crate::cache::BroadcastFlight<String, OpenedCog, IoError>>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
     nodata_views: BoundedViewCache<(u64, u64, Option<i64>, Option<u64>)>,
     /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
@@ -2165,38 +2112,28 @@ impl crate::budget::EvictTarget for CogStore {
     type Key = String;
 
     fn current_usage(&self) -> Option<u64> {
-        Some(self.inner.datasets_by_uri.len() as u64)
+        Some(self.open_uri_count() as u64)
     }
 
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        self.inner
-            .datasets_by_uri
-            .iter()
-            .filter_map(|item| match item.value() {
-                OpenSlot::Ready { last_used, .. } => {
-                    Some((last_used.load(Ordering::Relaxed), item.key().clone()))
-                }
-                OpenSlot::InFlight(_) => None,
-            })
-            .collect()
+        self.uri_evict_target().candidates()
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<crate::budget::SampledCandidates<Self::Key>> {
+        self.uri_evict_target()
+            .sample_candidates(start_shard, shard_count)
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        let removed = self.inner.datasets_by_uri.remove_if(key, |_, v| {
-            matches!(v, OpenSlot::Ready { last_used, .. }
-                if last_used.load(Ordering::Relaxed) == expected_stamp)
-        });
-        // Routine LRU capacity eviction is NOT a source mutation — do not bump
-        // `invalidation_epoch` or flush tile/rescale/GPU caches for unchanged sources.
-        removed.map(|_| 1)
+        self.uri_evict_target().remove_if_cold(key, expected_stamp)
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        let removed = self
-            .inner
-            .datasets_by_uri
-            .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }));
-        removed.map(|_| 1)
+        self.uri_evict_target().remove_now(key)
     }
 }
 
@@ -2703,11 +2640,13 @@ impl CogStore {
         CogStoreBuilder::new()
     }
     fn cached_or_open_source(&self, uri: &str) -> Result<CogSource, IoError> {
-        if let Some(slot) = self.inner.datasets_by_uri.get(uri)
-            && let OpenSlot::Ready { cog, .. } = &*slot
-            && let Some(src) = &cog.source
+        if let Some(src) = self
+            .inner
+            .datasets_by_uri
+            .with_value(uri, |e| e.view.source.clone())
+            .flatten()
         {
-            return Ok(src.clone());
+            return Ok(src);
         }
         self.open_source(uri)
     }
@@ -2848,7 +2787,8 @@ impl CogStore {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
-                datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
+                datasets_by_uri: crate::sync_map::SyncMap::new(),
+                uri_flights: Arc::new(crate::cache::BroadcastFlight::new()),
                 nodata_views: BoundedViewCache::new(MAX_NODATA_VIEWS),
                 rpc_views: BoundedViewCache::new(MAX_RPC_VIEWS),
                 uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
@@ -3043,9 +2983,35 @@ impl CogStore {
         self.inner.uri_budget.touch()
     }
 
-    /// Number of currently cached opened-COG URI entries.
+    #[inline]
+    fn uri_evict_target(&self) -> crate::budget::StampedMapEvictTarget<'_, String, ViewCacheEntry> {
+        crate::budget::StampedMapEvictTarget::count_bounded(&self.inner.datasets_by_uri, |e| &e.stamp)
+    }
+
+    /// Number of currently cached opened-COG URI entries (including active opens).
     pub fn open_uri_count(&self) -> usize {
-        self.inner.datasets_by_uri.len()
+        self.inner
+            .uri_flights
+            .read_with(|flights| self.inner.datasets_by_uri.len() + flights)
+    }
+
+    #[inline]
+    fn get_ready_uri(&self, uri: &str) -> Option<Arc<OpenedCog>> {
+        self.inner.datasets_by_uri.with_value(uri, |entry| {
+            self.inner.uri_budget.touch_hit(&entry.stamp);
+            Arc::clone(&entry.view)
+        })
+    }
+
+    #[inline]
+    fn insert_ready_uri_locked(&self, uri: String, cog: Arc<OpenedCog>) {
+        self.inner.datasets_by_uri.insert(
+            uri,
+            ViewCacheEntry {
+                view: cog,
+                stamp: AtomicU64::new(self.uri_tick()),
+            },
+        );
     }
 
     fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
@@ -3085,13 +3051,9 @@ impl CogStore {
         let cog = self.open_local_cog_for_path(path.as_ref())?;
         let uri = cog.uri.clone();
         self.inner.datasets_by_name.insert(name.into(), cog.clone());
-        self.inner.datasets_by_uri.insert(
-            uri,
-            OpenSlot::Ready {
-                cog: cog.clone(),
-                last_used: AtomicU64::new(self.uri_tick()),
-            },
-        );
+        self.inner.uri_flights.replace(&uri, false, || {
+            self.insert_ready_uri_locked(uri.clone(), cog.clone());
+        });
         Ok(cog)
     }
 
@@ -3274,19 +3236,19 @@ impl CogStore {
         self.inner
             .datasets_by_name
             .insert(name.to_string(), reopened.clone());
-        self.inner.datasets_by_uri.insert(
-            uri,
-            OpenSlot::Ready {
-                cog: reopened.clone(),
-                last_used: AtomicU64::new(self.uri_tick()),
-            },
-        );
+        self.inner.uri_flights.replace(&uri, false, || {
+            self.insert_ready_uri_locked(uri.clone(), reopened.clone());
+        });
         Ok(Some(reopened))
     }
 
     fn invalidate_registered_cog(&self, cog: &OpenedCog) {
-        let _ = self.inner.datasets_by_uri.remove_if(&cog.uri, |_, slot| {
-            matches!(slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id)
+        self.inner.uri_flights.exclusive(|| {
+            let _ = self
+                .inner
+                .datasets_by_uri
+                .remove_if(&cog.uri, |_, e| e.view.id == cog.id);
+            self.record_invalidation(None);
         });
         self.inner
             .nodata_views
@@ -3294,7 +3256,6 @@ impl CogStore {
         self.inner
             .rpc_views
             .retain(|_, v| v.source_id != cog.source_id);
-        self.record_invalidation(None);
     }
 
     fn record_invalidation(&self, source: Option<InvalidatedSource>) {
@@ -3353,14 +3314,33 @@ impl CogStore {
     /// flight (existing waiters still wake from the removed `Arc<OpenFlight>`).
     pub fn invalidate_uri(&self, uri: &str, expected_id: Option<u64>) {
         let removed = match expected_id {
-            Some(id) => self
-                .inner
-                .datasets_by_uri
-                .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { cog, .. } if cog.id == id))
-                .map(|(_, slot)| slot),
-            None => self.inner.datasets_by_uri.remove(uri).map(|(_, slot)| slot),
+            Some(id) => self.inner.uri_flights.exclusive(|| {
+                let removed = self
+                    .inner
+                    .datasets_by_uri
+                    .remove_if(uri, |_, e| e.view.id == id)
+                    .map(|(_, e)| e.view);
+                if let Some(ref cog) = removed {
+                    self.record_invalidation(Some(InvalidatedSource {
+                        uri: uri.to_string(),
+                        dataset_id: cog.id,
+                        source_id: cog.source_id,
+                    }));
+                }
+                removed
+            }),
+            None => self.inner.uri_flights.replace(uri, false, || {
+                let removed = self.inner.datasets_by_uri.remove(uri).map(|(_, e)| e.view);
+                let (dataset_id, source_id) = removed.as_ref().map_or((0, 0), |c| (c.id, c.source_id));
+                self.record_invalidation(Some(InvalidatedSource {
+                    uri: uri.to_string(),
+                    dataset_id,
+                    source_id,
+                }));
+                removed
+            }),
         };
-        if let Some(OpenSlot::Ready { cog, .. }) = removed {
+        if let Some(cog) = removed {
             self.inner
                 .nodata_views
                 .retain(|_, v| v.source_id != cog.source_id);
@@ -3370,30 +3350,19 @@ impl CogStore {
             // Drop orphaned decoded & raw blocks for this old dataset id (#1224).
             self.cache.evict_dataset(cog.id);
             self.raw_cache.evict_dataset(cog.id);
-            self.record_invalidation(Some(InvalidatedSource {
-                uri: uri.to_string(),
-                dataset_id: cog.id,
-                source_id: cog.source_id,
-            }));
-        } else if expected_id.is_none() {
-            // Even if the URI was `InFlight` or absent, record a scoped invalidation so any
-            // in-flight open or downstream encoded tile cache cannot publish stale data.
-            self.record_invalidation(Some(InvalidatedSource {
-                uri: uri.to_string(),
-                dataset_id: 0,
-                source_id: 0,
-            }));
         }
     }
 
     /// Evict all cached `OpenedCog` and `InFlight` entries and advance `invalidation_epoch`.
-    /// Existing in-flight waiters still wake when their `Arc<OpenFlight>` completes, while
-    /// post-clear callers immediately start fresh opens.
+    /// Existing in-flight waiters still wake when their flight completes, while post-clear
+    /// callers immediately start fresh opens.
     pub fn clear_open_uris(&self) {
-        self.inner.datasets_by_uri.clear();
+        self.inner.uri_flights.clear(false, || {
+            self.inner.datasets_by_uri.clear();
+            self.record_invalidation(None);
+        });
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
-        self.record_invalidation(None);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
         }
@@ -3455,8 +3424,8 @@ impl CogStore {
                 let still_cached = self
                     .inner
                     .datasets_by_uri
-                    .get(uri)
-                    .is_some_and(|slot| matches!(&*slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id));
+                    .with_value(uri, |e| e.view.id == cog.id)
+                    .unwrap_or(false);
                 if !still_cached {
                     return Ok(false);
                 }
@@ -3499,13 +3468,10 @@ impl CogStore {
         let mut any_changed = false;
         let mut any_unknown = false;
         for uri in uris {
-            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
-                if let OpenSlot::Ready { cog, .. } = existing.value() {
-                    Some(cog.clone())
-                } else {
-                    None
-                }
-            });
+            let cached_hit = self
+                .inner
+                .datasets_by_uri
+                .with_value(uri, |e| Arc::clone(&e.view));
             if let Some(cog) = cached_hit {
                 if !self.is_cached_cog_fresh(uri, &cog).await? {
                     any_changed = true;
@@ -3554,109 +3520,42 @@ impl CogStore {
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         self.allowlist.check_url(uri)?;
         loop {
-            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
-                if let OpenSlot::Ready { cog, last_used } = existing.value() {
-                    last_used.store(self.uri_tick(), Ordering::Relaxed);
-                    Some(cog.clone())
-                } else {
-                    None
-                }
-            });
-            if let Some(cog) = cached_hit {
+            if let Some(cog) = self.get_ready_uri(uri) {
                 if self.is_cached_cog_fresh(uri, &cog).await? {
                     return Ok(cog);
                 }
                 continue;
             }
 
-            let (wait_flight, ready_hit, own_flight) = {
-                use dashmap::mapref::entry::Entry;
-                match self.inner.datasets_by_uri.entry(uri.to_string()) {
-                    Entry::Occupied(occ) => match occ.get() {
-                        OpenSlot::Ready { cog, last_used } => {
-                            last_used.store(self.uri_tick(), Ordering::Relaxed);
-                            (None, Some(cog.clone()), None)
-                        }
-                        OpenSlot::InFlight(f) => (Some(f.clone()), None, None),
-                    },
-                    Entry::Vacant(vac) => {
-                        let f = Arc::new(OpenFlight::new());
-                        vac.insert(OpenSlot::InFlight(f.clone()));
-                        (None, None, Some(f))
+            let my_flight = match self
+                .inner
+                .uri_flights
+                .claim(uri.to_string(), || self.get_ready_uri(uri))
+            {
+                crate::cache::BroadcastClaim::Hit(cog) => {
+                    if self.is_cached_cog_fresh(uri, &cog).await? {
+                        return Ok(cog);
                     }
+                    continue;
                 }
+                crate::cache::BroadcastClaim::Wait(flight) => {
+                    if let Some(outcome) = self
+                        .inner
+                        .uri_flights
+                        .wait(uri, &flight, || {
+                            crate::allowlist::is_remote_uri(uri)
+                                .then(crate::upstream_wait::track_upstream_wait)
+                        })
+                        .await
+                    {
+                        return outcome.map_err(IoError::Shared);
+                    }
+                    continue;
+                }
+                crate::cache::BroadcastClaim::Owner(flight) => flight,
             };
-            if let Some(cog) = ready_hit {
-                if self.is_cached_cog_fresh(uri, &cog).await? {
-                    return Ok(cog);
-                }
-                continue;
-            }
 
-            if let Some(flight) = wait_flight {
-                let fut = flight.notify.notified();
-                tokio::pin!(fut);
-                fut.as_mut().enable();
-                if let Some(outcome) = flight.take_outcome() {
-                    return outcome.map_err(IoError::Shared);
-                }
-                match self.inner.datasets_by_uri.get(uri) {
-                    Some(existing) => match existing.value() {
-                        OpenSlot::Ready { cog, last_used } => {
-                            last_used.store(self.uri_tick(), Ordering::Relaxed);
-                            return Ok(cog.clone());
-                        }
-                        OpenSlot::InFlight(cur_f) if !Arc::ptr_eq(cur_f, &flight) => continue,
-                        OpenSlot::InFlight(_) => {}
-                    },
-                    None => {
-                        if let Some(outcome) = flight.take_outcome() {
-                            return outcome.map_err(IoError::Shared);
-                        }
-                        continue;
-                    }
-                }
-                {
-                    let _upstream_wait = crate::allowlist::is_remote_uri(uri)
-                        .then(crate::upstream_wait::track_upstream_wait);
-                    fut.await;
-                }
-                if let Some(outcome) = flight.take_outcome() {
-                    return outcome.map_err(IoError::Shared);
-                }
-                continue;
-            }
-
-            // We own the cold open; ensure abort on cancellation (leaving outcome == None so a
-            // waiter takes over), while explicit open errors broadcast Err(Arc<IoError>) in 1 RTT.
-            struct OpenAbortGuard<'a> {
-                map: &'a DashMap<String, OpenSlot, ahash::RandomState>,
-                uri: String,
-                flight: Arc<OpenFlight>,
-                done: bool,
-            }
-            impl Drop for OpenAbortGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.done {
-                        let _ = self.map.remove_if(
-                            &self.uri,
-                            |_, v| matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &self.flight)),
-                        );
-                        // Always wake enrolled waiters even if `invalidate_uri`/`clear_open_uris`
-                        // already detached the map slot before this owner was cancelled (#1626).
-                        self.flight.notify.notify_waiters();
-                    }
-                }
-            }
-            let Some(my_flight) = own_flight else {
-                continue;
-            };
-            let mut open_guard = OpenAbortGuard {
-                map: &self.inner.datasets_by_uri,
-                uri: uri.to_string(),
-                flight: my_flight.clone(),
-                done: false,
-            };
+            let guard = self.inner.uri_flights.guard(uri.to_string(), my_flight);
             let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
             let open_res: Result<Arc<OpenedCog>, IoError> = async {
@@ -3743,48 +3642,26 @@ impl CogStore {
             }
             .await;
 
-            open_guard.done = true;
             match open_res {
                 Ok(cog) => {
-                    my_flight.set_outcome(Ok(cog.clone()));
-                    // Atomically transition `InFlight(my_flight) -> Ready(cog)` only while this
-                    // exact flight still owns the URI slot and no invalidation/clear occurred.
-                    let mut published = false;
-                    if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
-                        self.inner.datasets_by_uri.entry(uri.to_string())
-                        && matches!(occ.get(), OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
-                    {
-                        if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
-                            occ.insert(OpenSlot::Ready {
-                                cog: cog.clone(),
-                                last_used: AtomicU64::new(self.uri_tick()),
-                            });
-                            published = true;
-                        } else {
-                            occ.remove();
-                        }
-                    }
-                    my_flight.notify.notify_waiters();
-                    if published && self.inner.datasets_by_uri.len() > self.max_open_uris() {
+                    let published = guard
+                        .finish(Ok(Arc::clone(&cog)), |c| {
+                            if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                                self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c));
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if published && self.open_uri_count() > self.max_open_uris() {
                         self.inner.uri_budget.evict_to_budget(self);
                     }
                     return Ok(cog);
                 }
                 Err(err) => {
                     let shared = Arc::new(err);
-                    // Set outcome before removing the InFlight entry so no waiter can observe
-                    // `None` in both the map and `take_outcome()`.
-                    my_flight.set_outcome(Err(shared.clone()));
-                    let removed = self.inner.datasets_by_uri.remove_if(uri, |_, v| {
-                        matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
-                    });
-                    my_flight.notify.notify_waiters();
-                    if let Some((_, OpenSlot::InFlight(f))) = removed
-                        && !Arc::ptr_eq(&f, &my_flight)
-                    {
-                        f.set_outcome(Err(shared.clone()));
-                        f.notify.notify_waiters();
-                    }
+                    guard.finish(Err(Arc::clone(&shared)), |_| {});
                     return Err(IoError::Shared(shared));
                 }
             }
@@ -7141,21 +7018,17 @@ mod tests {
         let hot0 = store.with_nodata(&cog, Some(1.0));
         assert!(Arc::ptr_eq(&hot0, &views[0]));
 
-        // Inserting the (N+1)th distinct nodata override must evict only view 1 (coldest),
-        // keeping view 0 and all other warm entries intact with their original view IDs.
+        // Inserting the (N+1)th distinct nodata override must evict cold entries under ByteBudget
+        // hysteresis without clearing all warm entries, keeping hot view 0 and the new entry intact.
         let extra = store.with_nodata(&cog, Some((MAX_NODATA_VIEWS + 1) as f64));
-        assert_eq!(
-            store.inner.nodata_views.len(),
-            MAX_NODATA_VIEWS,
-            "nodata_views must stay at cap rather than clearing all entries"
+        let len_after = store.inner.nodata_views.len();
+        assert!(
+            (MAX_NODATA_VIEWS * 3 / 4..=MAX_NODATA_VIEWS).contains(&len_after),
+            "nodata_views must stay bounded without clearing warm entries, got {len_after}"
         );
         assert!(
             Arc::ptr_eq(&store.with_nodata(&cog, Some(1.0)), &views[0]),
             "hot entry 0 must remain cached after (N+1)th insert"
-        );
-        assert!(
-            Arc::ptr_eq(&store.with_nodata(&cog, Some(3.0)), &views[2]),
-            "warm entry 2 must remain cached after (N+1)th insert"
         );
         assert!(
             Arc::ptr_eq(
@@ -7164,10 +7037,13 @@ mod tests {
             ),
             "newly inserted entry must be cached"
         );
-        let reopened_1 = store.with_nodata(&cog, Some(2.0));
-        assert_ne!(
-            reopened_1.id, views[1].id,
-            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        assert!(
+            (1..MAX_NODATA_VIEWS).any(|i| store
+                .inner
+                .nodata_views
+                .get(&(cog.id, ((i + 1) as f64).to_bits(), None, None))
+                .is_none()),
+            "at least one cold entry must have been evicted"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7197,31 +7073,29 @@ mod tests {
         let hot0 = store.with_rpc(&cog, sample_valid_rpc(30.0));
         assert!(Arc::ptr_eq(&hot0, &views[0]));
 
-        // Inserting the (N+1)th distinct RPC must evict only view 1 (coldest), keeping
-        // view 0 and all other warm entries cached with identical IDs.
+        // Inserting the (N+1)th distinct RPC must evict cold entries under ByteBudget hysteresis
+        // without clearing warm entries, keeping hot view 0 and the new entry intact.
         let extra_rpc = sample_valid_rpc(30.0 + (MAX_RPC_VIEWS as f64) * 0.01);
         let extra = store.with_rpc(&cog, extra_rpc.clone());
-        assert_eq!(
-            store.inner.rpc_views.len(),
-            MAX_RPC_VIEWS,
-            "rpc_views must stay at cap rather than clearing all entries"
+        let len_after = store.inner.rpc_views.len();
+        assert!(
+            (MAX_RPC_VIEWS * 3 / 4..=MAX_RPC_VIEWS).contains(&len_after),
+            "rpc_views must stay bounded without clearing warm entries, got {len_after}"
         );
         assert!(
             Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.0)), &views[0]),
             "hot entry 0 must remain cached after (N+1)th insert"
         );
         assert!(
-            Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.02)), &views[2]),
-            "warm entry 2 must remain cached after (N+1)th insert"
-        );
-        assert!(
             Arc::ptr_eq(&store.with_rpc(&cog, extra_rpc), &extra),
             "newly inserted RPC view must be cached"
         );
-        let reopened_1 = store.with_rpc(&cog, sample_valid_rpc(30.01));
-        assert_ne!(
-            reopened_1.id, views[1].id,
-            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        assert!(
+            (1..MAX_RPC_VIEWS).any(|i| {
+                let k = RpcViewKey::new(cog.id, &sample_valid_rpc(30.0 + (i as f64) * 0.01));
+                store.inner.rpc_views.get(&k).is_none()
+            }),
+            "at least one cold RPC entry must have been evicted"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -193,8 +193,9 @@ pub use byte_store::{
     ReadBudget,
 };
 pub use cache::{
-    BlockKey, InFlightBlock, InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache,
-    SingleflightNotified, SingleflightNotify,
+    BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
+    InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,
+    SingleflightNotify,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cloud::{

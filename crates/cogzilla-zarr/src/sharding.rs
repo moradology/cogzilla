@@ -4,7 +4,7 @@
 //! parsed indices across neighbouring chunks), verifies optional `crc32c`, and fetches only the
 //! exact inner-chunk byte ranges through [`ZarrStore::get_range`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
@@ -327,15 +327,54 @@ impl ShardIndex {
     }
 }
 
-/// Thread-safe cache of parsed shard indices keyed by shard store key.
-#[derive(Debug, Default)]
+const DEFAULT_MAX_SHARD_INDICES: usize = 256;
+
+#[derive(Debug)]
+struct BoundedShardIndices {
+    map: HashMap<String, Option<Arc<ShardIndex>>>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedShardIndices {
+    fn get(&self, key: &str) -> Option<&Option<Arc<ShardIndex>>> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: String, value: Option<Arc<ShardIndex>>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= self.cap && let Some(oldest) = self.order.pop_front() {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() && let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+}
+
+/// Bounded FIFO thread-safe cache of parsed shard indices keyed by shard store key.
+#[derive(Debug)]
 pub struct ShardIndexCache {
-    indices: RwLock<HashMap<String, Option<Arc<ShardIndex>>>>,
+    indices: RwLock<BoundedShardIndices>,
+}
+
+impl Default for ShardIndexCache {
+    fn default() -> Self { Self::new() }
 }
 
 impl ShardIndexCache {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Self { Self::with_capacity(DEFAULT_MAX_SHARD_INDICES) }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { indices: RwLock::new(BoundedShardIndices { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(1) }) }
     }
 
     /// Evict a cached shard index (e.g. after detecting a concurrent shard replacement).
@@ -1601,4 +1640,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shard_index_cache_fifo_bounds_and_remove_cleans_queue() {
+        let cache = ShardIndexCache::with_capacity(2);
+        {
+            let mut g = cache.indices.write().unwrap();
+            g.insert("a".into(), None);
+            g.insert("b".into(), None);
+            assert_eq!(g.map.len(), 2);
+            // Removing "a" and reinserting it puts "a" at the back so "b" is now oldest.
+            g.remove("a");
+            g.insert("a".into(), None);
+            g.insert("c".into(), None);
+            assert_eq!(g.map.len(), 2);
+            assert!(g.get("b").is_none(), "oldest key 'b' must be evicted");
+            assert!(g.get("a").is_some(), "reinserted key 'a' must survive");
+            assert!(g.get("c").is_some());
+        }
+    }
 }
