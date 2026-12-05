@@ -1540,5 +1540,18 @@ mod tests {
                 "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
             );
         }
+
+        // A rectangular 8x4 grid over [0, 0, 4, 2] has 0.5-unit pixels on both axes. The corner
+        // lattice is (W + 1) x (H + 1), with sample centers on the exact pixel corners; Polygonize
+        // keeps pixel-center sampling even when corner_lattice is set.
+        use crate::plan::VectorExtractMode::{Contours, Polygonize};
+        let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 8, 4).unwrap();
+        let lattice = crate::cog_reader::vector_sample_geobox(&rect, Contours, true).unwrap();
+        assert_eq!((lattice.width, lattice.height), (9, 5));
+        assert_eq!(lattice.bounds(), [-0.25, -0.25, 4.25, 2.25]);
+        for corner_lattice in [false, true] {
+            let poly = crate::cog_reader::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
+            assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
+        }
     }
 }
