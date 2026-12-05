@@ -1,47 +1,13 @@
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
 use cogzilla_io::s3::{
     DynamicCredsCache, S3Config, encode_s3_canonical_uri, fetch_ecs_credentials,
     parse_aws_credentials_ini, parse_aws_json_credentials, parse_s3_uri,
 };
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_io::{CogSource, IoMetrics};
-use http_body_util::Full;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use tokio::net::TcpListener;
-
-async fn spawn_mock_s3<F>(handler: F) -> String
-where
-    F: Fn(Request<hyper::body::Incoming>) -> Response<Full<Bytes>> + Send + Sync + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = handler.clone();
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let h = h.clone();
-                    async move { Ok::<_, Infallible>(h(req)) }
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-    format!("http://{addr}")
-}
 
 #[tokio::test]
 async fn s3_sigv4_signs_session_token_requester_pays_and_special_keys() {
@@ -55,33 +21,15 @@ async fn s3_sigv4_signs_session_token_requester_pays_and_special_keys() {
     let p = seen_payer.clone();
     let t = seen_tok.clone();
 
-    let endpoint = spawn_mock_s3(move |req| {
-        *u.lock() = req.uri().path().to_string();
-        *a.lock() = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        *p.lock() = req
-            .headers()
-            .get("x-amz-request-payer")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        *t.lock() = req
-            .headers()
-            .get("x-amz-security-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .body(Full::new(Bytes::from_static(b"HELLO_S3_COG")))
-            .unwrap()
+    let srv = MockHttpServer::spawn(move |req| {
+        *u.lock() = req.path.clone();
+        *a.lock() = req.header("authorization").unwrap_or("").to_string();
+        *p.lock() = req.header("x-amz-request-payer").unwrap_or("").to_string();
+        *t.lock() = req.header("x-amz-security-token").unwrap_or("").to_string();
+        MockResponse::status(206, b"HELLO_S3_COG")
     })
     .await;
+    let endpoint = srv.url();
 
     let cfg = S3Config {
         access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
@@ -127,31 +75,16 @@ async fn s3_sigv4_signs_session_token_requester_pays_and_special_keys() {
 
 #[tokio::test]
 async fn s3_auto_discovers_and_caches_bucket_region_on_301() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_cl = calls.clone();
-
-    let endpoint = spawn_mock_s3(move |req| {
-        calls_cl.fetch_add(1, Ordering::SeqCst);
-        let auth = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    let srv = MockHttpServer::spawn(move |req| {
+        let auth = req.header("authorization").unwrap_or("");
         if auth.contains("/us-east-1/s3/aws4_request") {
-            return Response::builder()
-                .status(StatusCode::MOVED_PERMANENTLY)
-                .header("x-amz-bucket-region", "eu-central-1")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
+            return MockResponse::status(301, []).header("x-amz-bucket-region", "eu-central-1");
         }
         assert!(
             auth.contains("/eu-central-1/s3/aws4_request"),
             "expected re-signed eu-central-1, got {auth}"
         );
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .body(Full::new(Bytes::from_static(b"EU_DATA")))
-            .unwrap()
+        MockResponse::status(206, b"EU_DATA")
     })
     .await;
 
@@ -159,7 +92,7 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_301() {
         access_key: "AKIA_TEST".to_string(),
         secret_key: "SECRET_TEST".to_string(),
         region: "us-east-1".to_string(),
-        endpoint_url: Some(endpoint),
+        endpoint_url: Some(srv.url()),
         force_path_style: true,
         ..Default::default()
     };
@@ -175,42 +108,28 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_301() {
     // First fetch: 1st request gets 301 + x-amz-bucket-region: eu-central-1, 2nd succeeds (2 calls total)
     let d1 = src.fetch_range(0, 7).await.unwrap();
     assert_eq!(&d1[..], b"EU_DATA");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.hits(), 2);
 
     // Second fetch: bucket region is cached -> succeeds in 1 call with 0 redirects!
     let d2 = src.fetch_range(0, 7).await.unwrap();
     assert_eq!(&d2[..], b"EU_DATA");
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(srv.hits(), 3);
 }
 
 #[tokio::test]
 async fn s3_auto_discovers_and_caches_bucket_region_on_307() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_cl = calls.clone();
-
-    let endpoint = spawn_mock_s3(move |req| {
-        calls_cl.fetch_add(1, Ordering::SeqCst);
-        let auth = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    let srv = MockHttpServer::spawn(move |req| {
+        let auth = req.header("authorization").unwrap_or("");
         if auth.contains("/us-east-1/s3/aws4_request") {
-            return Response::builder()
-                .status(StatusCode::TEMPORARY_REDIRECT)
+            return MockResponse::status(307, [])
                 .header("location", "https://region-307-test-bucket.s3.ap-northeast-1.amazonaws.com/scene.tif")
-                .header("x-amz-bucket-region", "ap-northeast-1")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
+                .header("x-amz-bucket-region", "ap-northeast-1");
         }
         assert!(
             auth.contains("/ap-northeast-1/s3/aws4_request"),
             "expected re-signed ap-northeast-1, got {auth}"
         );
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .body(Full::new(Bytes::from_static(b"AP_DATA")))
-            .unwrap()
+        MockResponse::status(206, b"AP_DATA")
     })
     .await;
 
@@ -218,7 +137,7 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_307() {
         access_key: "AKIA_TEST".to_string(),
         secret_key: "SECRET_TEST".to_string(),
         region: "us-east-1".to_string(),
-        endpoint_url: Some(endpoint),
+        endpoint_url: Some(srv.url()),
         force_path_style: true,
         ..Default::default()
     };
@@ -237,7 +156,7 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_307() {
 
     let d1 = src.fetch_range(0, 7).await.unwrap();
     assert_eq!(&d1[..], b"AP_DATA");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.hits(), 2);
 }
 
 #[tokio::test]
@@ -247,28 +166,22 @@ async fn s3_retries_transient_503_slowdown_and_supports_no_sign_request() {
     let calls_cl = calls.clone();
     let auth_cl = saw_auth.clone();
 
-    let endpoint = spawn_mock_s3(move |req| {
-        if req.headers().contains_key("authorization") {
+    let srv = MockHttpServer::spawn(move |req| {
+        if req.header("authorization").is_some() {
             auth_cl.fetch_add(1, Ordering::SeqCst);
         }
-        let n = calls_cl.fetch_add(1, Ordering::SeqCst);
-        if n < 2 {
-            return Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Full::new(Bytes::from_static(b"SlowDown")))
-                .unwrap();
+        if calls_cl.fetch_add(1, Ordering::SeqCst) < 2 {
+            MockResponse::status(503, b"SlowDown")
+        } else {
+            MockResponse::status(206, b"RECOVERED")
         }
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .body(Full::new(Bytes::from_static(b"RECOVERED")))
-            .unwrap()
     })
     .await;
 
     let cfg = S3Config {
         access_key: "SHOULD_NOT_SIGN".to_string(),
         secret_key: "SHOULD_NOT_SIGN".to_string(),
-        endpoint_url: Some(endpoint),
+        endpoint_url: Some(srv.url()),
         no_sign_request: true,
         force_path_style: true,
         max_retries: 3,
@@ -310,15 +223,13 @@ aws_session_token = TOK_PROD
     assert_eq!(c_prod.session_token.as_deref(), Some("TOK_PROD"));
 
     // Mock ECS task metadata endpoint
-    let ecs_endpoint = spawn_mock_s3(|_req| {
-        let json = r#"{"AccessKeyId":"ASIA_ECS","SecretAccessKey":"SEC_ECS","Token":"TOK_ECS","Expiration":"2099-01-01T00:00:00Z"}"#;
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(Full::new(Bytes::from(json)))
-            .unwrap()
+    let ecs_srv = MockHttpServer::spawn(|_| {
+        MockResponse::ok(
+            r#"{"AccessKeyId":"ASIA_ECS","SecretAccessKey":"SEC_ECS","Token":"TOK_ECS","Expiration":"2099-01-01T00:00:00Z"}"#,
+        )
     })
     .await;
-    let ecs_creds = fetch_ecs_credentials(&reqwest::Client::new(), &ecs_endpoint)
+    let ecs_creds = fetch_ecs_credentials(&reqwest::Client::new(), &ecs_srv.url())
         .await
         .unwrap();
     assert_eq!(ecs_creds.access_key, "ASIA_ECS");
@@ -512,35 +423,22 @@ async fn s3_list_region_redirect_succeeds_with_zero_max_retries() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
 
-    let endpoint = spawn_mock_s3(move |req| {
-        let auth = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        auths.lock().push(auth);
-        let n = c.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            Response::builder()
-                .status(StatusCode::MOVED_PERMANENTLY)
-                .header("x-amz-bucket-region", "eu-west-1")
-                .body(Full::new(Bytes::new()))
-                .unwrap()
+    let srv = MockHttpServer::spawn(move |req| {
+        auths.lock().push(req.header("authorization").unwrap_or("").to_string());
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            MockResponse::status(301, []).header("x-amz-bucket-region", "eu-west-1")
         } else {
-            Response::builder()
-                .status(StatusCode::OK)
-                .body(Full::new(Bytes::from_static(
-                    br#"<?xml version="1.0" encoding="UTF-8"?>
+            MockResponse::ok(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <IsTruncated>false</IsTruncated>
   <Contents><Key>prefix/a.tif</Key></Contents>
 </ListBucketResult>"#,
-                )))
-                .unwrap()
+            )
         }
     })
     .await;
+    let endpoint = srv.url();
 
     let cfg = S3Config {
         access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
@@ -575,16 +473,12 @@ async fn s3_list_repeated_region_redirect_returns_http_error_instead_of_panickin
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
 
-    let endpoint = spawn_mock_s3(move |_req| {
-        let n = c.fetch_add(1, Ordering::SeqCst);
-        let next_region = if n == 0 { "eu-west-1" } else { "ap-south-1" };
-        Response::builder()
-            .status(StatusCode::MOVED_PERMANENTLY)
-            .header("x-amz-bucket-region", next_region)
-            .body(Full::new(Bytes::new()))
-            .unwrap()
+    let srv = MockHttpServer::spawn(move |_| {
+        let next_region = if c.fetch_add(1, Ordering::SeqCst) == 0 { "eu-west-1" } else { "ap-south-1" };
+        MockResponse::status(301, []).header("x-amz-bucket-region", next_region)
     })
     .await;
+    let endpoint = srv.url();
 
     let cfg = S3Config {
         region: "us-east-1".to_string(),
@@ -619,37 +513,22 @@ async fn s3_list_503_then_region_redirect_then_200_reuses_confirmed_region_and_r
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
 
-    let endpoint = spawn_mock_s3(move |req| {
-        let auth = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        auths.lock().push(auth);
+    let srv = MockHttpServer::spawn(move |req| {
+        auths.lock().push(req.header("authorization").unwrap_or("").to_string());
         match c.fetch_add(1, Ordering::SeqCst) {
-            0 => Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-            1 => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header("x-amz-bucket-region", "eu-central-1")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-            _ => Response::builder()
-                .status(StatusCode::OK)
-                .body(Full::new(Bytes::from_static(
-                    br#"<?xml version="1.0" encoding="UTF-8"?>
+            0 => MockResponse::status(503, []),
+            1 => MockResponse::status(400, []).header("x-amz-bucket-region", "eu-central-1"),
+            _ => MockResponse::ok(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <IsTruncated>false</IsTruncated>
   <Contents><Key>p/x.tif</Key></Contents>
 </ListBucketResult>"#,
-                )))
-                .unwrap(),
+            ),
         }
     })
     .await;
+    let endpoint = srv.url();
 
     let cfg = S3Config {
         access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
