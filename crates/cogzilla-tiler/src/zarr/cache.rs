@@ -121,6 +121,7 @@ pub struct ZarrGeoCache {
     inflight: FlightLockRegistry<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
+    clear_epoch: std::sync::RwLock<u64>,
     budget: ByteBudget,
 }
 
@@ -148,6 +149,7 @@ impl ZarrGeoCache {
             map: SyncMap::new(),
             inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
+            clear_epoch: std::sync::RwLock::new(0),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
     }
@@ -165,10 +167,21 @@ impl ZarrGeoCache {
         self.map.len() == 0
     }
 
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        *self.clear_epoch.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn clear(&self) {
+        let mut epoch = self.clear_epoch.write().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
         self.map.clear();
         self.inflight.clear();
         self.multiscales.clear();
+    }
+
+    fn enroll_with_epoch(&self, key: (String, String)) -> (u64, FlightLockGuard<'_, (String, String)>) {
+        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+        (*epoch, self.inflight.enroll(key))
     }
 
     pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
@@ -178,19 +191,32 @@ impl ZarrGeoCache {
         })
     }
 
-    pub(crate) fn insert(&self, key: (String, String), value: Arc<ZarrGeo>) {
-        let stamp = self.budget.touch();
-        self.map.insert(
-            key,
-            ZarrGeoEntry {
-                value,
-                last_used: AtomicU64::new(stamp),
-            },
-        );
+    pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
+        {
+            let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+            if *epoch != expected_epoch {
+                return false;
+            }
+            let stamp = self.budget.touch();
+            self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
+        }
         if (self.map.len() as u64) > self.budget.max_bytes() {
             let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
             self.budget.evict_to_budget(&target);
         }
+        true
+    }
+
+    pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
+        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+        if *epoch == expected_epoch && self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+            self.multiscales.insert(var_key, value);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, key: (String, String), value: Arc<ZarrGeo>) {
+        self.insert_if_epoch(self.clear_epoch(), key, value);
     }
 }
 
@@ -1518,14 +1544,13 @@ impl ZarrCaches {
             if let Some(hit) = gc.multiscales.with_value(var_key, Clone::clone) {
                 return hit;
             }
+            let start_epoch = gc.clear_epoch();
             let discovered = hierarchy
                 .group(None)
                 .ok()
                 .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
                 .map(Arc::new);
-            if gc.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
-                gc.multiscales.insert(var_key.to_string(), discovered.clone());
-            }
+            gc.insert_multiscale_if_epoch(start_epoch, var_key.to_string(), discovered.clone());
             return discovered;
         }
         hierarchy
@@ -1565,11 +1590,17 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let _guard = gc.inflight.lock(key.clone()).await;
-        if let Some(hit) = gc.get(&key) {
-            self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(hit);
-        }
+        let (start_epoch, _guard) = loop {
+            let (epoch, mut guard) = gc.enroll_with_epoch(key.clone());
+            guard.acquire().await;
+            if let Some(hit) = gc.get(&key) {
+                self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+            if gc.clear_epoch() == epoch {
+                break (epoch, guard);
+            }
+        };
         self.metrics
             .geo_cache_misses
             .fetch_add(1, Ordering::Relaxed);
@@ -1577,7 +1608,7 @@ impl ZarrCaches {
         match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
-                gc.insert(key, Arc::clone(&arc));
+                gc.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
@@ -2181,5 +2212,36 @@ mod tests {
         assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg1).is_some());
         assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg2).is_none());
         assert!(hc.geo_cache_for("https://example.com/repo", &ice_none).is_none());
+    }
+
+    #[test]
+    fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
+        let gc = ZarrGeoCache::new();
+        let start_epoch = gc.clear_epoch();
+        gc.clear();
+        assert_ne!(gc.clear_epoch(), start_epoch);
+
+        let dummy_geo = Arc::new(ZarrGeo {
+            crs: cogzilla_zarr::ZarrCrs {
+                model: cogzilla_proj::CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
+                0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
+            ])),
+            width: 16,
+            height: 16,
+            bounds: [0.0, -16.0, 16.0, 0.0],
+            x_dim: "x".into(),
+            y_dim: "y".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        });
+        assert!(!gc.insert_if_epoch(start_epoch, ("".into(), "var".into()), dummy_geo));
+        assert!(gc.is_empty());
+
+        gc.insert_multiscale_if_epoch(start_epoch, "var".into(), None);
+        assert!(gc.multiscales.is_empty());
     }
 }
