@@ -1748,7 +1748,7 @@ fn sample_f64_general_cubic_lanczos_and_bilinear_corner_1680() {
 fn test_rms_single_pixel_footprint_returns_abs_f32_and_f64() {
     use cogzilla_codec::{BandData, DecodedBand};
     use cogzilla_raster::AlignedF32Slab;
-    use crate::render::{sample_f64_scaled, sample_footprint_exact};
+    use crate::render::{sample_f64_scaled, sample_general_scaled};
 
     let f32_band = DecodedBand {
         width: 4,
@@ -1758,7 +1758,7 @@ fn test_rms_single_pixel_footprint_returns_abs_f32_and_f64() {
     };
     let f32_blocks = [Some(&f32_band)];
     let f32_src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &f32_blocks);
-    let r32 = sample_footprint_exact(&f32_src, 1.0, 1.0, 1.0, 1.0, ResampleMode::Rms);
+    let r32 = sample_general_scaled(&f32_src, 1.0, 1.0, 1.0, 1.0, ResampleMode::Rms);
     assert!(
         (r32 - 3.0_f32).abs() < 1e-6,
         "f32 1-pixel RMS(-3.0) must be +3.0, got {r32}"
@@ -1777,4 +1777,104 @@ fn test_rms_single_pixel_footprint_returns_abs_f32_and_f64() {
         (r64 - 3.0_f64).abs() < 1e-12,
         "f64 1-pixel RMS(-3.0) must be +3.0, got {r64}"
     );
+}
+
+#[test]
+fn resample_float_point_and_footprint_f32_f64_parity() {
+    use cogzilla_codec::{BandData, DecodedBand};
+    use cogzilla_raster::AlignedF32Slab;
+    use crate::render::{sample_f64_general, sample_f64_scaled, sample_general_scaled, sample_general_unwidened};
+
+    // 1) Corner coverage near (-0.4, -0.4): CubicSpline & Gauss keep f32 NaN vs f64 in-raster normalization.
+    let c32 = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F32(AlignedF32Slab::filled(64, 7.0_f32)),
+        stats: clean_stats(7.0, 7.0),
+    };
+    let c64 = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(vec![7.0_f64; 64].into_boxed_slice()),
+        stats: clean_stats(7.0, 7.0),
+    };
+    let (b32, b64) = ([Some(&c32)], [Some(&c64)]);
+    let s32 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &b32);
+    let s64 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &b64);
+    for mode in [ResampleMode::CubicSpline, ResampleMode::Gauss] {
+        assert!(sample_general_unwidened(&s32, -0.4, -0.4, 1.0, 1.0, mode).is_nan(), "{mode:?} f32");
+        let v64 = sample_f64_general(&s64, -0.4, -0.4, mode);
+        assert!((v64 - 7.0).abs() < 1e-12, "{mode:?} f64={v64}");
+    }
+
+    // 2) Cubic at fractional x, integer y with NaN in a zero-weight row: f32 falls back to bilinear, f64 stays cubic.
+    let mut g32_slab = AlignedF32Slab::filled(64, 0.0_f32);
+    let mut g64 = vec![0.0_f64; 64];
+    for x in 0..8 {
+        let v = (x * x) as f64;
+        g32_slab.as_mut_slice()[3 * 8 + x] = v as f32;
+        g64[3 * 8 + x] = v;
+    }
+    g32_slab.as_mut_slice()[2 * 8 + 3] = f32::NAN;
+    g64[2 * 8 + 3] = f64::NAN;
+    let partial_stats = |min: f32, max: f32| BlockStats { all_nodata: false, no_nodata: false, min, max };
+    let nb32 = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F32(g32_slab),
+        stats: partial_stats(0.0, 49.0),
+    };
+    let nb64 = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(g64.into_boxed_slice()),
+        stats: partial_stats(0.0, 49.0),
+    };
+    let (nb32_arr, nb64_arr) = ([Some(&nb32)], [Some(&nb64)]);
+    let ns32 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &nb32_arr);
+    let ns64 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &nb64_arr);
+    // At (3.5, 3.0), row 3 has [4, 9, 16, 25] -> bilinear = 12.5, Keys cubic = 12.25.
+    assert!((sample_general_unwidened(&ns32, 3.5, 3.0, 1.0, 1.0, ResampleMode::Cubic) - 12.5).abs() < 1e-5);
+    assert!((sample_f64_general(&ns64, 3.5, 3.0, ResampleMode::Cubic) - 12.25).abs() < 1e-12);
+
+    // 3) All 9 footprint modes match between f32 and f64 with edge clamping and an in-footprint nodata pixel.
+    // Clipped footprint at (0.25, 0.25) with scale (3, 3) covers [0, 2.25] x [0, 2.25] (indices 0..=2);
+    // NaN at (1, 0) is inside the footprint with weight 1.0.
+    let f32_vals = [1.0_f32, f32::NAN, 2.0, 3.0, 2.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+    let mut f32_slab = AlignedF32Slab::filled(16, 0.0_f32);
+    f32_slab.as_mut_slice().copy_from_slice(&f32_vals);
+    let f64_vals: Vec<f64> = f32_vals.iter().map(|&v| v as f64).collect();
+    let fb32 = DecodedBand {
+        width: 4,
+        height: 4,
+        data: BandData::F32(f32_slab),
+        stats: partial_stats(1.0, 15.0),
+    };
+    let fb64 = DecodedBand {
+        width: 4,
+        height: 4,
+        data: BandData::F64(f64_vals.into_boxed_slice()),
+        stats: partial_stats(1.0, 15.0),
+    };
+    let (fb32_arr, fb64_arr) = ([Some(&fb32)], [Some(&fb64)]);
+    let fs32 = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &fb32_arr);
+    let fs64 = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &fb64_arr);
+    assert!((sample_f64_scaled(&fs64, 0.25, 0.25, 3.0, 3.0, ResampleMode::Min) - 1.0).abs() < 1e-12);
+    assert!((sample_f64_scaled(&fs64, 0.25, 0.25, 3.0, 3.0, ResampleMode::Max) - 10.0).abs() < 1e-12);
+    assert!((sample_f64_scaled(&fs64, 0.25, 0.25, 3.0, 3.0, ResampleMode::Mode) - 2.0).abs() < 1e-12);
+    for mode in [
+        ResampleMode::Average,
+        ResampleMode::Sum,
+        ResampleMode::Rms,
+        ResampleMode::Min,
+        ResampleMode::Max,
+        ResampleMode::Med,
+        ResampleMode::Q1,
+        ResampleMode::Q3,
+        ResampleMode::Mode,
+    ] {
+        let v32 = sample_general_scaled(&fs32, 0.25, 0.25, 3.0, 3.0, mode);
+        let v64 = sample_f64_scaled(&fs64, 0.25, 0.25, 3.0, 3.0, mode);
+        assert!((v32 as f64 - v64).abs() < 1e-5, "{mode:?}: f32={v32} vs f64={v64}");
+    }
 }

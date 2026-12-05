@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use cogzilla_proj::CoordPlan;
 
-use super::{ResampleMode, coord_plan_scale, for_each_pixel_in_row};
+use super::{ResampleFloat, ResampleMode, coord_plan_scale, for_each_pixel_in_row};
 use crate::source::BandSource;
 
 const LANCZOS3_LUT_STEPS: usize = 2048;
@@ -133,21 +133,142 @@ fn conv_kernel_weight(mode: ResampleMode, x: f32) -> f32 {
     }
 }
 
+/// Sealed float specialization (`f32` / `f64`) for widened convolution resampling.
+trait WidenedFloat: ResampleFloat {
+    const ROW_GROUPED_ACCUM: bool;
+
+    fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]);
+    fn accumulate_fast_block(
+        src: &BandSource<'_>,
+        x0: i32,
+        wx: &[Self],
+        y0: i32,
+        wy: &[Self],
+        wtot: Self,
+    ) -> Option<(Self, Self, Self, Self)>;
+}
+
+impl WidenedFloat for f32 {
+    const ROW_GROUPED_ACCUM: bool = true;
+
+    #[inline(always)]
+    fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
+        let inv = 1.0 / s;
+        let mut d = (start as f32 - c) * inv;
+        for wk in w.iter_mut() {
+            *wk = conv_kernel_weight(mode, d);
+            d += inv;
+        }
+    }
+
+    #[inline(always)]
+    fn accumulate_fast_block(
+        src: &BandSource<'_>,
+        x0: i32,
+        wx: &[Self],
+        y0: i32,
+        wy: &[Self],
+        wtot: Self,
+    ) -> Option<(Self, Self, Self, Self)> {
+        let nx = wx.len();
+        let ny = wy.len();
+        // Clean f32 block, kernel up to 4 or 8 columns wide: pad the columns with zero weights to a
+        // fixed width so each source row is one vector multiply-add.
+        if src.no_nodata() && nx <= 8 {
+            let k = if nx <= 4 { 4 } else { 8 };
+            if let Some((band, base, stride)) = src.rect_in_block(x0, y0, k as u32, ny as u32)
+                && let Some(sl) = band.data.as_f32_slice()
+            {
+                let acc = if k == 4 {
+                    widened_accumulate_fixed::<4>(sl, base, stride, wx, wy)
+                } else {
+                    widened_accumulate_fixed::<8>(sl, base, stride, wx, wy)
+                };
+                return Some((acc, wtot, wtot, wtot));
+            }
+        }
+        let block = src.rect_in_block(x0, y0, nx as u32, ny as u32);
+        if let Some((band, base, stride)) = block
+            && !src.no_nodata()
+            && src.nodata_override().is_none()
+            && src.scale_offset().is_none()
+        {
+            // One block that may hold nodata (`NaN` once read as f32): skip those taps.
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            for (j, &wyj) in wy.iter().enumerate() {
+                let off = base + j * stride;
+                let mut rs = 0.0f32;
+                let mut rw = 0.0f32;
+                for (i, &wxi) in wx.iter().enumerate() {
+                    let s = unsafe { band.data.get_f32_unchecked(off + i) };
+                    if !s.is_nan() {
+                        rs += s * wxi;
+                        rw += wxi;
+                    }
+                }
+                sum += rs * wyj;
+                wsum += rw * wyj;
+            }
+            return Some((sum, wsum, wtot, wtot));
+        }
+        if let Some((band, base, stride)) = block
+            && src.no_nodata()
+        {
+            let mut acc = 0.0f32;
+            if let Some(sl) = band.data.as_f32_slice() {
+                for (j, &wyj) in wy.iter().enumerate() {
+                    let row = &sl[base + j * stride..base + j * stride + nx];
+                    let mut r = 0.0f32;
+                    for (a, b) in row.iter().zip(wx) {
+                        r += a * b;
+                    }
+                    acc += r * wyj;
+                }
+            } else {
+                for (j, &wyj) in wy.iter().enumerate() {
+                    let off = base + j * stride;
+                    let mut r = 0.0f32;
+                    for (i, &wxi) in wx.iter().enumerate() {
+                        r += unsafe { band.data.get_f32_unchecked(off + i) } * wxi;
+                    }
+                    acc += r * wyj;
+                }
+            }
+            return Some((acc, wtot, wtot, wtot));
+        }
+        None
+    }
+}
+
+impl WidenedFloat for f64 {
+    const ROW_GROUPED_ACCUM: bool = false;
+
+    #[inline(always)]
+    fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
+        for (i, wk) in w.iter_mut().enumerate() {
+            let j = start + i as i32;
+            *wk = conv_kernel_weight(mode, ((j as f64 - c) / s) as f32) as f64;
+        }
+    }
+
+    #[inline(always)]
+    fn accumulate_fast_block(_: &BandSource<'_>, _: i32, _: &[Self], _: i32, _: &[Self], _: Self) -> Option<(Self, Self, Self, Self)> {
+        None
+    }
+}
+
 /// Taps of the widened kernel along one axis for sample position `c` (source pixel-centre
 /// coordinates) at kernel scale `s`: every source pixel `j` with `|j - c| < radius * s`, weighed
 /// `K((j - c) / s)`. Writes the weights into `w` and returns `(first_pixel, tap_count)`.
 #[inline(always)]
-fn widened_axis_taps(mode: ResampleMode, c: f32, s: f32, w: &mut [f32]) -> (i32, usize) {
-    let r = conv_kernel_radius(mode) * s;
-    let inv = 1.0 / s;
-    let start = (c - r).floor() as i32 + 1;
-    let stop = (c + r).ceil() as i32 - 1;
+fn widened_axis_taps<T: WidenedFloat>(mode: ResampleMode, c: T, s: f32, w: &mut [T]) -> (i32, usize) {
+    let s_t = T::from_f64(s as f64);
+    let r = T::from_f64(conv_kernel_radius(mode) as f64) * s_t;
+    let start = (c - r).to_f64().floor() as i32 + 1;
+    let stop = (c + r).to_f64().ceil() as i32 - 1;
     let n = ((stop - start + 1).max(0) as usize).min(w.len());
-    let mut d = (start as f32 - c) * inv;
-    for wk in w.iter_mut().take(n) {
-        *wk = conv_kernel_weight(mode, d);
-        d += inv;
-    }
+    T::fill_axis_weights(mode, c, s_t, start, &mut w[..n]);
     (start, n)
 }
 
@@ -205,48 +326,48 @@ fn widened_accumulate_fixed_nan<const K: usize>(
 /// Sum of `w[i] * value` over the valid taps of the `wx.len() x wy.len()` footprint at `(x0, y0)`,
 /// with the valid, full-kernel, and in-raster weights: `(sum, valid_weight, total_weight, in_raster_weight)`.
 #[inline(always)]
-fn widened_accumulate(
+fn widened_accumulate<T: WidenedFloat>(
     src: &BandSource<'_>,
     x0: i32,
-    wx: &[f32],
+    wx: &[T],
     y0: i32,
-    wy: &[f32],
-) -> (f32, f32, f32, f32) {
-    let nx = wx.len();
-    let ny = wy.len();
-    let wxs: f32 = wx.iter().sum();
-    let wys: f32 = wy.iter().sum();
+    wy: &[T],
+) -> (T, T, T, T) {
+    let mut wxs = T::ZERO;
+    for &w in wx {
+        wxs += w;
+    }
+    let mut wys = T::ZERO;
+    for &w in wy {
+        wys += w;
+    }
     let wtot = wxs * wys;
-    // Clean f32 block, kernel up to 4 or 8 columns wide: pad the columns with zero weights to a
-    // fixed width so each source row is one vector multiply-add.
-    if src.no_nodata() && nx <= 8 {
-        let k = if nx <= 4 { 4 } else { 8 };
-        if let Some((band, base, stride)) = src.rect_in_block(x0, y0, k as u32, ny as u32)
-            && let Some(sl) = band.data.as_f32_slice()
-        {
-            let acc = if k == 4 {
-                widened_accumulate_fixed::<4>(sl, base, stride, wx, wy)
-            } else {
-                widened_accumulate_fixed::<8>(sl, base, stride, wx, wy)
-            };
-            return (acc, wtot, wtot, wtot);
+    if let Some(fast) = T::accumulate_fast_block(src, x0, wx, y0, wy, wtot) {
+        return fast;
+    }
+    let w_lim = src.ifd_w();
+    let h_lim = src.ifd_h();
+    let mut in_wx = T::ZERO;
+    for (i, &wxi) in wx.iter().enumerate() {
+        let rx = x0 + i as i32;
+        if rx >= 0 && rx < w_lim {
+            in_wx += wxi;
         }
     }
-    let block = src.rect_in_block(x0, y0, nx as u32, ny as u32);
-    if let Some((band, base, stride)) = block
-        && !src.no_nodata()
-        && src.nodata_override().is_none()
-        && src.scale_offset().is_none()
-    {
-        // One block that may hold nodata (`NaN` once read as f32): skip those taps.
-        let mut sum = 0.0f32;
-        let mut wsum = 0.0f32;
-        for (j, &wyj) in wy.iter().enumerate() {
-            let off = base + j * stride;
-            let mut rs = 0.0f32;
-            let mut rw = 0.0f32;
+    let mut in_wy = T::ZERO;
+    let mut sum = T::ZERO;
+    let mut wsum = T::ZERO;
+    for (j, &wyj) in wy.iter().enumerate() {
+        let ry = y0 + j as i32;
+        if ry < 0 || ry >= h_lim {
+            continue;
+        }
+        in_wy += wyj;
+        if T::ROW_GROUPED_ACCUM {
+            let mut rs = T::ZERO;
+            let mut rw = T::ZERO;
             for (i, &wxi) in wx.iter().enumerate() {
-                let s = unsafe { band.data.get_f32_unchecked(off + i) };
+                let s = T::sample_checked(src, x0 + i as i32, ry);
                 if !s.is_nan() {
                     rs += s * wxi;
                     rw += wxi;
@@ -254,63 +375,15 @@ fn widened_accumulate(
             }
             sum += rs * wyj;
             wsum += rw * wyj;
-        }
-        return (sum, wsum, wtot, wtot);
-    }
-    if let Some((band, base, stride)) = block
-        && src.no_nodata()
-    {
-        let mut acc = 0.0f32;
-        if let Some(sl) = band.data.as_f32_slice() {
-            for (j, &wyj) in wy.iter().enumerate() {
-                let row = &sl[base + j * stride..base + j * stride + nx];
-                let mut r = 0.0f32;
-                for (a, b) in row.iter().zip(wx) {
-                    r += a * b;
-                }
-                acc += r * wyj;
-            }
         } else {
-            for (j, &wyj) in wy.iter().enumerate() {
-                let off = base + j * stride;
-                let mut r = 0.0f32;
-                for (i, &wxi) in wx.iter().enumerate() {
-                    r += unsafe { band.data.get_f32_unchecked(off + i) } * wxi;
+            for (i, &wxi) in wx.iter().enumerate() {
+                let s = T::sample_checked(src, x0 + i as i32, ry);
+                if !s.is_nan() {
+                    sum += s * wxi * wyj;
+                    wsum += wxi * wyj;
                 }
-                acc += r * wyj;
             }
         }
-        return (acc, wtot, wtot, wtot);
-    }
-    let w_lim = src.ifd_w();
-    let h_lim = src.ifd_h();
-    let mut in_wx = 0.0f32;
-    for (i, &wxi) in wx.iter().enumerate() {
-        let rx = x0 + i as i32;
-        if rx >= 0 && rx < w_lim {
-            in_wx += wxi;
-        }
-    }
-    let mut in_wy = 0.0f32;
-    let mut sum = 0.0f32;
-    let mut wsum = 0.0f32;
-    for (j, &wyj) in wy.iter().enumerate() {
-        let ry = y0 + j as i32;
-        if ry < 0 || ry >= h_lim {
-            continue;
-        }
-        in_wy += wyj;
-        let mut rs = 0.0f32;
-        let mut rw = 0.0f32;
-        for (i, &wxi) in wx.iter().enumerate() {
-            let s = src.sample_checked(x0 + i as i32, ry);
-            if !s.is_nan() {
-                rs += s * wxi;
-                rw += wxi;
-            }
-        }
-        sum += rs * wyj;
-        wsum += rw * wyj;
     }
     (sum, wsum, wtot, in_wx * in_wy)
 }
@@ -321,11 +394,13 @@ fn widened_accumulate(
 /// in-raster kernel weight (`in_wtot`) to be valid so raster corners stay intact while interior
 /// nodata collars do not bloat.
 #[inline(always)]
-fn widened_finish(mode: ResampleMode, sum: f32, wsum: f32, wtot: f32, in_wtot: f32) -> Option<f32> {
+fn widened_finish<T: WidenedFloat>(mode: ResampleMode, sum: T, wsum: T, wtot: T, in_wtot: T) -> Option<T> {
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
+    let half = T::from_f64(0.5);
+    let eps = T::from_f64(1e-6);
     if positive {
-        if wsum >= 0.5 * in_wtot && wsum > 1e-6 { Some(sum / wsum) } else { Some(f32::NAN) }
-    } else if wsum >= 0.5 * wtot && wsum > 1e-6 {
+        if wsum >= half * in_wtot && wsum > eps { Some(sum / wsum) } else { Some(T::NAN) }
+    } else if wsum >= half * wtot && wsum > eps {
         Some(sum / wsum)
     } else {
         None
@@ -343,37 +418,49 @@ pub fn sample_kernel_widened(
     scale_y: f32,
     mode: ResampleMode,
 ) -> f32 {
-    if !src.contains_sample(u, v) {
-        return f32::NAN;
+    sample_kernel_widened_impl(src, u, v, scale_x, scale_y, mode)
+}
+
+#[inline(always)]
+fn sample_kernel_widened_impl<T: WidenedFloat>(
+    src: &BandSource<'_>,
+    u: T,
+    v: T,
+    scale_x: f32,
+    scale_y: f32,
+    mode: ResampleMode,
+) -> T {
+    if !T::contains_sample(src, u, v) {
+        return T::NAN;
     }
     let sx = widened_scale(mode, scale_x);
     let sy = widened_scale(mode, scale_y);
     // Size the tap buffers to the kernel so the common small kernels don't clear 1 KiB per sample.
     let need = (2.0 * conv_kernel_radius(mode) * sx.max(sy)).ceil() as usize + 1;
     let val = if need <= 8 {
-        sample_kernel_widened_taps::<8>(src, u, v, sx, sy, mode)
+        sample_kernel_widened_taps::<T, 8>(src, u, v, sx, sy, mode)
     } else if need <= 24 {
-        sample_kernel_widened_taps::<24>(src, u, v, sx, sy, mode)
+        sample_kernel_widened_taps::<T, 24>(src, u, v, sx, sy, mode)
     } else {
-        sample_kernel_widened_taps::<WIDE_MAX_TAPS>(src, u, v, sx, sy, mode)
+        sample_kernel_widened_taps::<T, WIDE_MAX_TAPS>(src, u, v, sx, sy, mode)
     };
     match val {
         Some(val) => val,
-        None => sample_kernel_widened(src, u, v, scale_x, scale_y, ResampleMode::Bilinear),
+        None => sample_kernel_widened_impl(src, u, v, scale_x, scale_y, ResampleMode::Bilinear),
     }
 }
 
 #[inline(always)]
-fn sample_kernel_widened_taps<const M: usize>(
+fn sample_kernel_widened_taps<T: WidenedFloat, const M: usize>(
     src: &BandSource<'_>,
-    u: f32,
-    v: f32,
+    u: T,
+    v: T,
     sx: f32,
     sy: f32,
     mode: ResampleMode,
-) -> Option<f32> {
-    let mut wx = [0.0f32; M];
-    let mut wy = [0.0f32; M];
+) -> Option<T> {
+    let mut wx = [T::ZERO; M];
+    let mut wy = [T::ZERO; M];
     let (x0, nx) = widened_axis_taps(mode, u, sx, &mut wx);
     let (y0, ny) = widened_axis_taps(mode, v, sy, &mut wy);
     let (sum, wsum, wtot, in_wtot) = widened_accumulate(src, x0, &wx[..nx], y0, &wy[..ny]);
@@ -653,59 +740,7 @@ pub fn sample_f64_kernel_widened(
     scale_y: f32,
     mode: ResampleMode,
 ) -> f64 {
-    if !src.contains_sample_f64(u, v) {
-        return f64::NAN;
-    }
-    let axis = |c: f64, s: f32| -> (i32, Vec<f64>) {
-        let s = widened_scale(mode, s) as f64;
-        let r = conv_kernel_radius(mode) as f64 * s;
-        let start = (c - r).floor() as i32 + 1;
-        let stop = (c + r).ceil() as i32 - 1;
-        let w = (start..=stop)
-            .map(|j| conv_kernel_weight(mode, ((j as f64 - c) / s) as f32) as f64)
-            .collect();
-        (start, w)
-    };
-    let (x0, wx) = axis(u, scale_x);
-    let (y0, wy) = axis(v, scale_y);
-    let wtot = wx.iter().sum::<f64>() * wy.iter().sum::<f64>();
-    let w_lim = src.ifd_w();
-    let h_lim = src.ifd_h();
-    let in_wx: f64 = wx
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| {
-            let rx = x0 + i as i32;
-            rx >= 0 && rx < w_lim
-        })
-        .map(|(_, &w)| w)
-        .sum();
-    let in_wy: f64 = wy
-        .iter()
-        .enumerate()
-        .filter(|&(j, _)| {
-            let ry = y0 + j as i32;
-            ry >= 0 && ry < h_lim
-        })
-        .map(|(_, &w)| w)
-        .sum();
-    let in_wtot = in_wx * in_wy;
-    let mut sum = 0.0f64;
-    let mut wsum = 0.0f64;
-    for (j, &wyj) in wy.iter().enumerate() {
-        for (i, &wxi) in wx.iter().enumerate() {
-            let s = src.sample_f64_checked(x0 + i as i32, y0 + j as i32);
-            if !s.is_nan() {
-                sum += s * wxi * wyj;
-                wsum += wxi * wyj;
-            }
-        }
-    }
-    match widened_finish(mode, sum as f32, wsum as f32, wtot as f32, in_wtot as f32) {
-        Some(val) if val.is_nan() => f64::NAN,
-        Some(_) => sum / wsum,
-        None => sample_f64_kernel_widened(src, u, v, scale_x, scale_y, ResampleMode::Bilinear),
-    }
+    sample_kernel_widened_impl(src, u, v, scale_x, scale_y, mode)
 }
 
 /// Scratch for [`widened_plane_separable`]: source row segment, ring of horizontal-pass rows
@@ -2082,6 +2117,85 @@ mod widened_kernel_tests {
             }
             assert_eq!(cell.borrow().retained_bytes(), 0);
         });
+    }
+
+    #[test]
+    fn widened_f64_tiers_and_finish_precision_2096() {
+        // 1) widened_finish::<f64> must evaluate the 0.5 threshold in f64 (not narrowed to f32).
+        let below_half = 0.5_f64.next_down();
+        assert!(widened_finish(ResampleMode::Bilinear, 5.0_f64, below_half, 1.0, 1.0).unwrap().is_nan());
+        assert!(widened_finish(ResampleMode::Lanczos, 5.0_f64, below_half, 1.0, 1.0).is_none());
+        assert_eq!(widened_finish(ResampleMode::Bilinear, 5.0_f64, 0.5_f64, 1.0, 1.0), Some(10.0));
+        assert_eq!(widened_finish(ResampleMode::Lanczos, 5.0_f64, 0.5_f64, 1.0, 1.0), Some(10.0));
+
+        // 2) Exercise all three stack buffer tiers (<=8, <=24, >24), anisotropic scale, and an f64
+        // coordinate (4.0 + 2^-23, which collapses to 4.0 in f32 since ULP(4.0f32) = 2^-21) on a wide-value band.
+        let (w, h) = (48usize, 48usize);
+        let vals: Vec<f64> = (0..w * h)
+            .map(|idx| 16_777_216.0_f64 + (idx % w) as f64 * 1.25 + (idx / w) as f64 * 0.5)
+            .collect();
+        let band = DecodedBand {
+            width: w as u32,
+            height: h as u32,
+            data: BandData::F64(vals.into_boxed_slice()),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 16_777_216.0,
+                max: 16_777_300.0,
+            },
+        };
+        let blocks = [Some(&band)];
+        let src = BandSource::new(w as u32, h as u32, w as u32, h as u32, 0, 0, 1, 1, &blocks);
+
+        let u_sub_f32 = 4.0_f64 + 2.0_f64.powi(-23);
+        assert_eq!(u_sub_f32 as f32, 4.0_f32);
+        let cases = [
+            // (mode, u, v, scale_x, scale_y) covering need <= 8, <= 24, > 24 + anisotropic
+            (ResampleMode::Bilinear, u_sub_f32, 5.25, 2.0_f32, 2.0_f32),
+            (ResampleMode::Cubic, 12.3, 14.7, 3.0_f32, 5.0_f32),
+            (ResampleMode::Lanczos, 23.4, 24.6, 5.0_f32, 5.0_f32),
+        ];
+        let ref_sample = |mode: ResampleMode, u: f64, v: f64, sx: f32, sy: f32| -> f64 {
+            let axis = |c: f64, s: f32| -> (i32, Vec<f64>) {
+                let s = widened_scale(mode, s) as f64;
+                let r = conv_kernel_radius(mode) as f64 * s;
+                let start = (c - r).floor() as i32 + 1;
+                let stop = (c + r).ceil() as i32 - 1;
+                let ws = (start..=stop)
+                    .map(|j| conv_kernel_weight(mode, ((j as f64 - c) / s) as f32) as f64)
+                    .collect();
+                (start, ws)
+            };
+            let (x0, wx) = axis(u, sx);
+            let (y0, wy) = axis(v, sy);
+            let (mut sum, mut wsum) = (0.0_f64, 0.0_f64);
+            for (j, &wyj) in wy.iter().enumerate() {
+                for (i, &wxi) in wx.iter().enumerate() {
+                    let s = src.sample_f64_checked(x0 + i as i32, y0 + j as i32);
+                    if !s.is_nan() {
+                        sum += s * wxi * wyj;
+                        wsum += wxi * wyj;
+                    }
+                }
+            }
+            sum / wsum
+        };
+        assert!(
+            (ref_sample(ResampleMode::Bilinear, u_sub_f32, 5.25, 2.0, 2.0)
+                - ref_sample(ResampleMode::Bilinear, (u_sub_f32 as f32) as f64, 5.25, 2.0, 2.0))
+            .abs()
+                > 1e-9,
+            "sub-f32 coordinate shift must be observable in reference output"
+        );
+        for (mode, u, v, sx, sy) in cases {
+            let got = sample_f64_kernel_widened(&src, u, v, sx, sy, mode);
+            let want = ref_sample(mode, u, v, sx, sy);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "{mode:?} ({sx},{sy}): got={got} vs want={want}"
+            );
+        }
     }
 }
 
