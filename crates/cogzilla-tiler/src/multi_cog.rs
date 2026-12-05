@@ -438,12 +438,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 colormap,
                 math,
             } => {
-                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
-                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
-                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
-                } else {
-                    tile_pixel_size_m as f32
-                };
+                let (resolved_algorithm, pixel_size_m) = crate::cog::resolve_dem_algorithm_and_pixel_size(
+                    *algorithm, req.tile, N as u32, tile_pixel_size_m,
+                );
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
