@@ -20,11 +20,9 @@
 use std::collections::BTreeMap;
 
 use cogzilla_proj::{
-    AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
-    Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
-    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide,
-    parse_linear_unit_metres,
-    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
+    CrsModel, DeclaredCrsParams, Ellipsoid, ProjectionMethod, ProjectionSpec, SweepAxis,
+    datum::{CfDatumDeclaration, resolve_cf_datum},
+    parse_linear_unit_metres, validate_crs_params_against_epsg,
     validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
     validate_wkt_against_model_with_ellipsoid,
 };
@@ -221,33 +219,8 @@ fn finalize_epsg_crs(
     {
         None
     } else if let CrsModel::Geostationary(geos) = crs.model.unshifted() {
-        let h = geos.h;
-        let parse_geos_unit = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
-            let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(None);
-            };
-            match raw.to_ascii_lowercase().as_str() {
-                "rad" | "radian" | "radians" => Ok(Some(h)),
-                _ => parse_linear_unit_metres(raw).map(Some).ok_or_else(|| {
-                    ZarrError::UnsupportedCrs {
-                        crs: crs.description.clone(),
-                        detail: format!("unsupported geostationary coordinate units {raw:?}"),
-                    }
-                }),
-            }
-        };
-        let ux = parse_geos_unit(x_units)?;
-        let uy = parse_geos_unit(y_units)?;
-        if let (Some(a), Some(b)) = (ux, uy)
-            && (a - b).abs() / a.max(b) > 1e-6
-        {
-            return Err(ZarrError::UnsupportedCrs {
-                crs: crs.description.clone(),
-                detail: "geostationary x and y coordinate arrays have mismatched units".into(),
-            });
-        }
-        ux.or(uy)
-            .or(parse_geos_unit(gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str))?)
+        let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
+        resolve_geostationary_linear_unit(&crs.description, geos.h, x_units, y_units, gm_units)?
     } else {
         let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
         resolve_projected_linear_unit(&crs.description, x_units, y_units, gm_units)?
@@ -299,19 +272,39 @@ fn crs_from_cf_grid_mapping(
 ) -> Result<ZarrCrs, ZarrError> {
     check_cf_prime_meridian(name, attrs)?;
     let ellip = parse_cf_ellipsoid(attrs);
-    if !ellip.a.is_finite() || ellip.a <= 0.0 || !ellip.f.is_finite() || ellip.f < 0.0 {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: format!("CF:{name}"),
-            detail: "invalid ellipsoid parameters in CF grid_mapping".into(),
-        });
-    }
-    let helmert = check_cf_datum_and_ellipsoid(name, attrs, ellip)?;
+    let towgs84_vals = match attrs.get("towgs84") {
+        None => None,
+        Some(Value::Array(arr)) => {
+            let parsed: Option<Vec<f64>> = arr.iter().map(Value::as_f64).collect();
+            Some(parsed.unwrap_or_default())
+        }
+        Some(_) => Some(Vec::new()),
+    };
+    let has_numeric_ellipsoid = attrs.contains_key("semi_major_axis")
+        || attrs.contains_key("earth_radius")
+        || attrs.contains_key("inverse_flattening")
+        || attrs.contains_key("semi_minor_axis");
+    let helmert = resolve_cf_datum(
+        ellip,
+        CfDatumDeclaration {
+            horizontal_datum_name: attrs.get("horizontal_datum_name").and_then(Value::as_str),
+            reference_ellipsoid_name: attrs
+                .get("reference_ellipsoid_name")
+                .and_then(Value::as_str),
+            has_numeric_ellipsoid,
+            towgs84: towgs84_vals.as_deref(),
+        },
+    )
+    .map_err(|detail| ZarrError::UnsupportedCrs {
+        crs: format!("CF:{name}"),
+        detail,
+    })?;
 
-    let fe = attr_f64(attrs, "false_easting").unwrap_or(0.0);
-    let fn_ = attr_f64(attrs, "false_northing").unwrap_or(0.0);
+    let false_easting = attr_f64(attrs, "false_easting").unwrap_or(0.0);
+    let false_northing = attr_f64(attrs, "false_northing").unwrap_or(0.0);
 
     let is_angular = matches!(name, "latitude_longitude" | "rotated_latitude_longitude");
-    let coord_unit = if is_angular || name == "geostationary" {
+    let mut metres_per_unit = if is_angular || name == "geostationary" {
         1.0
     } else {
         let gm_units = attrs.get("units").and_then(Value::as_str);
@@ -319,126 +312,110 @@ fn crs_from_cf_grid_mapping(
             .unwrap_or(1.0)
     };
 
-    let base_model = match name {
-        "latitude_longitude" => CrsModel::Geographic,
-        "transverse_mercator" => {
-            let lon0 = require_attr_f64(attrs, "longitude_of_central_meridian", name)?;
-            let lat0 = attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0);
-            let k0 = attr_f64(attrs, "scale_factor_at_central_meridian").unwrap_or(1.0);
-            let mut tm = TransverseMercator::new(ellip, lon0, lat0, k0, fe, fn_);
-            tm.unit = coord_unit;
-            CrsModel::TransverseMercator(tm)
-        }
+    let method = match name {
+        "latitude_longitude" => ProjectionMethod::Geographic,
+        "transverse_mercator" => ProjectionMethod::TransverseMercator {
+            lon0_deg: require_attr_f64(attrs, "longitude_of_central_meridian", name)?,
+            lat0_deg: attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0),
+            k0: attr_f64(attrs, "scale_factor_at_central_meridian").unwrap_or(1.0),
+        },
         "albers_conical_equal_area" => {
-            let (lat1, lat2) = require_two_parallels(attrs, name)?;
-            let lat0 = attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0);
-            let lon0 = require_attr_f64(attrs, "longitude_of_central_meridian", name)?;
-            let mut alb = AlbersEqualArea::new(ellip, lat1, lat2, lat0, lon0, fe, fn_);
-            alb.unit = coord_unit;
-            CrsModel::Albers(alb)
+            let (lat1_deg, lat2_deg) = require_two_parallels(attrs, name)?;
+            ProjectionMethod::Albers {
+                lat1_deg,
+                lat2_deg,
+                lat0_deg: attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0),
+                lon0_deg: require_attr_f64(attrs, "longitude_of_central_meridian", name)?,
+            }
         }
         "lambert_conformal_conic" => {
-            let lat0 = attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0);
-            let lon0 = require_attr_f64(attrs, "longitude_of_central_meridian", name)?;
+            let lat0_deg = attr_f64(attrs, "latitude_of_projection_origin").unwrap_or(0.0);
+            let lon0_deg = require_attr_f64(attrs, "longitude_of_central_meridian", name)?;
             let parallels = attr_f64_list(attrs, "standard_parallel");
-            let mut lcc = if parallels.len() >= 2 {
-                LambertConformalConic::new_2sp(
-                    ellip,
-                    parallels[0],
-                    parallels[1],
-                    lat0,
-                    lon0,
-                    fe,
-                    fn_,
-                )
+            if parallels.len() >= 2 {
+                ProjectionMethod::Lcc2sp {
+                    lat1_deg: parallels[0],
+                    lat2_deg: parallels[1],
+                    lat0_deg,
+                    lon0_deg,
+                }
             } else {
-                let lat_sp = parallels.first().copied().unwrap_or(lat0);
-                let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
-                LambertConformalConic::new_1sp(ellip, lat_sp, lon0, k0, fe, fn_)
-            };
-            lcc.unit = coord_unit;
-            CrsModel::LambertConformalConic(lcc)
+                ProjectionMethod::Lcc1sp {
+                    lat0_deg: parallels.first().copied().unwrap_or(lat0_deg),
+                    lon0_deg,
+                    k0: attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0),
+                }
+            }
         }
         "polar_stereographic" => {
-            let lon0 = attr_f64(attrs, "straight_vertical_longitude_from_pole")
+            let lon0_deg = attr_f64(attrs, "straight_vertical_longitude_from_pole")
                 .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
                 .unwrap_or(0.0);
-            let mut ps = if let Some(lat_ts) = attr_f64(attrs, "standard_parallel")
-                && lat_ts.abs() < 90.0 - 1e-9
+            if let Some(lat_ts_deg) = attr_f64(attrs, "standard_parallel")
+                && lat_ts_deg.abs() < 90.0 - 1e-9
             {
-                PolarStereographic::new(ellip, lat_ts, lon0, fe, fn_)
+                ProjectionMethod::PolarStandardParallel {
+                    lat_ts_deg,
+                    lon0_deg,
+                }
             } else {
                 let lat0 = attr_f64(attrs, "latitude_of_projection_origin")
                     .or_else(|| attr_f64(attrs, "standard_parallel"))
                     .unwrap_or(90.0);
-                let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
-                PolarStereographic::new_pole_scale(ellip, lat0 < 0.0, k0, lon0, fe, fn_)
-            };
-            ps.unit = coord_unit;
-            CrsModel::PolarStereographic(ps)
+                ProjectionMethod::PolarPoleScale {
+                    south: lat0 < 0.0,
+                    k0: attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0),
+                    lon0_deg,
+                }
+            }
         }
-        "lambert_azimuthal_equal_area" => {
-            let lat0 = require_attr_f64(attrs, "latitude_of_projection_origin", name)?;
-            let lon0 = require_attr_f64(attrs, "longitude_of_projection_origin", name)?;
-            let mut laea = LambertAzimuthalEqualArea::new(ellip, lat0, lon0, fe, fn_);
-            laea.unit = coord_unit;
-            CrsModel::Laea(laea)
-        }
-        "sinusoidal" => {
-            let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+        "lambert_azimuthal_equal_area" => ProjectionMethod::LambertAzimuthalEqualArea {
+            lat0_deg: require_attr_f64(attrs, "latitude_of_projection_origin", name)?,
+            lon0_deg: require_attr_f64(attrs, "longitude_of_projection_origin", name)?,
+        },
+        "sinusoidal" => ProjectionMethod::Sinusoidal {
+            lon0_deg: attr_f64(attrs, "longitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
-                .unwrap_or(0.0);
-            let mut sinu = Sinusoidal::new(ellip, lon0, fe, fn_);
-            sinu.unit = coord_unit;
-            CrsModel::Sinusoidal(sinu)
-        }
-        "lambert_cylindrical_equal_area" => {
-            let lat_ts = attr_f64(attrs, "standard_parallel").unwrap_or(0.0);
-            let lon0 = attr_f64(attrs, "longitude_of_central_meridian").unwrap_or(0.0);
-            let mut cea = CylindricalEqualArea::new(ellip, lat_ts, lon0, fe, fn_);
-            cea.unit = coord_unit;
-            CrsModel::CylindricalEqualArea(cea)
-        }
-        "equal_earth" => {
-            let lon0 = attr_f64(attrs, "longitude_of_central_meridian").unwrap_or(0.0);
-            let mut ee = EqualEarth::new(ellip, lon0, fe, fn_);
-            ee.unit = coord_unit;
-            CrsModel::EqualEarth(ee)
-        }
-        "mollweide" => {
-            let lon0 = attr_f64(attrs, "longitude_of_central_meridian")
+                .unwrap_or(0.0),
+        },
+        "lambert_cylindrical_equal_area" => ProjectionMethod::CylindricalEqualArea {
+            lat_ts_deg: attr_f64(attrs, "standard_parallel").unwrap_or(0.0),
+            lon0_deg: attr_f64(attrs, "longitude_of_central_meridian").unwrap_or(0.0),
+        },
+        "equal_earth" => ProjectionMethod::EqualEarth {
+            lon0_deg: attr_f64(attrs, "longitude_of_central_meridian").unwrap_or(0.0),
+        },
+        "mollweide" => ProjectionMethod::Mollweide {
+            lon0_deg: attr_f64(attrs, "longitude_of_central_meridian")
                 .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
-                .unwrap_or(0.0);
-            let mut moll = Mollweide::new(ellip, lon0, fe, fn_);
-            moll.unit = coord_unit;
-            CrsModel::Mollweide(moll)
-        }
+                .unwrap_or(0.0),
+        },
         "mercator" => {
-            let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+            let lon0_deg = attr_f64(attrs, "longitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
                 .unwrap_or(0.0);
-            if !lon0.is_finite() {
+            if !lon0_deg.is_finite() {
                 return Err(ZarrError::UnsupportedCrs {
                     crs: name.to_string(),
-                    detail: format!("invalid mercator longitude_of_projection_origin {lon0}"),
+                    detail: format!("invalid mercator longitude_of_projection_origin {lon0_deg}"),
                 });
             }
             let std_parallel = attr_f64_list(attrs, "standard_parallel").first().copied();
             let k0_attr = attr_f64(attrs, "scale_factor_at_projection_origin");
             let use_2sp =
                 matches!(std_parallel, Some(lat_ts) if lat_ts.abs() > 1e-9 || k0_attr.is_none());
-            let (mut merc, unit_scale) = if use_2sp {
-                let lat_ts = std_parallel.unwrap_or(0.0);
-                if !lat_ts.is_finite() || lat_ts.abs() >= 90.0 {
+            if use_2sp {
+                let lat_ts_deg = std_parallel.unwrap_or(0.0);
+                if !lat_ts_deg.is_finite() || lat_ts_deg.abs() >= 90.0 {
                     return Err(ZarrError::UnsupportedCrs {
                         crs: name.to_string(),
-                        detail: format!("invalid mercator standard_parallel {lat_ts}"),
+                        detail: format!("invalid mercator standard_parallel {lat_ts_deg}"),
                     });
                 }
-                (
-                    Mercator::new_2sp(ellip, lat_ts, lon0, fe, fn_),
-                    lat_ts.abs() < 1e-9,
-                )
+                ProjectionMethod::Mercator2sp {
+                    lat_ts_deg,
+                    lon0_deg,
+                }
             } else {
                 let k0 = k0_attr.unwrap_or(1.0);
                 if !k0.is_finite() || k0 <= 0.0 {
@@ -447,140 +424,75 @@ fn crs_from_cf_grid_mapping(
                         detail: format!("invalid mercator scale_factor_at_projection_origin {k0}"),
                     });
                 }
-                (
-                    Mercator::new_1sp(ellip, lon0, k0, fe, fn_),
-                    (k0 - 1.0).abs() < 1e-9,
-                )
-            };
-            merc.unit = coord_unit;
-            let canonical_origin = lon0.abs() < 1e-9
-                && unit_scale
-                && fe.abs() < 1e-6
-                && fn_.abs() < 1e-6
-                && (coord_unit - 1.0).abs() < 1e-9
-                && helmert.is_none();
-            let is_wgs84_a = (ellip.a - Ellipsoid::WGS84.a).abs() < 1e-3;
-            let is_wgs84_ellip = is_wgs84_a && (ellip.f - Ellipsoid::WGS84.f).abs() < 1e-9;
-            let is_3857_sphere = is_wgs84_a && ellip.f == 0.0;
-            if canonical_origin && is_3857_sphere {
-                CrsModel::Epsg3857
-            } else if canonical_origin && is_wgs84_ellip {
-                CrsModel::WorldMercator
-            } else {
-                CrsModel::Mercator(merc)
+                ProjectionMethod::Mercator1sp { lon0_deg, k0 }
             }
         }
         "geostationary" => {
-            let h = require_attr_f64(attrs, "perspective_point_height", name)?;
-            if !h.is_finite() || h <= 0.0 {
+            let height_m = require_attr_f64(attrs, "perspective_point_height", name)?;
+            if !height_m.is_finite() || height_m <= 0.0 {
                 return Err(ZarrError::UnsupportedCrs {
                     crs: name.to_string(),
                     detail: "geostationary perspective_point_height must be positive".into(),
                 });
             }
-            let lon0 = attr_f64(attrs, "longitude_of_projection_origin").unwrap_or(0.0);
+            let lon0_deg = attr_f64(attrs, "longitude_of_projection_origin").unwrap_or(0.0);
             let sweep = parse_cf_geostationary_sweep(attrs, name)?.unwrap_or(SweepAxis::Y);
 
-            let parse_geos_unit = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
-                let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Ok(None);
-                };
-                match raw.to_ascii_lowercase().as_str() {
-                    "rad" | "radian" | "radians" => Ok(Some(h)),
-                    _ => parse_linear_unit_metres(raw).map(Some).ok_or_else(|| {
-                        ZarrError::UnsupportedCrs {
-                            crs: name.to_string(),
-                            detail: format!(
-                                "unsupported geostationary coordinate units {raw:?}"
-                            ),
-                        }
-                    }),
-                }
-            };
-            let ux = parse_geos_unit(x_units)?;
-            let uy = parse_geos_unit(y_units)?;
-            if let (Some(a), Some(b)) = (ux, uy)
-                && (a - b).abs() > 1e-6
-            {
-                return Err(ZarrError::UnsupportedCrs {
-                    crs: name.to_string(),
-                    detail: "geostationary x and y coordinate arrays have mismatched units".into(),
-                });
-            }
-            let unit = ux
-                .or(uy)
-                .or(parse_geos_unit(attrs.get("units").and_then(Value::as_str))?)
-                .unwrap_or(1.0);
+            let gm_units = attrs.get("units").and_then(Value::as_str);
+            metres_per_unit = resolve_geostationary_linear_unit(
+                name, height_m, x_units, y_units, gm_units,
+            )?
+            .unwrap_or(1.0);
 
-            let mut geos = Geostationary::new(ellip, h, lon0, sweep, fe, fn_);
-            geos.unit = unit;
-            CrsModel::Geostationary(geos)
+            ProjectionMethod::Geostationary {
+                height_m,
+                lon0_deg,
+                sweep,
+            }
         }
         "oblique_mercator" => {
-            let lat0 = require_attr_f64(attrs, "latitude_of_projection_origin", name)?;
-            let lonc = attr_f64(attrs, "longitude_of_projection_origin")
+            let lat0_deg = require_attr_f64(attrs, "latitude_of_projection_origin", name)?;
+            let lonc_deg = attr_f64(attrs, "longitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "longitude_of_projection_center"))
                 .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
                 .ok_or_else(|| ZarrError::UnsupportedCrs {
                     crs: name.to_string(),
                     detail: "CF grid_mapping \"oblique_mercator\" is missing longitude_of_projection_origin".into(),
                 })?;
-            let alpha = require_attr_f64(attrs, "azimuth_of_central_line", name)?;
-            let gamma = attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha);
-            let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
-            let no_uoff = attrs.get("no_uoff").and_then(Value::as_bool).unwrap_or(false);
-            let mut hom = HotineObliqueMercator::new(HotineObliqueMercatorParams {
-                ellip,
-                lat0_deg: lat0,
-                lonc_deg: lonc,
-                alpha_deg: alpha,
-                gamma_deg: gamma,
-                k0,
-                false_easting: fe,
-                false_northing: fn_,
-                no_uoff,
-            });
-            hom.unit = coord_unit;
-            CrsModel::HotineObliqueMercator(hom)
+            let alpha_deg = require_attr_f64(attrs, "azimuth_of_central_line", name)?;
+            ProjectionMethod::HotineObliqueMercator {
+                lat0_deg,
+                lonc_deg,
+                alpha_deg,
+                gamma_deg: attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha_deg),
+                k0: attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0),
+                no_uoff: attrs.get("no_uoff").and_then(Value::as_bool).unwrap_or(false),
+            }
         }
-        "rotated_latitude_longitude" => {
-            let phi_p = require_attr_f64(attrs, "grid_north_pole_latitude", name)?;
-            let lam_p = require_attr_f64(attrs, "grid_north_pole_longitude", name)?;
-            let lam_r0 = attr_f64(attrs, "north_pole_grid_longitude").unwrap_or(0.0);
-            CrsModel::RotatedPole(RotatedPole::new(phi_p, lam_p, lam_r0))
-        }
-        "krovak" => {
-            let lat0 = attr_f64(attrs, "latitude_of_projection_origin")
+        "rotated_latitude_longitude" => ProjectionMethod::RotatedPole {
+            pole_lat_deg: require_attr_f64(attrs, "grid_north_pole_latitude", name)?,
+            pole_lon_deg: require_attr_f64(attrs, "grid_north_pole_longitude", name)?,
+            north_pole_grid_lon_deg: attr_f64(attrs, "north_pole_grid_longitude").unwrap_or(0.0),
+        },
+        "krovak" => ProjectionMethod::Krovak {
+            lat0_deg: attr_f64(attrs, "latitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "latitude_of_center"))
-                .unwrap_or(49.5);
-            let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+                .unwrap_or(49.5),
+            lon0_deg: attr_f64(attrs, "longitude_of_projection_origin")
                 .or_else(|| attr_f64(attrs, "longitude_of_center"))
-                .unwrap_or(24.0 + 50.0 / 60.0);
-            let azimuth = attr_f64(attrs, "azimuth_of_central_line")
+                .unwrap_or(24.0 + 50.0 / 60.0),
+            azimuth_deg: attr_f64(attrs, "azimuth_of_central_line")
                 .or_else(|| attr_f64(attrs, "azimuth"))
-                .unwrap_or(30.288_139_752_777_78);
-            let pseudo_std = attr_f64(attrs, "pseudo_standard_parallel_1").unwrap_or(78.5);
-            let k0 = attr_f64(attrs, "scale_factor_at_projection_origin")
+                .unwrap_or(30.288_139_752_777_78),
+            pseudo_std_parallel_deg: attr_f64(attrs, "pseudo_standard_parallel_1").unwrap_or(78.5),
+            k0: attr_f64(attrs, "scale_factor_at_projection_origin")
                 .or_else(|| attr_f64(attrs, "scale_factor"))
-                .unwrap_or(0.9999);
-            let east_north = attrs
+                .unwrap_or(0.9999),
+            east_north: attrs
                 .get("east_north")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let mut kr = Krovak::new(KrovakParams {
-                ellip,
-                lat0_deg: lat0,
-                lon0_deg: lon0,
-                azimuth_deg: azimuth,
-                pseudo_std_parallel_deg: pseudo_std,
-                k0,
-                false_easting: fe,
-                false_northing: fn_,
-                east_north,
-            });
-            kr.unit = coord_unit;
-            CrsModel::Krovak(kr)
-        }
+                .unwrap_or(true),
+        },
         other => {
             return Err(ZarrError::UnsupportedCrs {
                 crs: other.to_string(),
@@ -589,13 +501,14 @@ fn crs_from_cf_grid_mapping(
         }
     };
 
-    let model = match helmert {
-        Some(h) => CrsModel::DatumShifted {
-            inner: Box::new(base_model),
-            helmert: h,
-        },
-        None => base_model,
-    };
+    let model = ProjectionSpec {
+        method,
+        ellipsoid: ellip,
+        metres_per_unit,
+        false_easting,
+        false_northing,
+    }
+    .build(helmert);
 
     if name == "latitude_longitude" && matches!(model, CrsModel::Geographic) {
         return Ok(ZarrCrs {
@@ -657,7 +570,7 @@ fn resolve_crs_in_scope<'a>(
                         ),
                     });
                 }
-            } else if !crs_models_compatible(&prev_crs.model, &crs.model) {
+            } else if !prev_crs.model.compatible_for_metadata(&crs.model) {
                 return Err(ZarrError::UnsupportedCrs {
                     crs: format!("{} vs {}", prev_crs.description, crs.description),
                     detail: format!(
@@ -842,6 +755,43 @@ fn resolve_projected_linear_unit(
     parse(gm_units)
 }
 
+fn resolve_geostationary_linear_unit(
+    crs_label: &str,
+    height_m: f64,
+    x_units: Option<&str>,
+    y_units: Option<&str>,
+    gm_units: Option<&str>,
+) -> Result<Option<f64>, ZarrError> {
+    let parse = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
+        let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "rad" | "radian" | "radians" => Ok(Some(height_m)),
+            _ => parse_linear_unit_metres(raw).map(Some).ok_or_else(|| {
+                ZarrError::UnsupportedCrs {
+                    crs: crs_label.to_string(),
+                    detail: format!("unsupported geostationary coordinate units {raw:?}"),
+                }
+            }),
+        }
+    };
+    let ux = parse(x_units)?;
+    let uy = parse(y_units)?;
+    if let (Some(a), Some(b)) = (ux, uy)
+        && (a - b).abs() / a.max(b) > 1e-6
+    {
+        return Err(ZarrError::UnsupportedCrs {
+            crs: crs_label.to_string(),
+            detail: "geostationary x and y coordinate arrays have mismatched units".into(),
+        });
+    }
+    if let Some(u) = ux.or(uy) {
+        return Ok(Some(u));
+    }
+    parse(gm_units)
+}
+
 fn check_cf_prime_meridian(
     name: &str,
     attrs: &BTreeMap<String, Value>,
@@ -855,205 +805,6 @@ fn check_cf_prime_meridian(
         });
     }
     Ok(())
-}
-
-fn normalize_cf_name(s: &str) -> String {
-    let replaced = s.trim().to_ascii_lowercase().replace(['_', '-', '/'], " ");
-    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_wgs84_like_datum_name(name: &str) -> bool {
-    let norm = normalize_cf_name(name);
-    // Empty or pyproj/GDAL's sentinel `"unknown"` / `"unnamed"` means no datum was named
-    // (standard `pyproj.CRS.to_cf()` output for WGS84/sphere grids); the ellipsoid gate still
-    // enforces WGS84/GRS80/sphere. Named unknown datums like `"Unknown Historical Datum"` stay
-    // rejected below.
-    if norm.is_empty() || matches!(norm.as_str(), "unknown" | "unnamed") {
-        return true;
-    }
-    // Reject known historical non-WGS84 datums first.
-    for pat in [
-        "nad27",
-        "nad 27",
-        "nad 1927",
-        "north american datum 1927",
-        "osgb",
-        "ordnance survey of great britain",
-        "amersfoort",
-        "ch1903",
-        "ch 1903",
-        "s jtsk",
-        "sjtsk",
-        "kertau",
-        "tananarive",
-        "european datum 1950",
-        "ed50",
-        "ed 50",
-        "dhdn",
-        "potsdam",
-        "tokyo",
-        "pulkovo",
-        "sad69",
-        "agd66",
-        "agd84",
-        "nzgd49",
-        "indian 19",
-        "monte mario",
-        "rome 1940",
-        "ntf",
-        "mgi",
-    ] {
-        if norm.contains(pat) {
-            return false;
-        }
-    }
-    for pat in [
-        "wgs 84",
-        "wgs84",
-        "wgs 1984",
-        "world geodetic system 1984",
-        "nad83",
-        "nad 83",
-        "nad 1983",
-        "north american datum 1983",
-        "etrs89",
-        "etrs 89",
-        "etrs 1989",
-        "european terrestrial reference system 1989",
-        "gda94",
-        "gda 94",
-        "gda2020",
-        "geocentric datum of australia",
-        "itrf",
-        "jgd2000",
-        "jgd2011",
-        "sirgas",
-        "nzgd2000",
-        "cgcs2000",
-        "rgf93",
-        "grs 1980",
-        "grs80",
-        "hartebeesthoek",
-        "magna",
-        "posgar",
-        "pz 90",
-        "sphere",
-        "spherical",
-    ] {
-        if norm.contains(pat) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_wgs84_like_ellipsoid_name(name: &str) -> bool {
-    let norm = normalize_cf_name(name);
-    if norm.is_empty() {
-        return true;
-    }
-    for pat in [
-        "wgs 84",
-        "wgs84",
-        "wgs 1984",
-        "grs 1980",
-        "grs80",
-        "grs 80",
-        "sphere",
-        "spherical",
-    ] {
-        if norm.contains(pat) {
-            return true;
-        }
-    }
-    false
-}
-
-fn check_cf_datum_and_ellipsoid(
-    name: &str,
-    attrs: &BTreeMap<String, Value>,
-    ellip: Ellipsoid,
-) -> Result<Option<HelmertTransform>, ZarrError> {
-    let is_wgs84_like_ellip = (ellip.a - 6_378_137.0).abs() < 0.5
-        && ellip.f > 0.0
-        && ((1.0 / ellip.f) - 298.257_22).abs() < 1e-3;
-    let is_earth_sphere = ellip.f == 0.0 && (6.35e6..6.40e6).contains(&ellip.a);
-
-    // Explicit `towgs84` (3 or 7 parameters) provides a known Helmert transform to WGS84.
-    if attrs.contains_key("towgs84") {
-        let vals = attr_f64_list(attrs, "towgs84");
-        let (dx, dy, dz, rx, ry, rz, ds) = match vals.as_slice() {
-            [dx, dy, dz] => (*dx, *dy, *dz, 0.0, 0.0, 0.0, 0.0),
-            [dx, dy, dz, rx, ry, rz, ds] => (*dx, *dy, *dz, *rx, *ry, *rz, *ds),
-            _ => {
-                return Err(ZarrError::UnsupportedCrs {
-                    crs: format!("CF:{name}"),
-                    detail: "CF towgs84 attribute must contain 3 or 7 finite numeric parameters"
-                        .into(),
-                });
-            }
-        };
-        if ![dx, dy, dz, rx, ry, rz, ds].iter().all(|v| v.is_finite()) {
-            return Err(ZarrError::UnsupportedCrs {
-                crs: format!("CF:{name}"),
-                detail: "CF towgs84 parameters must be finite".into(),
-            });
-        }
-        let is_zero = dx.abs() < 1e-6
-            && dy.abs() < 1e-6
-            && dz.abs() < 1e-6
-            && rx.abs() < 1e-9
-            && ry.abs() < 1e-9
-            && rz.abs() < 1e-9
-            && ds.abs() < 1e-9;
-        if is_zero && (is_wgs84_like_ellip || is_earth_sphere) {
-            return Ok(None);
-        }
-        return Ok(Some(HelmertTransform::position_vector(
-            ellip,
-            [dx, dy, dz],
-            [rx, ry, rz],
-            ds,
-        )));
-    }
-
-    // No `towgs84` and no EPSG code: apply the same 2 m WGS84 datum/ellipsoid gate as
-    // `cogzilla-proj` (accepting WGS84/GRS80 and spherical Earth models from #1256/#1354).
-    if !is_wgs84_like_ellip && !is_earth_sphere {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: format!("CF:{name}"),
-            detail: "ellipsoid is not WGS84 or GRS80 (and no EPSG code or towgs84 datum shift was provided), so the datum shift is unknown".into(),
-        });
-    }
-
-    if let Some(datum) = attrs.get("horizontal_datum_name").and_then(Value::as_str)
-        && !is_wgs84_like_datum_name(datum)
-    {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: format!("CF:{name}"),
-            detail: format!(
-                "horizontal_datum_name {datum:?} is not WGS84 or one equivalent to it within about 2 m"
-            ),
-        });
-    }
-
-    let has_numeric_ellip = attrs.contains_key("semi_major_axis")
-        || attrs.contains_key("earth_radius")
-        || attrs.contains_key("inverse_flattening")
-        || attrs.contains_key("semi_minor_axis");
-    if !has_numeric_ellip
-        && let Some(ename) = attrs.get("reference_ellipsoid_name").and_then(Value::as_str)
-        && !is_wgs84_like_ellipsoid_name(ename)
-    {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: format!("CF:{name}"),
-            detail: format!(
-                "reference_ellipsoid_name {ename:?} is not WGS84 or GRS80, so the datum shift is unknown"
-            ),
-        });
-    }
-
-    Ok(None)
 }
 
 fn extract_params_from_cf_attrs(
@@ -1203,41 +954,6 @@ fn parse_cf_geostationary_sweep(
         });
     }
     Ok(from_sweep.or(from_fixed))
-}
-
-fn crs_models_compatible(a: &CrsModel, b: &CrsModel) -> bool {
-    if a == b {
-        return true;
-    }
-    let ang_close = |r1: f64, r2: f64| {
-        let mut d = (r1.to_degrees() - r2.to_degrees()) % 360.0;
-        if d > 180.0 {
-            d -= 360.0;
-        } else if d < -180.0 {
-            d += 360.0;
-        }
-        d.abs() <= 1e-3
-    };
-    match (a, b) {
-        (CrsModel::Geostationary(ga), CrsModel::Geostationary(gb)) => {
-            ga.sweep == gb.sweep
-                && (ga.h - gb.h).abs() <= 1.0
-                && (ga.a - gb.a).abs() <= 1.0
-                && (ga.b - gb.b).abs() <= 1.0
-                && ang_close(ga.lon0, gb.lon0)
-                && (ga.false_easting * ga.unit - gb.false_easting * gb.unit).abs() <= 1.0
-                && (ga.false_northing * ga.unit - gb.false_northing * gb.unit).abs() <= 1.0
-                && (ga.unit - gb.unit).abs() / ga.unit.max(gb.unit) <= 1e-6
-        }
-        (CrsModel::Mollweide(ma), CrsModel::Mollweide(mb)) => {
-            (ma.a - mb.a).abs() <= 1.0
-                && ang_close(ma.lon0, mb.lon0)
-                && (ma.false_easting * ma.unit - mb.false_easting * mb.unit).abs() <= 1.0
-                && (ma.false_northing * ma.unit - mb.false_northing * mb.unit).abs() <= 1.0
-                && (ma.unit - mb.unit).abs() / ma.unit.max(mb.unit) <= 1e-6
-        }
-        _ => false,
-    }
 }
 
 fn crs_snippet(s: &str) -> String {
@@ -1473,13 +1189,7 @@ fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u16) -> Result<
 
 fn projjson_unit_to_metres(unit: Option<&Value>) -> Option<f64> {
     match unit? {
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "m" | "metre" | "meter" | "metres" | "meters" => Some(1.0),
-            "km" | "kilometre" | "kilometer" => Some(1000.0),
-            "foot" | "ft" | "international foot" => Some(0.3048),
-            "us survey foot" | "ftus" => Some(1200.0 / 3937.0),
-            _ => None,
-        },
+        Value::String(s) => parse_linear_unit_metres(s),
         Value::Object(obj) => obj
             .get("conversion_factor")
             .and_then(Value::as_f64)
@@ -1607,41 +1317,9 @@ fn extract_params_from_projjson(val: &Value) -> DeclaredCrsParams {
                     continue;
                 };
                 let norm = name.trim().to_ascii_lowercase().replace(['_', '-'], " ");
-                let angle_deg = || raw * projjson_unit_to_degrees(pobj.get("unit"));
-                let len_m = || raw * projjson_unit_to_metres(pobj.get("unit")).unwrap_or(crs_unit_m);
-                match norm.as_str() {
-                    "central meridian"
-                    | "longitude of natural origin"
-                    | "longitude of false origin"
-                    | "longitude of origin"
-                    | "longitude of projection centre"
-                    | "longitude of projection center"
-                    | "longitude of center" => out.lon0_deg = Some(angle_deg()),
-                    "latitude of origin"
-                    | "latitude of natural origin"
-                    | "latitude of false origin"
-                    | "latitude of projection centre"
-                    | "latitude of projection center"
-                    | "latitude of center" => out.lat0_deg = Some(angle_deg()),
-                    "scale factor"
-                    | "scale factor at natural origin"
-                    | "scale factor on initial line" => out.k0 = Some(raw),
-                    "standard parallel 1" | "latitude of 1st standard parallel" => {
-                        out.std_parallel_1_deg = Some(angle_deg());
-                    }
-                    "standard parallel 2" | "latitude of 2nd standard parallel" => {
-                        out.std_parallel_2_deg = Some(angle_deg());
-                    }
-                    "false easting"
-                    | "easting at false origin"
-                    | "easting at projection centre"
-                    | "easting at projection center" => out.false_easting_m = Some(len_m()),
-                    "false northing"
-                    | "northing at false origin"
-                    | "northing at projection centre"
-                    | "northing at projection center" => out.false_northing_m = Some(len_m()),
-                    _ => {}
-                }
+                let deg_per_unit = projjson_unit_to_degrees(pobj.get("unit"));
+                let m_per_unit = projjson_unit_to_metres(pobj.get("unit")).unwrap_or(crs_unit_m);
+                out.apply_named_parameter(&norm, raw, deg_per_unit, m_per_unit);
             }
         }
     }
@@ -1731,8 +1409,11 @@ fn explicit_cf_ellipsoid_for_validation(
         .get("reference_ellipsoid_name")
         .and_then(Value::as_str)
         .is_some_and(|name| {
-            let norm = normalize_cf_name(name);
-            !norm.is_empty() && !norm.contains("sphere") && !norm.contains("spherical")
+            let lower = name.trim().to_ascii_lowercase();
+            let has_non_sep = lower
+                .chars()
+                .any(|c| !c.is_whitespace() && !matches!(c, '_' | '-' | '/'));
+            has_non_sep && !lower.contains("sphere") && !lower.contains("spherical")
         })
     {
         return Some(Ellipsoid::WGS84);
@@ -1782,6 +1463,9 @@ fn require_two_parallels(
 mod tests {
     use super::*;
     use crate::{MemoryStore, ZarrHierarchy};
+    use cogzilla_proj::{
+        LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
+    };
 
     #[test]
     fn extracts_epsg_from_wkt1_and_wkt2() {
@@ -3209,25 +2893,6 @@ mod tests {
         assert_eq!(parse_epsg_str("4326"), None);
         assert_eq!(parse_epsg_str("épsg:4326"), None);
 
-        // is_wgs84_like_datum_name & is_wgs84_like_ellipsoid_name
-        assert!(is_wgs84_like_datum_name(""));
-        assert!(is_wgs84_like_datum_name("unknown"));
-        assert!(is_wgs84_like_datum_name("unnamed"));
-        assert!(is_wgs84_like_datum_name("WGS_1984"));
-        assert!(is_wgs84_like_datum_name("North American Datum 1983"));
-        assert!(is_wgs84_like_datum_name("ETRS89"));
-        assert!(is_wgs84_like_datum_name("GDA2020"));
-        assert!(!is_wgs84_like_datum_name("North American Datum 1927"));
-        assert!(!is_wgs84_like_datum_name("OSGB_1936"));
-        assert!(!is_wgs84_like_datum_name("European Datum 1950"));
-        assert!(!is_wgs84_like_datum_name("Unknown Historical Datum"));
-
-        assert!(is_wgs84_like_ellipsoid_name(""));
-        assert!(is_wgs84_like_ellipsoid_name("GRS 1980"));
-        assert!(is_wgs84_like_ellipsoid_name("Sphere"));
-        assert!(!is_wgs84_like_ellipsoid_name("Clarke 1866"));
-        assert!(!is_wgs84_like_ellipsoid_name("Airy 1830"));
-
         // projjson_unit_to_metres & projjson_unit_to_degrees
         assert_eq!(projjson_unit_to_metres(Some(&serde_json::json!("km"))), Some(1000.0));
         assert_eq!(
@@ -3244,6 +2909,50 @@ mod tests {
                 - (180.0 / std::f64::consts::PI))
             .abs()
                 < 1e-12
+        );
+
+        // PROJJSON parameter extraction shares DeclaredCrsParams::apply_named_parameter,
+        // including geostationary satellite height validation.
+        let geos_pj = serde_json::json!({
+            "type": "ProjectedCRS",
+            "base_crs": {
+                "type": "GeographicCRS",
+                "datum": {
+                    "type": "GeodeticReferenceFrame",
+                    "name": "WGS 84",
+                    "ellipsoid": {"name": "WGS 84", "semi_major_axis": 6_378_137.0, "inverse_flattening": 298.257_223_563}
+                }
+            },
+            "conversion": {
+                "method": {"name": "Geostationary Satellite (Sweep X)"},
+                "parameters": [
+                    {"name": "Longitude of natural origin", "value": -75.0, "unit": "degree"},
+                    {"name": "Satellite height", "value": 35_786.023, "unit": "km"}
+                ]
+            },
+            "coordinate_system": {"axis": [{"name": "Easting", "unit": "m"}]}
+        });
+        let extracted = extract_params_from_projjson(&geos_pj);
+        assert!(
+            (extracted.satellite_height_m.unwrap() - 35_786_023.0).abs() < 1e-6,
+            "expected satellite height in metres, got {:?}",
+            extracted.satellite_height_m
+        );
+
+        // Separator-only reference_ellipsoid_name must not invent a WGS84 ellipsoid constraint.
+        let mut sep_attrs = BTreeMap::new();
+        sep_attrs.insert("reference_ellipsoid_name".into(), serde_json::json!("_"));
+        assert!(explicit_cf_ellipsoid_for_validation(&CrsModel::Geographic, &sep_attrs).is_none());
+
+        // Malformed towgs84 with non-numeric elements must fail instead of silently dropping nulls.
+        let mut bad_tw = BTreeMap::new();
+        bad_tw.insert("towgs84".into(), serde_json::json!([1.0, null, 2.0, 3.0]));
+        assert!(crs_from_cf_grid_mapping("latitude_longitude", &bad_tw, None, None).is_err());
+
+        // Geostationary x/y unit mismatch between international ft and US survey ft must fail.
+        assert!(
+            resolve_geostationary_linear_unit("CF:geostationary", 35_786_023.0, Some("ft"), Some("ftus"), None)
+                .is_err()
         );
         assert_eq!(projjson_unit_to_degrees(None), 1.0);
 
