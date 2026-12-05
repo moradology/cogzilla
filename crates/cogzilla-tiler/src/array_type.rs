@@ -546,6 +546,12 @@ impl SceneRounding {
         v.round().clamp(self.lo, self.hi)
     }
 
+    /// [`Self::apply`] for an `f32` or `f64` sample.
+    #[inline(always)]
+    pub fn apply_to<T: cogzilla_kernel::pixel_selection::Sample>(self, v: T) -> T {
+        T::from_f64(self.apply(v.to_f64()))
+    }
+
     /// [`Self::apply`] over one scene's values in place.
     pub fn apply_all(self, values: &mut [f64]) {
         for v in values {

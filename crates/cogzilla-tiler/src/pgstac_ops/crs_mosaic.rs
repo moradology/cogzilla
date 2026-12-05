@@ -294,6 +294,19 @@ where
                 }
             }
             let default_ortho = OrthoOptions::default();
+            let kind = scene_dtype_rule.resolve();
+            let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
+            // The score bands are the bands as read, which round whatever `bands` is.
+            let score_whole = !p.unscale && scene_dtype_rule.is_all_integer();
+            let score_round = kind.and_then(|k| SceneRounding::of(score_whole, k, resample));
+            let f64_of = |c: &[u8; 8], round: Option<SceneRounding>| {
+                let v = f64::from_le_bytes(*c);
+                round.map_or(v, |r| r.apply(v))
+            };
+            let f32_of = |c: &[u8; 4], round: Option<SceneRounding>| {
+                let v = f32::from_le_bytes(*c);
+                round.map_or(v, |r| r.apply_to(v))
+            };
             if let Some((fold, expected_count)) = &mut selecting_f64 {
                 let values = render_crs_bbox_with_ortho(
                     tiler,
@@ -317,13 +330,6 @@ where
                     },
                 )
                 .await?;
-                let round = scene_dtype_rule
-                    .resolve()
-                    .and_then(|kind| SceneRounding::of(reads_whole, kind, resample));
-                let prepare = |c: &[u8; 8]| {
-                    let v = f64::from_le_bytes(*c);
-                    round.map_or(v, |r| r.apply(v))
-                };
                 if needs_raw_score {
                     if score_count != fold.score_bands() {
                         continue;
@@ -360,7 +366,7 @@ where
                                     .as_chunks::<8>()
                                     .0
                                     .iter()
-                                    .map(prepare)
+                                    .map(|c| f64_of(c, score_round))
                                     .collect(),
                             )
                         } else if score_bytes.len() == fold.score_bands() * width * height * 4 {
@@ -369,7 +375,7 @@ where
                                     .as_chunks::<4>()
                                     .0
                                     .iter()
-                                    .map(|&c| f64::from(f32::from_le_bytes(c)))
+                                    .map(|c| f64::from(f32_of(c, score_round)))
                                     .collect(),
                             )
                         } else {
@@ -378,7 +384,7 @@ where
                     if let Some(score_vals) = score_vals {
                         if values.len() == *expected_count * width * height * 8 {
                             fold.add_with_score_planes(
-                                values.as_chunks::<8>().0.iter().map(prepare),
+                                values.as_chunks::<8>().0.iter().map(|c| f64_of(c, round)),
                                 &score_vals,
                                 reads_whole,
                             );
@@ -391,7 +397,7 @@ where
                                     .as_chunks::<4>()
                                     .0
                                     .iter()
-                                    .map(|&c| f64::from(f32::from_le_bytes(c))),
+                                    .map(|c| f64::from(f32_of(c, round))),
                                 &score_vals,
                                 reads_whole,
                             );
@@ -404,7 +410,7 @@ where
                 }
                 if values.len() == *expected_count * width * height * 8 {
                     fold.add(
-                        values.as_chunks::<8>().0.iter().map(prepare),
+                        values.as_chunks::<8>().0.iter().map(|c| f64_of(c, round)),
                         reads_whole,
                     );
                     if fold.is_done() {
@@ -416,7 +422,7 @@ where
                             .as_chunks::<4>()
                             .0
                             .iter()
-                            .map(|&c| f64::from(f32::from_le_bytes(c))),
+                            .map(|c| f64::from(f32_of(c, round))),
                         reads_whole,
                     );
                     if fold.is_done() {
@@ -484,10 +490,10 @@ where
                             .as_chunks::<4>()
                             .0
                             .iter()
-                            .map(|&c| f32::from_le_bytes(c))
+                            .map(|c| f32_of(c, score_round))
                             .collect();
                         fold.add_with_score_planes(
-                            values.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)),
+                            values.as_chunks::<4>().0.iter().map(|c| f32_of(c, round)),
                             &score_vals,
                             reads_whole,
                         );
@@ -496,7 +502,10 @@ where
                         }
                     }
                 } else {
-                    fold.add_le_bytes(&values, reads_whole);
+                    match round {
+                        Some(_) => fold.add(values.as_chunks::<4>().0.iter().map(|c| f32_of(c, round)), reads_whole),
+                        None => fold.add_le_bytes(&values, reads_whole),
+                    }
                     if fold.is_done() {
                         break;
                     }
@@ -1122,6 +1131,31 @@ mod tests {
         let payload = &npy_f64[10 + hdr_len..];
         let first_val = f64::from_le_bytes(payload[..8].try_into().unwrap());
         assert_eq!(first_val, exact_f64);
+    }
+
+    /// #2059: each resampled integer scene rounds as read before the pixel selection.
+    #[tokio::test]
+    async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
+        // 0.3 of a pixel off the 8x8 grid on [0, 1]: columns of 18 and 20 read as 18.6 and 19.4.
+        let bbox = [-4.3 / 8.0, -0.5, 11.7 / 8.0, 1.5];
+        let store = MemoryByteStore::new();
+        for (uri, low) in [("mem://crs_2059_a.tif", 18.0), ("mem://crs_2059_b.tif", 20.0)] {
+            let cog = make_cog(1, 16, 16, bbox, 4326, SampleType::Uint8, None, |_, x, _| low + 2.0 * f64::from(x % 2));
+            store.insert(uri, cog);
+        }
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec!["mem://crs_2059_a.tif".to_string()], vec!["mem://crs_2059_b.tif".to_string()]];
+        let mut p = base_params(&scenes, [0.0, 0.0, 1.0, 1.0], &CrsModel::Geographic);
+        p.selection = Some(Selection::Mean);
+        p.resampling = ResampleMode::Bilinear;
+        p.want_array = true;
+        p.return_mask = false;
+        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks()).await.unwrap();
+        let body = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+        let header = std::str::from_utf8(&npy[10..body]).unwrap();
+        assert!(header.contains("'|u1'"), "{header}");
+        // Each scene rounds to 19 and 21: a mean of 20, not 19 from 19.6.
+        assert_eq!(&npy[body..], &[20u8; 64][..]);
     }
 
     #[tokio::test]

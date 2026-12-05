@@ -378,8 +378,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     absent,
                     quality_expr: opts.quality_expr,
                     limit_hint: "width, height, or band count",
+                    round: SceneRounding::of(integer, sample_type, resample),
+                    score_round: None,
                 },
-                SceneRounding::of(integer, sample_type, resample),
             )? {
                 continue;
             }
@@ -440,6 +441,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     absent,
                     quality_expr: opts.quality_expr,
                     limit_hint: "width, height, or band count",
+                    round: SceneRounding::of(integer, sample_type, resample),
+                    score_round: None,
                 },
             )? {
                 continue;
@@ -1037,8 +1040,9 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                     absent,
                     quality_expr: opts.quality_expr,
                     limit_hint: "max_size, width, height, or band count",
+                    round: SceneRounding::of(integer, sample_type, opts.resample),
+                    score_round: None,
                 },
-                SceneRounding::of(integer, sample_type, opts.resample),
             )? {
                 continue;
             }
@@ -1061,6 +1065,8 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 absent,
                 quality_expr: opts.quality_expr,
                 limit_hint: "max_size, width, height, or band count",
+                round: SceneRounding::of(integer, sample_type, opts.resample),
+                score_round: None,
             },
         )? {
             continue;

@@ -17,7 +17,8 @@ use cogzilla_raster::SampleType;
 use crate::array_type::{DtypeRule, SceneRounding};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{
-    composite_float_first, composite_float_first_with, composite_rgba_first, is_skippable_scene_error,
+    FloatPixel, composite_float_first, composite_float_first_with, composite_rgba_first,
+    is_skippable_scene_error,
 };
 
 /// Initial read-ahead concurrency window for a mosaic [`Selection`].
@@ -327,13 +328,12 @@ impl FirstAccumulator {
         if acc_nb != expected_nb {
             return Ok(false);
         }
-        composite_f64_first(buf, filled_mask, raw, expected_nb, n_px, filled, round);
+        composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
         Ok(true)
     }
 
-    /// Composite one scene's `f64` CHW bytes, putting them through `round` first, or its `f32`
-    /// bytes as they are (the `f32` renderers already put a resampled integer read in whole
-    /// numbers).
+    /// Composite one scene's `f64` (or, from a renderer that fell back, `f32`) CHW bytes,
+    /// putting its values through `round` first.
     #[inline]
     pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) {
         let Self::F64 { bands: Some(nb), buf, filled_mask, filled, n_px, .. } = self else {
@@ -341,9 +341,9 @@ impl FirstAccumulator {
             return;
         };
         if raw.len() == *nb * *n_px * 8 {
-            composite_f64_first(buf, filled_mask, raw, *nb, *n_px, filled, round);
+            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round);
         } else {
-            composite_float_first::<f32, f64>(buf, filled_mask, raw, *nb, *n_px, filled);
+            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round);
         }
     }
 
@@ -379,8 +379,8 @@ impl FirstAccumulator {
     }
 }
 
-/// [`composite_float_first`] over `f64` bytes, with the scene's rounding when it has one.
-fn composite_f64_first(
+/// [`composite_float_first`] into `f64`, with the scene's rounding when it has one.
+fn composite_f64_first<Src: FloatPixel>(
     buf: &mut [f64],
     filled_mask: &mut [bool],
     raw: &[u8],
@@ -388,10 +388,12 @@ fn composite_f64_first(
     n_px: usize,
     filled: &mut usize,
     round: Option<SceneRounding>,
-) {
+) where
+    f64: From<Src>,
+{
     match round {
-        Some(r) => composite_float_first_with::<f64, f64>(buf, filled_mask, raw, nb, n_px, filled, |v| r.apply(v)),
-        None => composite_float_first::<f64, f64>(buf, filled_mask, raw, nb, n_px, filled),
+        Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled, |v| r.apply(v)),
+        None => composite_float_first::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled),
     }
 }
 
