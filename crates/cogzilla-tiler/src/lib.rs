@@ -263,6 +263,7 @@ pub use cogzilla_catalog::{
 pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::FetchByteStore;
+pub use cogzilla_io::{PinnedTailReader, ReadBudget};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::byte_store::{BrowserResponseHeaders, ignored_range_200_cap};
 pub use cogzilla_io::{

@@ -557,7 +557,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             leaf_indices.push(li);
         }
 
-        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.file_size, &leaf_indices)
+        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &leaf_indices)
             .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
         let fetched = if planned.is_empty() {
             Vec::new()
@@ -725,7 +725,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let wkb_err = |reason: &str| {
                 CatalogError::BadRequest(format!(
                     "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
-                    part.uri
+                    part.tail.uri
                 ))
             };
             let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
@@ -1307,11 +1307,7 @@ mod tests {
             st.null_count = Some(1);
         }
         let opened_with_fallback = OpenedPartition {
-            uri: opened.uri.clone(),
-            file_size: opened.file_size,
-            validator: opened.validator.clone(),
             tail: opened.tail.clone(),
-            tail_start: opened.tail_start,
             meta: Arc::new(meta_with_nulls),
             bbox_cols: opened.bbox_cols,
             rg_bounds: opened.rg_bounds.clone(),

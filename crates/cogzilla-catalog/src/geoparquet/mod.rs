@@ -26,7 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cogzilla_io::{ByteStore, Bytes, CogStore, RemoteValidator, TileByteReq};
+use cogzilla_io::{ByteStore, Bytes, CogStore};
 pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
 use cogzilla_proj::mercator_to_lonlat_deg;
@@ -81,11 +81,7 @@ enum CatalogSourceKind {
 }
 
 struct OpenedPartition {
-    uri: String,
-    file_size: u64,
-    validator: Option<RemoteValidator>,
-    tail: Bytes,
-    tail_start: u64,
+    tail: cogzilla_io::PinnedTailReader,
     meta: Arc<FileMetaData>,
     bbox_cols: Option<BboxCols>,
     rg_bounds: Vec<SpatialBoundEvidence>,
@@ -101,66 +97,14 @@ struct OpenedPartition {
 }
 
 impl OpenedPartition {
-    /// Read `ranges` (`(offset, len)`) pinned to this partition's revision: bytes covered by the
-    /// cached tail are served directly from `self.tail`, and any ranges outside the cached tail
-    /// are fetched via [`ByteStore::get_ranges_validated`] / [`ByteStore::get_range_validated`]
-    /// using `self.validator`.
+    /// Read `ranges` (`(offset, len)`) pinned to this partition's revision via [`PinnedTailReader`].
     pub(super) async fn read_ranges<S: ByteStore>(
         &self,
         io: &S,
         ranges: &[(u64, u64)],
         max_concurrency: usize,
     ) -> Result<Vec<Bytes>, CatalogError> {
-        let mut results: Vec<Bytes> = vec![Bytes::new(); ranges.len()];
-        let mut uncached_slots: Vec<usize> = Vec::new();
-        let mut uncached_ranges: Vec<(u64, u64)> = Vec::new();
-
-        for (slot, &(start, len)) in ranges.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            let end = start.saturating_add(len);
-            if start >= self.tail_start && end <= self.file_size {
-                let s = (start - self.tail_start) as usize;
-                let e = (end - self.tail_start) as usize;
-                if e <= self.tail.len() {
-                    results[slot] = self.tail.slice(s..e);
-                    continue;
-                }
-            }
-            uncached_slots.push(slot);
-            uncached_ranges.push((start, len));
-        }
-
-        if uncached_ranges.is_empty() {
-            return Ok(results);
-        }
-
-        if uncached_ranges.iter().all(|&(_, len)| u32::try_from(len).is_ok()) {
-            let reqs: Vec<TileByteReq> = uncached_ranges
-                .iter()
-                .enumerate()
-                .map(|(slot, &(offset, len))| TileByteReq {
-                    slot,
-                    offset,
-                    len: len as u32,
-                })
-                .collect();
-            let fetched = io
-                .get_ranges_validated(&self.uri, &reqs, max_concurrency, self.validator.as_ref())
-                .await?;
-            for (slot, bytes) in uncached_slots.into_iter().zip(fetched) {
-                results[slot] = bytes;
-            }
-        } else {
-            for (slot, (offset, len)) in uncached_slots.into_iter().zip(uncached_ranges) {
-                let resp = io
-                    .get_range_validated(&self.uri, offset, len, self.validator.as_ref())
-                    .await?;
-                results[slot] = resp.bytes;
-            }
-        }
-        Ok(results)
+        Ok(self.tail.read_ranges(io, ranges, max_concurrency, None).await?)
     }
 }
 

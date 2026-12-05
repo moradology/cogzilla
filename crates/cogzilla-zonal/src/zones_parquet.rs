@@ -15,13 +15,12 @@ use cogzilla_parquet::{
     BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta, LeafColumn,
     LogicalType, PARQUET_MAGIC, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
     aggregate_spatial_bounds, decode_row_group_leaves, extract_rg_bbox_evidence_with_meta,
-    find_bbox_cols, footer_tail_range, parse_footer_with_fetch, parse_geo_metadata,
-    plan_row_group_leaves,
+    find_bbox_cols, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::CogSource;
-use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
+use cogzilla_io::{ByteStore, IoError, RemoteValidator};
 use crate::zone_types::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
@@ -207,11 +206,7 @@ struct ProjectedPropCol {
 /// Ranged GeoParquet (`.parquet` / `.geoparquet`) zone source backed by any [`ByteStore`].
 pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     store: S,
-    uri: String,
-    file_size: u64,
-    tail: Bytes,
-    tail_start: u64,
-    validator: Option<RemoteValidator>,
+    tail: cogzilla_io::PinnedTailReader,
     meta: FileMetaData,
     geo_meta: Option<GeoParquetMeta>,
     primary_col: String,
@@ -227,8 +222,8 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
 impl<S: ByteStore> std::fmt::Debug for GeoparquetZoneSource<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoparquetZoneSource")
-            .field("uri", &self.uri)
-            .field("file_size", &self.file_size)
+            .field("uri", &self.tail.uri)
+            .field("file_size", &self.tail.file_size)
             .field("primary_col", &self.primary_col)
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
@@ -246,19 +241,6 @@ impl GeoparquetZoneSource<CogSource> {
     ) -> Result<Self, IoError> {
         Self::open_with_store(source, uri, max_zones_bytes).await
     }
-}
-
-struct FooterTail {
-    file_size: u64,
-    tail: Bytes,
-    tail_start: u64,
-}
-
-#[derive(Clone, Copy)]
-struct OpenReadBudget {
-    max_zones_bytes: u64,
-    bytes_read: u64,
-    range_requests: usize,
 }
 
 impl<S: ByteStore> GeoparquetZoneSource<S> {
@@ -280,105 +262,24 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         prior_reqs: usize,
         prior_validator: Option<RemoteValidator>,
     ) -> Result<Self, IoError> {
-        let cap = if max_zones_bytes > 0 {
-            max_zones_bytes
-        } else {
-            u64::MAX
+        let mut budget = cogzilla_io::ReadBudget {
+            max_bytes: max_zones_bytes,
+            bytes_read: prior_bytes,
+            range_requests: prior_reqs,
         };
-        let remaining_cap = cap.saturating_sub(prior_bytes);
-        if max_zones_bytes > 0 && remaining_cap < 12 {
-            return Err(IoError::InvalidZone(format!(
-                "max_zones_bytes ({max_zones_bytes}) too small to read GeoParquet footer"
-            )));
-        }
-        let suffix_len = SPECULATIVE_FOOTER_BYTES.min(remaining_cap);
-        let mut bytes_read = prior_bytes;
-        let mut range_requests = prior_reqs;
-        let mut validator = prior_validator;
-
-        let (tail, file_size, tail_start) =
-            if let Some(rr) = store.get_suffix(uri, suffix_len).await?
-                && let Some(fsize) = rr.total_size
-            {
-                if let Some(ref v) = validator {
-                    v.check_response(uri, &rr)?;
-                } else {
-                    validator = RemoteValidator::from_response(&rr);
-                }
-                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
-                range_requests += 1;
-                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
-                    return Err(IoError::InvalidZone(format!(
-                        "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
-                    )));
-                }
-                let tstart = fsize.saturating_sub(rr.bytes.len() as u64);
-                (rr.bytes, fsize, tstart)
-            } else {
-                const MAX_FALLBACK_DISCOVERY_ATTEMPTS: usize = 3;
-                let mut attempt = 0usize;
-                loop {
-                    let rem = cap.saturating_sub(bytes_read);
-                    if max_zones_bytes > 0 && rem < 12 {
-                        return Err(IoError::InvalidZone(format!(
-                            "max_zones_bytes ({max_zones_bytes}) too small to read GeoParquet footer"
-                        )));
-                    }
-                    let Some(fsize) = store.get_size(uri).await? else {
-                        return Err(IoError::InvalidZone(format!(
-                            "GeoParquet zone source not found at {uri:?}"
-                        )));
-                    };
-                    if fsize < 12 {
-                        return Err(IoError::InvalidZone(format!(
-                            "GeoParquet file too small ({fsize} bytes)"
-                        )));
-                    }
-                    let (tstart, tlen) =
-                        footer_tail_range(fsize, SPECULATIVE_FOOTER_BYTES.min(rem));
-                    let rr = store
-                        .get_range_validated(uri, tstart, tlen, validator.as_ref())
-                        .await?;
-                    bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
-                    range_requests += 1;
-                    if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
-                        return Err(IoError::InvalidZone(format!(
-                            "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
-                        )));
-                    }
-                    let total_matches = rr.total_size.is_none_or(|t| t == fsize);
-                    let len_matches = rr.bytes.len() as u64 == tlen;
-                    if total_matches && len_matches {
-                        if validator.is_none() {
-                            validator = RemoteValidator::from_response(&rr);
-                        }
-                        break (rr.bytes, fsize, tstart);
-                    }
-                    attempt += 1;
-                    if attempt >= MAX_FALLBACK_DISCOVERY_ATTEMPTS {
-                        return Err(IoError::SourceChanged {
-                            url: cogzilla_io::redact_http_url(uri),
-                        });
-                    }
-                }
-            };
-
-        Self::finish_open(
-            store,
-            uri.to_string(),
-            FooterTail {
-                file_size,
-                tail,
-                tail_start,
-            },
-            validator,
-            OpenReadBudget {
-                max_zones_bytes,
-                bytes_read,
-                range_requests,
-            },
+        let tail = cogzilla_io::PinnedTailReader::open(
+            &store,
+            uri,
+            SPECULATIVE_FOOTER_BYTES,
+            12,
+            prior_validator,
+            Some(&mut budget),
         )
-        .await
+        .await?
+        .ok_or_else(|| {
+            IoError::InvalidZone(format!("GeoParquet zone source not found at {uri:?}"))
+        })?;
+        Self::finish_open(store, tail, budget).await
     }
 
     pub(crate) async fn open_from_full_prefix(
@@ -390,79 +291,35 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         bytes_read: u64,
         range_requests: usize,
     ) -> Result<Self, IoError> {
-        let file_size = file_bytes.len() as u64;
-        Self::finish_open(
-            store,
-            uri,
-            FooterTail {
-                file_size,
-                tail: file_bytes,
-                tail_start: 0,
-            },
-            validator,
-            OpenReadBudget {
-                max_zones_bytes,
-                bytes_read,
-                range_requests,
-            },
-        )
-        .await
+        let tail = cogzilla_io::PinnedTailReader::from_full_bytes(uri, file_bytes, validator);
+        let budget = cogzilla_io::ReadBudget {
+            max_bytes: max_zones_bytes,
+            bytes_read,
+            range_requests,
+        };
+        Self::finish_open(store, tail, budget).await
     }
 
     async fn finish_open(
         store: S,
-        uri: String,
-        footer: FooterTail,
-        mut validator: Option<RemoteValidator>,
-        budget: OpenReadBudget,
+        mut tail: cogzilla_io::PinnedTailReader,
+        mut budget: cogzilla_io::ReadBudget,
     ) -> Result<Self, IoError> {
-        let FooterTail {
-            file_size,
-            tail,
-            tail_start,
-        } = footer;
-        let OpenReadBudget {
-            max_zones_bytes,
-            mut bytes_read,
-            mut range_requests,
-        } = budget;
-        if tail.len() >= 4 && &tail[tail.len() - 4..] != PARQUET_MAGIC {
+        if tail.tail.len() >= 4 && &tail.tail[tail.tail.len() - 4..] != PARQUET_MAGIC {
             return Err(IoError::InvalidZone(
                 "GeoParquet zone file missing trailing PAR1 magic bytes".into(),
             ));
         }
+        let tail_clone = tail.tail.clone();
+        let file_size = tail.file_size;
         let meta = parse_footer_with_fetch(
-            &tail,
+            &tail_clone,
             file_size,
             |offset, length| {
                 let store = &store;
-                let uri = &uri;
-                let validator_slot = &mut validator;
-                let bytes_read = &mut bytes_read;
-                let range_requests = &mut range_requests;
-                async move {
-                    if max_zones_bytes > 0 && bytes_read.saturating_add(length) > max_zones_bytes {
-                        return Err(IoError::InvalidZone(format!(
-                            "GeoParquet footer ({} B) exceeds max_zones_bytes ({max_zones_bytes} B)",
-                            bytes_read.saturating_add(length)
-                        )));
-                    }
-                    let rr = store
-                        .get_range_validated(uri, offset, length, validator_slot.as_ref())
-                        .await?;
-                    if validator_slot.is_none() {
-                        *validator_slot = RemoteValidator::from_response(&rr);
-                    }
-                    *bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
-                    *range_requests += 1;
-                    if max_zones_bytes > 0 && *bytes_read > max_zones_bytes {
-                        return Err(IoError::InvalidZone(format!(
-                            "zone file read ({} B) exceeds max_zones_bytes ({max_zones_bytes} B)",
-                            *bytes_read
-                        )));
-                    }
-                    Ok(rr.bytes)
-                }
+                let tail_ref = &mut tail;
+                let budget_ref = &mut budget;
+                async move { tail_ref.fetch_range(store, offset, length, Some(budget_ref)).await }
             },
             |e| IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")),
         )
@@ -531,11 +388,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
 
         Ok(Self {
             store,
-            uri,
-            file_size,
             tail,
-            tail_start,
-            validator,
             meta,
             geo_meta,
             primary_col,
@@ -544,10 +397,10 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             rg_bounds,
             file_bounds,
             geo_crs_state,
-            max_zones_bytes,
+            max_zones_bytes: budget.max_bytes,
             metrics: ZoneReadMetrics {
-                bytes_read,
-                range_requests,
+                bytes_read: budget.bytes_read,
+                range_requests: budget.range_requests,
             },
         })
     }
@@ -613,75 +466,15 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     }
 
     async fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Bytes>, IoError> {
-        let mut results: Vec<Bytes> = vec![Bytes::new(); ranges.len()];
-        let mut uncached_slots: Vec<usize> = Vec::new();
-        let mut uncached_reqs: Vec<TileByteReq> = Vec::new();
-        let mut need_bytes = 0u64;
-
-        for (slot, &(start, len)) in ranges.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            let end = start.saturating_add(len);
-            if start >= self.tail_start && end <= self.file_size {
-                let s = (start - self.tail_start) as usize;
-                let e = (end - self.tail_start) as usize;
-                if e <= self.tail.len() {
-                    results[slot] = self.tail.slice(s..e);
-                    continue;
-                }
-            }
-            let len_u32 = u32::try_from(len).map_err(|_| {
-                IoError::InvalidZone("Parquet column chunk exceeds 4 GiB span".into())
-            })?;
-            need_bytes = need_bytes.saturating_add(len);
-            uncached_slots.push(slot);
-            uncached_reqs.push(TileByteReq {
-                slot,
-                offset: start,
-                len: len_u32,
-            });
-        }
-
-        if uncached_reqs.is_empty() {
-            return Ok(results);
-        }
-        if self.max_zones_bytes > 0
-            && self.metrics.bytes_read.saturating_add(need_bytes) > self.max_zones_bytes
-        {
-            return Err(IoError::InvalidZone(format!(
-                "zone source read exceeds max_zones_bytes ({} B)",
-                self.max_zones_bytes
-            )));
-        }
-
-        let fetched = self
-            .store
-            .get_ranges_validated(&self.uri, &uncached_reqs, 4, self.validator.as_ref())
-            .await?;
-        let mut got_bytes = 0u64;
-        for ((slot, req), bytes) in uncached_slots
-            .into_iter()
-            .zip(uncached_reqs.iter())
-            .zip(fetched)
-        {
-            if bytes.len() < req.len as usize {
-                return Err(IoError::InvalidZone(
-                    "truncated GeoParquet column chunk bytes".into(),
-                ));
-            }
-            got_bytes = got_bytes.saturating_add(bytes.len() as u64);
-            results[slot] = bytes;
-        }
-        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(got_bytes);
-        self.metrics.range_requests += 1;
-        if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
-            return Err(IoError::InvalidZone(format!(
-                "zone source read ({} B) exceeds max_zones_bytes ({} B)",
-                self.metrics.bytes_read, self.max_zones_bytes
-            )));
-        }
-        Ok(results)
+        let mut budget = cogzilla_io::ReadBudget {
+            max_bytes: self.max_zones_bytes,
+            bytes_read: self.metrics.bytes_read,
+            range_requests: self.metrics.range_requests,
+        };
+        let res = self.tail.read_ranges(&self.store, ranges, 4, Some(&mut budget)).await;
+        self.metrics.bytes_read = budget.bytes_read;
+        self.metrics.range_requests = budget.range_requests;
+        res
     }
 
     /// Prepare a spatially pruned, column-projected streaming query over this GeoParquet source.
@@ -894,7 +687,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         let planned = plan_row_group_leaves(
             &self.reader.meta,
             rg_idx,
-            self.reader.file_size,
+            self.reader.tail.file_size,
             leaf_indices,
         )
         .map_err(|e| IoError::InvalidZone(e.to_string()))?;

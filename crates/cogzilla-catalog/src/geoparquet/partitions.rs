@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cogzilla_io::{ByteStore, RemoteValidator, is_local_or_non_remote_uri};
+use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
     GeoCrsState, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
     aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta, find_bbox_cols,
@@ -101,57 +101,25 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     uri: &str,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    let (tail, file_size, tail_start, mut validator) =
-        match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
-            Some(resp) if resp.total_size.is_some() => {
-                let total = resp.total_size.unwrap_or(0);
-                let tstart = total.saturating_sub(resp.bytes.len() as u64);
-                let val = RemoteValidator::from_response(&resp);
-                (resp.bytes, total, tstart, val)
-            }
-            _ => {
-                const MAX_FALLBACK_DISCOVERY_ATTEMPTS: usize = 3;
-                let mut attempt = 0usize;
-                loop {
-                    let Some(size) = io.get_size(uri).await? else {
-                        return Err(CatalogError::NotFound(format!(
-                            "GeoParquet catalog not found at {uri:?}"
-                        )));
-                    };
-                    let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
-                    let len = size.saturating_sub(start);
-                    let resp = io.get_range(uri, start, len).await?;
-                    let total_matches = resp.total_size.is_none_or(|t| t == size);
-                    let len_matches = resp.bytes.len() as u64 == len;
-                    if total_matches && len_matches {
-                        let val = RemoteValidator::from_response(&resp);
-                        break (resp.bytes, size, start, val);
-                    }
-                    attempt += 1;
-                    if attempt >= MAX_FALLBACK_DISCOVERY_ATTEMPTS {
-                        return Err(CatalogError::Io(cogzilla_io::IoError::SourceChanged {
-                            url: cogzilla_io::redact_http_url(uri),
-                        }));
-                    }
-                }
-            }
-        };
+    let mut tail_reader = cogzilla_io::PinnedTailReader::open(
+        io,
+        uri,
+        SPECULATIVE_FOOTER_BYTES,
+        0,
+        None,
+        None,
+    )
+    .await?
+    .ok_or_else(|| CatalogError::NotFound(format!("GeoParquet catalog not found at {uri:?}")))?;
 
+    let tail_clone = tail_reader.tail.clone();
+    let file_size = tail_reader.file_size;
     let meta = parse_footer_with_fetch(
-        &tail,
+        &tail_clone,
         file_size,
         |offset, length| {
-            let val_slot = &mut validator;
-            async move {
-                let resp = io
-                    .get_range_validated(uri, offset, length, val_slot.as_ref())
-                    .await
-                    .map_err(CatalogError::from)?;
-                if val_slot.is_none() {
-                    *val_slot = RemoteValidator::from_response(&resp);
-                }
-                Ok(resp.bytes)
-            }
+            let reader = &mut tail_reader;
+            async move { reader.fetch_range(io, offset, length, None).await.map_err(CatalogError::from) }
         },
         |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
     )
@@ -233,11 +201,7 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     }
 
     Ok(Arc::new(OpenedPartition {
-        uri: uri.to_string(),
-        file_size,
-        validator,
-        tail,
-        tail_start,
+        tail: tail_reader,
         meta: Arc::new(meta),
         bbox_cols,
         rg_bounds,
