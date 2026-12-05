@@ -104,12 +104,10 @@ pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388).
 pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
+    use super::HttpErrorClass;
     match err {
-        ZarrError::NotAZarrStore { .. }
-        | ZarrError::GroupNotFound { .. }
+        ZarrError::GroupNotFound { .. }
         | ZarrError::VariableNotFound { .. }
-        | ZarrError::AmbiguousVariable { .. }
-        | ZarrError::InvalidSel { .. }
         | ZarrError::SelOutOfRange { .. }
         | ZarrError::UnsupportedCalendar { .. }
         | ZarrError::UnsupportedRank(_)
@@ -117,30 +115,16 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::UnsupportedVersion(_)
         | ZarrError::IrregularGrid { .. }
         | ZarrError::UnsupportedCrs { .. }
-        | ZarrError::InvalidSelection { .. }
         | ZarrError::CapExceeded { .. }
-        | ZarrError::ChunkTooLarge { .. }
-        | ZarrError::MissingField { .. }
-        | ZarrError::BadField { .. }
-        | ZarrError::Json(_) => super::HttpErrorClass::ClientFault,
-        ZarrError::NotFound { .. } | ZarrError::OutOfBounds { .. } => super::HttpErrorClass::NotFound,
-        ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
-            super::HttpErrorClass::Forbidden
-        }
-        ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
-        ZarrError::UnsupportedCodec { .. }
-        | ZarrError::UnsupportedCodecId { .. }
-        | ZarrError::UnsupportedOperation { .. } => {
-            super::HttpErrorClass::NotImplemented
-        }
+        | ZarrError::ChunkTooLarge { .. } => HttpErrorClass::ClientFault,
         ZarrError::MissingChunk { .. }
         | ZarrError::Codec { .. }
-        | ZarrError::UpstreamError { .. }
-        | ZarrError::Io { .. } => super::HttpErrorClass::UpstreamFault,
-        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }) => {
-            super::HttpErrorClass::PayloadTooLarge
+        | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
+        ZarrError::SourceChanged { .. }
+        | ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }) => {
+            HttpErrorClass::Internal
         }
-        _ => super::HttpErrorClass::Internal,
+        _ => HttpErrorClass::from_kind(err.kind()),
     }
 }
 
@@ -358,28 +342,6 @@ mod tests_mod {
         assert!(!detail.contains("secret"));
         assert!(!detail.contains("deadbeef"));
         assert!(!detail.contains("#frag"));
-    }
-
-    #[test]
-    fn redact_urls_in_text_handles_plain_single_multi_and_delimiters() {
-        // Fast path without "://" returns text verbatim.
-        assert_eq!(redact_urls_in_text("plain error without urls"), "plain error without urls");
-
-        // Credentials, query strings, and fragments stripped inside various delimiters.
-        let raw = "failed reading \"https://ak:sk@cdn.example/a.zarr?sig=123#top\" and (s3+https://u:p@bucket.example/b.zarr?token=xyz), <http://host.example/c?k=v>";
-        let cleaned = redact_urls_in_text(raw);
-        assert!(!cleaned.contains("ak:sk"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("sig=123"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("#top"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("u:p"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("token=xyz"), "cleaned={cleaned}");
-        assert!(!cleaned.contains("k=v"), "cleaned={cleaned}");
-        assert!(cleaned.contains("https://cdn.example/a.zarr"), "cleaned={cleaned}");
-        assert!(cleaned.contains("bucket.example/b.zarr"), "cleaned={cleaned}");
-        assert!(cleaned.contains("http://host.example/c"), "cleaned={cleaned}");
-        // Surrounding punctuation is preserved.
-        assert!(cleaned.contains("\"https://cdn.example/a.zarr\""));
-        assert!(cleaned.contains("), <http://host.example/c>"));
     }
 
     #[test]

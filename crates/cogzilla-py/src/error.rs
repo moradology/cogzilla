@@ -93,8 +93,8 @@ fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
         ErrorKind::LimitExceeded => LimitError::new_err(msg),
         ErrorKind::Timeout => TimeoutError::new_err(msg),
         ErrorKind::Forbidden | ErrorKind::Upstream | ErrorKind::Io => IoError::new_err(msg),
-        ErrorKind::Corrupt | ErrorKind::Internal | _ if fallback_is_io => IoError::new_err(msg),
-        ErrorKind::Corrupt | ErrorKind::Internal | _ => CogzillaError::new_err(msg),
+        _ if fallback_is_io => IoError::new_err(msg),
+        _ => CogzillaError::new_err(msg),
     }
 }
 
@@ -120,9 +120,6 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
 
 fn zarr_err_ref(err: &ZarrError) -> PyErr {
     match err {
-        ZarrError::NotFound { key } if is_out_of_bounds_message(key) => {
-            OutOfBoundsError::new_err(err.to_string())
-        }
         ZarrError::NotAZarrStore { .. } | ZarrError::IrregularGrid { .. } => {
             CogzillaError::new_err(err.to_string())
         }
