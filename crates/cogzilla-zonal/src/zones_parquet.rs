@@ -1454,225 +1454,139 @@ pub mod test_parquet_builder {
             rg_metas.push((col_chunks, n as i64));
         }
 
-        // Build FileMetaData
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0i16;
-        fmd.write_i32_field(&mut fl, 1, 2); // version
-
-        let root_children = 1 + usize::from(cfg.include_bbox_cols) + prop_cols.len();
-        let total_schema_elems =
-            1 + 1 + if cfg.include_bbox_cols { 5 } else { 0 } + prop_cols.len();
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, total_schema_elems);
-
-        // root
-        let mut sl = 0i16;
-        fmd.write_str_field(&mut sl, 4, "schema");
-        fmd.write_i32_field(&mut sl, 5, root_children as i32);
-        fmd.write_stop();
-
-        // geom leaf
-        let mut sl = 0i16;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-        fmd.write_str_field(&mut sl, 4, cfg.geom_col);
-        fmd.write_stop();
-
-        // bbox struct + 4 leaves
+        // Build FileMetaData via ParquetFixtureBuilder
+        use cogzilla_parquet::fixture::{
+            FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
+        };
+        let mut builder = ParquetFixtureBuilder::from_prefix(file);
+        let root_children = (1 + usize::from(cfg.include_bbox_cols) + prop_cols.len()) as i32;
+        let mut schema = vec![
+            FixtureSchema::group("schema", Repetition::Required, root_children),
+            FixtureSchema::leaf(cfg.geom_col, PhysicalType::ByteArray, Repetition::Required),
+        ];
         if cfg.include_bbox_cols {
-            let mut sl = 0i16;
-            fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-            fmd.write_str_field(&mut sl, 4, "bbox");
-            fmd.write_i32_field(&mut sl, 5, 4);
-            fmd.write_stop();
-            for axis_name in ["xmin", "ymin", "xmax", "ymax"] {
-                let mut sl = 0i16;
-                fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
-                fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                fmd.write_str_field(&mut sl, 4, axis_name);
-                fmd.write_stop();
+            schema.push(FixtureSchema::group("bbox", Repetition::Required, 4));
+            for axis in ["xmin", "ymin", "xmax", "ymax"] {
+                schema.push(FixtureSchema::leaf(
+                    axis,
+                    PhysicalType::Double,
+                    Repetition::Required,
+                ));
             }
         }
-
-        // property leaves
         for (cname, kind) in prop_cols {
-            let mut sl = 0i16;
-            match kind {
-                TestColKind::Int32 { signed } => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
-                    if !signed {
-                        fmd.write_i32_field(&mut sl, 6, 13); // UINT_32
-                    }
-                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-                    let mut ltl = 0i16;
-                    fmd.write_field_hdr(&mut ltl, 10, CompactType::Struct);
-                    let mut itl = 0i16;
-                    fmd.write_field_hdr(&mut itl, 1, CompactType::Byte);
-                    fmd.buf.push(32);
-                    fmd.write_bool_field(&mut itl, 2, *signed);
-                    fmd.write_stop();
-                    fmd.write_stop();
-                }
-                TestColKind::Int64 { signed } => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
-                    if !signed {
-                        fmd.write_i32_field(&mut sl, 6, 14); // UINT_64
-                    }
-                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-                    let mut ltl = 0i16;
-                    fmd.write_field_hdr(&mut ltl, 10, CompactType::Struct);
-                    let mut itl = 0i16;
-                    fmd.write_field_hdr(&mut itl, 1, CompactType::Byte);
-                    fmd.buf.push(64);
-                    fmd.write_bool_field(&mut itl, 2, *signed);
-                    fmd.write_stop();
-                    fmd.write_stop();
-                }
+            let leaf = match *kind {
+                TestColKind::Int32 { signed } => FixtureSchema::typed_leaf(
+                    *cname,
+                    PhysicalType::Int32,
+                    Repetition::Required,
+                    None,
+                    (!signed).then_some(13),
+                    FixtureLogicalType::Integer {
+                        bit_width: 32,
+                        is_signed: signed,
+                    },
+                ),
+                TestColKind::Int64 { signed } => FixtureSchema::typed_leaf(
+                    *cname,
+                    PhysicalType::Int64,
+                    Repetition::Required,
+                    None,
+                    (!signed).then_some(14),
+                    FixtureLogicalType::Integer {
+                        bit_width: 64,
+                        is_signed: signed,
+                    },
+                ),
                 TestColKind::Double => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
+                    FixtureSchema::leaf(*cname, PhysicalType::Double, Repetition::Required)
                 }
                 TestColKind::Bool => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Boolean as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
+                    FixtureSchema::leaf(*cname, PhysicalType::Boolean, Repetition::Required)
                 }
-                TestColKind::String => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
-                    fmd.write_i32_field(&mut sl, 6, 0); // UTF8
-                }
-                TestColKind::Json => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
-                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-                    let mut ltl = 0i16;
-                    fmd.write_field_hdr(&mut ltl, 12, CompactType::Struct);
-                    fmd.write_stop();
-                    fmd.write_stop();
-                }
-                TestColKind::Uuid16 => {
-                    fmd.write_i32_field(&mut sl, 1, PhysicalType::FixedLenByteArray as i32);
-                    fmd.write_i32_field(&mut sl, 2, 16);
-                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-                    fmd.write_str_field(&mut sl, 4, cname);
-                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-                    let mut ltl = 0i16;
-                    fmd.write_field_hdr(&mut ltl, 14, CompactType::Struct);
-                    fmd.write_stop();
-                    fmd.write_stop();
-                }
-            }
-            fmd.write_stop();
+                TestColKind::String => FixtureSchema::typed_leaf(
+                    *cname,
+                    PhysicalType::ByteArray,
+                    Repetition::Required,
+                    None,
+                    Some(0),
+                    FixtureLogicalType::None,
+                ),
+                TestColKind::Json => FixtureSchema::typed_leaf(
+                    *cname,
+                    PhysicalType::ByteArray,
+                    Repetition::Required,
+                    None,
+                    None,
+                    FixtureLogicalType::Json,
+                ),
+                TestColKind::Uuid16 => FixtureSchema::typed_leaf(
+                    *cname,
+                    PhysicalType::FixedLenByteArray,
+                    Repetition::Required,
+                    Some(16),
+                    None,
+                    FixtureLogicalType::Uuid,
+                ),
+            };
+            schema.push(leaf);
         }
+        builder.set_schema(schema);
 
-        let total_rows: i64 = rg_metas.iter().map(|(_, nr)| *nr).sum();
-        fmd.write_i64_field(&mut fl, 3, total_rows);
-
-        // Leaf metadata list for paths & types
-        let geom_path = [cfg.geom_col];
-        let mut leaf_paths: Vec<(&[&str], PhysicalType)> =
-            vec![(&geom_path, PhysicalType::ByteArray)];
+        let mut leaf_specs: Vec<(Vec<String>, PhysicalType)> =
+            vec![(vec![cfg.geom_col.to_string()], PhysicalType::ByteArray)];
         if cfg.include_bbox_cols {
-            leaf_paths.push((&["bbox", "xmin"], PhysicalType::Double));
-            leaf_paths.push((&["bbox", "ymin"], PhysicalType::Double));
-            leaf_paths.push((&["bbox", "xmax"], PhysicalType::Double));
-            leaf_paths.push((&["bbox", "ymax"], PhysicalType::Double));
-        }
-        let owned_prop_paths: Vec<(String, PhysicalType)> = prop_cols
-            .iter()
-            .map(|(n, k)| {
-                let pt = match k {
-                    TestColKind::Int32 { .. } => PhysicalType::Int32,
-                    TestColKind::Int64 { .. } => PhysicalType::Int64,
-                    TestColKind::Double => PhysicalType::Double,
-                    TestColKind::Bool => PhysicalType::Boolean,
-                    TestColKind::String | TestColKind::Json => PhysicalType::ByteArray,
-                    TestColKind::Uuid16 => PhysicalType::FixedLenByteArray,
-                };
-                ((*n).to_string(), pt)
-            })
-            .collect();
-
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, rg_metas.len());
-        for (chunks, nrows) in &rg_metas {
-            let mut rl = 0i16;
-            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, chunks.len());
-            for (ci, (data_off, comp_sz, dict_off, uncomp_sz, nvals, stats)) in chunks.iter().enumerate() {
-                let (path_slice, ptype): (Vec<&str>, PhysicalType) = if ci < leaf_paths.len() {
-                    (leaf_paths[ci].0.to_vec(), leaf_paths[ci].1)
-                } else {
-                    let pi = ci - leaf_paths.len();
-                    (vec![owned_prop_paths[pi].0.as_str()], owned_prop_paths[pi].1)
-                };
-                let mut cc = 0i16;
-                fmd.write_i64_field(&mut cc, 2, dict_off.unwrap_or(*data_off));
-                fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-                let mut cm = 0i16;
-                fmd.write_i32_field(&mut cm, 1, ptype as i32);
-                fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                fmd.write_list_header(CompactType::I32, 1);
-                let enc = if dict_off.is_some() {
-                    Encoding::RleDictionary
-                } else {
-                    Encoding::Plain
-                };
-                fmd.write_i32(enc as i32);
-                fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-                fmd.write_list_header(CompactType::Binary, path_slice.len());
-                for seg in path_slice {
-                    fmd.write_binary(seg.as_bytes());
-                }
-                fmd.write_i32_field(&mut cm, 4, cfg.codec as i32);
-                fmd.write_i64_field(&mut cm, 5, *nvals);
-                fmd.write_i64_field(&mut cm, 6, *uncomp_sz);
-                fmd.write_i64_field(&mut cm, 7, *comp_sz);
-                fmd.write_i64_field(&mut cm, 9, *data_off);
-                if let Some(doff) = dict_off {
-                    fmd.write_i64_field(&mut cm, 11, *doff);
-                }
-                if let Some((min_b, max_b)) = stats {
-                    fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-                    let mut st = 0i16;
-                    fmd.write_binary_field(&mut st, 5, max_b);
-                    fmd.write_binary_field(&mut st, 6, min_b);
-                    if matches!(ptype, PhysicalType::Float | PhysicalType::Double) {
-                        fmd.write_i64_field(&mut st, 9, 0);
-                    }
-                    fmd.write_stop();
-                }
-                fmd.write_stop();
-                fmd.write_stop();
+            for axis in ["xmin", "ymin", "xmax", "ymax"] {
+                leaf_specs.push((vec!["bbox".into(), axis.into()], PhysicalType::Double));
             }
-            fmd.write_i64_field(&mut rl, 2, 64);
-            fmd.write_i64_field(&mut rl, 3, *nrows);
-            fmd.write_stop();
+        }
+        for (n, k) in prop_cols {
+            let pt = match k {
+                TestColKind::Int32 { .. } => PhysicalType::Int32,
+                TestColKind::Int64 { .. } => PhysicalType::Int64,
+                TestColKind::Double => PhysicalType::Double,
+                TestColKind::Bool => PhysicalType::Boolean,
+                TestColKind::String | TestColKind::Json => PhysicalType::ByteArray,
+                TestColKind::Uuid16 => PhysicalType::FixedLenByteArray,
+            };
+            leaf_specs.push((vec![(*n).to_string()], pt));
         }
 
+        for (chunks, nrows) in &rg_metas {
+            let mut fchunks = Vec::with_capacity(chunks.len());
+            let mut dict_offs = Vec::with_capacity(chunks.len());
+            for (ci, (data_off, comp_sz, dict_off, uncomp_sz, nvals, stats)) in
+                chunks.iter().enumerate()
+            {
+                let (path, pt) = &leaf_specs[ci];
+                dict_offs.push(*dict_off);
+                fchunks.push(FixtureChunk {
+                    pt: *pt,
+                    path: path.clone(),
+                    codec: cfg.codec,
+                    encoding: if dict_off.is_some() {
+                        Encoding::RleDictionary
+                    } else {
+                        Encoding::Plain
+                    },
+                    offset: *data_off,
+                    uncomp: *uncomp_sz as usize,
+                    comp: *comp_sz as usize,
+                    num_values: *nvals as usize,
+                    min_value: stats.as_ref().map(|(mn, _)| mn.clone()),
+                    max_value: stats.as_ref().map(|(_, mx)| mx.clone()),
+                    null_count: None,
+                });
+            }
+            builder.push_row_group(0, *nrows, 64, fchunks);
+            if dict_offs.iter().any(Option::is_some) {
+                builder.with_last_rg_dict_offsets(dict_offs);
+            }
+        }
         if let Some(ref geo) = cfg.geo_json {
-            fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, 1);
-            let mut kl = 0i16;
-            fmd.write_str_field(&mut kl, 1, "geo");
-            fmd.write_str_field(&mut kl, 2, geo);
-            fmd.write_stop();
+            builder.add_kv("geo", geo);
         }
-        fmd.write_stop();
-
-        let meta_bytes = fmd.buf;
-        file.extend_from_slice(&meta_bytes);
-        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-        file.extend_from_slice(PARQUET_MAGIC);
-        (file, rg_spans)
+        (builder.finish().0, rg_spans)
     }
 }
 

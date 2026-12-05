@@ -382,97 +382,49 @@ mod tests {
         file.extend_from_slice(&dp_comp);
         let col1_total_comp = file.len() as i64 - dict_off;
 
-        // Build FileMetaData
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0;
-        fmd.write_i32_field(&mut fl, 1, 2); // version
-        // schema list
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 3);
-        // root
-        let mut sl = 0;
-        fmd.write_str_field(&mut sl, 4, "schema");
-        fmd.write_i32_field(&mut sl, 5, 2);
-        fmd.write_stop();
-        // path
-        let mut sl = 0;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-        fmd.write_str_field(&mut sl, 4, "path");
-        fmd.write_stop();
-        // offset
-        let mut sl = 0;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
-        fmd.write_str_field(&mut sl, 4, "offset");
-        fmd.write_stop();
-
-        fmd.write_i64_field(&mut fl, 3, 2); // num_rows
-
-        // row_groups
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut rl = 0;
-        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 2);
-        // cc0
-        let mut cc = 0;
-        fmd.write_i64_field(&mut cc, 2, path_off);
-        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-        let mut cm = 0;
-        fmd.write_i32_field(&mut cm, 1, PhysicalType::ByteArray as i32);
-        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-        fmd.write_list_header(CompactType::I32, 1);
-        fmd.write_i32(Encoding::Plain as i32);
-        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-        fmd.write_list_header(CompactType::Binary, 1);
-        fmd.write_binary(b"path");
-        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Snappy as i32);
-        fmd.write_i64_field(&mut cm, 5, 2);
-        fmd.write_i64_field(&mut cm, 6, p_uncomp as i64);
-        fmd.write_i64_field(&mut cm, 7, p_comp as i64);
-        fmd.write_i64_field(&mut cm, 9, path_off);
-        fmd.write_stop();
-        fmd.write_stop();
-
-        // cc1
-        let mut cc = 0;
-        fmd.write_i64_field(&mut cc, 2, dict_off);
-        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-        let mut cm = 0;
-        fmd.write_i32_field(&mut cm, 1, PhysicalType::Int64 as i32);
-        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-        fmd.write_list_header(CompactType::I32, 1);
-        fmd.write_i32(Encoding::RleDictionary as i32);
-        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-        fmd.write_list_header(CompactType::Binary, 1);
-        fmd.write_binary(b"offset");
-        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-        fmd.write_i64_field(&mut cm, 5, 2);
-        fmd.write_i64_field(&mut cm, 6, (dict_raw.len() + dp_raw.len()) as i64);
-        fmd.write_i64_field(&mut cm, 7, col1_total_comp);
-        fmd.write_i64_field(&mut cm, 9, data_off);
-        fmd.write_i64_field(&mut cm, 11, dict_off);
-        fmd.write_stop();
-        fmd.write_stop();
-
-        fmd.write_i64_field(&mut rl, 2, 64);
-        fmd.write_i64_field(&mut rl, 3, 2);
-        fmd.write_stop();
-
-        // kv metadata
-        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 1);
-        let mut kl = 0;
-        fmd.write_str_field(&mut kl, 1, "geo");
-        fmd.write_str_field(&mut kl, 2, r#"{"primary_column":"geometry"}"#);
-        fmd.write_stop();
-        fmd.write_stop();
-
-        let meta_bytes = fmd.buf;
-        file.extend_from_slice(&meta_bytes);
-        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-        file.extend_from_slice(PARQUET_MAGIC);
+        use crate::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+        let mut builder = ParquetFixtureBuilder::from_prefix(file);
+        builder.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 2),
+            FixtureSchema::leaf("path", PhysicalType::ByteArray, Repetition::Required),
+            FixtureSchema::leaf("offset", PhysicalType::Int64, Repetition::Optional),
+        ]);
+        builder.push_row_group(
+            0,
+            2,
+            64,
+            vec![
+                FixtureChunk {
+                    pt: PhysicalType::ByteArray,
+                    path: vec!["path".into()],
+                    codec: CompressionCodec::Snappy,
+                    encoding: Encoding::Plain,
+                    offset: path_off,
+                    uncomp: p_uncomp,
+                    comp: p_comp,
+                    num_values: 2,
+                    min_value: None,
+                    max_value: None,
+                    null_count: None,
+                },
+                FixtureChunk {
+                    pt: PhysicalType::Int64,
+                    path: vec!["offset".into()],
+                    codec: CompressionCodec::Zstd,
+                    encoding: Encoding::RleDictionary,
+                    offset: data_off,
+                    uncomp: dict_raw.len() + dp_raw.len(),
+                    comp: col1_total_comp as usize,
+                    num_values: 2,
+                    min_value: None,
+                    max_value: None,
+                    null_count: None,
+                },
+            ],
+        );
+        builder.with_last_rg_dict_offsets(vec![None, Some(dict_off)]);
+        builder.add_kv("geo", r#"{"primary_column":"geometry"}"#);
+        let file = builder.finish().0;
 
         let fsize = file.len() as u64;
         let FooterParse::Complete(parsed) = parse_footer_from_tail(&file, fsize).unwrap() else {
