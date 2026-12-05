@@ -569,6 +569,31 @@ pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, 
     Some((origin_x, origin_y, span_x, span_y))
 }
 
+/// Shift a wholly displaced regional interval by one revolution, preserving global spans
+/// and intervals that straddle the antimeridian.
+#[inline]
+fn normalize_shifted_interval(mut w: f64, mut e: f64) -> (f64, f64) {
+    if w <= e && (e - w) < 360.0 - 1e-9 {
+        if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+            w -= 360.0;
+            e -= 360.0;
+        } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+            w += 360.0;
+            e += 360.0;
+        }
+    }
+    (w, e)
+}
+
+#[inline]
+fn wrap_lon(lon: f64) -> f64 {
+    if (-180.0..=180.0).contains(&lon) {
+        lon
+    } else {
+        (lon + 180.0).rem_euclid(360.0) - 180.0
+    }
+}
+
 impl TmsDef {
     /// Look up one of the built-in OGC TileMatrixSets by its canonical identifier
     /// (e.g. `"WebMercatorQuad"`, `"WorldCRS84Quad"`), returning
@@ -748,7 +773,7 @@ impl TmsDef {
         if !wgs84_bounds.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let [mut w, s, mut e, n] = wgs84_bounds;
+        let [w, s, e, n] = wgs84_bounds;
         if s > n || s < -90.0 || n > 90.0 {
             return None;
         }
@@ -758,16 +783,7 @@ impl TmsDef {
         }
         let dst_crs = self.crs_model().ok()?;
 
-        // Normalize wholly-shifted 0..360 or -360..0 regional intervals (e.g. [235, 295]).
-        if w <= e && (e - w) < 360.0 - 1e-9 {
-            if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
-                w -= 360.0;
-                e -= 360.0;
-            } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
-                w += 360.0;
-                e += 360.0;
-            }
-        }
+        let (w, e) = normalize_shifted_interval(w, e);
 
         let span_x = m.cell_size * (m.tile_width as f64);
         let span_y = m.cell_size * (m.tile_height as f64);
@@ -782,14 +798,6 @@ impl TmsDef {
         let grid_min_y = m.origin_y - total_h;
         let max_c = m.matrix_width - 1;
         let max_r = m.matrix_height - 1;
-
-        let wrap_lon = |l: f64| {
-            if (-180.0..=180.0).contains(&l) {
-                l
-            } else {
-                ((l + 180.0).rem_euclid(360.0)) - 180.0
-            }
-        };
 
         let project_piece = |pw: f64, pe: f64, ps: f64, pn: f64| -> Option<(u32, u32, u32, u32)> {
             let (lat_s, lat_n) = if matches!(dst_crs, CrsModel::Epsg3857) {
@@ -908,31 +916,14 @@ impl TmsDef {
         let Ok(dst_crs) = self.crs_model() else {
             return (0, max_c, 0, max_r);
         };
-        let [mut w, s, mut e, n] = wgs84_bounds;
-        // Normalize wholly-shifted 0..360 or -360..0 regional intervals (e.g. CONUS [235, 295])
-        // before checking for antimeridian crossing.
-        if w <= e && (e - w) < 360.0 - 1e-9 {
-            if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
-                w -= 360.0;
-                e -= 360.0;
-            } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
-                w += 360.0;
-                e += 360.0;
-            }
-        }
+        let [w, s, e, n] = wgs84_bounds;
+        let (w, e) = normalize_shifted_interval(w, e);
         let (w_eff, e_eff, crosses_am) = if w > e {
             (w, e + 360.0, true)
         } else if e > 180.0 + 1e-9 || w < -180.0 - 1e-9 {
             (w, e, true)
         } else {
             (w, e, false)
-        };
-        let wrap_lon = |l: f64| {
-            if (-180.0..=180.0).contains(&l) {
-                l
-            } else {
-                ((l + 180.0).rem_euclid(360.0)) - 180.0
-            }
         };
         let clamp_lat = |lat: f64| -> f64 {
             if matches!(dst_crs, CrsModel::Epsg3857) {
