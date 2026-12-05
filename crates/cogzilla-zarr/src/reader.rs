@@ -347,28 +347,7 @@ pub enum ExactInt64Nodata {
     U64(u64),
 }
 
-/// Convert a finite integral `f64` in `[-2^63, 2^63)` to its exact `i64` representation.
-#[inline]
-pub(crate) fn exact_i64_from_f64(v: f64) -> Option<i64> {
-    if v.is_finite()
-        && v.fract() == 0.0
-        && ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&v)
-    {
-        Some(v as i64)
-    } else {
-        None
-    }
-}
-
-/// Convert a finite integral `f64` in `[0, 2^64)` to its exact `u64` representation.
-#[inline]
-pub(crate) fn exact_u64_from_f64(v: f64) -> Option<u64> {
-    if v.is_finite() && v.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&v) {
-        Some(v as u64)
-    } else {
-        None
-    }
-}
+pub(crate) use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
 
 fn exact_int64_from_json(
     v: &serde_json::Value,
@@ -3788,7 +3767,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
             if nd_count <= 1 && !has_range {
                 let nd_u8 = (nd_count == 1).then_some(nd0);
                 let data: Box<[u8]> = bytes[..total].into();
-                let stats = compute_stats_u8(&data, tw, vw, vh, nd_u8);
+                let stats = compute_stats_uint(&data, tw, vw, vh, nd_u8);
                 DecodedBand {
                     data: BandData::U8 { data, nodata: nd_u8 },
                     width: valid_w,
@@ -3892,7 +3871,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     for (d, c) in data.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
                         *d = u16::from_ne_bytes([c[0], c[1]]);
                     }
-                    compute_stats_u16(&data, tw, vw, vh, nd_u16)
+                    compute_stats_uint(&data, tw, vw, vh, nd_u16)
                 };
                 DecodedBand {
                     data: BandData::U16 { data, nodata: nd_u16 },
@@ -4368,7 +4347,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                 }
                 _ => unreachable!(),
             }
-            let stats = compute_stats_complex_f32(re_slab.as_slice(), im_slab.as_slice(), tw, vw, vh);
+            let stats = compute_stats_complex(re_slab.as_slice(), im_slab.as_slice(), tw, vw, vh);
             DecodedBand {
                 data: BandData::ComplexF32 {
                     re: re_slab,
@@ -4428,7 +4407,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
             }
             let re = re_vec.into_boxed_slice();
             let im = im_vec.into_boxed_slice();
-            let stats = compute_stats_complex_f64(&re, &im, tw, vw, vh);
+            let stats = compute_stats_complex(&re, &im, tw, vw, vh);
             DecodedBand {
                 data: BandData::ComplexF64 { re, im },
                 width: valid_w,
@@ -4442,69 +4421,44 @@ fn bytes_to_decoded_band_with_exact_nodata(
     }
 }
 
-fn compute_stats_u8(data: &[u8], stride: usize, vw: usize, vh: usize, nd: Option<u8>) -> BlockStats {
-    if vw == 0 || vh == 0 {
-        return BlockStats::ALL_NODATA;
-    }
-    match nd {
-        None => {
-            let mut min_v = u8::MAX;
-            let mut max_v = 0u8;
-            for r in 0..vh {
-                for &v in &data[r * stride..r * stride + vw] {
-                    min_v = min_v.min(v);
-                    max_v = max_v.max(v);
-                }
-            }
-            BlockStats {
-                all_nodata: false,
-                no_nodata: true,
-                min: f32::from(min_v),
-                max: f32::from(max_v),
-            }
-        }
-        Some(nd_val) => {
-            let mut min_v = u8::MAX;
-            let mut max_v = 0u8;
-            let mut has_nd = false;
-            let mut has_valid = false;
-            for r in 0..vh {
-                for &v in &data[r * stride..r * stride + vw] {
-                    let is_nd = v == nd_val;
-                    has_nd |= is_nd;
-                    has_valid |= !is_nd;
-                    min_v = min_v.min(if is_nd { u8::MAX } else { v });
-                    max_v = max_v.max(if is_nd { 0 } else { v });
-                }
-            }
-            if !has_valid {
-                BlockStats::ALL_NODATA
-            } else {
-                BlockStats {
-                    all_nodata: false,
-                    no_nodata: !has_nd,
-                    min: f32::from(min_v),
-                    max: f32::from(max_v),
-                }
-            }
-        }
+trait CompactUint: Copy + Ord {
+    const ZERO: Self;
+    const MAX_VAL: Self;
+    fn to_f32(self) -> f32;
+}
+
+impl CompactUint for u8 {
+    const ZERO: Self = 0;
+    const MAX_VAL: Self = u8::MAX;
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self)
     }
 }
 
-fn compute_stats_u16(
-    data: &[u16],
+impl CompactUint for u16 {
+    const ZERO: Self = 0;
+    const MAX_VAL: Self = u16::MAX;
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
+}
+
+fn compute_stats_uint<T: CompactUint>(
+    data: &[T],
     stride: usize,
     vw: usize,
     vh: usize,
-    nd: Option<u16>,
+    nd: Option<T>,
 ) -> BlockStats {
     if vw == 0 || vh == 0 {
         return BlockStats::ALL_NODATA;
     }
     match nd {
         None => {
-            let mut min_v = u16::MAX;
-            let mut max_v = 0u16;
+            let mut min_v = T::MAX_VAL;
+            let mut max_v = T::ZERO;
             for r in 0..vh {
                 for &v in &data[r * stride..r * stride + vw] {
                     min_v = min_v.min(v);
@@ -4514,13 +4468,13 @@ fn compute_stats_u16(
             BlockStats {
                 all_nodata: false,
                 no_nodata: true,
-                min: f32::from(min_v),
-                max: f32::from(max_v),
+                min: min_v.to_f32(),
+                max: max_v.to_f32(),
             }
         }
         Some(nd_val) => {
-            let mut min_v = u16::MAX;
-            let mut max_v = 0u16;
+            let mut min_v = T::MAX_VAL;
+            let mut max_v = T::ZERO;
             let mut has_nd = false;
             let mut has_valid = false;
             for r in 0..vh {
@@ -4528,8 +4482,8 @@ fn compute_stats_u16(
                     let is_nd = v == nd_val;
                     has_nd |= is_nd;
                     has_valid |= !is_nd;
-                    min_v = min_v.min(if is_nd { u16::MAX } else { v });
-                    max_v = max_v.max(if is_nd { 0 } else { v });
+                    min_v = min_v.min(if is_nd { T::MAX_VAL } else { v });
+                    max_v = max_v.max(if is_nd { T::ZERO } else { v });
                 }
             }
             if !has_valid {
@@ -4538,8 +4492,8 @@ fn compute_stats_u16(
                 BlockStats {
                     all_nodata: false,
                     no_nodata: !has_nd,
-                    min: f32::from(min_v),
-                    max: f32::from(max_v),
+                    min: min_v.to_f32(),
+                    max: max_v.to_f32(),
                 }
             }
         }
@@ -4576,59 +4530,59 @@ fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> Block
     }
 }
 
-fn compute_stats_complex_f32(
-    re: &[f32],
-    im: &[f32],
-    stride: usize,
-    vw: usize,
-    vh: usize,
-) -> BlockStats {
-    let mut all_nodata = true;
-    let mut no_nodata = true;
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for r in 0..vh {
-        let off = r * stride;
-        for c in 0..vw {
-            let rv = re[off + c];
-            let iv = im[off + c];
-            if !rv.is_finite() || !iv.is_finite() {
-                no_nodata = false;
-            } else {
-                all_nodata = false;
-                let amp = rv.hypot(iv);
-                if amp < min {
-                    min = amp;
-                }
-                if amp > max {
-                    max = amp;
-                }
-            }
-        }
+trait ComplexFloat: Copy + PartialOrd {
+    const INF: Self;
+    const NEG_INF: Self;
+    fn is_finite(self) -> bool;
+    fn hypot(self, other: Self) -> Self;
+    fn to_clamped_f32(self) -> f32;
+}
+
+impl ComplexFloat for f32 {
+    const INF: Self = f32::INFINITY;
+    const NEG_INF: Self = f32::NEG_INFINITY;
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
     }
-    if all_nodata {
-        BlockStats::ALL_NODATA
-    } else {
-        BlockStats {
-            all_nodata,
-            no_nodata,
-            min,
-            max,
-        }
+    #[inline(always)]
+    fn hypot(self, other: Self) -> Self {
+        f32::hypot(self, other)
+    }
+    #[inline(always)]
+    fn to_clamped_f32(self) -> f32 {
+        self
     }
 }
 
-fn compute_stats_complex_f64(
-    re: &[f64],
-    im: &[f64],
+impl ComplexFloat for f64 {
+    const INF: Self = f64::INFINITY;
+    const NEG_INF: Self = f64::NEG_INFINITY;
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
+    }
+    #[inline(always)]
+    fn hypot(self, other: Self) -> Self {
+        f64::hypot(self, other)
+    }
+    #[inline(always)]
+    fn to_clamped_f32(self) -> f32 {
+        (self as f32).clamp(f32::MIN, f32::MAX)
+    }
+}
+
+fn compute_stats_complex<F: ComplexFloat>(
+    re: &[F],
+    im: &[F],
     stride: usize,
     vw: usize,
     vh: usize,
 ) -> BlockStats {
     let mut all_nodata = true;
     let mut no_nodata = true;
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
+    let mut min = F::INF;
+    let mut max = F::NEG_INF;
     for r in 0..vh {
         let off = r * stride;
         for c in 0..vw {
@@ -4654,8 +4608,8 @@ fn compute_stats_complex_f64(
         BlockStats {
             all_nodata,
             no_nodata,
-            min: (min as f32).clamp(f32::MIN, f32::MAX),
-            max: (max as f32).clamp(f32::MIN, f32::MAX),
+            min: min.to_clamped_f32(),
+            max: max.to_clamped_f32(),
         }
     }
 }
