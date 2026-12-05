@@ -1477,56 +1477,6 @@ async fn read_chunk_coords_with_slices_and_caps(
     .await
 }
 
-/// Pack decoded sharded inner-chunk bytes with an opaque revision-validator trailer for storage
-/// in the `Arc<Vec<u8>>` decoded-chunk cache under the `#sharded/...` key namespace.
-///
-/// Wire layout (treated as opaque bytes by [`ZarrStore::put_decoded_chunk_at`]):
-/// - `validator = Some(v)` with `v.len() < u32::MAX`:
-///   `[decoded_payload (expected_payload_len bytes)][v.as_bytes() (vlen bytes)][vlen: u32 LE]`
-/// - `validator = None` (or `v.len() >= u32::MAX`):
-///   `[decoded_payload (expected_payload_len bytes)][u32::MAX: u32 LE]`
-fn pack_sharded_decoded_chunk(mut decoded: Vec<u8>, validator: Option<&str>) -> Arc<Vec<u8>> {
-    match validator {
-        Some(v) if u32::try_from(v.len()).is_ok_and(|n| n < u32::MAX) => {
-            let vlen = v.len() as u32;
-            decoded.reserve(v.len() + 4);
-            decoded.extend_from_slice(v.as_bytes());
-            decoded.extend_from_slice(&vlen.to_le_bytes());
-        }
-        _ => {
-            decoded.extend_from_slice(&u32::MAX.to_le_bytes());
-        }
-    }
-    Arc::new(decoded)
-}
-
-/// Unpack a cached `#sharded/...` entry produced by [`pack_sharded_decoded_chunk`].
-///
-/// Returns `None` (treating the entry as a cache miss) if the buffer is truncated, the trailing
-/// length tag disagrees with `expected_payload_len`, or the validator bytes are not valid UTF-8.
-fn unpack_sharded_decoded_chunk(
-    raw: &[u8],
-    expected_payload_len: usize,
-) -> Option<(&[u8], Option<&str>)> {
-    if raw.len() < expected_payload_len.checked_add(4)? {
-        return None;
-    }
-    let len_offset = raw.len() - 4;
-    let tag = u32::from_le_bytes(raw[len_offset..].try_into().ok()?);
-    if tag == u32::MAX {
-        if len_offset != expected_payload_len {
-            return None;
-        }
-        return Some((&raw[..expected_payload_len], None));
-    }
-    let vlen = usize::try_from(tag).ok()?;
-    if expected_payload_len.checked_add(vlen)? != len_offset {
-        return None;
-    }
-    let val = std::str::from_utf8(&raw[expected_payload_len..len_offset]).ok()?;
-    Some((&raw[..expected_payload_len], Some(val)))
-}
-
 fn shard_key_for_inner(
     prefix: &str,
     meta: &ArrayMeta,
@@ -1952,6 +1902,94 @@ where
     // a decoded-chunk cache use N-D slice pushdown directly without materializing the full volume.
     const MAX_CACHED_DECODED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
+    let cache_decoded = store.has_decoded_chunk_cache();
+    let cache_token = store.decoded_chunk_token();
+    let effective_codecs = sharding
+        .as_ref()
+        .map_or(meta.codecs.as_slice(), |scfg| scfg.inner_codecs.as_slice());
+
+    let extract_warm_plane = |tx: u32, ty: u32, payload: &[u8]| -> Result<T, ZarrError> {
+        let plane_bytes = extract_2d_plane_nd(
+            effective_chunk_shape,
+            dtype,
+            dims.y_axis,
+            dims.x_axis,
+            &local_non_spatial,
+            payload,
+        )?;
+        let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+        let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+        Ok(decode_plane(plane_bytes.as_ref(), valid_w, valid_h))
+    };
+
+    struct FetchedChunkItem {
+        slot: usize,
+        tx: u32,
+        ty: u32,
+        cache_key: Option<String>,
+        key: String,
+        raw: Vec<u8>,
+        validator: Option<String>,
+    }
+    let decode_and_store_batch =
+        |fetched: Vec<FetchedChunkItem>, blocks: &mut [Option<T>]| -> Result<(), ZarrError> {
+            if fetched.is_empty() {
+                return Ok(());
+            }
+            let plane_plan =
+                if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
+                    PlaneSlicePlan::try_compile(
+                        meta,
+                        effective_chunk_shape,
+                        effective_codecs,
+                        dims.y_axis,
+                        dims.x_axis,
+                        &local_non_spatial,
+                        &fetched[0].key,
+                    )?
+                } else {
+                    None
+                };
+            let work = DecodeWork::new(effective_codecs, fetched.len(), decoded_chunk_bytes);
+            let plan_ref = plane_plan.as_ref();
+            let sharding_ref = sharding.as_deref();
+            let results = decode_parallel(fetched, work, |item| {
+                let FetchedChunkItem {
+                    slot,
+                    tx,
+                    ty,
+                    cache_key,
+                    key,
+                    raw,
+                    validator,
+                } = item;
+                if let Some(plan) = plan_ref {
+                    let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+                    let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
+                    let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                    return Ok::<_, ZarrError>((slot, None, band));
+                }
+                let decoded_vec = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
+                let band = extract_warm_plane(tx, ty, &decoded_vec)?;
+                let cached = cache_decoded.then(|| {
+                    (
+                        cache_key.unwrap_or(key),
+                        Arc::new(crate::ValidatedChunkEntry::new(decoded_vec, validator)),
+                    )
+                });
+                Ok::<_, ZarrError>((slot, cached, band))
+            });
+            for result in results {
+                let (slot, cached, band) = result?;
+                if let Some((cache_key, entry)) = cached {
+                    store.put_decoded_chunk_at(&cache_key, cache_token, entry);
+                }
+                blocks[slot] = Some(band);
+            }
+            Ok(())
+        };
+
     if let Some(ref scfg) = sharding {
         struct ShardedJob {
             slot: usize,
@@ -1966,8 +2004,6 @@ where
             validator: Option<String>,
         }
 
-        let cache_decoded = store.has_decoded_chunk_cache();
-        let cache_token = store.decoded_chunk_token();
         let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit>> = HashMap::new();
         for (slot, tx, ty) in jobs {
@@ -1975,62 +2011,39 @@ where
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
             let shard_key = shard_key_for_inner(prefix, meta, scfg, &chunk_coords);
-            if cache_decoded {
+            let cache_key = if cache_decoded {
                 let rel_key = meta.chunk_key(&chunk_coords);
-                let cache_key = if prefix.is_empty() {
+                if prefix.is_empty() {
                     format!("#sharded/{rel_key}")
                 } else {
                     format!("{prefix}/#sharded/{rel_key}")
-                };
-                if let Some(decoded_bytes) = store.get_decoded_chunk_at(&cache_key, cache_token)
-                    && let Some((payload, cached_validator)) =
-                        unpack_sharded_decoded_chunk(&decoded_bytes, decoded_chunk_bytes)
-                {
-                    let plane_bytes = extract_2d_plane_nd(
-                        effective_chunk_shape,
-                        dtype,
-                        dims.y_axis,
-                        dims.x_axis,
-                        &local_non_spatial,
-                        payload,
-                    )?;
-                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                    blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
-                    warm_by_shard
-                        .entry(shard_key.clone())
-                        .or_default()
-                        .push(WarmShardedHit {
-                            job: ShardedJob {
-                                slot,
-                                tx,
-                                ty,
-                                cache_key,
-                                chunk_coords,
-                                shard_key,
-                            },
-                            validator: cached_validator.map(str::to_string),
-                        });
-                    continue;
                 }
-                misses.push(ShardedJob {
-                    slot,
-                    tx,
-                    ty,
-                    cache_key,
-                    chunk_coords,
-                    shard_key,
-                });
             } else {
-                misses.push(ShardedJob {
-                    slot,
-                    tx,
-                    ty,
-                    cache_key: String::new(),
-                    chunk_coords,
-                    shard_key,
-                });
+                String::new()
+            };
+            let job = ShardedJob {
+                slot,
+                tx,
+                ty,
+                cache_key,
+                chunk_coords,
+                shard_key,
+            };
+            if cache_decoded
+                && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
+                && entry.payload.len() == decoded_chunk_bytes
+            {
+                blocks[slot] = Some(extract_warm_plane(tx, ty, &entry.payload)?);
+                warm_by_shard
+                    .entry(job.shard_key.clone())
+                    .or_default()
+                    .push(WarmShardedHit {
+                        job,
+                        validator: entry.validator.clone(),
+                    });
+                continue;
             }
+            misses.push(job);
         }
 
         let decode_and_store = |batch_jobs: &[ShardedJob],
@@ -2038,7 +2051,7 @@ where
                                 shard_meta: &HashMap<String, crate::sharding::ShardFetchMeta>,
                                 blocks: &mut [Option<T>]|
          -> Result<(), ZarrError> {
-            let fetched: Vec<_> = batch_jobs
+            let fetched: Vec<FetchedChunkItem> = batch_jobs
                 .iter()
                 .zip(raw_slots)
                 .filter_map(|(job, raw_opt)| {
@@ -2046,71 +2059,19 @@ where
                         let validator = shard_meta
                             .get(&job.shard_key)
                             .and_then(|m| m.validator.clone());
-                        (
-                            job.slot,
-                            job.tx,
-                            job.ty,
-                            job.cache_key.clone(),
+                        FetchedChunkItem {
+                            slot: job.slot,
+                            tx: job.tx,
+                            ty: job.ty,
+                            cache_key: Some(job.cache_key.clone()),
                             key,
                             raw,
                             validator,
-                        )
+                        }
                     })
                 })
                 .collect();
-            if fetched.is_empty() {
-                return Ok(());
-            }
-            let plane_plan =
-                if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
-                    PlaneSlicePlan::try_compile(
-                        meta,
-                        &scfg.inner_chunk_shape,
-                        &scfg.inner_codecs,
-                        dims.y_axis,
-                        dims.x_axis,
-                        &local_non_spatial,
-                        &fetched[0].4,
-                    )?
-                } else {
-                    None
-                };
-            let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
-            let plan_ref = plane_plan.as_ref();
-            let results = decode_parallel(
-                fetched,
-                work,
-                |(slot, tx, ty, cache_key, key, raw, validator)| {
-                    let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
-                    let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-                    if let Some(plan) = plan_ref {
-                        let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
-                        let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                        return Ok::<_, ZarrError>((slot, cache_key, None, band));
-                    }
-                    let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
-                    let plane_bytes = extract_2d_plane_nd(
-                        effective_chunk_shape,
-                        dtype,
-                        dims.y_axis,
-                        dims.x_axis,
-                        &local_non_spatial,
-                        &decoded_vec,
-                    )?;
-                    let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                    let cached = cache_decoded
-                        .then(|| pack_sharded_decoded_chunk(decoded_vec, validator.as_deref()));
-                    Ok::<_, ZarrError>((slot, cache_key, cached, band))
-                },
-            );
-            for result in results {
-                let (slot, cache_key, cached, band) = result?;
-                if let Some(decoded_bytes) = cached {
-                    store.put_decoded_chunk_at(&cache_key, cache_token, decoded_bytes);
-                }
-                blocks[slot] = Some(band);
-            }
-            Ok(())
+            decode_and_store_batch(fetched, blocks)
         };
 
         // If multiple warm decoded hits from the same shard disagree on shard validator (e.g.
@@ -2218,8 +2179,6 @@ where
             }
         }
     } else {
-        let cache_decoded = store.has_decoded_chunk_cache();
-        let cache_token = store.decoded_chunk_token();
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -2233,19 +2192,10 @@ where
                 format!("{prefix}/{rel_key}")
             };
             if cache_decoded
-                && let Some(decoded_bytes) = store.get_decoded_chunk_at(&key, cache_token)
+                && let Some(entry) = store.get_decoded_chunk_at(&key, cache_token)
+                && entry.payload.len() == decoded_chunk_bytes
             {
-                let plane_bytes = extract_2d_plane_nd(
-                    effective_chunk_shape,
-                    dtype,
-                    dims.y_axis,
-                    dims.x_axis,
-                    &local_non_spatial,
-                    &decoded_bytes,
-                )?;
-                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+                blocks[slot] = Some(extract_warm_plane(tx, ty, &entry.payload)?);
             } else {
                 miss_jobs.push((slot, tx, ty));
                 miss_keys.push(key);
@@ -2259,58 +2209,23 @@ where
                 concurrency,
             )
             .await?;
-            let fetched: Vec<_> = miss_jobs
+            let fetched: Vec<FetchedChunkItem> = miss_jobs
                 .into_iter()
                 .zip(miss_keys)
                 .zip(payloads)
-                .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
+                .filter_map(|(((slot, tx, ty), key), raw)| {
+                    raw.map(|raw| FetchedChunkItem {
+                        slot,
+                        tx,
+                        ty,
+                        cache_key: None,
+                        key,
+                        raw,
+                        validator: None,
+                    })
+                })
                 .collect();
-            if !fetched.is_empty() {
-                let plane_plan =
-                    if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
-                        PlaneSlicePlan::try_compile(
-                            meta,
-                            &meta.chunk_shape,
-                            &meta.codecs,
-                            dims.y_axis,
-                            dims.x_axis,
-                            &local_non_spatial,
-                            &fetched[0].3,
-                        )?
-                    } else {
-                        None
-                    };
-                let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
-                let plan_ref = plane_plan.as_ref();
-                let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-                    let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
-                    let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-                    if let Some(plan) = plan_ref {
-                        let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
-                        let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                        return Ok::<_, ZarrError>((slot, key, None, band));
-                    }
-                    let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
-                    let plane_bytes = extract_2d_plane_nd(
-                        effective_chunk_shape,
-                        dtype,
-                        dims.y_axis,
-                        dims.x_axis,
-                        &local_non_spatial,
-                        &decoded_vec,
-                    )?;
-                    let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                    let cached = cache_decoded.then(|| Arc::new(decoded_vec));
-                    Ok::<_, ZarrError>((slot, key, cached, band))
-                });
-                for result in results {
-                    let (slot, key, cached, band) = result?;
-                    if let Some(decoded_bytes) = cached {
-                        store.put_decoded_chunk_at(&key, cache_token, decoded_bytes);
-                    }
-                    blocks[slot] = Some(band);
-                }
-            }
+            decode_and_store_batch(fetched, &mut blocks)?;
         }
     }
 
@@ -6233,7 +6148,7 @@ mod tests {
         struct CachingCountingStore {
             inner: MemoryStore,
             gets: AtomicUsize,
-            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
         }
 
         impl ZarrStore for CachingCountingStore {
@@ -6271,7 +6186,7 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-            ) -> Option<Arc<Vec<u8>>> {
+            ) -> Option<Arc<crate::ValidatedChunkEntry>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
@@ -6279,9 +6194,9 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-                bytes: Arc<Vec<u8>>,
+                entry: Arc<crate::ValidatedChunkEntry>,
             ) {
-                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
             }
         }
 
@@ -6823,7 +6738,7 @@ mod tests {
 
         struct DecodedCachingShardStore {
             shard: Mutex<(String, Vec<u8>)>,
-            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
         }
 
         impl ZarrStore for DecodedCachingShardStore {
@@ -6835,7 +6750,7 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-            ) -> Option<Arc<Vec<u8>>> {
+            ) -> Option<Arc<crate::ValidatedChunkEntry>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
@@ -6843,9 +6758,9 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-                bytes: Arc<Vec<u8>>,
+                entry: Arc<crate::ValidatedChunkEntry>,
             ) {
-                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
             }
 
             fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
@@ -7034,7 +6949,7 @@ mod tests {
 
         struct DecodedCachingShardStore {
             shard: Mutex<(String, Vec<u8>)>,
-            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
         }
 
         impl ZarrStore for DecodedCachingShardStore {
@@ -7046,7 +6961,7 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-            ) -> Option<Arc<Vec<u8>>> {
+            ) -> Option<Arc<crate::ValidatedChunkEntry>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
@@ -7054,9 +6969,9 @@ mod tests {
                 &self,
                 key: &str,
                 _token: crate::DecodedChunkToken,
-                bytes: Arc<Vec<u8>>,
+                entry: Arc<crate::ValidatedChunkEntry>,
             ) {
-                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
             }
 
             fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
@@ -7752,77 +7667,69 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sharded_decoded_chunk_trailer_roundtrip_and_malformed_rejection() {
-        let payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+    #[tokio::test]
+    async fn unsharded_decoded_cache_rejects_mismatched_payload_len_and_refetches() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
 
-        // Valid round-trips: non-empty validator, empty validator, and None sentinel.
-        let packed_some = pack_sharded_decoded_chunk(payload.clone(), Some("etag-v1"));
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_some, payload.len()),
-            Some((payload.as_slice(), Some("etag-v1")))
-        );
+        struct DecodedMapStore {
+            inner: MemoryStore,
+            decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+        }
+        impl ZarrStore for DecodedMapStore {
+            fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.inner.get(key)
+            }
+            fn has_decoded_chunk_cache(&self) -> bool { true }
+            fn get_decoded_chunk_at(&self, key: &str, _token: crate::DecodedChunkToken) -> Option<Arc<crate::ValidatedChunkEntry>> {
+                self.decoded.lock().unwrap().get(key).cloned()
+            }
+            fn put_decoded_chunk_at(&self, key: &str, _token: crate::DecodedChunkToken, entry: Arc<crate::ValidatedChunkEntry>) {
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
+            }
+        }
 
-        let packed_empty = pack_sharded_decoded_chunk(payload.clone(), Some(""));
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_empty, payload.len()),
-            Some((payload.as_slice(), Some("")))
-        );
+        let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"]
+        }))
+        .unwrap();
+        let expected: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
+        let raw: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut inner = MemoryStore::new();
+        inner.insert("c/0/0", raw.clone());
+        let store = DecodedMapStore {
+            inner,
+            decoded: Mutex::new(HashMap::new()),
+        };
 
-        let packed_none = pack_sharded_decoded_chunk(payload.clone(), None);
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_none, payload.len()),
-            Some((payload.as_slice(), None))
-        );
-
-        // Truncated buffers (empty, bare payload without 4-byte tag, shorter than expected + 4).
-        assert_eq!(unpack_sharded_decoded_chunk(&[], payload.len()), None);
-        assert_eq!(unpack_sharded_decoded_chunk(&payload, payload.len()), None);
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_none[..packed_none.len() - 1], payload.len()),
-            None
-        );
-
-        // Wrong expected_payload_len.
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_some, payload.len() + 1),
-            None
-        );
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&packed_none, payload.len() - 1),
-            None
-        );
-
-        // None sentinel (u32::MAX) with unexpected extra bytes between payload and tag.
-        let mut extra_with_none = payload.clone();
-        extra_with_none.extend_from_slice(b"junk");
-        extra_with_none.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&extra_with_none, payload.len()),
-            None
-        );
-
-        // Declared vlen disagrees with actual validator length (too small and too large).
-        let mut bad_vlen_small = payload.clone();
-        bad_vlen_small.extend_from_slice(b"abcd");
-        bad_vlen_small.extend_from_slice(&2u32.to_le_bytes());
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&bad_vlen_small, payload.len()),
-            None
-        );
-
-        let mut bad_vlen_large = payload.clone();
-        bad_vlen_large.extend_from_slice(b"ab");
-        bad_vlen_large.extend_from_slice(&99u32.to_le_bytes());
-        assert_eq!(
-            unpack_sharded_decoded_chunk(&bad_vlen_large, payload.len()),
-            None
-        );
-
-        // Invalid UTF-8 bytes in validator slice.
-        let mut bad_utf8 = payload.clone();
-        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
-        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
-        assert_eq!(unpack_sharded_decoded_chunk(&bad_utf8, payload.len()), None);
+        for bad in [vec![0u8; raw.len() - 4], vec![99u8; raw.len() + 8]] {
+            store.decoded.lock().unwrap().insert(
+                "c/0/0".into(),
+                Arc::new(crate::ValidatedChunkEntry::unvalidated(bad)),
+            );
+            let blocks = read_chunk_window(&store, "", &meta, 0, 0, 2, 2)
+                .await
+                .unwrap();
+            let got: Vec<f32> = blocks.blocks[0]
+                .as_ref()
+                .unwrap()
+                .data
+                .as_f32_slice()
+                .unwrap()
+                .to_vec();
+            assert_eq!(got, expected);
+            assert_eq!(
+                store.decoded.lock().unwrap().get("c/0/0").unwrap().payload,
+                raw
+            );
+        }
     }
 }

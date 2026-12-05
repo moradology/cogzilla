@@ -278,7 +278,9 @@ pub fn fetch_chunk_payloads<'a>(
 pub enum ChunkTarget {
     /// Normal key in the backing store.
     StoreKey(String),
-    /// Byte slice `[offset .. offset + length)` inside a key in the backing store.
+    /// Byte slice `[offset .. offset + length)` inside an immutable backing-store key (such as
+    /// content-addressed Icechunk `chunks/{id}` objects). Read helpers treat the slice as
+    /// immutable when omitting validator capture on `get_range_with_validator` / suffix reads.
     StoreByteRange {
         key: String,
         offset: u64,
@@ -1184,55 +1186,81 @@ impl<S: ZarrStore, R: VirtualChunkResolver> VirtualZarrStore<S, R> {
     }
 }
 
+/// Delegate orthogonal [`ZarrStore`] pass-through capability groups (`decoded_cache`,
+/// `resolved_key`, `listing`, `external_io`) to an inner store field.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_store_forwarding {
+    ($field:ident; $($group:ident),+ $(,)?) => {
+        $($crate::impl_store_forwarding!(@group $field; $group);)+
+    };
+    (@group $field:ident; decoded_cache) => {
+        fn has_decoded_chunk_cache(&self) -> bool { self.$field.has_decoded_chunk_cache() }
+        fn decoded_chunk_token(&self) -> $crate::DecodedChunkToken { self.$field.decoded_chunk_token() }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            token: $crate::DecodedChunkToken,
+        ) -> Option<std::sync::Arc<$crate::ValidatedChunkEntry>> {
+            self.$field.get_decoded_chunk_at(key, token)
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            token: $crate::DecodedChunkToken,
+            entry: std::sync::Arc<$crate::ValidatedChunkEntry>,
+        ) {
+            self.$field.put_decoded_chunk_at(key, token, entry);
+        }
+    };
+    (@group $field:ident; resolved_key) => {
+        fn get_resolved_store_key<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> $crate::BoxFuture<'a, Result<Option<Vec<u8>>, $crate::ZarrError>> {
+            self.$field.get(key)
+        }
+    };
+    (@group $field:ident; listing) => {
+        fn list_dir<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> $crate::BoxFuture<'a, Result<Option<Vec<String>>, $crate::ZarrError>> {
+            self.$field.list_dir(prefix)
+        }
+        fn list_prefix_objects<'a>(
+            &'a self,
+            prefix: &'a str,
+            max_keys: usize,
+        ) -> $crate::BoxFuture<'a, Result<Option<Vec<String>>, $crate::ZarrError>> {
+            self.$field.list_prefix_objects(prefix, max_keys)
+        }
+    };
+    (@group $field:ident; external_io) => {
+        fn is_remote_store(&self) -> bool { self.$field.is_remote_store() }
+        fn check_external_uri(&self, uri: &str) -> Result<(), $crate::ZarrError> {
+            self.$field.check_external_uri(uri)
+        }
+        fn get_external_ranges<'a>(
+            &'a self,
+            uri: &'a str,
+            ranges: &'a [(u64, u64)],
+        ) -> $crate::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, $crate::ZarrError>> {
+            self.$field.get_external_ranges(uri, ranges)
+        }
+        fn get_external_object<'a>(
+            &'a self,
+            uri: &'a str,
+            max_bytes: usize,
+        ) -> $crate::BoxFuture<'a, Result<Option<Vec<u8>>, $crate::ZarrError>> {
+            self.$field.get_external_object(uri, max_bytes)
+        }
+    };
+}
+
 impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R> {
-    fn has_decoded_chunk_cache(&self) -> bool {
-        self.inner.has_decoded_chunk_cache()
-    }
-
-    fn decoded_chunk_token(&self) -> crate::DecodedChunkToken {
-        self.inner.decoded_chunk_token()
-    }
-
-    fn get_decoded_chunk_at(
-        &self,
-        key: &str,
-        token: crate::DecodedChunkToken,
-    ) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk_at(key, token)
-    }
-
-    fn put_decoded_chunk_at(
-        &self,
-        key: &str,
-        token: crate::DecodedChunkToken,
-        bytes: Arc<Vec<u8>>,
-    ) {
-        self.inner.put_decoded_chunk_at(key, token, bytes);
-    }
-
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get(key)
-    }
-
+    crate::impl_store_forwarding!(inner; decoded_cache, resolved_key, listing);
     crate::impl_resolved_reads!();
-
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_dir(prefix)
-    }
-
-    fn list_prefix_objects<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_prefix_objects(prefix, max_keys)
-    }
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(&self.resolver)
