@@ -399,6 +399,11 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             cog_tiles: &cog_tiles,
         });
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
+        let mut gpu_decision = if prior_gpu_declined {
+            GpuDecision::Declined
+        } else {
+            GpuDecision::NotAttempted
+        };
 
         if matches!(
             format,
@@ -408,11 +413,6 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 OutputFormat::RawF64 => OutputFormat::RawF32,
                 OutputFormat::NpyF64 => OutputFormat::Npy,
                 other => other,
-            };
-            let mut gpu_decision = if prior_gpu_declined {
-                GpuDecision::Declined
-            } else {
-                GpuDecision::NotAttempted
             };
             if !prior_gpu_declined
                 && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
@@ -493,11 +493,6 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
         let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
 
-        let mut gpu_decision = if prior_gpu_declined {
-            GpuDecision::Declined
-        } else {
-            GpuDecision::NotAttempted
-        };
         if !prior_gpu_declined
             && continuous_alpha.is_none()
             && matches!(
@@ -601,8 +596,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         && (bands_p1.needs_source_unscale(format)
                             || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
                     let continuous_alpha;
-                    let mut prepare_declined = false;
-                    let prepared_opt = {
+                    let (prepared_opt, prepare_declined) = {
                         let sampler = BboxSampler::new(BboxSamplerParams {
                             w,
                             h,
@@ -633,7 +627,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             cog_tiles: &cog_tiles,
                         });
                         continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
-                        if is_float_format {
+                        if is_float_format || (is_rgba_out && continuous_alpha.is_none()) {
                             let gpu_format = match format {
                                 OutputFormat::RawF64 => OutputFormat::RawF32,
                                 OutputFormat::NpyF64 => OutputFormat::Npy,
@@ -654,32 +648,15 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 color_formula: cf_p1.as_ref(),
                                 attempted: std::cell::Cell::new(false),
                             };
-                            let prepared = dispatcher.try_prepare_f32(&bands_p1);
-                            prepare_declined = prepared.is_none()
-                                && dispatcher.fallback_decision() == GpuDecision::Declined;
-                            prepared
-                        } else if is_rgba_out && continuous_alpha.is_none() {
-                            let dispatcher = GpuBboxDispatcher {
-                                gpu: &gpu_p1,
-                                sampler: &sampler,
-                                coords: coord_map.as_gpu_source(w, h),
-                                primary_id,
-                                asset_ids: &asset_ids,
-                                asset_decode_masks: &asset_decode_masks_p1,
-                                ifd_idx,
-                                decode_mask,
-                                format,
-                                return_mask,
-                                custom_lut: lut_p1.as_ref(),
-                                color_formula: cf_p1.as_ref(),
-                                attempted: std::cell::Cell::new(false),
+                            let prepared = if is_float_format {
+                                dispatcher.try_prepare_f32(&bands_p1)
+                            } else {
+                                dispatcher.try_prepare_rgba(&visual_p1)
                             };
-                            let prepared = dispatcher.try_prepare_rgba(&visual_p1);
-                            prepare_declined = prepared.is_none()
-                                && dispatcher.fallback_decision() == GpuDecision::Declined;
-                            prepared
+                            let declined = prepared.is_none() && dispatcher.attempted.get();
+                            (prepared, declined)
                         } else {
-                            None
+                            (None, false)
                         }
                     };
                     if let Some(prepared) = prepared_opt {
@@ -728,11 +705,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 stats
                                     .gpu_dispatches
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let bytes = if completed.is_pre_encoded_npy() {
-                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
-                                } else if is_float {
-                                    let raw =
-                                        gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
+                                let pre_encoded_npy = completed.is_pre_encoded_npy();
+                                let raw = gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
+                                let bytes = if is_float && !pre_encoded_npy {
                                     encode_f32_float_sink(
                                         raw,
                                         bands_owned.output_bands(),
@@ -743,7 +718,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         return_mask,
                                     )?
                                 } else {
-                                    gpu.finish_prepared_bbox_job(completed, &working_mem_p3)
+                                    raw
                                 };
                                 return Ok(BboxRenderOutput::Bytes(
                                     bytes,

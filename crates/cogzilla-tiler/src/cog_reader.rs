@@ -2832,99 +2832,48 @@ mod tests {
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
         );
-    }
 
-    #[tokio::test]
-    async fn render_with_receipt_reports_non_xyz_bbox_gpu_decisions() {
+        // 6. render_with_receipt reports non-XYZ bbox GPU decisions (NotAttempted / Declined / Gpu).
         use crate::dispatch::{ExecutionReceipt, GpuDecision};
-        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-
-        let store = MemoryByteStore::new();
-        let cog_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
-            &(0..16 * 16)
-                .flat_map(|i| (i as f32).to_le_bytes())
-                .collect::<Vec<u8>>(),
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [0.0, 0.0, 4.0, 4.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        );
-        store.insert("mem://receipt_bbox.tif", cog_bytes.to_vec());
-
-        let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 16, 16).unwrap();
-        let style = RenderStyle::SingleBand {
+        let receipt_style = RenderStyle::SingleBand {
             band_1based: 1,
-            rescale: (0.0, 255.0),
+            rescale: (0.0, 40.0),
             colormap: ColormapName::Grayscale,
         };
-        let plans = [
-            RenderPlan::new(style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
-            RenderPlan::new(
-                style,
-                TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
-            ),
+        let receipt_plans = [
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+            RenderPlan::new(receipt_style, TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default())),
         ];
-
-        // 1. Absent GPU backend -> FusedCpu / NotAttempted.
-        let mut ctx_no_gpu = TilerContext::new(store.clone(), 1024 * 1024);
-        ctx_no_gpu.gpu = None;
-        let reader_no_gpu = CogReader::open(Arc::new(ctx_no_gpu), "mem://receipt_bbox.tif")
-            .await
-            .unwrap();
-        for plan in &plans {
-            let (out, receipt) = reader_no_gpu.render_with_receipt(&geobox, plan).await.unwrap();
-            assert_eq!(receipt, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted));
-            assert_eq!(out.path, RenderPath::FusedCpu);
-        }
-
-        // 2. Initialized GPU backend: PolicyOverride::Never -> Declined; PolicyOverride::Always -> Gpu.
+        #[allow(unused_mut)]
+        let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> = vec![(
+            None,
+            ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+        )];
         #[cfg(feature = "gpu")]
-        {
-            let gpu_arc = match crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
-                Some(g) => g,
-                None => {
-                    assert!(
-                        std::env::var_os("COGZILLA_REQUIRE_GPU").is_none(),
-                        "COGZILLA_REQUIRE_GPU is set but GPU backend failed to initialize"
-                    );
-                    return;
-                }
-            };
-            let mut gpu = Arc::try_unwrap(gpu_arc).expect("fresh unique GpuBackend");
-            gpu.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
-            let mut ctx_never = TilerContext::new(store.clone(), 1024 * 1024);
-            ctx_never.gpu = Some(Arc::new(gpu));
-            let reader_never = CogReader::open(Arc::new(ctx_never), "mem://receipt_bbox.tif")
-                .await
-                .unwrap();
-            for plan in &plans {
-                let (out, receipt) = reader_never.render_with_receipt(&geobox, plan).await.unwrap();
-                assert_eq!(receipt, ExecutionReceipt::fused_cpu(GpuDecision::Declined));
-                assert_eq!(out.path, RenderPath::FusedCpu);
-            }
-
-            let mut gpu = Arc::try_unwrap(
+        if let Some(g) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+            let mut g_never = Arc::try_unwrap(g).expect("unique GpuBackend");
+            g_never.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
+            let mut g_always = Arc::try_unwrap(
                 crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"),
             )
-            .expect("fresh unique GpuBackend");
-            gpu.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-            let mut ctx_always = TilerContext::new(store, 1024 * 1024);
-            ctx_always.gpu = Some(Arc::new(gpu));
-            let reader_always = CogReader::open(Arc::new(ctx_always), "mem://receipt_bbox.tif")
-                .await
-                .unwrap();
-            for plan in &plans {
-                let (out, receipt) = reader_always.render_with_receipt(&geobox, plan).await.unwrap();
-                assert_eq!(receipt, ExecutionReceipt::gpu());
-                assert_eq!(out.path, RenderPath::Gpu);
+            .expect("unique GpuBackend");
+            g_always.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            cases.push((Some(Arc::new(g_never)), ExecutionReceipt::fused_cpu(GpuDecision::Declined)));
+            cases.push((Some(Arc::new(g_always)), ExecutionReceipt::gpu()));
+        } else {
+            assert!(
+                std::env::var_os("COGZILLA_REQUIRE_GPU").is_none(),
+                "COGZILLA_REQUIRE_GPU is set but GPU backend failed to initialize"
+            );
+        }
+        for (gpu, expected) in cases {
+            let mut c = TilerContext::new(store.clone(), 1024 * 1024);
+            c.gpu = gpu;
+            let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
+            for p in &receipt_plans {
+                let (out, receipt) = r.render_with_receipt(&north_up, p).await.unwrap();
+                assert_eq!(receipt, expected);
+                assert_eq!(out.path, expected.to_render_path());
             }
         }
     }

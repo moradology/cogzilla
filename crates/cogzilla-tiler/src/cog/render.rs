@@ -433,21 +433,23 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((bytes, ExecutionReceipt::fused_cpu(gpu_decision)))
     }
 
-    async fn finish_gpu_or_cpu<F, Fut>(
-        &self,
-        gpu_attempt: Option<Option<Bytes>>,
-        cpu_fallback: F,
+    async fn finish_gpu_or_cpu<'a, GFut, Fut>(
+        &'a self,
+        gpu_try: impl FnOnce(&'a crate::gpu::GpuBackend) -> GFut,
+        cpu_fallback: impl FnOnce() -> Fut,
     ) -> Result<(Bytes, ExecutionReceipt), TilerError>
     where
-        F: FnOnce() -> Fut,
+        GFut: std::future::Future<Output = Option<Bytes>>,
         Fut: std::future::Future<Output = Bytes>,
     {
-        let gpu_decision = match gpu_attempt {
-            Some(Some(bytes)) => {
-                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return Ok((bytes, ExecutionReceipt::gpu()));
-            }
-            Some(None) => GpuDecision::Declined,
+        let gpu_decision = match self.gpu.as_deref() {
+            Some(gpu) => match gpu_try(gpu).await {
+                Some(bytes) => {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok((bytes, ExecutionReceipt::gpu()));
+                }
+                None => GpuDecision::Declined,
+            },
             None => GpuDecision::NotAttempted,
         };
         Ok((cpu_fallback().await, ExecutionReceipt::fused_cpu(gpu_decision)))
@@ -561,27 +563,21 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
+                self.finish_gpu_or_cpu(
+                    |gpu| {
                         gpu.try_render_single_band::<N>(
-                            crate::gpu_types::CogBandSourceId {
-                                cog_id: cog.id,
-                                ifd_idx,
-                                band0,
-                            },
+                            crate::gpu_types::CogBandSourceId { cog_id: cog.id, ifd_idx, band0 },
                             &plan,
                             &src,
                             &style,
                         )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_cpu_render(N, style.resample, || {
-                        render_single_band::<N>(&plan, &src, &style)
-                    })
-                })
+                    },
+                    || {
+                        self.run_cpu_render(N, style.resample, || {
+                            render_single_band::<N>(&plan, &src, &style)
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::Terrain {
@@ -664,8 +660,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
+                self.finish_gpu_or_cpu(
+                    |gpu| {
                         gpu.try_render_spectral::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -677,15 +673,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                             *expr,
                             &style,
                         )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_cpu_render(N, style.resample, || {
-                        render_bandmath::<N>(&plan, &srcs, *expr, &style)
-                    })
-                })
+                    },
+                    || {
+                        self.run_cpu_render(N, style.resample, || {
+                            render_bandmath::<N>(&plan, &srcs, *expr, &style)
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::LuptonRgb {
@@ -702,8 +696,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                     fetched.make_source(2, grid, &refs[2], req.unscale),
                 ];
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
+                self.finish_gpu_or_cpu(
+                    |gpu| {
                         gpu.try_render_lupton_rgb::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -716,15 +710,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                             req.resample,
                             req.format,
                         )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_cpu_render(N, req.resample, || {
-                        render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
-                    })
-                })
+                    },
+                    || {
+                        self.run_cpu_render(N, req.resample, || {
+                            render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::SarRgb {
@@ -747,25 +739,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(0, grid, &refs[0], req.unscale),
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                 ];
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
-                        gpu.try_render_sar_rgb::<N>(
-                            cog.id,
-                            ifd_idx,
-                            *bands_1based,
-                            &plan,
-                            &srcs,
-                            &style,
-                        )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_cpu_render(N, style.resample, || {
-                        render_sar_rgb::<N>(&plan, &srcs, &style)
-                    })
-                })
+                self.finish_gpu_or_cpu(
+                    |gpu| {
+                        gpu.try_render_sar_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style)
+                    },
+                    || {
+                        self.run_cpu_render(N, style.resample, || {
+                            render_sar_rgb::<N>(&plan, &srcs, &style)
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::Rgb {
@@ -793,25 +776,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
-                        gpu.try_render_rgb::<N>(
-                            cog.id,
-                            ifd_idx,
-                            *bands_1based,
-                            &plan,
-                            &srcs,
-                            &style,
-                        )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_cpu_render(N, style.resample, || {
-                        render_rgb_bands::<N>(&plan, &srcs, &style)
-                    })
-                })
+                self.finish_gpu_or_cpu(
+                    |gpu| gpu.try_render_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style),
+                    || {
+                        self.run_cpu_render(N, style.resample, || {
+                            render_rgb_bands::<N>(&plan, &srcs, &style)
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::ExprRgb { .. }
@@ -848,18 +820,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
-                        gpu.try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style)
-                            .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    self.run_heavy_cpu_render(|| {
-                        render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
-                    })
-                })
+                self.finish_gpu_or_cpu(
+                    |gpu| gpu.try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style),
+                    || {
+                        self.run_heavy_cpu_render(|| {
+                            render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
+                        })
+                    },
+                )
                 .await
             }
             RenderStyle::Speckle {
@@ -889,8 +857,15 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_attempt = match &self.gpu {
-                    Some(gpu) => Some(
+                let spec = crate::gpu_types::SpeckleTileSpec {
+                    algorithm: *algorithm,
+                    post: *post,
+                    single_style: &single_style,
+                    rgb_style: Some(&rgb_style),
+                };
+                let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+                self.finish_gpu_or_cpu(
+                    |gpu| {
                         gpu.try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
                                 cog_id: cog.id,
@@ -899,20 +874,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                             },
                             &plan,
                             &srcs,
-                            &crate::gpu_types::SpeckleTileSpec {
-                                algorithm: *algorithm,
-                                post: *post,
-                                single_style: &single_style,
-                                rgb_style: Some(&rgb_style),
-                            },
+                            &spec,
                         )
-                        .await,
-                    ),
-                    None => None,
-                };
-                self.finish_gpu_or_cpu(gpu_attempt, || {
-                    let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-                    async move {
+                    },
+                    || {
                         self.run_cpu_render(N, ResampleMode::Cubic, || {
                             render_speckle_tile::<N>(
                                 &plan,
@@ -923,9 +888,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 Some(&rgb_style),
                             )
                         })
-                        .await
-                    }
-                })
+                    },
+                )
                 .await
             }
             RenderStyle::Complex {
