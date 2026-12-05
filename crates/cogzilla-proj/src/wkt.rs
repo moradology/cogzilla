@@ -274,7 +274,7 @@ fn validate_crs_params_against_expected(
         && let Some(expected_method) = expected.method
     {
         let declared_method = classify_projection_method(method_name);
-        if !expected_method.matches(&declared_method) {
+        if !expected_method.matches(declared_method) {
             return Err(format!(
                 "projection method '{}' contradicts {target} (expected {})",
                 method_name,
@@ -516,67 +516,18 @@ impl ExpectedMethod {
         }
     }
 
-    fn matches(self, declared: &DeclaredMethod) -> bool {
-        matches!(
-            (self, declared),
-            (
-                Self::PseudoMercator,
-                DeclaredMethod::PseudoMercator | DeclaredMethod::Mercator
-            ) | (Self::Mercator, DeclaredMethod::Mercator)
-                | (Self::TransverseMercator, DeclaredMethod::TransverseMercator)
-                | (Self::Albers, DeclaredMethod::Albers)
-                | (
-                    Self::LambertConformalConic,
-                    DeclaredMethod::LambertConformalConic
-                )
-                | (Self::PolarStereographic, DeclaredMethod::PolarStereographic)
-                | (Self::Laea, DeclaredMethod::Laea)
-                | (Self::Sinusoidal, DeclaredMethod::Sinusoidal)
-                | (
-                    Self::CylindricalEqualArea,
-                    DeclaredMethod::CylindricalEqualArea
-                )
-                | (Self::EqualEarth, DeclaredMethod::EqualEarth)
-                | (Self::Mollweide, DeclaredMethod::Mollweide)
-                | (Self::Equirectangular, DeclaredMethod::Equirectangular)
-                | (
-                    Self::ObliqueStereographic,
-                    DeclaredMethod::ObliqueStereographic
-                )
-                | (
-                    Self::SwissObliqueMercator,
-                    DeclaredMethod::SwissObliqueMercator | DeclaredMethod::HotineObliqueMercator,
-                )
-                | (
-                    Self::HotineObliqueMercator,
-                    DeclaredMethod::HotineObliqueMercator | DeclaredMethod::SwissObliqueMercator,
-                )
-                | (Self::Krovak, DeclaredMethod::Krovak)
-                | (Self::Geostationary, DeclaredMethod::Geostationary)
-        )
+    fn matches(self, declared: Option<Self>) -> bool {
+        let Some(declared) = declared else {
+            return false;
+        };
+        self == declared
+            || matches!(
+                (self, declared),
+                (Self::PseudoMercator, Self::Mercator)
+                    | (Self::SwissObliqueMercator, Self::HotineObliqueMercator)
+                    | (Self::HotineObliqueMercator, Self::SwissObliqueMercator)
+            )
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeclaredMethod {
-    PseudoMercator,
-    Mercator,
-    TransverseMercator,
-    Albers,
-    LambertConformalConic,
-    PolarStereographic,
-    Laea,
-    Sinusoidal,
-    CylindricalEqualArea,
-    EqualEarth,
-    Mollweide,
-    Equirectangular,
-    ObliqueStereographic,
-    SwissObliqueMercator,
-    HotineObliqueMercator,
-    Krovak,
-    Geostationary,
-    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -672,82 +623,30 @@ impl ExpectedEpsgParams {
             Some(model.linear_unit_metres())
         };
 
-        // Fast path: table-driven projected EPSG codes carry exact ellipsoid and parameters.
-        if let Some(def) = crate::epsg::lookup(code) {
-            let u = unit_metres(def.unit);
-            let p = def.p;
-            let (lon0_deg, lat0_deg, k0, standard_parallels, fe, fn_) = match def.method {
-                Method::Tm => (Some(p[1]), Some(p[0]), Some(p[2]), None, Some(p[3] * u), Some(p[4] * u)),
-                Method::Lcc2sp => (
-                    Some(p[3]),
-                    Some(p[2]),
-                    None,
-                    Some((p[0], p[1])),
-                    Some(p[4] * u),
-                    Some(p[5] * u),
-                ),
-                Method::Lcc1sp => (Some(p[1]), Some(p[0]), Some(p[2]), None, Some(p[3] * u), Some(p[4] * u)),
-                Method::Albers => (
-                    Some(p[3]),
-                    Some(p[2]),
-                    None,
-                    Some((p[0], p[1])),
-                    Some(p[4] * u),
-                    Some(p[5] * u),
-                ),
-                Method::PolarTs => (
-                    Some(p[1]),
-                    Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
-                    None,
-                    None,
-                    Some(p[2] * u),
-                    Some(p[3] * u),
-                ),
-                Method::PolarK => (
-                    Some(p[2]),
-                    Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
-                    Some(p[1]),
-                    None,
-                    Some(p[3] * u),
-                    Some(p[4] * u),
-                ),
-                Method::Laea => (Some(p[1]), Some(p[0]), None, None, Some(p[2] * u), Some(p[3] * u)),
-                Method::Sinusoidal | Method::EqualEarth => {
-                    (Some(p[0]), None, None, None, Some(p[1] * u), Some(p[2] * u))
-                }
-                Method::Cea => (Some(p[1]), None, None, None, Some(p[2] * u), Some(p[3] * u)),
-                Method::OmercA | Method::OmercB => (
-                    Some(p[1]),
-                    Some(p[0]),
-                    Some(p[4]),
-                    None,
-                    Some(p[5] * u),
-                    Some(p[6] * u),
-                ),
-            };
-            return Self {
-                is_geographic,
-                datum,
-                ellipsoid: Some((def.a, def.rf)),
-                allow_sphere: false,
-                allow_earth_sphere: false,
-                non_greenwich_pm_allowed,
-                method,
-                lon0_deg,
-                lat0_deg,
-                k0,
-                standard_parallels,
-                false_easting_m: fe,
-                false_northing_m: fn_,
-                linear_unit_m,
-                satellite_height_m: None,
-                sweep_axis: None,
-            };
-        }
+        // Fast path: table-driven projected EPSG codes (core or extended) carry exact ellipsoid
+        // and projection parameters.
+        use crate::epsg_extended::ExtMethod;
+        let table_params = crate::epsg::lookup(code)
+            .map(|def| {
+                let ext_method = match def.method {
+                    Method::Tm => ExtMethod::Tm,
+                    Method::Lcc2sp => ExtMethod::Lcc2sp,
+                    Method::Lcc1sp => ExtMethod::Lcc1sp,
+                    Method::Albers => ExtMethod::Albers,
+                    Method::PolarTs => ExtMethod::PolarTs,
+                    Method::PolarK => ExtMethod::PolarK,
+                    Method::Laea => ExtMethod::Laea,
+                    Method::Sinusoidal => ExtMethod::Sinusoidal,
+                    Method::EqualEarth => ExtMethod::EqualEarth,
+                    Method::Cea => ExtMethod::Cea,
+                    Method::OmercA => ExtMethod::OmercA,
+                    Method::OmercB => ExtMethod::OmercB,
+                };
+                (ext_method, def.a, def.rf, def.p, def.unit)
+            })
+            .or_else(|| crate::epsg_extended::lookup_proj_params(code));
 
-        // Extended table-driven projected EPSG codes also carry exact ellipsoid and parameters.
-        if let Some((ext_method, a, rf, p, unit)) = crate::epsg_extended::lookup_proj_params(code) {
-            use crate::epsg_extended::ExtMethod;
+        if let Some((ext_method, a, rf, p, unit)) = table_params {
             let u = unit_metres(unit);
             let (lon0_deg, lat0_deg, k0, standard_parallels, fe, fn_) = match ext_method {
                 ExtMethod::Tm | ExtMethod::Lcc1sp | ExtMethod::ObliqueStere => (
@@ -847,84 +746,50 @@ impl ExpectedEpsgParams {
         };
         let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857 | CrsModel::Mollweide(_));
 
-        let (lon0_deg, lat0_deg, k0, fe, fn_, satellite_height_m, sweep_axis) = match model.unshifted() {
-            CrsModel::Epsg3857 | CrsModel::WorldMercator => {
-                (Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), None, None)
-            }
-            CrsModel::Mollweide(m) => (
-                Some(m.lon0.to_degrees()),
+        let proj_basic = |lon0: f64, fe: f64, fn_: f64, unit: f64, k0: Option<f64>| {
+            (
+                Some(lon0.to_degrees()),
+                None,
+                k0,
+                Some(fe * unit),
+                Some(fn_ * unit),
                 None,
                 None,
-                Some(m.false_easting * m.unit),
-                Some(m.false_northing * m.unit),
-                None,
-                None,
-            ),
-            CrsModel::Geostationary(g) => (
-                Some(g.lon0.to_degrees()),
-                None,
-                None,
-                Some(g.false_easting * g.unit),
-                Some(g.false_northing * g.unit),
-                Some(g.h),
-                Some(g.sweep),
-            ),
-            CrsModel::TransverseMercator(tm) => (
-                Some(tm.lon0.to_degrees()),
-                None,
-                Some(tm.k0),
-                Some(tm.false_easting * tm.unit),
-                Some(tm.false_northing * tm.unit),
-                None,
-                None,
-            ),
-            CrsModel::Mercator(m) => (
-                Some(m.lon0.to_degrees()),
-                None,
-                None,
-                Some(m.false_easting * m.unit),
-                Some(m.false_northing * m.unit),
-                None,
-                None,
-            ),
-            CrsModel::Equirectangular(eq) => (
-                Some(eq.lon0.to_degrees()),
-                None,
-                None,
-                Some(eq.false_easting * eq.unit),
-                Some(eq.false_northing * eq.unit),
-                None,
-                None,
-            ),
-            CrsModel::ObliqueStereographic(os) => (
-                Some(os.lon0.to_degrees()),
-                None,
-                Some(os.k0),
-                Some(os.false_easting * os.unit),
-                Some(os.false_northing * os.unit),
-                None,
-                None,
-            ),
-            CrsModel::SwissObliqueMercator(som) => (
-                Some(som.lon0.to_degrees()),
-                None,
-                None,
-                Some(som.false_easting * som.unit),
-                Some(som.false_northing * som.unit),
-                None,
-                None,
-            ),
-            CrsModel::HotineObliqueMercator(hom) => (
-                Some(hom.lon0.to_degrees()),
-                None,
-                None,
-                Some(hom.false_easting * hom.unit),
-                Some(hom.false_northing * hom.unit),
-                None,
-                None,
-            ),
-            _ => (None, None, None, None, None, None, None),
+            )
         };
+        let (lon0_deg, lat0_deg, k0, fe, fn_, satellite_height_m, sweep_axis) =
+            match model.unshifted() {
+                CrsModel::Epsg3857 | CrsModel::WorldMercator => {
+                    (Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), None, None)
+                }
+                CrsModel::Mollweide(m) => proj_basic(m.lon0, m.false_easting, m.false_northing, m.unit, None),
+                CrsModel::Geostationary(g) => (
+                    Some(g.lon0.to_degrees()),
+                    None,
+                    None,
+                    Some(g.false_easting * g.unit),
+                    Some(g.false_northing * g.unit),
+                    Some(g.h),
+                    Some(g.sweep),
+                ),
+                CrsModel::TransverseMercator(tm) => {
+                    proj_basic(tm.lon0, tm.false_easting, tm.false_northing, tm.unit, Some(tm.k0))
+                }
+                CrsModel::Mercator(m) => proj_basic(m.lon0, m.false_easting, m.false_northing, m.unit, None),
+                CrsModel::Equirectangular(eq) => {
+                    proj_basic(eq.lon0, eq.false_easting, eq.false_northing, eq.unit, None)
+                }
+                CrsModel::ObliqueStereographic(os) => {
+                    proj_basic(os.lon0, os.false_easting, os.false_northing, os.unit, Some(os.k0))
+                }
+                CrsModel::SwissObliqueMercator(som) => {
+                    proj_basic(som.lon0, som.false_easting, som.false_northing, som.unit, None)
+                }
+                CrsModel::HotineObliqueMercator(hom) => {
+                    proj_basic(hom.lon0, hom.false_easting, hom.false_northing, hom.unit, None)
+                }
+                _ => (None, None, None, None, None, None, None),
+            };
 
         Self {
             is_geographic,
@@ -1092,6 +957,24 @@ fn classify_datum_name(name: &str) -> Option<DeclaredDatum> {
     None
 }
 
+fn other_non_wgs84_datum(datum_code: u16) -> Option<DeclaredDatum> {
+    let label = match datum_code {
+        6230 => "ED50",
+        6314 => "DHDN",
+        6301 => "Tokyo",
+        6284 => "Pulkovo 1942",
+        6618 => "SAD69",
+        6202 => "AGD66",
+        6203 => "AGD84",
+        6272 => "NZGD49",
+        _ => return None,
+    };
+    Some(DeclaredDatum::OtherNonWgs84 {
+        label: label.into(),
+        epsg: Some(datum_code),
+    })
+}
+
 fn classify_datum_epsg(code: u16) -> Option<DeclaredDatum> {
     match code {
         6326 | 6269 | 6258 | 6283 | 6167 | 6171 | 6612 | 6668 | 6674 | 6148 => {
@@ -1104,126 +987,60 @@ fn classify_datum_epsg(code: u16) -> Option<DeclaredDatum> {
         6156 => Some(DeclaredDatum::Known(ExpectedDatum::Sjtsk)),
         6245 => Some(DeclaredDatum::Known(ExpectedDatum::Kertau)),
         6297 => Some(DeclaredDatum::Known(ExpectedDatum::Tananarive)),
-        6230 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "ED50".into(),
-            epsg: Some(6230),
-        }),
-        6314 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "DHDN".into(),
-            epsg: Some(6314),
-        }),
-        6301 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "Tokyo".into(),
-            epsg: Some(6301),
-        }),
-        6284 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "Pulkovo 1942".into(),
-            epsg: Some(6284),
-        }),
-        6618 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "SAD69".into(),
-            epsg: Some(6618),
-        }),
-        6202 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "AGD66".into(),
-            epsg: Some(6202),
-        }),
-        6203 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "AGD84".into(),
-            epsg: Some(6203),
-        }),
-        6272 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "NZGD49".into(),
-            epsg: Some(6272),
-        }),
-        _ => None,
+        _ => other_non_wgs84_datum(code),
     }
 }
 
 fn classify_geog_epsg(code: u16) -> Option<DeclaredDatum> {
-    match code {
-        4230 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "ED50".into(),
-            epsg: Some(6230),
-        }),
-        4314 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "DHDN".into(),
-            epsg: Some(6314),
-        }),
-        4301 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "Tokyo".into(),
-            epsg: Some(6301),
-        }),
-        4284 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "Pulkovo 1942".into(),
-            epsg: Some(6284),
-        }),
-        4618 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "SAD69".into(),
-            epsg: Some(6618),
-        }),
-        4202 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "AGD66".into(),
-            epsg: Some(6202),
-        }),
-        4203 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "AGD84".into(),
-            epsg: Some(6203),
-        }),
-        4272 => Some(DeclaredDatum::OtherNonWgs84 {
-            label: "NZGD49".into(),
-            epsg: Some(6272),
-        }),
-        _ => None,
-    }
+    code.checked_add(2000).and_then(other_non_wgs84_datum)
 }
 
-fn classify_projection_method(name: &str) -> DeclaredMethod {
+fn classify_projection_method(name: &str) -> Option<ExpectedMethod> {
     let norm = normalize_label(name);
     if norm.contains("pseudo mercator") || norm.contains("mercator auxiliary sphere") {
-        DeclaredMethod::PseudoMercator
+        Some(ExpectedMethod::PseudoMercator)
     } else if norm.contains("transverse mercator") || norm == "tmerc" {
-        DeclaredMethod::TransverseMercator
+        Some(ExpectedMethod::TransverseMercator)
     } else if norm.contains("swiss oblique")
         || norm.contains("hotine oblique mercator azimuth center")
     {
-        DeclaredMethod::SwissObliqueMercator
+        Some(ExpectedMethod::SwissObliqueMercator)
     } else if norm.contains("oblique mercator") || norm.contains("laborde") {
-        DeclaredMethod::HotineObliqueMercator
+        Some(ExpectedMethod::HotineObliqueMercator)
     } else if norm == "mercator"
         || norm.starts_with("mercator ")
         || norm.contains("mercator variant")
     {
-        DeclaredMethod::Mercator
+        Some(ExpectedMethod::Mercator)
     } else if norm.contains("lambert conformal conic") || norm.contains("lambert conic conformal") {
-        DeclaredMethod::LambertConformalConic
+        Some(ExpectedMethod::LambertConformalConic)
     } else if norm.contains("albers") {
-        DeclaredMethod::Albers
+        Some(ExpectedMethod::Albers)
     } else if norm.contains("polar stereographic") {
-        DeclaredMethod::PolarStereographic
+        Some(ExpectedMethod::PolarStereographic)
     } else if norm.contains("oblique stereographic") {
-        DeclaredMethod::ObliqueStereographic
+        Some(ExpectedMethod::ObliqueStereographic)
     } else if norm.contains("lambert azimuthal equal area") {
-        DeclaredMethod::Laea
+        Some(ExpectedMethod::Laea)
     } else if norm.contains("sinusoidal") {
-        DeclaredMethod::Sinusoidal
+        Some(ExpectedMethod::Sinusoidal)
     } else if norm.contains("cylindrical equal area") {
-        DeclaredMethod::CylindricalEqualArea
+        Some(ExpectedMethod::CylindricalEqualArea)
     } else if norm.contains("equal earth") {
-        DeclaredMethod::EqualEarth
+        Some(ExpectedMethod::EqualEarth)
     } else if norm.contains("mollweide") || norm == "moll" {
-        DeclaredMethod::Mollweide
+        Some(ExpectedMethod::Mollweide)
     } else if norm.contains("equirectangular")
         || norm.contains("equidistant cylindrical")
         || norm.contains("plate carree")
     {
-        DeclaredMethod::Equirectangular
+        Some(ExpectedMethod::Equirectangular)
     } else if norm.contains("krovak") {
-        DeclaredMethod::Krovak
+        Some(ExpectedMethod::Krovak)
     } else if norm.contains("geostationary") {
-        DeclaredMethod::Geostationary
+        Some(ExpectedMethod::Geostationary)
     } else {
-        DeclaredMethod::Other
+        None
     }
 }
 
@@ -1273,40 +1090,7 @@ impl<'a> WktNode<'a> {
             .find(|n| keywords.iter().any(|kw| n.keyword.eq_ignore_ascii_case(kw)))
     }
 
-    fn epsg_code(&self) -> Option<u16> {
-        let mut last = None;
-        for child in self.children() {
-            if child.keyword.eq_ignore_ascii_case("AUTHORITY")
-                || child.keyword.eq_ignore_ascii_case("ID")
-            {
-                let Some(auth) = child.first_str() else {
-                    continue;
-                };
-                if !auth.eq_ignore_ascii_case("EPSG") {
-                    continue;
-                }
-                let code = match child.args.get(1) {
-                    Some(WktArg::Str(s)) => s.trim().parse::<u16>().ok(),
-                    Some(WktArg::Atom(s)) => s.trim().parse::<u16>().ok(),
-                    _ => None,
-                };
-                if let Some(c) = code.filter(|&c| c > 0) {
-                    last = Some(c);
-                }
-            }
-        }
-        last
-    }
-
-    pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
-        self.top_level_authority_code("EPSG")
-    }
-
-    pub(crate) fn top_level_esri_code(&self) -> Option<u16> {
-        self.top_level_authority_code("ESRI")
-    }
-
-    fn top_level_authority_code(&self, authority: &str) -> Option<u16> {
+    fn authority_code(&self, authority: &str, exclude_inner: bool) -> Option<u16> {
         let mut last = None;
         for child in self.children() {
             if child.keyword.eq_ignore_ascii_case("AUTHORITY")
@@ -1323,12 +1107,26 @@ impl<'a> WktNode<'a> {
                     Some(WktArg::Atom(s)) => s.trim().parse::<u16>().ok(),
                     _ => None,
                 };
-                if let Some(c) = code.filter(|&c| c > 0 && !is_inner_epsg_component(c)) {
+                if let Some(c) =
+                    code.filter(|&c| c > 0 && (!exclude_inner || !is_inner_epsg_component(c)))
+                {
                     last = Some(c);
                 }
             }
         }
         last
+    }
+
+    fn epsg_code(&self) -> Option<u16> {
+        self.authority_code("EPSG", false)
+    }
+
+    pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
+        self.authority_code("EPSG", true)
+    }
+
+    pub(crate) fn top_level_esri_code(&self) -> Option<u16> {
+        self.authority_code("ESRI", true)
     }
 }
 
@@ -1609,7 +1407,7 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
         return Ok(None);
     };
     match classify_projection_method(method_name) {
-        DeclaredMethod::Mollweide => {
+        Some(ExpectedMethod::Mollweide) => {
             let ellip = validate_wgs84_compatible_wkt_params(&params, "Mollweide")?;
 
             let unit = params.linear_unit_m.unwrap_or(1.0);
@@ -1634,7 +1432,7 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
             let code = if is_world_mollweide { 54009 } else { 0 };
             Ok(Some((CrsModel::Mollweide(m), code)))
         }
-        DeclaredMethod::Geostationary => {
+        Some(ExpectedMethod::Geostationary) => {
             let ellip = validate_wgs84_compatible_wkt_params(&params, "Geostationary")?;
             let ext = parse_proj4_extension(root)?;
             if let Some(ref ext_proj) = ext.proj
@@ -2059,7 +1857,7 @@ fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
     let opt_sweep = if out
         .projection_method
         .as_deref()
-        .is_some_and(|m| classify_projection_method(m) == DeclaredMethod::Geostationary)
+        .is_some_and(|m| classify_projection_method(m) == Some(ExpectedMethod::Geostationary))
     {
         parse_esri_geostationary_option(root).ok().flatten()
     } else {
@@ -3134,69 +2932,69 @@ mod tests {
         // Projection method classification
         assert_eq!(
             classify_projection_method("Popular Visualisation Pseudo Mercator"),
-            DeclaredMethod::PseudoMercator
+            Some(ExpectedMethod::PseudoMercator)
         );
         assert_eq!(
             classify_projection_method("tmerc"),
-            DeclaredMethod::TransverseMercator
+            Some(ExpectedMethod::TransverseMercator)
         );
         assert_eq!(
             classify_projection_method("Mercator (variant A)"),
-            DeclaredMethod::Mercator
+            Some(ExpectedMethod::Mercator)
         );
         assert_eq!(
             classify_projection_method("Lambert Conic Conformal (2SP)"),
-            DeclaredMethod::LambertConformalConic
+            Some(ExpectedMethod::LambertConformalConic)
         );
         assert_eq!(
             classify_projection_method("Albers Equal Area"),
-            DeclaredMethod::Albers
+            Some(ExpectedMethod::Albers)
         );
         assert_eq!(
             classify_projection_method("Polar_Stereographic"),
-            DeclaredMethod::PolarStereographic
+            Some(ExpectedMethod::PolarStereographic)
         );
         assert_eq!(
             classify_projection_method("Oblique_Stereographic"),
-            DeclaredMethod::ObliqueStereographic
+            Some(ExpectedMethod::ObliqueStereographic)
         );
         assert_eq!(
             classify_projection_method("Lambert Azimuthal Equal Area"),
-            DeclaredMethod::Laea
+            Some(ExpectedMethod::Laea)
         );
         assert_eq!(
             classify_projection_method("Sinusoidal"),
-            DeclaredMethod::Sinusoidal
+            Some(ExpectedMethod::Sinusoidal)
         );
         assert_eq!(
             classify_projection_method("Plate_Carree"),
-            DeclaredMethod::Equirectangular
+            Some(ExpectedMethod::Equirectangular)
         );
         assert_eq!(
             classify_projection_method("Equidistant_Cylindrical"),
-            DeclaredMethod::Equirectangular
+            Some(ExpectedMethod::Equirectangular)
         );
         assert_eq!(
             classify_projection_method("Laborde_Madagascar"),
-            DeclaredMethod::HotineObliqueMercator
+            Some(ExpectedMethod::HotineObliqueMercator)
         );
         assert_eq!(
             classify_projection_method("Swiss_Oblique_Cylindrical"),
-            DeclaredMethod::SwissObliqueMercator
+            Some(ExpectedMethod::SwissObliqueMercator)
         );
-        assert_eq!(classify_projection_method("Krovak"), DeclaredMethod::Krovak);
+        assert_eq!(
+            classify_projection_method("Krovak"),
+            Some(ExpectedMethod::Krovak)
+        );
         assert_eq!(
             classify_projection_method("Geostationary_Satellite"),
-            DeclaredMethod::Geostationary
+            Some(ExpectedMethod::Geostationary)
         );
         assert_eq!(
             classify_projection_method("Mollweide"),
-            DeclaredMethod::Mollweide
+            Some(ExpectedMethod::Mollweide)
         );
-        assert_eq!(
-            classify_projection_method("Robinson"),
-            DeclaredMethod::Other
-        );
+        assert_eq!(classify_projection_method("Robinson"), None);
     }
 
     #[test]
