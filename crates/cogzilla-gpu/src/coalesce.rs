@@ -27,6 +27,9 @@ use crate::wgpu_util::{
     IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
     safe_unmap, with_error_scopes,
 };
+pub(crate) use cogzilla_raster::coord_scale::{
+    exact_coord_scale, gdal_kernel_scale, grid_coord_scale, separable_coord_scale,
+};
 use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
@@ -430,17 +433,13 @@ type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 /// back to the CPU widened sampler instead of silently clamping on the GPU.
 pub const MAX_GPU_WIDENED_SCALE: f32 = 4.0;
 
-pub(crate) use cogzilla_raster::coord_scale::{
-    exact_coord_scale, gdal_kernel_scale, grid_coord_scale, separable_coord_scale,
-};
-
 impl OwnedCoordPlan {
     /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`, or `None`
     /// when either axis exceeds [`MAX_GPU_WIDENED_SCALE`] (declining GPU dispatch so callers fall
     /// back to CPU instead of silently clamping in WGSL).
     /// Returns `Some((1.0, 1.0))` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
-    /// Matches `cogzilla_kernel::{separable,grid,exact}_coord_scale` so GPU shader widening agrees
-    /// with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
+    /// Uses the same `cogzilla_raster::coord_scale` estimators as the CPU kernel, so GPU shader
+    /// widening agrees with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
     pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> Option<(f32, f32)> {
         if matches!(mode, GpuColormapMode::Nearest) {
             return Some((1.0, 1.0));
@@ -5836,7 +5835,7 @@ mod tests {
         assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), Some((4.0, 2.0)));
 
         // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
-        // recover the true 2.0x downsampling scale (matching `cogzilla_kernel::exact_coord_scale`).
+        // recover the true 2.0x downsampling scale (as `cogzilla_raster::coord_scale::exact_coord_scale` does for the CPU).
         let (w, h) = (8usize, 8usize);
         let mut u = vec![0.0f32; w * h];
         let mut v = vec![0.0f32; w * h];
