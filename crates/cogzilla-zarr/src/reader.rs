@@ -1967,7 +1967,7 @@ where
         }
 
         let cache_decoded = store.has_decoded_chunk_cache();
-        let cache_gen = store.decoded_chunk_generation();
+        let cache_token = store.decoded_chunk_token();
         let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit>> = HashMap::new();
         for (slot, tx, ty) in jobs {
@@ -1982,7 +1982,7 @@ where
                 } else {
                     format!("{prefix}/#sharded/{rel_key}")
                 };
-                if let Some(decoded_bytes) = store.get_decoded_chunk_at(&cache_key, cache_gen)
+                if let Some(decoded_bytes) = store.get_decoded_chunk_at(&cache_key, cache_token)
                     && let Some((payload, cached_validator)) =
                         unpack_sharded_decoded_chunk(&decoded_bytes, decoded_chunk_bytes)
                 {
@@ -2106,7 +2106,7 @@ where
             for result in results {
                 let (slot, cache_key, cached, band) = result?;
                 if let Some(decoded_bytes) = cached {
-                    store.put_decoded_chunk_at(&cache_key, cache_gen, decoded_bytes);
+                    store.put_decoded_chunk_at(&cache_key, cache_token, decoded_bytes);
                 }
                 blocks[slot] = Some(band);
             }
@@ -2219,7 +2219,7 @@ where
         }
     } else {
         let cache_decoded = store.has_decoded_chunk_cache();
-        let cache_gen = store.decoded_chunk_generation();
+        let cache_token = store.decoded_chunk_token();
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -2233,7 +2233,7 @@ where
                 format!("{prefix}/{rel_key}")
             };
             if cache_decoded
-                && let Some(decoded_bytes) = store.get_decoded_chunk_at(&key, cache_gen)
+                && let Some(decoded_bytes) = store.get_decoded_chunk_at(&key, cache_token)
             {
                 let plane_bytes = extract_2d_plane_nd(
                     effective_chunk_shape,
@@ -2306,7 +2306,7 @@ where
                 for result in results {
                     let (slot, key, cached, band) = result?;
                     if let Some(decoded_bytes) = cached {
-                        store.put_decoded_chunk_at(&key, cache_gen, decoded_bytes);
+                        store.put_decoded_chunk_at(&key, cache_token, decoded_bytes);
                     }
                     blocks[slot] = Some(band);
                 }
@@ -6267,11 +6267,20 @@ mod tests {
                 true
             }
 
-            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+            fn get_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+            ) -> Option<Arc<Vec<u8>>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
-            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+            fn put_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+                bytes: Arc<Vec<u8>>,
+            ) {
                 self.decoded.lock().unwrap().insert(key.to_string(), bytes);
             }
         }
@@ -6822,11 +6831,20 @@ mod tests {
                 true
             }
 
-            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+            fn get_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+            ) -> Option<Arc<Vec<u8>>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
-            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+            fn put_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+                bytes: Arc<Vec<u8>>,
+            ) {
                 self.decoded.lock().unwrap().insert(key.to_string(), bytes);
             }
 
@@ -7024,11 +7042,20 @@ mod tests {
                 true
             }
 
-            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+            fn get_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+            ) -> Option<Arc<Vec<u8>>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
-            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+            fn put_decoded_chunk_at(
+                &self,
+                key: &str,
+                _token: crate::DecodedChunkToken,
+                bytes: Arc<Vec<u8>>,
+            ) {
                 self.decoded.lock().unwrap().insert(key.to_string(), bytes);
             }
 

@@ -80,7 +80,7 @@ pub(super) async fn handle_validate(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, mut hierarchy, validator) = open_store_and_hierarchy(engine, q).await?;
+    let (store, mut hierarchy, revision) = open_store_and_hierarchy(engine, q).await?;
     if hierarchy.is_unlistable()
         && let Some(var_name) = q.zp.variable.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
@@ -95,7 +95,7 @@ pub(super) async fn handle_validate(
     let sel_var = select_variable(&hierarchy, q.zp.group.as_deref(), q.zp.variable.as_deref())?;
     let group = hierarchy.group(q.zp.group.as_deref())?;
     let body = cogzilla_tiler::zarr::build_zarr_validate_json(
-        &engine.tiler.zarr_caches, q.url(), &validator, &store, &hierarchy, q.zp.group.as_deref(),
+        &engine.tiler.zarr_caches, q.url(), &revision, &store, &hierarchy, q.zp.group.as_deref(),
         &sel_var, &group,
     )
     .await?;

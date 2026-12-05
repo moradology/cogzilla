@@ -145,8 +145,8 @@ pub use codecs::{
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use store::{
-    BoxFuture, ChunkLocation, MaybeSend, MaybeSync, ShardIndexTail, VirtualChunkResolver,
-    ZarrStore, is_local_or_non_remote_uri,
+    BoxFuture, ChunkLocation, DecodedChunkToken, MaybeSend, MaybeSync, RefsGeneration,
+    ShardIndexTail, VirtualChunkResolver, ZarrStore, is_local_or_non_remote_uri,
 };
 pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};

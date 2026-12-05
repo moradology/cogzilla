@@ -167,23 +167,9 @@ pub fn try_build_zarr_render_plan(
     })
 }
 
-/// Returns `true` iff `validator` proves immutable snapshot / chunk-level freshness
-/// (matching [`crate::zarr::cache::StoreFreshness::ImmutableSnapshot`], currently Icechunk
-/// content-addressed snapshots prefixed with `"icechunk:"`).
-///
-/// Mutable Zarr stores (local filesystem, HTTP/S3, Kerchunk) only stamp hierarchy metadata or
-/// a TTL generation, so individual chunks may be rewritten independently of `validator`;
-/// returning `false` causes [`make_zarr_slab_key`] / [`make_zarr_multiband_key`] to return
-/// `None` so requests still run on GPU without caching stale slabs.
-pub(crate) fn zarr_validator_is_chunk_immutable(validator: &str) -> bool {
-    validator
-        .strip_prefix("icechunk:")
-        .is_some_and(|rest| !rest.split('|').next().unwrap_or("").is_empty())
-}
-
 fn build_gpu_source_key<'a>(
     store_url: &'a str,
-    validator: &'a str,
+    revision_key: &'a str,
     array_path: &'a str,
     selection: &'a ZarrBandSelection,
     unscale: bool,
@@ -203,7 +189,7 @@ fn build_gpu_source_key<'a>(
         };
     ZarrGpuSourceKey {
         store_url,
-        store_validator: validator,
+        store_validator: revision_key,
         array_path,
         pinned_slices,
         temporal_axis,
@@ -219,7 +205,7 @@ fn build_gpu_source_key<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn make_zarr_slab_key(
     store_url: &str,
-    validator: &str,
+    revision: &super::cache::ZarrSourceRevision,
     array_path: &str,
     selection: &ZarrBandSelection,
     unscale: bool,
@@ -227,12 +213,13 @@ pub fn make_zarr_slab_key(
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<SlabKey> {
-    if !zarr_validator_is_chunk_immutable(validator) {
+    if !revision.is_chunk_immutable() {
         return None;
     }
+    let rev_key = revision.cache_scope_key();
     let zkey = build_gpu_source_key(
         store_url,
-        validator,
+        &rev_key,
         array_path,
         selection,
         unscale,
@@ -245,7 +232,7 @@ pub fn make_zarr_slab_key(
 #[allow(clippy::too_many_arguments)]
 pub fn make_zarr_multiband_key(
     store_url: &str,
-    validator: &str,
+    revision: &super::cache::ZarrSourceRevision,
     array_path: &str,
     selection: &ZarrBandSelection,
     unscale: bool,
@@ -253,12 +240,13 @@ pub fn make_zarr_multiband_key(
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<MultiBandSlabKey> {
-    if !zarr_validator_is_chunk_immutable(validator) {
+    if !revision.is_chunk_immutable() {
         return None;
     }
+    let rev_key = revision.cache_scope_key();
     let zkey = build_gpu_source_key(
         store_url,
-        validator,
+        &rev_key,
         array_path,
         selection,
         unscale,
@@ -283,7 +271,7 @@ fn alg_halo_pixels(alg: Option<&ZarrAlg>, step_x: f64) -> usize {
 pub struct ZarrGpuRenderParams<'a> {
     pub gpu: Option<&'a GpuBackend>,
     pub store_url: &'a str,
-    pub validator: &'a str,
+    pub revision: &'a super::cache::ZarrSourceRevision,
     pub array_path: &'a str,
     pub selection: &'a ZarrBandSelection,
     pub built: &'a BuiltZarrRectCoords,
@@ -313,7 +301,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     let ZarrGpuRenderParams {
         gpu,
         store_url,
-        validator,
+        revision,
         array_path,
         selection,
         built,
@@ -341,7 +329,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         .as_bbox_coord_source(out_w as usize, out_h as usize);
     let cache_key = make_zarr_slab_key(
         store_url,
-        validator,
+        revision,
         array_path,
         selection,
         opts.unscale,
@@ -383,7 +371,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             (Some(prog), None) => {
                 let mb_key = make_zarr_multiband_key(
                     store_url,
-                    validator,
+                    revision,
                     array_path,
                     selection,
                     opts.unscale,
@@ -487,7 +475,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         (Some(prog), None) => {
             let mb_key = make_zarr_multiband_key(
                 store_url,
-                validator,
+                revision,
                 array_path,
                 selection,
                 opts.unscale,
@@ -814,7 +802,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
             gpu: ctx.gpu,
             store_url: ctx.store_url,
-            validator: ctx.validator,
+            revision: ctx.revision,
             array_path: &sel_var.store_prefix,
             selection,
             built: &built,
@@ -981,12 +969,13 @@ mod tests {
             };
 
             let caps = ZarrCaps::from_env();
+            let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
             let ctx = ZarrExecCtx::new(
                 ZarrVarCtx::new(&store, &caches, &sel_var),
                 None,
                 None,
                 "mem://u64",
-                "v1",
+                &test_rev,
             );
             let target = |fmt| ZarrCoordsTarget {
                 geo: &geo,
@@ -1090,12 +1079,13 @@ mod tests {
         };
 
         let caps = ZarrCaps::from_env();
+        let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
         let ctx = ZarrExecCtx::new(
             ZarrVarCtx::new(&store, &caches, &sel_var),
             None,
             None,
             "mem://i64",
-            "v1",
+            &test_rev,
         );
         let target = |fmt| ZarrCoordsTarget {
             geo: &geo,
@@ -1268,18 +1258,37 @@ mod tests {
 
         // Mutable Zarr stores lacking immutable snapshot / chunk-level freshness evidence
         // must return None so GPU renders bypass the persistent slab cache.
-        for mutable_validator in [
-            "",
-            "fs:none",
-            "fs:zarr.json:100:1",
-            "e:\"abc\"#mgen:1",
-            "icechunk:",
-            "icechunk:|cfg-v1",
-        ] {
+        use std::sync::Arc;
+        use crate::zarr::cache::{DataGeneration, RootObject, ZarrRootRevision, ZarrSourceRevision};
+        let non_immutable_revs = [
+            ZarrSourceRevision::Virtual,
+            ZarrSourceRevision::Root(ZarrRootRevision::Local {
+                validator: Arc::from("fs:none"),
+            }),
+            ZarrSourceRevision::Root(ZarrRootRevision::Local {
+                validator: Arc::from("fs:zarr.json:100:1"),
+            }),
+            ZarrSourceRevision::Mutable {
+                root: ZarrRootRevision::Remote {
+                    object: RootObject::ZarrJson,
+                    validator: Arc::from("e:\"abc\""),
+                },
+                data_generation: DataGeneration(1),
+            },
+            ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from(""),
+                config_digest: None,
+            },
+            ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from(""),
+                config_digest: Some(Arc::from("cfg-v1")),
+            },
+        ];
+        for mutable_rev in &non_immutable_revs {
             assert!(
                 make_zarr_slab_key(
                     "file:///tmp/mutable.zarr",
-                    mutable_validator,
+                    mutable_rev,
                     "temp",
                     &sel_a,
                     false,
@@ -1288,12 +1297,12 @@ mod tests {
                     &src,
                 )
                 .is_none(),
-                "mutable validator {mutable_validator:?} must not produce a SlabKey"
+                "mutable revision {mutable_rev:?} must not produce a SlabKey"
             );
             assert!(
                 make_zarr_multiband_key(
                     "file:///tmp/mutable.zarr",
-                    mutable_validator,
+                    mutable_rev,
                     "temp",
                     &sel_a,
                     false,
@@ -1302,16 +1311,27 @@ mod tests {
                     &src,
                 )
                 .is_none(),
-                "mutable validator {mutable_validator:?} must not produce a MultiBandSlabKey"
+                "mutable revision {mutable_rev:?} must not produce a MultiBandSlabKey"
             );
         }
 
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         {
-            let imm = "icechunk:snap-001|cfg-v1";
+            let imm = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-001"),
+                config_digest: Some(Arc::from("cfg-v1")),
+            };
+            let imm_other_snap = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-002"),
+                config_digest: Some(Arc::from("cfg-v1")),
+            };
+            let imm_other_cfg = ZarrSourceRevision::Icechunk {
+                snapshot_id: Arc::from("snap-001"),
+                config_digest: Some(Arc::from("cfg-v2")),
+            };
             let k_a = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 true,
@@ -1320,9 +1340,33 @@ mod tests {
                 &src,
             )
             .expect("immutable snapshot produces SlabKey");
+            let k_other_snap = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_snap,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            let k_other_cfg = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_cfg,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            assert_ne!(k_a, k_other_snap, "different snapshots must produce distinct SlabKeys");
+            assert_ne!(k_a, k_other_cfg, "different Icechunk configs must produce distinct SlabKeys");
             let k_b = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_b,
                 true,
@@ -1338,7 +1382,7 @@ mod tests {
 
             let mb_a = make_zarr_multiband_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 true,
@@ -1347,9 +1391,21 @@ mod tests {
                 &src,
             )
             .expect("immutable snapshot produces MultiBandSlabKey");
+            let mb_other_cfg = make_zarr_multiband_key(
+                "s3://bucket/cube.zarr",
+                &imm_other_cfg,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces MultiBandSlabKey");
+            assert_ne!(mb_a, mb_other_cfg, "different Icechunk configs must produce distinct MultiBandSlabKeys");
             let mb_b = make_zarr_multiband_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_b,
                 true,
@@ -1366,7 +1422,7 @@ mod tests {
             // Different unscale / time_axis / reduction params also produce distinct keys.
             let k_no_unscale = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_a,
                 false,
@@ -1386,7 +1442,7 @@ mod tests {
             });
             let k_axis1 = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_axis1,
                 true,
@@ -1409,7 +1465,7 @@ mod tests {
             });
             let k_thresh = make_zarr_slab_key(
                 "s3://bucket/cube.zarr",
-                imm,
+                &imm,
                 "temp",
                 &sel_thresh,
                 true,

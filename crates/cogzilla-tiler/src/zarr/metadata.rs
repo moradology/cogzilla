@@ -53,7 +53,7 @@ pub fn resolve_default_multiscale_group(
 pub struct ZarrMultiscaleTileParams<'a, Z: ZarrStore> {
     pub caches: &'a ZarrCaches,
     pub url: Option<&'a str>,
-    pub validator: &'a str,
+    pub revision: &'a crate::zarr::cache::ZarrSourceRevision,
     pub store: &'a Z,
     pub hierarchy: &'a ZarrHierarchy,
     pub explicit_group: Option<&'a str>,
@@ -82,7 +82,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     let ZarrMultiscaleTileParams {
         caches,
         url,
-        validator,
+        revision,
         store,
         hierarchy,
         explicit_group,
@@ -94,7 +94,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     let mut effective_group = explicit_group.map(str::to_string);
     let mut effective_variable = variable.map(str::to_string);
     if effective_group.is_none()
-        && let Some(pyr) = caches.discover_multiscale_cached(url, validator, hierarchy, variable)
+        && let Some(pyr) = caches.discover_multiscale_cached(url, revision, hierarchy, variable)
     {
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
@@ -102,7 +102,7 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
             && let Ok(base_geo) = caches
                 .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                     url,
-                    validator,
+                    revision,
                     store,
                     group: &base_g,
                     group_path: Some(&base_lvl.group_path),
@@ -371,7 +371,7 @@ pub fn build_zarr_info_geojson(info: Value, wgs84: [f64; 4]) -> Value {
 pub async fn build_zarr_validate_json<Z: ZarrStore>(
     caches: &ZarrCaches,
     url: Option<&str>,
-    validator: &str,
+    revision: &crate::zarr::cache::ZarrSourceRevision,
     store: &Z,
     hierarchy: &ZarrHierarchy,
     group_path: Option<&str>,
@@ -397,7 +397,7 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
     let geo_res = caches
         .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
             url,
-            validator,
+            revision,
             store,
             group,
             group_path,
@@ -641,7 +641,7 @@ mod tests {
             insert_multiscale_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
 
             // Default multiscale resolves to finest level "0"; explicit group is preserved.
@@ -658,7 +658,7 @@ mod tests {
             let fine_params = ZarrMultiscaleTileParams {
                 caches: &caches,
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 hierarchy: &hierarchy,
                 explicit_group: None,
@@ -713,7 +713,7 @@ mod tests {
             insert_fixture(&mem, base, b);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
 
             // Default multiscale target selects root group "" and finest array "0".
@@ -726,7 +726,7 @@ mod tests {
             let fine_params = ZarrMultiscaleTileParams {
                 caches: &caches,
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 hierarchy: &hierarchy,
                 explicit_group: None,
@@ -757,7 +757,7 @@ mod tests {
             insert_3d_and_4d_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
             let group = hierarchy.group(None).expect("root group");
 
@@ -768,7 +768,7 @@ mod tests {
             let geo3d = caches
                 .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                     url: Some(base),
-                    validator: &validator,
+                    revision: &revision,
                     store: &adapter,
                     group: &group,
                     group_path: None,
@@ -869,14 +869,14 @@ mod tests {
             insert_3d_and_4d_store(&mem, base);
 
             let caches = Arc::new(ZarrCaches::new());
-            let (adapter, hierarchy, validator) =
+            let (adapter, hierarchy, revision) =
                 open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
             let group = hierarchy.group(None).expect("root group");
             let sel3d = select_variable(&hierarchy, None, Some("temp3d")).expect("temp3d");
 
             // Validate consolidated store.
             let val_json = build_zarr_validate_json(
-                &caches, Some(base), &validator, &adapter, &hierarchy, None, &sel3d, &group,
+                &caches, Some(base), &revision, &adapter, &hierarchy, None, &sel3d, &group,
             )
             .await
             .expect("validate");
@@ -944,7 +944,14 @@ mod tests {
             let sel = select_variable(&hierarchy, None, Some("sst")).expect("sst");
 
             let val_json = build_zarr_validate_json(
-                &caches, Some("mem://uncons.zarr"), "v1", &store, &hierarchy, None, &sel, &group,
+                &caches,
+                Some("mem://uncons.zarr"),
+                &crate::zarr::ZarrSourceRevision::Virtual,
+                &store,
+                &hierarchy,
+                None,
+                &sel,
+                &group,
             )
             .await
             .expect("validate unconsolidated");

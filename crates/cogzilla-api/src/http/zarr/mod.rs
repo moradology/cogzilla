@@ -97,7 +97,7 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
 pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
     io: &S,
     urls: &[String],
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let caches = zarr_caches_for_store(io);
     cogzilla_tiler::zarr::zarr_validators_hash(io, &caches, urls).await
 }

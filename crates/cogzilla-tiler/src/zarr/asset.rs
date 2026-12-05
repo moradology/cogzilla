@@ -22,7 +22,7 @@ use crate::gpu::GpuBackend;
 use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
 use crate::reader::json_to_band_stats;
 
-use super::cache::ZarrCaches;
+use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::ctx::ZarrVarCtx;
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
@@ -153,8 +153,8 @@ pub struct OpenedZarrAsset<S: ByteStore> {
     pub caches: Arc<ZarrCaches>,
     /// Original store URL or URI passed at open time.
     pub store_url: String,
-    /// Cache validator key (e.g. Icechunk snapshot ID or store ETag/version) for cache invalidation.
-    pub validator: String,
+    /// Typed source revision (Icechunk snapshot, mutable root + generation, etc.) for cache invalidation.
+    pub revision: ZarrSourceRevision,
     /// Relative path prefix of the selected array inside the Zarr store.
     pub store_prefix: String,
     /// Optional Zarr group path within the store hierarchy (`None` for the root group).
@@ -185,7 +185,7 @@ impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenedZarrAsset")
             .field("store_url", &self.store_url)
-            .field("validator", &self.validator)
+            .field("revision", &self.revision)
             .field("store_prefix", &self.store_prefix)
             .field("group_path", &self.group_path)
             .field("variable", &self.variable)
@@ -262,7 +262,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         cube_vars_hint,
         require_pinned,
     } = *opts;
-    let (adapter, mut hierarchy, validator) = open_store_and_hierarchy_url(store, caches, href)
+    let (adapter, mut hierarchy, revision) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;
     if hierarchy.is_unlistable()
@@ -308,7 +308,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
     let geo = caches
         .resolve_geo_cached(&super::cache::ZarrGeoResolveParams {
             url: Some(href),
-            validator: &validator,
+            revision: &revision,
             store: &adapter,
             group: &group,
             group_path: group_hint,
@@ -344,7 +344,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         store: adapter,
         caches: Arc::clone(caches),
         store_url: href.to_string(),
-        validator,
+        revision,
         store_prefix: sel_var.store_prefix,
         group_path: group_hint.map(str::to_string),
         variable: sel_var.name,

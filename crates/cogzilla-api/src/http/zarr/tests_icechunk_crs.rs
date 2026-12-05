@@ -340,9 +340,24 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
             std::fs::write(dest, v).unwrap();
         }
     }
-    std::fs::write(local_repo.join("refs/branch.main/00000001.json"), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#)).unwrap();
+    // Start branch main at t0, read both branch and pinned t0, then advance branch head to t1
+    // and verify branch observes t1 while pinned ?snapshot=t0 still reads t0's original bytes.
     std::fs::write(local_repo.join("refs/branch.main/00000002.json"), format!(r#"{{"snapshot":"{snap_t0_id}"}}"#)).unwrap();
-    assert_eq!(zarr_get(&engine, &format!("/zarr/info?url={}", local_repo.display())).await.0, StatusCode::OK);
+    let local_url = local_repo.display().to_string();
+    let (_, _, branch_before) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&branch=main&variable=elev")).await;
+    let (_, _, pinned_before) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&snapshot={snap_t0_id}&variable=elev")).await;
+    let branch_before_v: Value = serde_json::from_slice(&branch_before).unwrap();
+    let pinned_before_v: Value = serde_json::from_slice(&pinned_before).unwrap();
+    assert_eq!(branch_before_v["b1"]["min"], pinned_before_v["b1"]["min"]);
+
+    std::fs::write(local_repo.join("refs/branch.main/00000001.json"), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#)).unwrap();
+    let (_, _, branch_after) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&branch=main&variable=elev")).await;
+    let (_, _, pinned_after) = zarr_get(&engine, &format!("/zarr/statistics?url={local_url}&snapshot={snap_t0_id}&variable=elev")).await;
+    let branch_after_v: Value = serde_json::from_slice(&branch_after).unwrap();
+    let pinned_after_v: Value = serde_json::from_slice(&pinned_after).unwrap();
+    assert_ne!(branch_after_v["b1"]["min"], pinned_before_v["b1"]["min"], "branch head advance must reflect t1");
+    assert_eq!(pinned_after_v["b1"]["min"], pinned_before_v["b1"]["min"], "pinned snapshot must stay on t0 after branch advance");
+    assert_eq!(zarr_get(&engine, &format!("/zarr/info?url={local_url}")).await.0, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&local_repo);
 
     if let Ok(out_dir) = std::env::var("COGZILLA_ICECHUNK_PREVIEW_DIR") {

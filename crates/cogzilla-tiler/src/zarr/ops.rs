@@ -579,7 +579,7 @@ pub struct ResolvedProfileTarget<'a> {
 pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     caches: &ZarrCaches,
     url: Option<&str>,
-    validator: &str,
+    revision: &crate::zarr::cache::ZarrSourceRevision,
     store: &Z,
     hierarchy: &'a ZarrHierarchy,
     explicit_group: Option<&str>,
@@ -620,7 +620,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
         && let Ok(lvl_geo) = caches
             .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                 url,
-                validator,
+                revision,
                 store,
                 group: &lvl_group,
                 group_path: Some(&lvl.group_path),
@@ -1119,14 +1119,14 @@ mod tests {
         }
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, validator) =
+        let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
         let sel_var = select_variable(&hierarchy, Some("0"), Some("dem")).expect("sel_var");
         let grp0 = hierarchy.group(Some("0")).expect("grp0");
         let base_geo = caches
             .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                 url: Some(base),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 group: &grp0,
                 group_path: Some("0"),
@@ -1140,7 +1140,7 @@ mod tests {
         let base_target = resolve_zarr_profile_target(
             &caches,
             Some(base),
-            &validator,
+            &revision,
             &adapter,
             &hierarchy,
             None,
@@ -1163,7 +1163,7 @@ mod tests {
         let coarse_target = resolve_zarr_profile_target(
             &caches,
             Some(base),
-            &validator,
+            &revision,
             &adapter,
             &hierarchy,
             None,

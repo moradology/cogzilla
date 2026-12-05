@@ -302,7 +302,14 @@ pub(super) fn parse_output_format(
 pub(super) async fn open_store_and_hierarchy(
     engine: &TileEngine,
     q: &ZarrQuery,
-) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
+) -> Result<
+    (
+        ServerZarrStore,
+        Arc<ZarrHierarchy>,
+        cogzilla_tiler::zarr::ZarrSourceRevision,
+    ),
+    ZarrError,
+> {
     let ice_ref = IcechunkRef::from_parts(
         q.zp.snapshot.as_deref(), q.zp.branch.as_deref(), q.zp.tag.as_deref(),
     )?;

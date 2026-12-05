@@ -11,7 +11,7 @@ use cogzilla_zarr::{
 use crate::engine_stats::EngineStats;
 use crate::gpu::GpuBackend;
 
-use super::cache::ZarrCaches;
+use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::selection::{ZarrBandSelection, effective_zarr_nodata};
 
 /// Borrowed variable-read context bundling the Zarr store, per-context caches, and selected
@@ -112,7 +112,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
 }
 
 /// Borrowed execution context for Zarr operations that also consume GPU dispatch, engine stats,
-/// and store identity (`store_url` + `validator`) for slab caching.
+/// and store identity (`store_url` + `revision`) for slab caching.
 ///
 /// Implements [`Copy`] and [`Clone`] manually without requiring `Z: Copy` or `Z: Clone`.
 pub(crate) struct ZarrExecCtx<'a, Z: ZarrStore> {
@@ -120,7 +120,7 @@ pub(crate) struct ZarrExecCtx<'a, Z: ZarrStore> {
     pub gpu: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,
     pub store_url: &'a str,
-    pub validator: &'a str,
+    pub revision: &'a ZarrSourceRevision,
 }
 
 impl<Z: ZarrStore> Clone for ZarrExecCtx<'_, Z> {
@@ -148,14 +148,14 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
         gpu: Option<&'a GpuBackend>,
         stats: Option<&'a EngineStats>,
         store_url: &'a str,
-        validator: &'a str,
+        revision: &'a ZarrSourceRevision,
     ) -> Self {
         Self {
             var,
             gpu,
             stats,
             store_url,
-            validator,
+            revision,
         }
     }
 

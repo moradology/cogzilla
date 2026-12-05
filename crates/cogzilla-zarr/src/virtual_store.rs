@@ -1189,24 +1189,25 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
         self.inner.has_decoded_chunk_cache()
     }
 
-    fn decoded_chunk_generation(&self) -> u64 {
-        self.inner.decoded_chunk_generation()
+    fn decoded_chunk_token(&self) -> crate::DecodedChunkToken {
+        self.inner.decoded_chunk_token()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk(key)
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.inner.get_decoded_chunk_at(key, token)
     }
 
-    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk_at(key, generation)
-    }
-
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        self.inner.put_decoded_chunk(key, bytes);
-    }
-
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        self.inner.put_decoded_chunk_at(key, generation, bytes);
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        self.inner.put_decoded_chunk_at(key, token, bytes);
     }
 
     fn get_resolved_store_key<'a>(
