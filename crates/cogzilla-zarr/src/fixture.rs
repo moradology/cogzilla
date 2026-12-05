@@ -1,4 +1,4 @@
-//! Fluent Zarr v2/v3 test-fixture store builder gated behind `#[cfg(any(test, feature = "test-util"))]`.
+//! Fluent Zarr v2/v3 test-fixture store builder for unit and integration tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
