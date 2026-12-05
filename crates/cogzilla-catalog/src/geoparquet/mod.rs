@@ -22,8 +22,6 @@ pub mod test_fixtures;
 mod tests;
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
 use cogzilla_io::{ByteStore, Bytes, CogStore};
@@ -35,7 +33,9 @@ use crate::coverage::SampleGrid;
 use serde_json::Value;
 
 use crate::CatalogError;
-use crate::catalog::{CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation};
+use crate::catalog::{
+    CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation,
+};
 use crate::cql2::ColumnStatSummary;
 
 use decode::AssetSchema;
@@ -436,7 +436,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
         max_x: f64,
         max_y: f64,
         grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<String>> {
         Box::pin(async move {
             let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
             let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
@@ -447,7 +447,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<CatalogScene>> {
         Box::pin(async move {
             let wgs84_bbox = q.wgs84_bbox.unwrap_or_else(|| {
                 let (west, south) = mercator_to_lonlat_deg(q.bbox_3857[0], q.bbox_3857[1]);
@@ -467,7 +467,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
         max_y: f64,
         range: &'a crate::catalog::DatetimeRange,
         grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
+    ) -> CatalogFuture<'a, Vec<String>> {
         Box::pin(async move {
             let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
             let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
