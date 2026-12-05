@@ -385,11 +385,7 @@ pub(super) async fn handle_tile(
             mode_rs, q.buffer_explicit(), q.common.buffer, vfmt,
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-        let cache_policy = if cache_ready {
-            crate::tile_cache::CachePolicy::CacheAndCoalesce
-        } else {
-            crate::tile_cache::CachePolicy::CoalesceOnly
-        };
+        let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
         let rendered = engine
             .tile_cache
             .get_or_render_with_policy(cache_key, cache_policy, || async {
@@ -420,11 +416,7 @@ pub(super) async fn handle_tile(
         Some(pair) => pair,
         None => parse_output_format(ext_opt, q)?,
     };
-    let cache_policy = if cache_ready {
-        crate::tile_cache::CachePolicy::CacheAndCoalesce
-    } else {
-        crate::tile_cache::CachePolicy::CoalesceOnly
-    };
+    let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag_policy(cache_key, cache_policy, || async {

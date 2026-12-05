@@ -667,15 +667,7 @@ fn decode_page_values(
                 )));
             }
             let (raw_bools, _) = read_v1_levels(src, 1, non_null)?;
-            let next = decoded_bytes
-                .checked_add(raw_bools.len())
-                .filter(|&n| n <= max_column_bytes)
-                .ok_or_else(|| {
-                    ParquetError::Format(format!(
-                        "Parquet decoded column bytes exceed cap {max_column_bytes}"
-                    ))
-                })?;
-            *decoded_bytes = next;
+            charge_decoded_bytes(decoded_bytes, raw_bools.len(), max_column_bytes)?;
             let TypedValues::Boolean(dst) = out else {
                 unreachable!();
             };
@@ -685,15 +677,11 @@ fn decode_page_values(
         Encoding::DeltaBinaryPacked => match leaf.physical_type {
             PhysicalType::Int32 => {
                 let (vals, _) = decode_delta_binary_packed(src, non_null)?;
-                let next = decoded_bytes
-                    .checked_add(vals.len().saturating_mul(4))
-                    .filter(|&n| n <= max_column_bytes)
-                    .ok_or_else(|| {
-                        ParquetError::Format(format!(
-                            "Parquet decoded column bytes exceed cap {max_column_bytes}"
-                        ))
-                    })?;
-                *decoded_bytes = next;
+                charge_decoded_bytes(
+                    decoded_bytes,
+                    vals.len().saturating_mul(4),
+                    max_column_bytes,
+                )?;
                 let TypedValues::Int32(dst) = out else {
                     unreachable!();
                 };
@@ -702,15 +690,11 @@ fn decode_page_values(
             }
             PhysicalType::Int64 => {
                 let (vals, _) = decode_delta_binary_packed(src, non_null)?;
-                let next = decoded_bytes
-                    .checked_add(vals.len().saturating_mul(8))
-                    .filter(|&n| n <= max_column_bytes)
-                    .ok_or_else(|| {
-                        ParquetError::Format(format!(
-                            "Parquet decoded column bytes exceed cap {max_column_bytes}"
-                        ))
-                    })?;
-                *decoded_bytes = next;
+                charge_decoded_bytes(
+                    decoded_bytes,
+                    vals.len().saturating_mul(8),
+                    max_column_bytes,
+                )?;
                 let TypedValues::Int64(dst) = out else {
                     unreachable!();
                 };
