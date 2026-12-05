@@ -4522,16 +4522,16 @@ impl WorkerState {
                     &COALESCER_READBACK_US_BOUNDS,
                     duration_to_us(batch.map_started_at.elapsed()),
                 );
-                let mut replies = Vec::with_capacity(batch.prepared.len());
                 {
                     let _unmap = UnmapGuard(&staging.buf);
                     let slice = staging.buf.slice(..batch.total_bytes);
                     let mapped = slice.get_mapped_range();
+                    // Reply as each job is copied out, so a tile's encode starts while the rest
+                    // of the batch is still being copied.
                     for job in batch.prepared {
                         let start = job.staging_byte_off as usize;
                         let len = job.output.staging_bytes();
-                        let out = job.output.extract_bytes(&mapped[start..start + len]);
-                        replies.push((job.reply, out));
+                        (job.reply)(Ok(job.output.extract_bytes(&mapped[start..start + len])));
                     }
                     // `mapped` drops before `_unmap` unmaps `staging.buf`.
                 }
@@ -4552,9 +4552,6 @@ impl WorkerState {
                     slot.maybe_shrink_oversized(device);
                 }
                 drop(in_flight_guard);
-                for (reply, out) in replies {
-                    reply(Ok(out));
-                }
             }
         }
     }
