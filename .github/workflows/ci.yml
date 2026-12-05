@@ -5,9 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A PR's new push cancels its older run. Every commit on main gets a run of its own that
+# finishes: merges land minutes apart, and cancelling left main untested for hours at a time.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
