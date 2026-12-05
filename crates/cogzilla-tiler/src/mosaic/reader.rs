@@ -24,7 +24,8 @@ use crate::mosaic::engine::{
     MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, is_skippable_scene_error, on_one_grid,
 };
 use crate::mosaic::fold::{
-    ClosedFold, FirstAccumulator, FoldStep, OpenFold, SceneErrorTracker, ramp_mosaic_ahead,
+    FirstAccumulator, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead,
+    ramp_mosaic_ahead,
 };
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::loader::OrderedLoads;
@@ -434,29 +435,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             _ => (opts.clone(), None),
         };
 
-        let mut open_fold: Option<OpenFold<f32>> = None;
-        let mut closed_fold: Option<ClosedFold<f32>> = None;
+        let mut fold_step: Option<FoldStep<f32>> = None;
         let mut taken = 0usize;
         let mut scenes_evaluated = 0usize;
         let method = self.query.pixel_selection;
         let max_bytes = self.query.max_fold_bytes;
 
         // Stream scenes in batches of `MOSAIC_SCENES_AHEAD` (starting with 1 for `First` so a
-        // single covering scene opens zero extra scenes!).
-        let _mosaic_bulk_permit = if geobox.width.saturating_mul(geobox.height)
-            > crate::context::BULK_EXPORT_PIXEL_THRESHOLD
-        {
+        // single covering scene opens zero extra scenes, and for bulk windows to bound memory).
+        let is_bulk = geobox.width.saturating_mul(geobox.height)
+            > crate::context::BULK_EXPORT_PIXEL_THRESHOLD;
+        let _mosaic_bulk_permit = if is_bulk {
             Some(self.ctx.try_acquire_bulk_export_permit(0)?)
         } else {
             None
         };
         let tolerate = self.query.tolerate_asset_failure;
         let mut tracker = SceneErrorTracker::default();
-        let mut batch_size = if method == Selection::First {
-            1usize
-        } else {
-            MOSAIC_SCENES_AHEAD
-        };
+        let mut batch_size =
+            initial_mosaic_ahead(method, !is_bulk && method != Selection::First, MOSAIC_SCENES_AHEAD);
         let scene_read_opts_ref = &scene_read_opts;
         loop {
             {
@@ -493,7 +490,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     })
                 });
                 let mut reading = OrderedLoads::new(batches);
-                while closed_fold.is_none() {
+                while !fold_step.as_ref().is_some_and(FoldStep::is_done) {
                     let Some(batch) = reading.next(1).await else {
                         break;
                     };
@@ -560,8 +557,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
                         let integer =
                             expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
-                        let open = match open_fold.take() {
-                            Some(open) => open,
+                        let open = match fold_step.take() {
+                            Some(FoldStep::Continue(open)) => open,
+                            Some(done @ FoldStep::Done(_)) => {
+                                fold_step = Some(done);
+                                break;
+                            }
                             None => {
                                 Fold::<f32>::check_working_limit(
                                     method,
@@ -600,7 +601,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 && method.accepts_quality_expr()
                                 && flat_raw.len() != open.score_bands() * n_px)
                         {
-                            open_fold = Some(open);
+                            fold_step = Some(FoldStep::Continue(open));
                             continue;
                         }
                         taken += 1;
@@ -623,14 +624,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         } else {
                             open.push_scene(flat_slice.iter().copied(), scene_rule, integer)
                         };
-                        match step {
-                            FoldStep::Done(closed) => {
-                                closed_fold = Some(closed);
-                                break;
-                            }
-                            FoldStep::Continue(next_open) => {
-                                open_fold = Some(next_open);
-                            }
+                        let done = step.is_done();
+                        fold_step = Some(step);
+                        if done {
+                            break;
                         }
                     }
                 }
@@ -638,7 +635,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             // If footprint coverage pruning stopped the catalog query early but the evaluated
             // front scenes left unfilled nodata holes, fall back to an unpruned catalog query
             // and continue folding the remaining rear scenes into the same fold.
-            if closed_fold.is_some()
+            if fold_step.as_ref().is_some_and(FoldStep::is_done)
                 || n_px == 0
                 || !std::mem::take(&mut can_retry_unpruned)
             {
@@ -656,7 +653,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             return Err(err);
         }
 
-        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
+        let closed = fold_step.map(FoldStep::into_closed);
         let (selected, sample_type, gpu_used): (Option<Selected<f32>>, SampleType, bool) =
             match closed {
                 Some(c) => {

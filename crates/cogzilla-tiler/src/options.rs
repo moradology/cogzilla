@@ -10,10 +10,14 @@ use cogzilla_kernel::{
     SpectralExpr,
 };
 
-use crate::algorithms::{AlgorithmDef, DemParams, ParamDefault, lookup_algorithm, resolve_dem_spec};
+use crate::algorithms::{AlgorithmDef, DemParams, ParamDefault, lookup_algorithm};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::{BandSelection, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat};
+use crate::style::resolve::{
+    bind_speckle_inputs, compile_expr_cached, preset_program, resolve_dem_style,
+    resolve_expression_preset, split_expression_outputs,
+};
 
 /// Canonical default rescale window for single-band rendering.
 pub const DEFAULT_SINGLE_BAND_RESCALE: (f32, f32) = (0.0, 255.0);
@@ -120,46 +124,36 @@ fn resolve_speckle_from_def(
     def.id.to_speckle_algorithm(window, looks, to_db)
 }
 
-fn compile_single_expr(raw: &str) -> Result<(ExprProgram, (f32, f32)), TilerError> {
-    if let Some(preset) = SpectralExpr::from_str_opt(raw) {
-        let rescale = preset.default_rescale();
-        if let Some(ops) = preset.to_ops() {
-            let req = preset.required_bands();
-            let prog =
-                ExprProgram::from_pointwise_ops(ops.to_vec(), (1..=req as u16).collect(), 16);
-            Ok((prog, rescale))
-        } else {
-            let prog = ExprProgram::compile("10*log10(max(b1,1e-6))")
-                .map_err(|e| TilerError::BadRequest(format!("invalid expression '{raw}': {e}")))?;
-            Ok((prog, (-20.0, 0.0)))
-        }
+#[derive(Clone, Copy)]
+enum OpTarget {
+    Render,
+    Read,
+}
+
+enum BoundOp<'a> {
+    Algorithm(&'static AlgorithmDef),
+    Speckle {
+        bands_1based: Vec<u16>,
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+    },
+    Preset(SpectralExpr),
+    Exprs(Vec<ExprProgram>),
+    Bands(&'a [u16]),
+}
+
+fn compile_scalar_part(raw: &str, target: OpTarget) -> Result<ExprProgram, TilerError> {
+    if let Some(preset) = resolve_expression_preset(raw) {
+        preset_program(preset).ok_or_else(|| match target {
+            OpTarget::Read => TilerError::NotImplemented(format!(
+                "multi-band spectral preset '{raw}' cannot be represented in ReadOpts; use into_render_plan() instead"
+            )),
+            OpTarget::Render => TilerError::BadRequest(format!(
+                "multi-band spectral preset '{raw}' cannot be used inside a multi-expression list"
+            )),
+        })
     } else {
-        let prog = ExprProgram::compile(raw)
-            .map_err(|e| TilerError::BadRequest(format!("invalid expression '{raw}': {e}")))?;
-        Ok((prog, DEFAULT_EXPR_RESCALE))
-    }
-}
-
-fn compile_read_expr(raw: &str) -> Result<ExprProgram, TilerError> {
-    if SpectralExpr::from_str_opt(raw).is_some_and(|preset| preset.to_ops().is_none()) {
-        return Err(TilerError::NotImplemented(format!(
-            "multi-band spectral preset '{raw}' cannot be represented in ReadOpts; use into_render_plan() instead"
-        )));
-    }
-    Ok(compile_single_expr(raw)?.0)
-}
-
-fn resolve_speckle_bands(
-    explicit_bands: Option<&[u16]>,
-    default_single_band: u16,
-    post: Option<SpectralExpr>,
-) -> Vec<u16> {
-    match explicit_bands {
-        Some(b) if !b.is_empty() => b.to_vec(),
-        _ => match post {
-            Some(p) => (1..=p.required_bands() as u16).collect(),
-            None => vec![default_single_band],
-        },
+        compile_expr_cached(raw, ExprProgram::MAX_OPS)
     }
 }
 
@@ -241,6 +235,50 @@ impl Default for RenderOptions {
 }
 
 impl RenderOptions {
+    fn bind_op(&self, target: OpTarget) -> Result<BoundOp<'_>, TilerError> {
+        let expr_opt = self.expression.as_deref().map(str::trim);
+        if let Some(alg_raw) = self
+            .algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let def = lookup_algorithm(alg_raw)
+                .ok_or_else(|| TilerError::BadRequest(format!("unknown algorithm '{alg_raw}'")))?;
+            if let Some(algorithm) = resolve_speckle_from_def(
+                def,
+                self.speckle_window,
+                self.speckle_looks,
+                self.speckle_to_db,
+            ) {
+                let (bands_1based, post) =
+                    bind_speckle_inputs(def.name, self.bands.as_deref().unwrap_or(&[]), expr_opt)?;
+                return Ok(BoundOp::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                });
+            }
+            return Ok(BoundOp::Algorithm(def));
+        }
+
+        if let Some(expr_raw) = expr_opt {
+            let parts = split_expression_outputs(expr_raw, usize::MAX)?;
+            if parts.len() == 1
+                && let Some(preset) = resolve_expression_preset(parts[0])
+            {
+                return Ok(BoundOp::Preset(preset));
+            }
+            let progs = parts
+                .into_iter()
+                .map(|p| compile_scalar_part(p, target))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(BoundOp::Exprs(progs));
+        }
+
+        Ok(BoundOp::Bands(self.bands.as_deref().unwrap_or(&[])))
+    }
+
     /// Resolve these options into a canonical [`RenderStyle`].
     ///
     /// `band_count` is invoked lazily only when neither `algorithm`, `expression`, nor explicit
@@ -257,190 +295,144 @@ impl RenderOptions {
             .map(parse_colormap)
             .transpose()?;
 
-        let expr_opt = self.expression.as_deref().map(str::trim);
-
-        // 1. Named algorithm path (checked before standalone expression so
-        //    `algorithm=hillshade&expression=b1*0.3048` attaches pre-DEM math instead of
-        //    dropping the algorithm; #890).
-        if let Some(alg_raw) = self
-            .algorithm
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let def = lookup_algorithm(alg_raw)
-                .ok_or_else(|| TilerError::BadRequest(format!("unknown algorithm '{alg_raw}'")))?;
-            let band_1based = self
-                .bands
-                .as_deref()
-                .and_then(|b| b.first().copied())
-                .unwrap_or(1);
-
-            if let Some((alg, defs)) = resolve_dem_spec(def.id, &self.dem) {
-                let math = match expr_opt.filter(|s| !s.is_empty()) {
-                    Some(raw) => Some(compile_single_expr(raw)?.0),
-                    None => None,
-                };
-                if defs.is_direct_terrain {
-                    return Ok(RenderStyle::Terrain {
-                        band_1based,
-                        algorithm: alg,
-                        math,
-                    });
-                }
-                let rescale = self.rescale.unwrap_or(defs.rescale);
-                let colormap =
-                    explicit_colormap.unwrap_or_else(|| defs.colormap.unwrap_or(DEFAULT_COLORMAP));
-                return Ok(RenderStyle::Dem {
+        match self.bind_op(OpTarget::Render)? {
+            BoundOp::Algorithm(def) => {
+                let band_1based = self
+                    .bands
+                    .as_deref()
+                    .and_then(|b| b.first().copied())
+                    .unwrap_or(1);
+                if let Some(style) = resolve_dem_style(
+                    def,
+                    &self.dem,
                     band_1based,
-                    algorithm: alg,
-                    rescale,
-                    colormap,
-                    math,
-                });
+                    self.expression
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    self.rescale,
+                    explicit_colormap,
+                    DEFAULT_COLORMAP,
+                )? {
+                    return Ok(style);
+                }
+                Err(TilerError::BadRequest(format!(
+                    "algorithm '{}' ({:?}) is not supported for tile rendering",
+                    def.name, def.id
+                )))
             }
-
-            if let Some(speckle) = resolve_speckle_from_def(
-                def,
-                self.speckle_window,
-                self.speckle_looks,
-                self.speckle_to_db,
-            ) {
-                let to_db = match speckle {
+            BoundOp::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+            } => {
+                let to_db = match algorithm {
                     SpeckleAlgorithm::Lee { to_db, .. }
                     | SpeckleAlgorithm::GammaMap { to_db, .. }
                     | SpeckleAlgorithm::RefinedLee { to_db, .. } => to_db,
                 };
                 let default_rescale = if to_db { (-25.0, 0.0) } else { (0.0, 1.0) };
                 let (rmin, rmax) = self.rescale.unwrap_or(default_rescale);
-                let colormap = explicit_colormap.unwrap_or(DEFAULT_COLORMAP);
-                let post = match expr_opt.filter(|s| !s.is_empty()) {
-                    Some(raw) => Some(SpectralExpr::from_str_opt(raw).ok_or_else(|| {
-                        TilerError::BadRequest(format!("unsupported post-speckle expression '{raw}'"))
-                    })?),
-                    None => None,
-                };
-                let bands_1based =
-                    resolve_speckle_bands(self.bands.as_deref(), band_1based, post);
-                return Ok(RenderStyle::Speckle {
+                Ok(RenderStyle::Speckle {
                     bands_1based,
-                    algorithm: speckle,
+                    algorithm,
                     post,
                     rescale_min: [rmin; 3],
                     rescale_max: [rmax; 3],
-                    colormap,
-                });
-            }
-
-            return Err(TilerError::BadRequest(format!(
-                "algorithm '{}' ({:?}) is not supported for tile rendering",
-                def.name, def.id
-            )));
-        }
-
-        // 2. Expression / preset path (`sar_rgb`, `ndvi`, `ndwi`, `nbr`, `db`, custom `ExprProgram`,
-        //    or `;`-separated `ExprRgb` / `ExprMulti`).
-        if let Some(expr_raw) = expr_opt {
-            let parts: Vec<&str> = expr_raw
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                return Err(TilerError::BadRequest("empty expression".into()));
-            }
-            if parts.len() == 1 {
-                if parts[0].eq_ignore_ascii_case("sar_rgb") {
-                    if explicit_colormap.is_some() {
-                        return Err(TilerError::BadRequest(
-                            "colormap cannot be applied to multi-band or RGB output".into(),
-                        ));
-                    }
-                    let bands_1based = match self.bands.as_deref() {
-                        Some(b) if b.len() >= 2 => [b[0], b[1]],
-                        _ => [1, 2],
-                    };
-                    let [r, g, b] = self.rescale_rgb.unwrap_or(DEFAULT_SAR_RGB_RESCALE);
-                    return Ok(RenderStyle::SarRgb {
-                        bands_1based,
-                        rescale_min: [r.0, g.0, b.0],
-                        rescale_max: [r.1, g.1, b.1],
-                    });
-                }
-                let (prog, default_rescale) = compile_single_expr(parts[0])?;
-                let rescale = self.rescale.unwrap_or(default_rescale);
-                let colormap = explicit_colormap.unwrap_or(DEFAULT_COLORMAP);
-                return Ok(RenderStyle::ExprVm {
-                    prog,
-                    rescale,
-                    colormap,
-                });
-            }
-            if explicit_colormap.is_some() {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to multi-band or RGB output".into(),
-                ));
-            }
-            let mut progs = Vec::with_capacity(parts.len());
-            for part in parts {
-                progs.push(compile_single_expr(part)?.0);
-            }
-            if progs.len() == 3 {
-                let (rescale_min, rescale_max) = self.rgb_rescale();
-                let [p0, p1, p2]: [ExprProgram; 3] = progs
-                    .try_into()
-                    .unwrap_or_else(|_| unreachable!("checked len == 3"));
-                return Ok(RenderStyle::ExprRgb {
-                    progs: [p0, p1, p2],
-                    rescale_min,
-                    rescale_max,
-                });
-            }
-            return Ok(RenderStyle::ExprMulti { progs });
-        }
-
-        // 3. Explicit band selection.
-        if let Some(b) = self.bands.as_deref().filter(|b| !b.is_empty()) {
-            if b.len() > 1 && explicit_colormap.is_some() {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to multi-band or RGB output".into(),
-                ));
-            }
-            return Ok(if b.len() == 1 {
-                RenderStyle::SingleBand {
-                    band_1based: b[0],
-                    rescale: self.rescale.unwrap_or(DEFAULT_SINGLE_BAND_RESCALE),
                     colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
+                })
+            }
+            BoundOp::Preset(SpectralExpr::SarRgb) => {
+                if explicit_colormap.is_some() {
+                    return Err(TilerError::BadRequest(
+                        "colormap cannot be applied to multi-band or RGB output".into(),
+                    ));
                 }
-            } else if b.len() == 3 {
-                let (rescale_min, rescale_max) = self.rgb_rescale();
-                RenderStyle::Rgb {
-                    bands_1based: [b[0], b[1], b[2]],
-                    rescale_min,
-                    rescale_max,
-                }
-            } else {
-                RenderStyle::MultiBand {
-                    bands_1based: b.to_vec(),
-                }
-            });
-        }
-
-        // 4. Default band selection: 3-band RGB when dataset has >= 3 bands and no explicit
-        //    single-band colormap was requested; otherwise band 1 single-band.
-        if explicit_colormap.is_none() && band_count() >= 3 {
-            let (rescale_min, rescale_max) = self.rgb_rescale();
-            Ok(RenderStyle::Rgb {
-                bands_1based: [1, 2, 3],
-                rescale_min,
-                rescale_max,
-            })
-        } else {
-            Ok(RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: self.rescale.unwrap_or(DEFAULT_SINGLE_BAND_RESCALE),
+                let bands_1based = match self.bands.as_deref() {
+                    Some(b) if b.len() >= 2 => [b[0], b[1]],
+                    _ => [1, 2],
+                };
+                let [r, g, b] = self.rescale_rgb.unwrap_or(DEFAULT_SAR_RGB_RESCALE);
+                Ok(RenderStyle::SarRgb {
+                    bands_1based,
+                    rescale_min: [r.0, g.0, b.0],
+                    rescale_max: [r.1, g.1, b.1],
+                })
+            }
+            BoundOp::Preset(preset) => {
+                let prog = preset_program(preset).ok_or_else(|| {
+                    TilerError::BadRequest(format!("unsupported spectral preset '{preset:?}'"))
+                })?;
+                Ok(RenderStyle::ExprVm {
+                    prog,
+                    rescale: self.rescale.unwrap_or_else(|| preset.default_rescale()),
+                    colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
+                })
+            }
+            BoundOp::Exprs(mut progs) if progs.len() == 1 => Ok(RenderStyle::ExprVm {
+                prog: progs.pop().unwrap_or_else(|| unreachable!("checked len == 1")),
+                rescale: self.rescale.unwrap_or(DEFAULT_EXPR_RESCALE),
                 colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
-            })
+            }),
+            BoundOp::Exprs(progs) => {
+                if explicit_colormap.is_some() {
+                    return Err(TilerError::BadRequest(
+                        "colormap cannot be applied to multi-band or RGB output".into(),
+                    ));
+                }
+                match <[ExprProgram; 3]>::try_from(progs) {
+                    Ok(progs) => {
+                        let (rescale_min, rescale_max) = self.rgb_rescale();
+                        Ok(RenderStyle::ExprRgb {
+                            progs,
+                            rescale_min,
+                            rescale_max,
+                        })
+                    }
+                    Err(progs) => Ok(RenderStyle::ExprMulti { progs }),
+                }
+            }
+            BoundOp::Bands(b) if !b.is_empty() => {
+                if b.len() > 1 && explicit_colormap.is_some() {
+                    return Err(TilerError::BadRequest(
+                        "colormap cannot be applied to multi-band or RGB output".into(),
+                    ));
+                }
+                Ok(if b.len() == 1 {
+                    RenderStyle::SingleBand {
+                        band_1based: b[0],
+                        rescale: self.rescale.unwrap_or(DEFAULT_SINGLE_BAND_RESCALE),
+                        colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
+                    }
+                } else if b.len() == 3 {
+                    let (rescale_min, rescale_max) = self.rgb_rescale();
+                    RenderStyle::Rgb {
+                        bands_1based: [b[0], b[1], b[2]],
+                        rescale_min,
+                        rescale_max,
+                    }
+                } else {
+                    RenderStyle::MultiBand {
+                        bands_1based: b.to_vec(),
+                    }
+                })
+            }
+            BoundOp::Bands(_) => {
+                if explicit_colormap.is_none() && band_count() >= 3 {
+                    let (rescale_min, rescale_max) = self.rgb_rescale();
+                    Ok(RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min,
+                        rescale_max,
+                    })
+                } else {
+                    Ok(RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: self.rescale.unwrap_or(DEFAULT_SINGLE_BAND_RESCALE),
+                        colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
+                    })
+                }
+            }
         }
     }
 
@@ -498,67 +490,36 @@ impl RenderOptions {
             Some(r) => parse_resample_mode(r)?,
             None => DEFAULT_RESAMPLE_MODE,
         };
-
-        let expr_opt = self.expression.as_deref().map(str::trim);
-
-        // 1. Named algorithm path (checked before standalone expression to match `resolve_style`
-        //    precedence so DEM/terrain algorithms are never silently dropped into `Expr`).
-        let bands = if let Some(alg_raw) = self
-            .algorithm
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let def = lookup_algorithm(alg_raw)
-                .ok_or_else(|| TilerError::BadRequest(format!("unknown algorithm '{alg_raw}'")))?;
-
-            if let Some(algorithm) = resolve_speckle_from_def(
-                def,
-                self.speckle_window,
-                self.speckle_looks,
-                self.speckle_to_db,
-            ) {
-                let post = match expr_opt.filter(|s| !s.is_empty()) {
-                    Some(raw) => Some(SpectralExpr::from_str_opt(raw).ok_or_else(|| {
-                        TilerError::BadRequest(format!(
-                            "unsupported post-speckle expression '{raw}'"
-                        ))
-                    })?),
-                    None => None,
-                };
-                let bands_1based = resolve_speckle_bands(self.bands.as_deref(), 1, post);
-                BandSelection::Speckle {
-                    bands_1based,
-                    algorithm,
-                    post,
-                }
-            } else {
+        let bands = match self.bind_op(OpTarget::Read)? {
+            BoundOp::Algorithm(def) => {
                 return Err(TilerError::NotImplemented(format!(
                     "algorithm '{}' ({:?}) cannot be represented in ReadOpts; use into_render_plan() instead",
                     def.name, def.id
                 )));
             }
-        } else if let Some(expr_raw) = expr_opt {
-            let parts: Vec<&str> = expr_raw
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                return Err(TilerError::BadRequest("empty expression".into()));
-            } else if parts.len() == 1 {
-                BandSelection::Expr(compile_read_expr(parts[0])?)
-            } else {
-                let mut progs = Vec::with_capacity(parts.len());
-                for p in parts {
-                    progs.push(compile_read_expr(p)?);
-                }
-                BandSelection::ExprMulti(progs)
+            BoundOp::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+            } => BandSelection::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+            },
+            BoundOp::Preset(preset) => {
+                BandSelection::Expr(preset_program(preset).ok_or_else(|| {
+                    TilerError::NotImplemented(format!(
+                        "multi-band spectral preset '{}' cannot be represented in ReadOpts; use into_render_plan() instead",
+                        self.expression.as_deref().unwrap_or("").trim()
+                    ))
+                })?)
             }
-        } else if let Some(b) = self.bands.as_deref().filter(|b| !b.is_empty()) {
-            BandSelection::Indices(b.to_vec())
-        } else {
-            BandSelection::All
+            BoundOp::Exprs(mut progs) if progs.len() == 1 => {
+                BandSelection::Expr(progs.pop().unwrap_or_else(|| unreachable!("checked len == 1")))
+            }
+            BoundOp::Exprs(progs) => BandSelection::ExprMulti(progs),
+            BoundOp::Bands(b) if !b.is_empty() => BandSelection::Indices(b.to_vec()),
+            BoundOp::Bands(_) => BandSelection::All,
         };
 
         Ok(ReadOpts {
@@ -696,25 +657,35 @@ mod tests {
             other => panic!("expected ExprMulti, got {other:?}"),
         }
 
-        // SAR RGB preset -> SarRgb with canonical dB windows.
-        let sar = RenderOptions {
-            expression: Some("sar_rgb".into()),
-            ..Default::default()
-        }
-        .into_render_plan(|| 2)
-        .unwrap();
-        match sar.style {
-            RenderStyle::SarRgb {
-                bands_1based,
-                rescale_min,
-                rescale_max,
-            } => {
-                assert_eq!(bands_1based, [1, 2]);
-                assert_eq!(rescale_min, [-20.0, -28.0, 0.0]);
-                assert_eq!(rescale_max, [0.0, -8.0, 14.0]);
+        // SAR RGB preset + aliases -> SarRgb with canonical dB windows.
+        for alias in ["sar_rgb", "sarrgb", "dualpol"] {
+            let sar = RenderOptions {
+                expression: Some(alias.into()),
+                ..Default::default()
             }
-            other => panic!("expected SarRgb, got {other:?}"),
+            .into_render_plan(|| 2)
+            .unwrap();
+            match sar.style {
+                RenderStyle::SarRgb {
+                    bands_1based,
+                    rescale_min,
+                    rescale_max,
+                } => {
+                    assert_eq!(bands_1based, [1, 2], "alias={alias}");
+                    assert_eq!(rescale_min, [-20.0, -28.0, 0.0]);
+                    assert_eq!(rescale_max, [0.0, -8.0, 14.0]);
+                }
+                other => panic!("expected SarRgb for '{alias}', got {other:?}"),
+            }
         }
+        assert!(matches!(
+            RenderOptions {
+                expression: Some("b1;sar_rgb".into()),
+                ..Default::default()
+            }
+            .into_render_plan(|| 2),
+            Err(TilerError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -763,6 +734,55 @@ mod tests {
             RenderStyle::Terrain { math, .. } => assert!(math.is_some()),
             other => panic!("expected Terrain, got {other:?}"),
         }
+
+        // Pre-DEM math validation matches style/resolve.rs: reject bandless/focal exprs & bad contour bounds,
+        // ignore standalone spectral presets, and compile the first part of `;`-separated expressions.
+        for expr in ["42", "focal_mean(b1, 1)"] {
+            let err = RenderOptions {
+                algorithm: Some("slope".into()),
+                expression: Some(expr.into()),
+                ..Default::default()
+            }
+            .into_render_plan(|| 1)
+            .unwrap_err();
+            assert!(matches!(err, TilerError::BadRequest(_)), "{expr}: got {err:?}");
+        }
+        assert!(matches!(
+            RenderOptions {
+                algorithm: Some("terrarium".into()),
+                expression: Some("ndvi".into()),
+                ..Default::default()
+            }
+            .into_render_plan(|| 2)
+            .unwrap()
+            .style,
+            RenderStyle::Terrain { math: None, .. }
+        ));
+        assert!(matches!(
+            RenderOptions {
+                algorithm: Some("terrarium".into()),
+                expression: Some("b1*2;b2*3".into()),
+                ..Default::default()
+            }
+            .into_render_plan(|| 2)
+            .unwrap()
+            .style,
+            RenderStyle::Terrain { math: Some(_), .. }
+        ));
+        let bad_dem = DemParams {
+            contour_minz: 100.0,
+            contour_maxz: 100.0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            RenderOptions {
+                algorithm: Some("contours".into()),
+                dem: bad_dem,
+                ..Default::default()
+            }
+            .into_render_plan(|| 1),
+            Err(TilerError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -995,6 +1015,32 @@ mod tests {
                 post: Some(SpectralExpr::SarRgb),
                 ..
             } if bands_1based == &[1, 2]
+        ));
+
+        // Short explicit speckle bands for a multi-band post-preset -> BadRequest on both paths;
+        // surplus explicit bands truncate to `required_bands()`.
+        let short_speckle = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("sar_rgb".into()),
+            bands: Some(vec![4]),
+            ..Default::default()
+        };
+        assert!(matches!(short_speckle.into_read_opts(), Err(TilerError::BadRequest(_))));
+        assert!(matches!(short_speckle.into_render_plan(|| 4), Err(TilerError::BadRequest(_))));
+
+        let surplus_speckle = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("sar_rgb".into()),
+            bands: Some(vec![2, 3, 4]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            surplus_speckle.into_read_opts().unwrap().bands,
+            BandSelection::Speckle { ref bands_1based, .. } if bands_1based == &[2, 3]
+        ));
+        assert!(matches!(
+            surplus_speckle.into_render_plan(|| 4).unwrap().style,
+            RenderStyle::Speckle { ref bands_1based, .. } if bands_1based == &[2, 3]
         ));
 
         // Speckle filter + non-preset expression -> BadRequest (matches resolve_style).

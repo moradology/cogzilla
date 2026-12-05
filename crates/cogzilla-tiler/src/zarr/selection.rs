@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, ResampleMode,
-    SpeckleAlgorithm, SpectralExpr,
+    SpeckleAlgorithm,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{
@@ -140,7 +140,7 @@ pub struct ZarrRenderSpec {
 impl ZarrRenderSpec {
     /// Compile a single-band Zarr expression (`b1`) or preset spectral expression.
     pub fn compile_single_band_expr(s: &str) -> Result<ExprProgram, ZarrError> {
-        let prog = if let Some(preset) = SpectralExpr::from_str_opt(s) {
+        let prog = if let Some(preset) = crate::style::resolve::resolve_expression_preset(s) {
             let req_bands = preset.required_bands();
             if req_bands != 1 {
                 return Err(ZarrError::InvalidSelection {
@@ -149,13 +149,16 @@ impl ZarrRenderSpec {
                     ),
                 });
             }
-            let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!("expression '{s}' is not single-output"),
-            })?;
-            ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
+            crate::style::resolve::preset_program(preset).ok_or_else(|| {
+                ZarrError::InvalidSelection {
+                    detail: format!("expression '{s}' is not single-output"),
+                }
+            })?
         } else {
-            ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
-                detail: format!("invalid expression '{s}': {e}"),
+            crate::style::resolve::compile_expr_cached(s, ExprProgram::MAX_OPS).map_err(|e| {
+                ZarrError::InvalidSelection {
+                    detail: format!("invalid expression '{s}': {e}"),
+                }
             })?
         };
         if prog.used_bands.iter().any(|&b| b > 1) {
@@ -1090,6 +1093,9 @@ mod tests {
 
         let constant = ZarrRenderSpec::compile_single_band_expr("42.0").unwrap();
         assert!(constant.used_bands.is_empty());
+
+        let db_preset = ZarrRenderSpec::compile_single_band_expr(" db ").unwrap();
+        assert_eq!(db_preset.used_bands, vec![1]);
 
         // Multi-band algebraic expression rejected.
         let err = ZarrRenderSpec::compile_single_band_expr("b1 + b2").unwrap_err();
