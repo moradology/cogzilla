@@ -1,5 +1,6 @@
 //! Zarr tile coordinate plans, zoom-range estimation, footprint sampling, and multiscale helpers.
 
+use cogzilla_proj::plan::bilinear_source_window;
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
@@ -149,17 +150,8 @@ fn try_build_grid2d_plan<const N: usize>(
         return None;
     }
 
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
-    }
-    let all_in_bounds = min_u >= 0.0
-        && min_v >= 0.0
-        && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-        && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
+    let window = bilinear_source_window(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+    let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
 
     Some(CoordPlan::Grid2D {
         grid_u,
@@ -168,7 +160,7 @@ fn try_build_grid2d_plan<const N: usize>(
         src_max_col,
         src_min_row,
         src_max_row,
-        all_in_bounds,
+        all_in_bounds: window.all_in_bounds,
     })
 }
 
@@ -218,18 +210,8 @@ fn build_rectilinear_separable_plan<const N: usize>(
         return None;
     }
 
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
-    }
-
-    let all_in_bounds = min_u >= 0.0
-        && min_v >= 0.0
-        && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-        && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
+    let window = bilinear_source_window(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+    let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
 
     Some(CoordPlan::Separable1D {
         u,
@@ -238,7 +220,7 @@ fn build_rectilinear_separable_plan<const N: usize>(
         src_max_col,
         src_min_row,
         src_max_row,
-        all_in_bounds,
+        all_in_bounds: window.all_in_bounds,
     })
 }
 
@@ -254,17 +236,8 @@ fn build_general_tile_plan_from_fn<const N: usize>(
     if !any_in {
         return None;
     }
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
-    }
+    let window = bilinear_source_window(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+    let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
     Some(CoordPlan::Exact2D {
         u: u_vec.into_boxed_slice(),
         v: v_vec.into_boxed_slice(),

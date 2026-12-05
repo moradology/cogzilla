@@ -71,20 +71,36 @@ fn wrap_rad_pi(d: f64) -> f64 {
     (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
 
-#[inline(always)]
-fn checked_src_bounds(
+/// Inclusive fetch bounds and edge handling for a bilinear sampling footprint.
+#[derive(Debug, Clone, Copy)]
+pub struct BilinearSourceWindow {
+    /// Clipped bounds in the same order as [`CoordPlan::src_pixel_bounds`].
+    pub pixel_bounds: (i32, i32, i32, i32),
+    /// Every sample and its right and bottom neighbours are inside the raster.
+    pub all_in_bounds: bool,
+}
+
+/// Clip sample extrema and their bilinear neighbours to the source raster.
+/// Source dimensions must fit in `i32`, as required by the plan's pixel indices.
+#[inline]
+pub fn bilinear_source_window(
     min_u: f32,
     max_u: f32,
     min_v: f32,
     max_v: f32,
     ifd_w: u32,
     ifd_h: u32,
-) -> Option<(i32, i32, i32, i32)> {
+) -> Option<BilinearSourceWindow> {
+    let right = (max_u.floor() as i32).saturating_add(1);
+    let bottom = (max_v.floor() as i32).saturating_add(1);
     let c0 = (min_u.floor() as i32).max(0);
-    let c1 = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+    let c1 = right.min(ifd_w as i32 - 1);
     let r0 = (min_v.floor() as i32).max(0);
-    let r1 = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-    (c0 <= c1 && r0 <= r1).then_some((c0, c1, r0, r1))
+    let r1 = bottom.min(ifd_h as i32 - 1);
+    (c0 <= c1 && r0 <= r1).then_some(BilinearSourceWindow {
+        pixel_bounds: (c0, c1, r0, r1),
+        all_in_bounds: min_u >= 0.0 && min_v >= 0.0 && right < ifd_w as i32 && bottom < ifd_h as i32,
+    })
 }
 
 #[inline(always)]
@@ -830,8 +846,8 @@ impl<const N: usize> CoordPlan<N> {
         if !bounds.any_in {
             return None;
         }
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
+        let window = bilinear_source_window(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
         Some(Self::Exact2D {
             u,
             v,
@@ -961,13 +977,8 @@ impl<const N: usize> CoordPlan<N> {
             if max_u < -0.5 || min_u > (ifd_w as f32 - 0.5) || max_v < -0.5 || min_v > (ifd_h as f32 - 0.5) {
                 return None;
             }
-            let (src_min_col, src_max_col, src_min_row, src_max_row) =
-                checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-
-            let all_in_bounds = min_u >= 0.0
-                && min_v >= 0.0
-                && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-                && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
+            let window = bilinear_source_window(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+            let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
 
             Some(Self::Separable1D {
                 u,
@@ -976,7 +987,7 @@ impl<const N: usize> CoordPlan<N> {
                 src_max_col,
                 src_min_row,
                 src_max_row,
-                all_in_bounds,
+                all_in_bounds: window.all_in_bounds,
             })
         } else {
             // For z >= 9 (and not on the eastern antimeridian tile column or an interior
@@ -1305,13 +1316,8 @@ impl<const N: usize> CoordPlan<N> {
             return None;
         }
 
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-
-        let all_in_bounds = min_u >= 0.0
-            && min_v >= 0.0
-            && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-            && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
+        let window = bilinear_source_window(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
 
         Some(Self::Grid2D {
             grid_u,
@@ -1320,7 +1326,7 @@ impl<const N: usize> CoordPlan<N> {
             src_max_col,
             src_min_row,
             src_max_row,
-            all_in_bounds,
+            all_in_bounds: window.all_in_bounds,
         })
     }
 
@@ -1351,8 +1357,8 @@ impl<const N: usize> CoordPlan<N> {
         if !bounds.any_in {
             return None;
         }
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
+        let window = bilinear_source_window(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = window.pixel_bounds;
 
         Some(Self::Exact2D {
             u,
