@@ -1608,45 +1608,6 @@ mod tests {
         assert_eq!(uni, [0.0, 10.0, 4.0, 15.0]);
     }
 
-    #[test]
-    fn bounds_union_accumulator_and_expr_style_helpers() {
-        let empty = BoundsUnionAccumulator::new();
-        assert_eq!(empty.finish(), None);
-
-        let mut acc = BoundsUnionAccumulator::new();
-        acc.include([1.0, 2.0, 3.0, 4.0]);
-        acc.include([-2.0, 3.0, 2.5, 8.0]);
-        assert_eq!(acc.finish(), Some([-2.0, 2.0, 3.0, 8.0]));
-
-        let mut non_finite = BoundsUnionAccumulator::new();
-        non_finite.include([f64::INFINITY, 0.0, 1.0, 1.0]);
-        assert_eq!(non_finite.finish(), None);
-
-        assert_eq!(expr_band_key(0), "b1");
-        assert_eq!(expr_band_key(2), "b3");
-
-        let calls = AtomicUsize::new(0);
-        let style_no_unscale = build_expr_stats_style(
-            ExprProgram::compile("b1 + 1").expect("compile"),
-            false,
-            &|_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-            },
-        );
-        assert!(matches!(style_no_unscale, RenderStyle::ExprVm { .. }));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-        let style_unscale = build_expr_stats_style(
-            ExprProgram::compile("b1 + 1").expect("compile"),
-            true,
-            &|_| {
-                calls.fetch_add(1, Ordering::SeqCst);
-            },
-        );
-        assert!(matches!(style_unscale, RenderStyle::ExprVm { .. }));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
     #[tokio::test]
     async fn strict_vs_preview_bounds_union_error_and_partial_success() {
         let store = MemoryByteStore::new();
@@ -1673,5 +1634,15 @@ mod tests {
             crate::stac::tile_helpers::union_assets_wgs84_bounds(&ctx, &empty_assets),
             None
         );
+
+        let mut non_finite = BoundsUnionAccumulator::new();
+        non_finite.include([f64::INFINITY, 0.0, 1.0, 1.0]);
+        assert_eq!(non_finite.finish(), None);
+        let calls = AtomicUsize::new(0);
+        let prog = ExprProgram::compile("b1 + 1").expect("compile");
+        let _ = build_expr_stats_style(prog.clone(), false, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let _ = build_expr_stats_style(prog, true, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

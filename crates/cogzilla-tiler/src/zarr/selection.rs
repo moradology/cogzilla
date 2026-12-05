@@ -10,8 +10,8 @@ use cogzilla_kernel::{
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
-    SelectedVariable, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
-    ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
+    SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
+    ZarrError, ZarrHierarchy, ZarrStore, harmonic_angular_freq,
     normalize_temporal_slices, parse_sel_params, parse_temporal_op,
     read_coord_1d_values, resolve_sel_indices, resolve_sel_indices_values,
     resolve_sel_range_indices, resolve_trend_unit,
@@ -19,7 +19,6 @@ use cogzilla_zarr::{
 use serde_json::{Value, json};
 
 use crate::algorithms::{AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
-use crate::zarr::cache::ZarrCaches;
 
 #[inline]
 pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f64>) -> Option<f64> {
@@ -917,50 +916,6 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
     }))
 }
 
-/// Parameters for [`read_zarr_window`].
-pub struct ZarrWindowReadParams<'a, Z: ZarrStore> {
-    pub store: &'a Z,
-    pub caches: &'a ZarrCaches,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub selection: &'a ZarrBandSelection,
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-    pub max_concurrency: usize,
-    pub caps: &'a ZarrCaps,
-    pub nodata: Option<f64>,
-    pub unscale: bool,
-    pub gpu: Option<&'a dyn TemporalCubeGpu>,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrWindowReadParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrWindowReadParams")
-            .field("x0", &self.x0)
-            .field("y0", &self.y0)
-            .field("x1", &self.x1)
-            .field("y1", &self.y1)
-            .finish_non_exhaustive()
-    }
-}
-
-pub async fn read_zarr_window<Z: ZarrStore>(
-    params: &ZarrWindowReadParams<'_, Z>,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    super::ctx::ZarrVarCtx::new(params.store, params.caches, params.sel_var)
-        .read_window(
-            params.selection,
-            (params.x0, params.y0, params.x1, params.y1),
-            params.max_concurrency,
-            params.caps,
-            params.nodata,
-            params.unscale,
-            params.gpu,
-        )
-        .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,7 +1162,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod async_tests {
         use super::*;
-        use cogzilla_zarr::{MemoryStore, select_variable};
+        use crate::zarr::cache::ZarrCaches;
+        use cogzilla_zarr::{MemoryStore, ZarrCaps, select_variable};
 
         fn f32_le(vals: &[f32]) -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1947,7 +1903,7 @@ mod tests {
         }
 
         // -------------------------------------------------------------------
-        // resolve_zarr_selection & read_zarr_window
+        // resolve_zarr_selection & ZarrVarCtx::read_window
         // -------------------------------------------------------------------
 
         #[tokio::test]
@@ -2090,25 +2046,14 @@ mod tests {
             let caches = ZarrCaches::new();
             let caps = ZarrCaps::default();
 
+            let var_ctx = crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sv);
+
             // Single slice t=2 -> [30, 31, 32, 33].
             let single = ZarrBandSelection::Single(vec![(0, 2)]);
-            let wb_single = read_zarr_window(&ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &single,
-                x0: 0,
-                y0: 0,
-                x1: 2,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            })
-            .await
-            .unwrap();
+            let wb_single = var_ctx
+                .read_window(&single, (0, 0, 2, 2), 4, &caps, None, false, None)
+                .await
+                .unwrap();
             assert_eq!(wb_single.blocks.len(), 1);
             match &wb_single.blocks[0].as_ref().expect("decoded block").data {
                 cogzilla_raster::BandData::F32(slab) => {
@@ -2132,23 +2077,10 @@ mod tests {
             })
             .await
             .unwrap();
-            let wb_temp = read_zarr_window(&ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &temporal,
-                x0: 0,
-                y0: 0,
-                x1: 2,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            })
-            .await
-            .unwrap();
+            let wb_temp = var_ctx
+                .read_window(&temporal, (0, 0, 2, 2), 4, &caps, None, false, None)
+                .await
+                .unwrap();
             assert_eq!(wb_temp.blocks.len(), 1);
             match &wb_temp.blocks[0].as_ref().expect("decoded temporal block").data {
                 cogzilla_raster::BandData::F64(vals) => {
@@ -2157,22 +2089,14 @@ mod tests {
                 other => panic!("expected BandData::F64, got {other:?}"),
             }
 
-            let mut empty_read = ZarrWindowReadParams {
-                store: &store,
-                caches: &caches,
-                sel_var: &sv,
-                selection: &temporal,
-                x0: 1,
-                y0: 0,
-                x1: 1,
-                y1: 2,
-                max_concurrency: 4,
-                caps: &caps,
-                nodata: None,
-                unscale: false,
-                gpu: None,
-            };
-            assert!(read_zarr_window(&empty_read).await.unwrap().blocks.is_empty());
+            assert!(
+                var_ctx
+                    .read_window(&temporal, (1, 0, 1, 2), 4, &caps, None, false, None)
+                    .await
+                    .unwrap()
+                    .blocks
+                    .is_empty()
+            );
 
             let ZarrBandSelection::Temporal(plan) = &temporal else {
                 panic!("expected temporal selection");
@@ -2180,9 +2104,10 @@ mod tests {
             let mut invalid = plan.clone();
             invalid.pinned.push((invalid.time_axis, 0));
             let invalid = ZarrBandSelection::Temporal(invalid);
-            empty_read.selection = &invalid;
             assert!(matches!(
-                read_zarr_window(&empty_read).await,
+                var_ctx
+                    .read_window(&invalid, (1, 0, 1, 2), 4, &caps, None, false, None)
+                    .await,
                 Err(ZarrError::InvalidSelection { .. })
             ));
 

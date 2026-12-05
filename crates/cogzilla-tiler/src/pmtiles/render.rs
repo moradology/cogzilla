@@ -1072,7 +1072,6 @@ mod tests {
 
     #[tokio::test]
     async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_is_hole() {
-        // RGBA tile with intermediate alpha = 128 at z=2, x=1, y=1; no neighbors present.
         let tile_rgba = encode_solid_rgba_png(256, [100, 150, 200, 128]);
         let (pmtiles, archive) = open_memory_archive(
             "mem://pmtiles_render_alpha_nodata_and_neighbor.pmtiles",
@@ -1081,195 +1080,86 @@ mod tests {
         .await;
         let stats = EngineStats::default();
         let sem = tokio::sync::Semaphore::new(4);
-
-        // 1. Fixed 256 path: nodata=128 matches the alpha value, NOT the RGB data;
-        // alpha plane must be built without the data nodata override so alpha=128 survives.
-        let mut p_fixed = base_params();
-        p_fixed.nodata = Some(128.0);
-        let out_fixed = render_pmtiles_decoded(
-            &pmtiles,
-            None,
-            &stats,
-            &sem,
-            &archive,
-            &p_fixed,
-            |_, _| {
-                Ok((
-                    BandRequest::Rgb {
-                        bands_1based: [1, 2, 3],
-                        rescale_min: [0.0; 3],
-                        rescale_max: [255.0; 3],
-                    },
-                    OutputFormat::RawRgba,
-                ))
-            },
-        )
-        .await
-        .expect("fixed 256 with nodata=128");
-        assert_eq!(&out_fixed.raw_bytes[0..4], &[100, 150, 200, 128]);
-        assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 0);
-
-        // 2. Buffered general path (buffer=2 -> out_dim=260, fetches missing neighbors):
-        // missing neighbors remain grid holes (transparent border) and do NOT increment tile_holes.
-        let mut p_buf = p_fixed;
-        p_buf.buffer = 2.0;
-        let out_buf = render_pmtiles_decoded(
-            &pmtiles,
-            None,
-            &stats,
-            &sem,
-            &archive,
-            &p_buf,
-            |_, _| {
-                Ok((
-                    BandRequest::Rgb {
-                        bands_1based: [1, 2, 3],
-                        rescale_min: [0.0; 3],
-                        rescale_max: [255.0; 3],
-                    },
-                    OutputFormat::RawRgba,
-                ))
-            },
-        )
-        .await
-        .expect("buffered 260 with missing neighbors");
-        assert_eq!(out_buf.out_dim, 260);
-        assert_eq!(
-            pmtiles.metrics.tile_holes.load(Ordering::Relaxed),
-            0,
-            "missing neighbor must not increment center tile_holes"
-        );
-        // Top-left corner (0, 0) falls in missing neighbor -> transparent.
-        assert_eq!(out_buf.raw_bytes[3], 0);
-        // Interior pixel (10, 10) falls in center tile -> RGB + preserved continuous alpha=128.
-        let inner = (10 * 260 + 10) * 4;
-        assert_eq!(&out_buf.raw_bytes[inner..inner + 4], &[100, 150, 200, 128]);
-
-        // 3. NPY output with return_mask=true on buffered general dimension (tile_size=16, buffer=2 -> out_dim=20)
-        // and fixed 256 dimension: verify exact NPY header shape, payload length, RGB values, and mask plane
-        // (0.0 on missing-neighbor border pixels, 255.0 on valid center pixels).
-        let decode_npy_f32 = |bytes: &[u8], expected_bands: usize, expected_dim: usize| -> Vec<f32> {
-            assert!(bytes.starts_with(b"\x93NUMPY"));
-            let hdr_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-            let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-            let expected_shape = format!("({expected_bands}, {expected_dim}, {expected_dim})");
-            assert!(
-                hdr_str.contains(&expected_shape),
-                "expected NPY shape {expected_shape} in header {hdr_str:?}"
-            );
-            let payload = &bytes[10 + hdr_len..];
-            assert_eq!(payload.len(), expected_bands * expected_dim * expected_dim * 4);
-            payload
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
+        let rgb_req = || BandRequest::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
         };
 
-        let mut p_npy_buf = base_params();
-        p_npy_buf.has_explicit_ts = true;
-        p_npy_buf.requested_tile_size = 16;
-        p_npy_buf.buffer = 2.0; // out_dim = 20, outer 2px ring is missing neighbors
-        p_npy_buf.return_mask = true;
-        let out_npy_buf = render_pmtiles_decoded(
-            &pmtiles,
-            None,
-            &stats,
-            &sem,
-            &archive,
-            &p_npy_buf,
-            |_, _| {
-                Ok((
-                    BandRequest::Rgb {
-                        bands_1based: [1, 2, 3],
-                        rescale_min: [0.0; 3],
-                        rescale_max: [255.0; 3],
-                    },
-                    OutputFormat::Npy,
-                ))
-            },
-        )
+        // 1. Fixed 256: nodata=128 matches alpha, not RGB; alpha plane must ignore data nodata override.
+        let mut p = base_params();
+        p.nodata = Some(128.0);
+        let out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p, |_, _| {
+            Ok((rgb_req(), OutputFormat::RawRgba))
+        })
         .await
-        .expect("buffered general NPY with mask");
-        assert_eq!(out_npy_buf.out_dim, 20);
-        let planes_buf = decode_npy_f32(&out_npy_buf.raw_bytes, 4, 20);
-        let plane_sz = 20 * 20;
-        // Missing-neighbor corner (0, 0): NaN in data planes, 0.0 in mask plane.
-        assert!(planes_buf[0].is_nan());
-        assert_eq!(planes_buf[3 * plane_sz], 0.0);
-        // Valid interior pixel (5, 5): RGB=(100, 150, 200) and mask=255.0.
-        let inner_px = 5 * 20 + 5;
-        assert_eq!(planes_buf[inner_px], 100.0);
-        assert_eq!(planes_buf[plane_sz + inner_px], 150.0);
-        assert_eq!(planes_buf[2 * plane_sz + inner_px], 200.0);
-        assert_eq!(planes_buf[3 * plane_sz + inner_px], 255.0);
+        .unwrap();
+        assert_eq!(&out.raw_bytes[0..4], &[100, 150, 200, 128]);
+        assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 0);
 
-        // Fixed 256 RawF32 vs general buffered 260 RawF32 interior pixel parity:
-        let out_f32_fixed = render_pmtiles_decoded(
-            &pmtiles,
-            None,
-            &stats,
-            &sem,
-            &archive,
-            &base_params(),
-            |_, _| {
-                Ok((
-                    BandRequest::Rgb {
-                        bands_1based: [1, 2, 3],
-                        rescale_min: [0.0; 3],
-                        rescale_max: [255.0; 3],
-                    },
-                    OutputFormat::RawF32,
-                ))
-            },
-        )
+        let raw_f32 = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &base_params(), |_, _| {
+            Ok((rgb_req(), OutputFormat::RawF32))
+        })
         .await
-        .expect("fixed 256 RawF32");
-        assert_eq!(out_f32_fixed.raw_bytes.len(), 3 * 256 * 256 * 4);
-        let fixed_r0 = f32::from_le_bytes(out_f32_fixed.raw_bytes[0..4].try_into().unwrap());
-        let fixed_g0 = f32::from_le_bytes(
-            out_f32_fixed.raw_bytes[256 * 256 * 4..256 * 256 * 4 + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let fixed_b0 = f32::from_le_bytes(
-            out_f32_fixed.raw_bytes[2 * 256 * 256 * 4..2 * 256 * 256 * 4 + 4]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!((fixed_r0, fixed_g0, fixed_b0), (100.0, 150.0, 200.0));
+        .unwrap();
+        let n_px = 256 * 256;
+        assert_eq!(raw_f32.raw_bytes.len(), 3 * n_px * 4);
+        let plane_at = |band: usize| f32::from_le_bytes(raw_f32.raw_bytes[band * n_px * 4..band * n_px * 4 + 4].try_into().unwrap());
+        assert_eq!((plane_at(0), plane_at(1), plane_at(2)), (100.0, 150.0, 200.0));
 
-        // 4. Band 0 is rejected consistently on both fixed-256 and general-17 paths.
+        // 2. Buffered general (out_dim=260): missing neighbors are transparent holes, not center tile_holes.
+        p.buffer = 2.0;
+        let out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p, |_, _| {
+            Ok((rgb_req(), OutputFormat::RawRgba))
+        })
+        .await
+        .unwrap();
+        assert_eq!((out.out_dim, pmtiles.metrics.tile_holes.load(Ordering::Relaxed)), (260, 0));
+        assert_eq!(out.raw_bytes[3], 0);
+        let inner = (10 * 260 + 10) * 4;
+        assert_eq!(&out.raw_bytes[inner..inner + 4], &[100, 150, 200, 128]);
+
+        // 3. Buffered NPY with mask (16 + 2*2 = 20): border mask=0.0, interior RGB=(100,150,200) & mask=255.0.
+        let mut p_npy = base_params();
+        p_npy.has_explicit_ts = true;
+        p_npy.requested_tile_size = 16;
+        p_npy.buffer = 2.0;
+        p_npy.return_mask = true;
+        let out_npy = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p_npy, |_, _| {
+            Ok((rgb_req(), OutputFormat::Npy))
+        })
+        .await
+        .unwrap();
+        assert_eq!(&out_npy.raw_bytes[..6], b"\x93NUMPY");
+        let hdr_len = u16::from_le_bytes([out_npy.raw_bytes[8], out_npy.raw_bytes[9]]) as usize;
+        let hdr = std::str::from_utf8(&out_npy.raw_bytes[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("(4, 20, 20)"), "unexpected NPY header {hdr:?}");
+        let body = &out_npy.raw_bytes[10 + hdr_len..];
+        assert_eq!(body.len(), 4 * 20 * 20 * 4);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let (sz, px) = (20 * 20, 5 * 20 + 5);
+        assert!(vals[0].is_nan() && vals[3 * sz] == 0.0);
+        assert_eq!((vals[px], vals[sz + px], vals[2 * sz + px], vals[3 * sz + px]), (100.0, 150.0, 200.0, 255.0));
+
+        // 4. Band 0 rejected consistently on both fixed-256 and general-17 paths (Single + Rgb).
+        let bad_reqs = [
+            BandRequest::Single { band_1based: 0, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+            BandRequest::Rgb { bands_1based: [1, 0, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
+        ];
         for (explicit_ts, req_ts) in [(false, 256u32), (true, 17u32)] {
-            let mut p_zero = base_params();
-            p_zero.has_explicit_ts = explicit_ts;
-            p_zero.requested_tile_size = req_ts;
-            for req in [
-                BandRequest::Single {
-                    band_1based: 0,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                BandRequest::Rgb {
-                    bands_1based: [0, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [255.0; 3],
-                },
-            ] {
-                let err = render_pmtiles_decoded(
-                    &pmtiles,
-                    None,
-                    &stats,
-                    &sem,
-                    &archive,
-                    &p_zero,
-                    |_, _| Ok((req, OutputFormat::RawRgba)),
-                )
+            let mut p0 = base_params();
+            p0.has_explicit_ts = explicit_ts;
+            p0.requested_tile_size = req_ts;
+            for req in &bad_reqs {
+                let err = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p0, |_, _| {
+                    Ok((req.clone(), OutputFormat::RawRgba))
+                })
                 .await
-                .expect_err("band 0 must be rejected on both fixed and general paths");
-                assert!(
-                    matches!(err, TilerError::BadRequest(ref m) if m.contains("band 0 out of range")),
-                    "ts={req_ts}: expected BadRequest for band 0, got {err:?}"
-                );
+                .unwrap_err();
+                assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("band 0 out of range")));
             }
         }
     }

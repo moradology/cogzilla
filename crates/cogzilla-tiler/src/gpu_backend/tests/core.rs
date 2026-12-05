@@ -1253,6 +1253,9 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
             .await
             .unwrap();
         let caches = crate::zarr::ZarrCaches::new();
+        let caps = cogzilla_zarr::ZarrCaps::from_env();
+        let store_url = format!("mem://{dtype}");
+        let var_ctx = crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sel_var);
 
         for return_mask in [true, false] {
             let opts = crate::zarr::ZarrRenderOpts {
@@ -1260,56 +1263,33 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
                 return_mask,
                 ..crate::zarr::ZarrRenderOpts::default()
             };
-            let (cpu_tif, cpu_path) =
-                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-                    &crate::zarr::ZarrCoordsRenderParams {
-                        gpu: None,
-                        stats: None,
-                        caches: &caches,
-                        store_url: &format!("mem://{dtype}"),
-                        validator: "v1",
-                        store: &store,
-                        sel_var: &sel_var,
-                        geo: &geo,
-                        selection: &selection,
-                        dst_crs: &dst_crs,
-                        dst_bounds,
-                        dst_epsg: 4326,
-                        out_w: 2,
-                        out_h: 2,
-                        poly_mask: None,
-                        opts: &opts,
-                        spec: &spec,
-                        fmt: OutputFormat::RawF32,
-                    },
-                )
-                .await
-                .unwrap();
-            let (gpu_tif, gpu_path) =
-                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-                    &crate::zarr::ZarrCoordsRenderParams {
-                        gpu: Some(&gpu),
-                        stats: None,
-                        caches: &caches,
-                        store_url: &format!("mem://{dtype}"),
-                        validator: "v1",
-                        store: &store,
-                        sel_var: &sel_var,
-                        geo: &geo,
-                        selection: &selection,
-                        dst_crs: &dst_crs,
-                        dst_bounds,
-                        dst_epsg: 4326,
-                        out_w: 2,
-                        out_h: 2,
-                        poly_mask: None,
-                        opts: &opts,
-                        spec: &spec,
-                        fmt: OutputFormat::RawF32,
-                    },
-                )
-                .await
-                .unwrap();
+            let target = crate::zarr::render::ZarrCoordsTarget {
+                geo: &geo,
+                selection: &selection,
+                dst_crs: &dst_crs,
+                dst_bounds,
+                dst_epsg: 4326,
+                out_w: 2,
+                out_h: 2,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt: OutputFormat::RawF32,
+            };
+            let (cpu_tif, cpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, None, None, &store_url, "v1"),
+                &target,
+                &caps,
+            )
+            .await
+            .unwrap();
+            let (gpu_tif, gpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, Some(&gpu), None, &store_url, "v1"),
+                &target,
+                &caps,
+            )
+            .await
+            .unwrap();
 
             assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
             assert_eq!(gpu_path, crate::plan::RenderPath::Gpu);
@@ -1438,31 +1418,33 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
         ..crate::zarr::ZarrRenderOpts::default()
     };
 
+    let caps = cogzilla_zarr::ZarrCaps::from_env();
+    let ctx = crate::zarr::ctx::ZarrExecCtx::new(
+        crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sel_var),
+        Some(&gpu),
+        None,
+        "mem://device-lost-1183",
+        "v1",
+    );
+    let target = crate::zarr::render::ZarrCoordsTarget {
+        geo: &geo,
+        selection: &selection,
+        dst_crs: &dst_crs,
+        dst_bounds,
+        dst_epsg: 4326,
+        out_w: 2,
+        out_h: 2,
+        poly_mask: None,
+        opts: &opts,
+        spec: &spec,
+        fmt: OutputFormat::RawF32,
+    };
+
     // 1. Healthy GPU path succeeds on GPU.
-    let (gpu_bytes, healthy_path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-        &crate::zarr::ZarrCoordsRenderParams {
-            gpu: Some(&gpu),
-            stats: None,
-            caches: &caches,
-            store_url: "mem://device-lost-1183",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt: OutputFormat::RawF32,
-        },
-    )
-    .await
-    .unwrap();
+    let (gpu_bytes, healthy_path) =
+        crate::zarr::render::render_zarr_coords_with_ctx(ctx, &target, &caps)
+            .await
+            .unwrap();
     assert_eq!(healthy_path, crate::plan::RenderPath::Gpu);
     assert!(gpu.is_healthy());
 
@@ -1476,30 +1458,9 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
 
     // 3. Subsequent render with the dead GpuBackend must fall back to CPU cleanly and match.
     let (fallback_bytes, fallback_path) =
-        crate::zarr::render::render_zarr_coords_to_bytes_with_path(
-            &crate::zarr::ZarrCoordsRenderParams {
-                gpu: Some(&gpu),
-                stats: None,
-                caches: &caches,
-                store_url: "mem://device-lost-1183",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
-                geo: &geo,
-                selection: &selection,
-                dst_crs: &dst_crs,
-                dst_bounds,
-                dst_epsg: 4326,
-                out_w: 2,
-                out_h: 2,
-                poly_mask: None,
-                opts: &opts,
-                spec: &spec,
-                fmt: OutputFormat::RawF32,
-            },
-        )
-        .await
-        .unwrap();
+        crate::zarr::render::render_zarr_coords_with_ctx(ctx, &target, &caps)
+            .await
+            .unwrap();
     assert_eq!(
         fallback_path,
         crate::plan::RenderPath::FusedCpu,
