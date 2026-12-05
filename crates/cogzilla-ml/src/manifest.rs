@@ -229,6 +229,28 @@ fn validate_manifest_patch(p: &ManifestPatch, row_idx: usize) -> Result<(), MlEr
 /// Cap initial pre-allocation from untrusted Parquet footer `num_rows`.
 const MAX_INITIAL_MANIFEST_RESERVE: usize = 1_000_000;
 
+fn req_pos_int<T: TryFrom<i64> + PartialOrd + Default>(
+    raw: Option<i64>,
+    rg_idx: usize,
+    row: usize,
+    patch_id: &str,
+    field: &str,
+) -> Result<T, MlError> {
+    let val = raw.ok_or_else(|| {
+        MlError::InvalidArgument(format!(
+            "manifest parquet row group {rg_idx} row {row} ({patch_id:?}) missing '{field}'"
+        ))
+    })?;
+    T::try_from(val)
+        .ok()
+        .filter(|v| *v > T::default())
+        .ok_or_else(|| {
+            MlError::InvalidArgument(format!(
+                "manifest parquet row group {rg_idx} row {row} ({patch_id:?}) has invalid {field} {val}"
+            ))
+        })
+}
+
 /// Decode a GeoParquet v1.1 manifest produced by [`encode_manifest_geoparquet`].
 pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, MlError> {
     let fsize = bytes.len() as u64;
@@ -253,26 +275,16 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
             "manifest parquet requests {initial_cap} rows which exceeds available memory"
         ))
     })?;
-    let leaf_pid = meta
-        .leaf_by_path(&["patch_id"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'patch_id'".into()))?
-        .leaf_index;
-    let leaf_epsg = meta
-        .leaf_by_path(&["epsg"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'epsg'".into()))?
-        .leaf_index;
-    let leaf_affine = meta
-        .leaf_by_path(&["affine"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'affine'".into()))?
-        .leaf_index;
-    let leaf_w = meta
-        .leaf_by_path(&["width"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'width'".into()))?
-        .leaf_index;
-    let leaf_h = meta
-        .leaf_by_path(&["height"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'height'".into()))?
-        .leaf_index;
+    let req_leaf = |name: &str| {
+        meta.leaf_by_path(&[name])
+            .map(|l| l.leaf_index)
+            .ok_or_else(|| MlError::InvalidArgument(format!("manifest parquet missing '{name}'")))
+    };
+    let leaf_pid = req_leaf("patch_id")?;
+    let leaf_epsg = req_leaf("epsg")?;
+    let leaf_affine = req_leaf("affine")?;
+    let leaf_w = req_leaf("width")?;
+    let leaf_h = req_leaf("height")?;
     let leaf_xmin = meta.leaf_by_path(&["bbox", "xmin"]).map(|l| l.leaf_index);
     let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]).map(|l| l.leaf_index);
     let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]).map(|l| l.leaf_index);
@@ -282,16 +294,9 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
 
     let mut want_leaves = vec![leaf_pid, leaf_epsg, leaf_affine, leaf_w, leaf_h];
     want_leaves.extend(
-        [
-            leaf_xmin,
-            leaf_ymin,
-            leaf_xmax,
-            leaf_ymax,
-            leaf_scenes,
-            leaf_ts,
-        ]
-        .into_iter()
-        .flatten(),
+        [leaf_xmin, leaf_ymin, leaf_xmax, leaf_ymax, leaf_scenes, leaf_ts]
+            .into_iter()
+            .flatten(),
     );
 
     for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
@@ -304,47 +309,36 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
             }
         }
         let mut cols = decode_row_group_leaves_from_slice(&meta, rg_idx, bytes, &want_leaves)?;
-        let take_req = |li: usize,
-                        map: &mut std::collections::HashMap<
-                            usize,
-                            cogzilla_tiler::parquet::DecodedColumn,
-                        >|
-         -> Result<cogzilla_tiler::parquet::DecodedColumn, MlError> {
-            map.remove(&li)
+        let mut take_req = |li: usize| {
+            cols.remove(&li)
                 .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))
         };
 
-        let pids = take_req(leaf_pid, &mut cols)?.into_flat_strings()?;
-        let epsgs = take_req(leaf_epsg, &mut cols)?.into_flat_i64()?;
-        let affines = take_req(leaf_affine, &mut cols)?.into_flat_strings()?;
-        let widths = take_req(leaf_w, &mut cols)?.into_flat_i64()?;
-        let heights = take_req(leaf_h, &mut cols)?.into_flat_i64()?;
+        let pids = take_req(leaf_pid)?.into_flat_strings()?;
+        let epsgs = take_req(leaf_epsg)?.into_flat_i64()?;
+        let affines = take_req(leaf_affine)?.into_flat_strings()?;
+        let widths = take_req(leaf_w)?.into_flat_i64()?;
+        let heights = take_req(leaf_h)?.into_flat_i64()?;
         let n_rows = pids.len();
 
-        let xmins = match leaf_xmin.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); n_rows],
+        let mut opt_f64 = |li: Option<usize>| -> Result<Vec<Option<f64>>, MlError> {
+            match li.and_then(|i| cols.remove(&i)) {
+                Some(dc) => Ok(dc.into_flat_f64()?),
+                None => Ok(vec![Some(0.0); n_rows]),
+            }
         };
-        let ymins = match leaf_ymin.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); n_rows],
+        let xmins = opt_f64(leaf_xmin)?;
+        let ymins = opt_f64(leaf_ymin)?;
+        let xmaxs = opt_f64(leaf_xmax)?;
+        let ymaxs = opt_f64(leaf_ymax)?;
+        let mut opt_str = |li: Option<usize>| -> Result<Vec<Option<String>>, MlError> {
+            match li.and_then(|i| cols.remove(&i)) {
+                Some(dc) => Ok(dc.into_flat_strings()?),
+                None => Ok(vec![None; n_rows]),
+            }
         };
-        let xmaxs = match leaf_xmax.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); n_rows],
-        };
-        let ymaxs = match leaf_ymax.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); n_rows],
-        };
-        let scenes = match leaf_scenes.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; n_rows],
-        };
-        let timestamps = match leaf_ts.and_then(|li| cols.remove(&li)) {
-            Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; n_rows],
-        };
+        let scenes = opt_str(leaf_scenes)?;
+        let timestamps = opt_str(leaf_ts)?;
 
         for (col_name, len) in [
             ("epsg", epsgs.len()),
@@ -377,19 +371,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
                     "manifest parquet row group {rg_idx} row {i} missing 'patch_id'"
                 ))
             })?;
-            let epsg_raw = epsgs[i].ok_or_else(|| {
-                MlError::InvalidArgument(format!(
-                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'epsg'"
-                ))
-            })?;
-            let epsg = u16::try_from(epsg_raw)
-                .ok()
-                .filter(|&e| e > 0)
-                .ok_or_else(|| {
-                    MlError::InvalidArgument(format!(
-                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid epsg {epsg_raw}"
-                    ))
-                })?;
+            let epsg: u16 = req_pos_int(epsgs[i], rg_idx, i, &patch_id, "epsg")?;
             let affine_str = affines[i].as_deref().ok_or_else(|| {
                 MlError::InvalidArgument(format!(
                     "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'affine'"
@@ -400,32 +382,8 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
                     "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) invalid 'affine': {e}"
                 ))
             })?;
-            let width_raw = widths[i].ok_or_else(|| {
-                MlError::InvalidArgument(format!(
-                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'width'"
-                ))
-            })?;
-            let width = u32::try_from(width_raw)
-                .ok()
-                .filter(|&w| w > 0)
-                .ok_or_else(|| {
-                    MlError::InvalidArgument(format!(
-                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid width {width_raw}"
-                    ))
-                })?;
-            let height_raw = heights[i].ok_or_else(|| {
-                MlError::InvalidArgument(format!(
-                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'height'"
-                ))
-            })?;
-            let height = u32::try_from(height_raw)
-                .ok()
-                .filter(|&h| h > 0)
-                .ok_or_else(|| {
-                    MlError::InvalidArgument(format!(
-                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid height {height_raw}"
-                    ))
-                })?;
+            let width: u32 = req_pos_int(widths[i], rg_idx, i, &patch_id, "width")?;
+            let height: u32 = req_pos_int(heights[i], rg_idx, i, &patch_id, "height")?;
             let bbox = [
                 xmins[i].unwrap_or(0.0),
                 ymins[i].unwrap_or(0.0),
