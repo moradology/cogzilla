@@ -4,7 +4,7 @@
 
 mod asset;
 pub mod cache;
-mod ctx;
+pub(crate) mod ctx;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod grid_coords;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
@@ -154,15 +154,13 @@ pub use self::ops::{
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::render::{
-    ResolvedTemporalAxis, ZarrCoordsRenderParams, ZarrExactInt64EncodeParams, ZarrF64EncodeParams,
-    ZarrGpuRenderParams, ZarrNonSpatialSliceParams, ZarrRectScalarParams, ZarrSelectionParams,
-    ZarrWindowReadParams, configure_band_source, coord_range_hint, effective_zarr_nodata,
-    encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy,
+    ResolvedTemporalAxis, ZarrExactInt64EncodeParams, ZarrF64EncodeParams, ZarrGpuRenderParams,
+    ZarrNonSpatialSliceParams, ZarrSelectionParams, configure_band_source, coord_range_hint,
+    effective_zarr_nodata, encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy,
     encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
     f32_plane_to_le_bytes, find_coord_meta, make_zarr_multiband_key, make_zarr_slab_key,
-    read_zarr_window, render_zarr_rect_scalar_plane, resolve_non_spatial_slices_parts,
-    resolve_temporal_axis_and_slices, resolve_zarr_selection, resolve_zarr_tif_dtype,
-    try_render_zarr_gpu, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
+    resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices, resolve_zarr_selection,
+    resolve_zarr_tif_dtype, try_render_zarr_gpu, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 #[doc(hidden)]
 pub use self::render_encode::encode_zarr_plane_raw_f32;
@@ -178,9 +176,7 @@ pub use self::store_open::{
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::tile::{
-    ZarrPointQueryParams, ZarrTileRenderParams, ZarrWholeStatsParams,
-    compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
-    parse_dims_ext, split_bbox_ext,
+    compute_contour_grid_dims, compute_preview_dims, parse_dims_ext, split_bbox_ext,
 };
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
@@ -199,14 +195,11 @@ pub use self::timeseries_exec::{
 };
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
-pub use self::zonal::{
-    PreparedZarrZone, ZarrAssetMaskStatsParams, ZarrMaskStatsParams, ZoneChunkPixel, ZoneChunkSlot,
-    compute_zarr_mask_stats, compute_zarr_mask_stats_for_asset,
-};
+pub use self::zonal::{PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot};
 
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
-pub(crate) use self::render::{ZarrCoordsRenderParams, effective_zarr_nodata};
+pub(crate) use self::render::effective_zarr_nodata;
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
 pub(crate) use self::render_encode::window_blocks_as_band_source;

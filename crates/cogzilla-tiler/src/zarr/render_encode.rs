@@ -230,7 +230,7 @@ pub fn window_blocks_as_band_source<'a>(
 /// Wrap decoded Zarr window blocks in a [`BandSource`] with CF scale/offset configured.
 ///
 /// Nodata masking (including any request-level `nodata` override) is applied at the Zarr chunk
-/// decode boundary by [`read_zarr_window`](super::selection::read_zarr_window), so `BandSource`
+/// decode boundary by `ZarrVarCtx::read_window`, so `BandSource`
 /// does not re-mask post-decode (#1250).
 pub fn configure_band_source<'a>(
     wb: &'a ZarrWindowBlocks,

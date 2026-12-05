@@ -55,18 +55,6 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         }
     }
 
-    /// Rebind the selected variable (e.g. after switching to another multiscale level) using a
-    /// shorter reborrow lifetime `'b` without re-packing `store` or `caches`.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn with_var<'b>(&'b self, sel_var: &'b SelectedVariable<'b>) -> ZarrVarCtx<'b, Z> {
-        ZarrVarCtx {
-            store: self.store,
-            caches: self.caches,
-            sel_var,
-        }
-    }
-
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
     /// record decoded/cached chunk metrics in [`ZarrCaches`].
     #[allow(clippy::too_many_arguments)]
@@ -171,21 +159,6 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
         }
     }
 
-    /// Rebind the selected variable (e.g. after switching to another multiscale level) using a
-    /// shorter reborrow lifetime `'b` without re-packing store, caches, GPU, stats, URL, or
-    /// validator.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn with_var<'b>(&'b self, sel_var: &'b SelectedVariable<'b>) -> ZarrExecCtx<'b, Z> {
-        ZarrExecCtx {
-            var: self.var.with_var(sel_var),
-            gpu: self.gpu,
-            stats: self.stats,
-            store_url: self.store_url,
-            validator: self.validator,
-        }
-    }
-
     #[inline]
     pub(crate) fn temporal_gpu(&self) -> Option<&'a dyn TemporalCubeGpu> {
         self.gpu.and_then(GpuBackend::temporal_cube_gpu)
@@ -226,77 +199,19 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_zarr::{ArrangedDims, ArrayMeta, BoxFuture};
+    use cogzilla_zarr::BoxFuture;
 
-    /// Non-`Copy`, non-`Clone` `ZarrStore` to prove `ZarrVarCtx` / `ZarrExecCtx` are `Copy`
-    /// without imposing `Z: Copy` or `Z: Clone` bounds.
     struct NonCopyStore;
-
     impl ZarrStore for NonCopyStore {
         fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             Box::pin(async { Ok(None) })
         }
     }
 
-    fn dummy_meta() -> ArrayMeta {
-        ArrayMeta::from_v3(
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [4, 4],
-                "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN",
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
-            }"#,
-        )
-        .unwrap()
-    }
-
-    fn dummy_sel<'a>(name: &str, prefix: &str, meta: &'a ArrayMeta) -> SelectedVariable<'a> {
-        SelectedVariable {
-            name: name.to_string(),
-            store_prefix: prefix.to_string(),
-            meta,
-            dims: ArrangedDims {
-                rank: 2,
-                x_axis: 1,
-                y_axis: 0,
-                x_name: Some("x".to_string()),
-                y_name: Some("y".to_string()),
-                non_spatial: Vec::new(),
-            },
-            valid_min: None,
-            valid_max: None,
-        }
-    }
-
     #[test]
-    fn ctx_is_copy_for_non_copy_store_and_supports_shorter_reborrow_with_var() {
-        let store = NonCopyStore;
-        let caches = ZarrCaches::new();
-        let meta_lvl0 = dummy_meta();
-        let sel_lvl0 = dummy_sel("temp", "0/temp", &meta_lvl0);
-
-        let var_ctx = ZarrVarCtx::new(&store, &caches, &sel_lvl0);
-        let var_copy = var_ctx;
-        let exec_ctx = ZarrExecCtx::new(var_copy, None, None, "file:///x.zarr", "icechunk:abc");
-        let exec_copy = exec_ctx;
-        assert!(format!("{var_copy:?}").contains("ZarrVarCtx"));
-        assert!(format!("{exec_copy:?}").contains("ZarrExecCtx"));
-        assert_eq!(exec_copy.var.sel_var.store_prefix, "0/temp");
-
-        // Shorter-lived replacement multiscale level
-        {
-            let meta_lvl1 = dummy_meta();
-            let sel_lvl1 = dummy_sel("temp", "1/temp", &meta_lvl1);
-            let rebound = exec_copy.with_var(&sel_lvl1);
-            assert_eq!(rebound.var.sel_var.store_prefix, "1/temp");
-            assert_eq!(rebound.store_url, "file:///x.zarr");
-            assert_eq!(rebound.validator, "icechunk:abc");
-        }
-        // Original context remains valid after shorter reborrow ends
-        assert_eq!(exec_ctx.var.sel_var.store_prefix, "0/temp");
+    fn ctx_types_are_copy_without_store_copy() {
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<ZarrVarCtx<'_, NonCopyStore>>();
+        assert_copy::<ZarrExecCtx<'_, NonCopyStore>>();
     }
 }

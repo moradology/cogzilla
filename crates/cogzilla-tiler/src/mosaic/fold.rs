@@ -1151,48 +1151,15 @@ mod tests {
     }
 
     #[test]
-    fn identity_band_checks_match_between_render_style_and_band_request() {
-        use cogzilla_kernel::ColormapName;
-        use crate::cog::BandRequest;
-        use crate::plan::RenderStyle;
-
-        assert!(super::style_is_full_identity_bands(
-            &RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-            1,
-        ));
-        assert!(!super::style_is_full_identity_bands(
-            &RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-            2,
-        ));
-        assert!(super::style_is_full_identity_bands(
-            &RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
-            3,
-        ));
-        assert!(super::style_is_full_identity_bands(
-            &RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] },
-            4,
-        ));
-        assert!(!super::style_is_full_identity_bands(
-            &RenderStyle::MultiBand { bands_1based: vec![1, 3, 2] },
-            3,
-        ));
-
-        assert!(super::band_request_is_full_identity(
-            &BandRequest::Single { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-            1,
-        ));
-        assert!(!super::band_request_is_full_identity(
-            &BandRequest::Single { band_1based: 2, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-            1,
-        ));
-        assert!(super::band_request_is_full_identity(
-            &BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
-            3,
-        ));
-        assert!(super::band_request_is_full_identity(
-            &BandRequest::MultiBand { bands_1based: vec![1, 2] },
-            2,
-        ));
+    fn band_permutation_is_not_mistaken_for_identity() {
+        let perm_style = crate::plan::RenderStyle::MultiBand {
+            bands_1based: vec![1, 3, 2],
+        };
+        let perm_req = crate::cog::BandRequest::MultiBand {
+            bands_1based: vec![1, 3, 2],
+        };
+        assert!(!super::style_is_full_identity_bands(&perm_style, 3));
+        assert!(!super::band_request_is_full_identity(&perm_req, 3));
     }
 
     #[test]

@@ -1222,14 +1222,15 @@ mod tests {
 
         #[cfg(feature = "zarr")]
         {
-            // Route 6: zarr::zonal::compute_zarr_mask_stats on identical 16x16 WGS84 grid & pixel values.
+            // Route 6: zarr::zonal::compute_zarr_mask_stats_bands_with_ctx on identical 16x16 WGS84 grid & pixel values.
             use cogzilla_raster::Affine2D;
             use cogzilla_zarr::{
                 ArrangedDims, ArrayMeta, MemoryStore, SelectedVariable, ZarrCrs, ZarrGeo, ZarrGrid,
             };
             use crate::zarr::cache::ZarrCaches;
+            use crate::zarr::ctx::ZarrVarCtx;
             use crate::zarr::render::ZarrBandSelection;
-            use crate::zarr::zonal::{ZarrMaskStatsParams, compute_zarr_mask_stats};
+            use crate::zarr::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
             let mut zstore = MemoryStore::new();
             let raw_bytes: Vec<u8> = pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1288,22 +1289,26 @@ mod tests {
             };
             let caches = ZarrCaches::new();
             let selection = ZarrBandSelection::Single(Vec::new());
-            let r_zarr = compute_zarr_mask_stats(&ZarrMaskStatsParams {
-                gpu_backend: None,
-                stats: None,
-                caches: &caches,
-                store: &zstore,
-                sel_var: &sel_var,
-                geo: &geo,
-                selection: &selection,
-                mask: &pm,
-                area_weighted: stats_opts.area_weighted,
-                unscale: false,
-                nodata: None,
-                opts: &stats_opts,
-                empty_if_outside: false,
-                temporal_gpu: None,
-            })
+            let single = [("b1".to_string(), selection)];
+            let caps = cogzilla_zarr::ZarrCaps::from_env();
+            let r_zarr = compute_zarr_mask_stats_bands_with_ctx(
+                ZarrVarCtx::new(&zstore, &caches, &sel_var),
+                &ZarrMaskStatsRequest {
+                    gpu_backend: None,
+                    stats: None,
+                    geo: &geo,
+                    mask: &pm,
+                    area_weighted: stats_opts.area_weighted,
+                    unscale: false,
+                    nodata: None,
+                    opts: &stats_opts,
+                    empty_if_outside: false,
+                    temporal_gpu: None,
+                },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap();
             routes.push(("zarr_zonal", r_zarr));

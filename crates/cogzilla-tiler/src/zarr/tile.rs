@@ -8,18 +8,16 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::ComplexMode;
-use cogzilla_zarr::{SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
+use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::histogram::HistDtype;
 use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
 use serde_json::Value;
 
 use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
-use crate::engine_stats::EngineStats;
-use crate::gpu::{BboxCoordSource, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
+use crate::gpu::{BboxCoordSource, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
 use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
-use crate::zarr::cache::ZarrCaches;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
@@ -27,40 +25,6 @@ use crate::zarr::render::{
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
     resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
-
-/// Parameters for [`render_zarr_tile_raster_bytes_with_path`].
-pub struct ZarrTileRenderParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store_url: &'a str,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub tms_id: &'a str,
-    pub tms_epsg: u16,
-    pub coord: TileCoord,
-    pub dst_crs: &'a CrsModel,
-    pub tile_bounds: [f64; 4],
-    pub tile_size: u32,
-    pub out_dim: u32,
-    pub buffer: f32,
-    pub opts: &'a ZarrRenderOpts,
-    pub spec: &'a ZarrRenderSpec,
-    pub fmt: OutputFormat,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrTileRenderParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrTileRenderParams")
-            .field("store_url", &self.store_url)
-            .field("tms_id", &self.tms_id)
-            .field("coord", &self.coord)
-            .finish_non_exhaustive()
-    }
-}
 
 pub(crate) struct ZarrTileTarget<'a> {
     pub geo: &'a ZarrGeo,
@@ -76,48 +40,6 @@ pub(crate) struct ZarrTileTarget<'a> {
     pub opts: &'a ZarrRenderOpts,
     pub spec: &'a ZarrRenderSpec,
     pub fmt: OutputFormat,
-}
-
-/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
-/// and falling back to general rendering otherwise, returning both encoded bytes and [`RenderPath`].
-pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
-    params: &ZarrTileRenderParams<'_, Z>,
-) -> Result<(Bytes, RenderPath), ZarrError> {
-    let caps = ZarrCaps::from_env();
-    render_zarr_tile_raster_bytes_with_path_and_caps(params, &caps).await
-}
-
-pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStore>(
-    params: &ZarrTileRenderParams<'_, Z>,
-    caps: &ZarrCaps,
-) -> Result<(Bytes, RenderPath), ZarrError> {
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(params.store, params.caches, params.sel_var),
-        params.gpu,
-        params.stats,
-        params.store_url,
-        params.validator,
-    );
-    render_zarr_tile_with_ctx(
-        ctx,
-        &ZarrTileTarget {
-            geo: params.geo,
-            selection: params.selection,
-            tms_id: params.tms_id,
-            tms_epsg: params.tms_epsg,
-            coord: params.coord,
-            dst_crs: params.dst_crs,
-            tile_bounds: params.tile_bounds,
-            tile_size: params.tile_size,
-            out_dim: params.out_dim,
-            buffer: params.buffer,
-            opts: params.opts,
-            spec: params.spec,
-            fmt: params.fmt,
-        },
-        caps,
-    )
-    .await
 }
 
 pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
@@ -343,31 +265,6 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     Ok((bytes, path))
 }
 
-/// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
-/// Parameters for [`query_zarr_point_result`].
-pub struct ZarrPointQueryParams<'a, Z: ZarrStore> {
-    pub caches: &'a ZarrCaches,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub px: f64,
-    pub py: f64,
-    pub coord_crs: Option<u16>,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub complex_mode: Option<ComplexMode>,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrPointQueryParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrPointQueryParams")
-            .field("px", &self.px)
-            .field("py", &self.py)
-            .finish_non_exhaustive()
-    }
-}
-
 pub(crate) struct ZarrPointTarget {
     pub px: f64,
     pub py: f64,
@@ -375,32 +272,6 @@ pub(crate) struct ZarrPointTarget {
     pub unscale: bool,
     pub nodata: Option<f64>,
     pub complex_mode: Option<ComplexMode>,
-}
-
-/// Sample a single `(px, py)` coordinate across one or more `(band_name, selection)` slices
-/// and optionally evaluate a pointwise expression, returning a typed [`PointResult`].
-pub async fn query_zarr_point_bands_result<Z: ZarrStore>(
-    params: &ZarrPointQueryParams<'_, Z>,
-    bands: &[(String, ZarrBandSelection)],
-    expression: Option<&str>,
-) -> Result<PointResult, ZarrError> {
-    let caps = ZarrCaps::from_env();
-    query_zarr_point_bands_with_ctx(
-        ZarrVarCtx::new(params.store, params.caches, params.sel_var),
-        params.geo,
-        &ZarrPointTarget {
-            px: params.px,
-            py: params.py,
-            coord_crs: params.coord_crs,
-            unscale: params.unscale,
-            nodata: params.nodata,
-            complex_mode: params.complex_mode,
-        },
-        &caps,
-        bands,
-        expression,
-    )
-    .await
 }
 
 pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
@@ -542,14 +413,6 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     })
 }
 
-/// returning a typed [`PointResult`].
-pub async fn query_zarr_point_result<Z: ZarrStore>(
-    params: &ZarrPointQueryParams<'_, Z>,
-) -> Result<PointResult, ZarrError> {
-    let single = [("b1".to_string(), params.selection.clone())];
-    query_zarr_point_bands_result(params, &single, None).await
-}
-
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,
 /// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048).
 pub fn compute_preview_dims(
@@ -622,56 +485,6 @@ pub fn compute_contour_grid_dims(
         }
     };
     Ok(dims)
-}
-
-/// Parameters for [`compute_zarr_whole_stats_json`].
-pub struct ZarrWholeStatsParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store_url: &'a str,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub selection: &'a ZarrBandSelection,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub opts: &'a StatsOptions,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrWholeStatsParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrWholeStatsParams")
-            .field("store_url", &self.store_url)
-            .field("unscale", &self.unscale)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for one or more Zarr
-/// band selections, optionally applying a pointwise `expression`.
-pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
-    params: &ZarrWholeStatsParams<'_, Z>,
-    bands: &[(String, ZarrBandSelection)],
-    expression: Option<&str>,
-) -> Result<Value, ZarrError> {
-    let caps = ZarrCaps::from_env();
-    compute_zarr_whole_stats_bands_with_ctx(
-        ZarrExecCtx::new(
-            ZarrVarCtx::new(params.store, params.caches, params.sel_var),
-            params.gpu,
-            params.stats,
-            params.store_url,
-            params.validator,
-        ),
-        params.unscale,
-        params.nodata,
-        params.opts,
-        &caps,
-        bands,
-        expression,
-    )
-    .await
 }
 
 pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
@@ -825,15 +638,6 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     Ok(Value::Object(out))
 }
 
-/// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for a Zarr variable,
-/// using the GPU reducer when available and beneficial.
-pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
-    params: &ZarrWholeStatsParams<'_, Z>,
-) -> Result<Value, ZarrError> {
-    let single = [("b1".to_string(), params.selection.clone())];
-    compute_zarr_whole_stats_bands_json(params, &single, None).await
-}
-
 /// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=2048`.
 pub fn parse_dims_ext(seg: &str) -> Result<((u32, u32), Option<&str>), ZarrError> {
     let (dims_part, ext) = seg
@@ -980,6 +784,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod async_tests {
         use super::*;
+        use crate::zarr::cache::ZarrCaches;
         use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset};
         use cogzilla_io::MemoryByteStore;
         use serde_json::json;
@@ -1173,14 +978,18 @@ mod tests {
             let spec = ZarrRenderSpec::default();
             let caps = ZarrCaps::default();
 
-            let base_params = ZarrTileRenderParams {
+            let exec_ctx = ZarrExecCtx {
+                var: ZarrVarCtx {
+                    caches: &asset.caches,
+                    store: &asset.store,
+                    sel_var: &sel_var,
+                },
                 gpu: None,
                 stats: None,
-                caches: &asset.caches,
                 store_url: &asset.store_url,
                 validator: &asset.validator,
-                store: &asset.store,
-                sel_var: &sel_var,
+            };
+            let base_target = ZarrTileTarget {
                 geo: &asset.geo,
                 selection: &selection,
                 tms_id: "WorldCRS84Quad",
@@ -1195,13 +1004,11 @@ mod tests {
                 spec: &spec,
                 fmt: OutputFormat::Png,
             };
-            assert!(format!("{base_params:?}").contains("WorldCRS84Quad"));
 
             // 1. Fast 256x256 PNG
-            let (png, path) =
-                render_zarr_tile_raster_bytes_with_path_and_caps(&base_params, &caps)
-                    .await
-                    .unwrap();
+            let (png, path) = render_zarr_tile_with_ctx(exec_ctx, &base_target, &caps)
+                .await
+                .unwrap();
             assert!(png.starts_with(b"\x89PNG"));
             assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
 
@@ -1210,50 +1017,46 @@ mod tests {
                 resample: ResampleMode::Nearest,
                 ..Default::default()
             };
-            let raw_params = ZarrTileRenderParams {
+            let raw_target = ZarrTileTarget {
                 opts: &raw_opts,
                 fmt: OutputFormat::RawF32,
-                ..base_params
+                ..base_target
             };
-            let (tif, _) =
-                render_zarr_tile_raster_bytes_with_path_and_caps(&raw_params, &caps)
-                    .await
-                    .unwrap();
+            let (tif, _) = render_zarr_tile_with_ctx(exec_ctx, &raw_target, &caps)
+                .await
+                .unwrap();
             assert!(tif.starts_with(b"II*\0") || tif.starts_with(b"MM\0*"));
 
             // 3. Fast 256x256 Npy -> NumPy array
-            let npy_params = ZarrTileRenderParams {
+            let npy_target = ZarrTileTarget {
                 opts: &raw_opts,
                 fmt: OutputFormat::Npy,
-                ..base_params
+                ..base_target
             };
-            let (npy, _) =
-                render_zarr_tile_raster_bytes_with_path_and_caps(&npy_params, &caps)
-                    .await
-                    .unwrap();
+            let (npy, _) = render_zarr_tile_with_ctx(exec_ctx, &npy_target, &caps)
+                .await
+                .unwrap();
             assert!(npy.starts_with(b"\x93NUMPY"));
 
             // 4. General fallback path (non-256 dimensions)
-            let general_params = ZarrTileRenderParams {
+            let general_target = ZarrTileTarget {
                 tile_size: 64,
                 out_dim: 64,
-                ..base_params
+                ..base_target
             };
-            let (small_png, _) =
-                render_zarr_tile_raster_bytes_with_path_and_caps(&general_params, &caps)
-                    .await
-                    .unwrap();
+            let (small_png, _) = render_zarr_tile_with_ctx(exec_ctx, &general_target, &caps)
+                .await
+                .unwrap();
             assert!(small_png.starts_with(b"\x89PNG"));
 
             // 5. Tile outside dataset bounds returns NotFound
-            let oob_params = ZarrTileRenderParams {
+            let oob_target = ZarrTileTarget {
                 tile_bounds: [50.0, 50.0, 54.0, 54.0],
-                ..base_params
+                ..base_target
             };
-            let oob_err =
-                render_zarr_tile_raster_bytes_with_path_and_caps(&oob_params, &caps)
-                    .await
-                    .unwrap_err();
+            let oob_err = render_zarr_tile_with_ctx(exec_ctx, &oob_target, &caps)
+                .await
+                .unwrap_err();
             assert!(matches!(oob_err, ZarrError::NotFound { .. }));
         }
 
@@ -1267,6 +1070,17 @@ mod tests {
             let selection = ZarrBandSelection::Single(asset.pinned.clone());
             let spec = ZarrRenderSpec::default();
             let caps = ZarrCaps::default();
+            let exec_ctx = ZarrExecCtx {
+                var: ZarrVarCtx {
+                    caches: &asset.caches,
+                    store: &asset.store,
+                    sel_var: &sel_var,
+                },
+                gpu: None,
+                stats: None,
+                store_url: &asset.store_url,
+                validator: &asset.validator,
+            };
 
             for mode in [None, Some(ComplexMode::Phase)] {
                 let opts = ZarrRenderOpts {
@@ -1274,14 +1088,7 @@ mod tests {
                     resample: ResampleMode::Nearest,
                     ..Default::default()
                 };
-                let params = ZarrTileRenderParams {
-                    gpu: None,
-                    stats: None,
-                    caches: &asset.caches,
-                    store_url: &asset.store_url,
-                    validator: &asset.validator,
-                    store: &asset.store,
-                    sel_var: &sel_var,
+                let target = ZarrTileTarget {
                     geo: &asset.geo,
                     selection: &selection,
                     tms_id: "WorldCRS84Quad",
@@ -1296,10 +1103,9 @@ mod tests {
                     spec: &spec,
                     fmt: OutputFormat::Png,
                 };
-                let (png, _) =
-                    render_zarr_tile_raster_bytes_with_path_and_caps(&params, &caps)
-                        .await
-                        .unwrap();
+                let (png, _) = render_zarr_tile_with_ctx(exec_ctx, &target, &caps)
+                    .await
+                    .unwrap();
                 assert!(png.starts_with(b"\x89PNG"));
             }
         }
@@ -1311,15 +1117,16 @@ mod tests {
             insert_v2_2d_f32_store(&mem, uri, true);
             let asset = open_test_asset(&mem, uri, "temp").await;
             let sel_var = asset.selected_variable();
-            let selection = ZarrBandSelection::Single(asset.pinned.clone());
-
-            // 1. Raw WGS84 point at top-left cell (0.5, 3.5) => value 10.0.
-            let params = ZarrPointQueryParams {
+            let single = [("b1".to_string(), ZarrBandSelection::Single(asset.pinned.clone()))];
+            let var_ctx = ZarrVarCtx {
                 caches: &asset.caches,
                 store: &asset.store,
                 sel_var: &sel_var,
-                geo: &asset.geo,
-                selection: &selection,
+            };
+            let caps = ZarrCaps::default();
+
+            // 1. Raw WGS84 point at top-left cell (0.5, 3.5) => value 10.0.
+            let target = ZarrPointTarget {
                 px: 0.5,
                 py: 3.5,
                 coord_crs: None,
@@ -1327,16 +1134,21 @@ mod tests {
                 nodata: None,
                 complex_mode: None,
             };
-            assert!(format!("{params:?}").contains("ZarrPointQueryParams"));
-            let pt = query_zarr_point_result(&params).await.unwrap();
+            let pt = query_zarr_point_bands_with_ctx(var_ctx, &asset.geo, &target, &caps, &single, None)
+                .await
+                .unwrap();
             assert_eq!(pt.band_names, vec!["b1"]);
             assert!((pt.values[0].unwrap() - 10.0).abs() < 1e-4);
 
             // 2. Unscaled point: 10.0 * 0.5 + 100.0 = 105.0.
-            let scaled_pt = query_zarr_point_result(&ZarrPointQueryParams {
-                unscale: true,
-                ..params
-            })
+            let scaled_pt = query_zarr_point_bands_with_ctx(
+                var_ctx,
+                &asset.geo,
+                &ZarrPointTarget { unscale: true, ..target },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap();
             assert!((scaled_pt.values[0].unwrap() - 105.0).abs() < 1e-4);
@@ -1345,40 +1157,68 @@ mod tests {
             let (mx, my) = CrsModel::from_epsg(3857)
                 .unwrap()
                 .from_lonlat_deg(0.5, 3.5);
-            let proj_pt = query_zarr_point_result(&ZarrPointQueryParams {
-                px: mx,
-                py: my,
-                coord_crs: Some(3857),
-                ..params
-            })
+            let proj_pt = query_zarr_point_bands_with_ctx(
+                var_ctx,
+                &asset.geo,
+                &ZarrPointTarget {
+                    px: mx,
+                    py: my,
+                    coord_crs: Some(3857),
+                    ..target
+                },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap();
             assert!((proj_pt.values[0].unwrap() - 10.0).abs() < 1e-4);
 
             // 4. Unsupported coord_crs returns UnsupportedCrs.
-            let bad_crs = query_zarr_point_result(&ZarrPointQueryParams {
-                coord_crs: Some(9999),
-                ..params
-            })
+            let bad_crs = query_zarr_point_bands_with_ctx(
+                var_ctx,
+                &asset.geo,
+                &ZarrPointTarget {
+                    coord_crs: Some(9999),
+                    ..target
+                },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap_err();
             assert!(matches!(bad_crs, ZarrError::UnsupportedCrs { .. }));
 
             // 5. Out-of-bounds point and non-finite longitude return NotFound.
-            let oob = query_zarr_point_result(&ZarrPointQueryParams {
-                px: 50.0,
-                py: 50.0,
-                ..params
-            })
+            let oob = query_zarr_point_bands_with_ctx(
+                var_ctx,
+                &asset.geo,
+                &ZarrPointTarget {
+                    px: 50.0,
+                    py: 50.0,
+                    ..target
+                },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap_err();
             assert!(matches!(oob, ZarrError::NotFound { .. }));
 
-            let bad_lon = query_zarr_point_result(&ZarrPointQueryParams {
-                px: f64::NAN,
-                py: 3.5,
-                ..params
-            })
+            let bad_lon = query_zarr_point_bands_with_ctx(
+                var_ctx,
+                &asset.geo,
+                &ZarrPointTarget {
+                    px: f64::NAN,
+                    py: 3.5,
+                    ..target
+                },
+                &caps,
+                &single,
+                None,
+            )
             .await
             .unwrap_err();
             assert!(matches!(bad_lon, ZarrError::NotFound { .. }));
@@ -1388,37 +1228,38 @@ mod tests {
             insert_v2_2d_complex64_store(&mem, c_uri);
             let c_asset = open_test_asset(&mem, c_uri, "slc").await;
             let c_var = c_asset.selected_variable();
-            let c_sel = ZarrBandSelection::Single(c_asset.pinned.clone());
-            let amp = query_zarr_point_result(&ZarrPointQueryParams {
+            let c_single = [("b1".to_string(), ZarrBandSelection::Single(c_asset.pinned.clone()))];
+            let c_ctx = ZarrVarCtx {
                 caches: &c_asset.caches,
                 store: &c_asset.store,
                 sel_var: &c_var,
-                geo: &c_asset.geo,
-                selection: &c_sel,
-                px: 0.5,
-                py: 3.5,
-                coord_crs: None,
-                unscale: false,
-                nodata: None,
-                complex_mode: Some(ComplexMode::Amplitude),
-            })
+            };
+            let amp = query_zarr_point_bands_with_ctx(
+                c_ctx,
+                &c_asset.geo,
+                &ZarrPointTarget {
+                    complex_mode: Some(ComplexMode::Amplitude),
+                    ..target
+                },
+                &caps,
+                &c_single,
+                None,
+            )
             .await
             .unwrap();
             assert!((amp.values[0].unwrap() - 5.0).abs() < 1e-4);
 
-            let phase = query_zarr_point_result(&ZarrPointQueryParams {
-                caches: &c_asset.caches,
-                store: &c_asset.store,
-                sel_var: &c_var,
-                geo: &c_asset.geo,
-                selection: &c_sel,
-                px: 0.5,
-                py: 3.5,
-                coord_crs: None,
-                unscale: false,
-                nodata: None,
-                complex_mode: Some(ComplexMode::Phase),
-            })
+            let phase = query_zarr_point_bands_with_ctx(
+                c_ctx,
+                &c_asset.geo,
+                &ZarrPointTarget {
+                    complex_mode: Some(ComplexMode::Phase),
+                    ..target
+                },
+                &caps,
+                &c_single,
+                None,
+            )
             .await
             .unwrap();
             assert!((phase.values[0].unwrap() - 4.0f64.atan2(3.0)).abs() < 1e-4);
@@ -1435,14 +1276,22 @@ mod tests {
                 ("t0".to_string(), ZarrBandSelection::Single(vec![(0, 0)])),
                 ("t1".to_string(), ZarrBandSelection::Single(vec![(0, 1)])),
             ];
-
-            // 1. Multi-band point query with expressions (including constant expression).
-            let pt_params = ZarrPointQueryParams {
+            let var_ctx_3d = ZarrVarCtx {
                 caches: &asset_3d.caches,
                 store: &asset_3d.store,
                 sel_var: &sel_var_3d,
-                geo: &asset_3d.geo,
-                selection: &bands[0].1,
+            };
+            let exec_ctx_3d = ZarrExecCtx {
+                var: var_ctx_3d,
+                gpu: None,
+                stats: None,
+                store_url: &asset_3d.store_url,
+                validator: &asset_3d.validator,
+            };
+            let caps = ZarrCaps::default();
+
+            // 1. Multi-band point query with expressions (including constant expression).
+            let pt_target = ZarrPointTarget {
                 px: 0.5,
                 py: 3.5,
                 coord_crs: None,
@@ -1450,46 +1299,63 @@ mod tests {
                 nodata: None,
                 complex_mode: None,
             };
-            let pt_raw = query_zarr_point_bands_result(&pt_params, &bands, None)
-                .await
-                .unwrap();
+            let pt_raw = query_zarr_point_bands_with_ctx(
+                var_ctx_3d,
+                &asset_3d.geo,
+                &pt_target,
+                &caps,
+                &bands,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(pt_raw.band_names, vec!["t0", "t1"]);
             assert!((pt_raw.values[0].unwrap() - 10.0).abs() < 1e-4);
             assert!((pt_raw.values[1].unwrap() - 30.0).abs() < 1e-4);
 
-            let pt_expr = query_zarr_point_bands_result(&pt_params, &bands, Some("b2 - b1; 42"))
-                .await
-                .unwrap();
+            let pt_expr = query_zarr_point_bands_with_ctx(
+                var_ctx_3d,
+                &asset_3d.geo,
+                &pt_target,
+                &caps,
+                &bands,
+                Some("b2 - b1; 42"),
+            )
+            .await
+            .unwrap();
             assert_eq!(pt_expr.band_names, vec!["b1", "b2"]);
             assert!((pt_expr.values[0].unwrap() - 20.0).abs() < 1e-4);
             assert!((pt_expr.values[1].unwrap() - 42.0).abs() < 1e-4);
 
             // 2. Whole-array stats on multi-band with expression.
             let stats_opts = StatsOptions::default();
-            let stats_params = ZarrWholeStatsParams {
-                gpu: None,
-                stats: None,
-                caches: &asset_3d.caches,
-                store_url: &asset_3d.store_url,
-                validator: &asset_3d.validator,
-                store: &asset_3d.store,
-                sel_var: &sel_var_3d,
-                selection: &bands[0].1,
-                unscale: false,
-                nodata: None,
-                opts: &stats_opts,
-            };
-            assert!(format!("{stats_params:?}").contains("ZarrWholeStatsParams"));
-
-            let expr_stats =
-                compute_zarr_whole_stats_bands_json(&stats_params, &bands, Some("b2 - b1; b1 + b2"))
-                    .await
-                    .unwrap();
+            let expr_stats = compute_zarr_whole_stats_bands_with_ctx(
+                exec_ctx_3d,
+                false,
+                None,
+                &stats_opts,
+                &caps,
+                &bands,
+                Some("b2 - b1; b1 + b2"),
+            )
+            .await
+            .unwrap();
             assert!((expr_stats["b1"]["mean"].as_f64().unwrap() - 20.0).abs() < 1e-3);
             assert!((expr_stats["b2"]["mean"].as_f64().unwrap() - 40.0).abs() < 1e-3);
 
             // 3. Single-band f32 whole stats.
-            let single_stats = compute_zarr_whole_stats_json(&stats_params).await.unwrap();
+            let single_3d = [("b1".to_string(), bands[0].1.clone())];
+            let single_stats = compute_zarr_whole_stats_bands_with_ctx(
+                exec_ctx_3d,
+                false,
+                None,
+                &stats_opts,
+                &caps,
+                &single_3d,
+                None,
+            )
+            .await
+            .unwrap();
             assert!((single_stats["b1"]["mean"].as_f64().unwrap() - 10.0).abs() < 1e-3);
             assert_eq!(single_stats["b1"]["valid_pixels"].as_u64(), Some(16));
 
@@ -1498,20 +1364,27 @@ mod tests {
             insert_v2_2d_f64_store(&mem, uri_f64);
             let asset_f64 = open_test_asset(&mem, uri_f64, "elev").await;
             let sel_var_f64 = asset_f64.selected_variable();
-            let sel_f64 = ZarrBandSelection::Single(asset_f64.pinned.clone());
-            let f64_stats = compute_zarr_whole_stats_json(&ZarrWholeStatsParams {
+            let single_f64 = [("b1".to_string(), ZarrBandSelection::Single(asset_f64.pinned.clone()))];
+            let exec_ctx_f64 = ZarrExecCtx {
+                var: ZarrVarCtx {
+                    caches: &asset_f64.caches,
+                    store: &asset_f64.store,
+                    sel_var: &sel_var_f64,
+                },
                 gpu: None,
                 stats: None,
-                caches: &asset_f64.caches,
                 store_url: &asset_f64.store_url,
                 validator: &asset_f64.validator,
-                store: &asset_f64.store,
-                sel_var: &sel_var_f64,
-                selection: &sel_f64,
-                unscale: false,
-                nodata: None,
-                opts: &stats_opts,
-            })
+            };
+            let f64_stats = compute_zarr_whole_stats_bands_with_ctx(
+                exec_ctx_f64,
+                false,
+                None,
+                &stats_opts,
+                &caps,
+                &single_f64,
+                None,
+            )
             .await
             .unwrap();
             // Values: 1_000_000.0 + 0.25 * i for i in 0..16 => min=1_000_000.0, max=1_000_003.75, mean=1_000_001.875
@@ -1605,7 +1478,7 @@ mod tests {
         #[tokio::test]
         async fn temporal_f64_whole_and_polygon_stats_preserve_precision_and_large_values() {
             use crate::zarr::selection::TemporalPlan;
-            use crate::zarr::zonal::{ZarrMaskStatsParams, compute_zarr_mask_stats};
+            use crate::zarr::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
             use cogzilla_raster::TemporalOp;
             use cogzilla_zarr::{TemporalParams, TemporalSlice};
             use cogzilla_zonal::PolygonMask;
@@ -1621,6 +1494,7 @@ mod tests {
             });
             let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_gj, None).unwrap();
             let stats_opts = StatsOptions::default();
+            let caps = ZarrCaps::default();
 
             let assert_f64_close = |actual: Option<f64>, expected: f64, ctx: &str| {
                 let v = actual.unwrap_or_else(|| panic!("{ctx}: expected {expected}, got None"));
@@ -1638,6 +1512,18 @@ mod tests {
                 insert_v3_3d_f64_temporal_store(&mem, &uri, s0, s1);
                 let asset = open_test_asset(&mem, &uri, "elev").await;
                 let sel_var = asset.selected_variable();
+                let var_ctx = ZarrVarCtx {
+                    caches: &asset.caches,
+                    store: &asset.store,
+                    sel_var: &sel_var,
+                };
+                let exec_ctx = ZarrExecCtx {
+                    var: var_ctx,
+                    gpu: None,
+                    stats: None,
+                    store_url: &asset.store_url,
+                    validator: &asset.validator,
+                };
                 let temporal_sel = ZarrBandSelection::Temporal(TemporalPlan {
                     op: TemporalOp::Mean,
                     params: TemporalParams::default(),
@@ -1656,21 +1542,18 @@ mod tests {
                         },
                     ],
                 });
+                let single = [("b1".to_string(), temporal_sel)];
 
                 // 1. Whole-array temporal statistics (#1880).
-                let whole = compute_zarr_whole_stats_json(&ZarrWholeStatsParams {
-                    gpu: None,
-                    stats: None,
-                    caches: &asset.caches,
-                    store_url: &asset.store_url,
-                    validator: &asset.validator,
-                    store: &asset.store,
-                    sel_var: &sel_var,
-                    selection: &temporal_sel,
-                    unscale: false,
-                    nodata: None,
-                    opts: &stats_opts,
-                })
+                let whole = compute_zarr_whole_stats_bands_with_ctx(
+                    exec_ctx,
+                    false,
+                    None,
+                    &stats_opts,
+                    &caps,
+                    &single,
+                    None,
+                )
                 .await
                 .unwrap();
                 let whole_b1 = &whole["b1"];
@@ -1688,22 +1571,24 @@ mod tests {
                 assert_eq!(whole_hist_sum, 8.0, "{label} whole histogram count sum");
 
                 // 2. Polygon temporal statistics with area_weighted = false (#1880).
-                let poly = compute_zarr_mask_stats(&ZarrMaskStatsParams {
-                    gpu_backend: None,
-                    stats: None,
-                    caches: &asset.caches,
-                    store: &asset.store,
-                    sel_var: &sel_var,
-                    geo: &asset.geo,
-                    selection: &temporal_sel,
-                    mask: &mask,
-                    area_weighted: false,
-                    unscale: false,
-                    nodata: None,
-                    opts: &stats_opts,
-                    empty_if_outside: false,
-                    temporal_gpu: None,
-                })
+                let poly = compute_zarr_mask_stats_bands_with_ctx(
+                    var_ctx,
+                    &ZarrMaskStatsRequest {
+                        gpu_backend: None,
+                        stats: None,
+                        geo: &asset.geo,
+                        mask: &mask,
+                        area_weighted: false,
+                        unscale: false,
+                        nodata: None,
+                        opts: &stats_opts,
+                        empty_if_outside: false,
+                        temporal_gpu: None,
+                    },
+                    &caps,
+                    &single,
+                    None,
+                )
                 .await
                 .unwrap();
                 let poly_b1 = &poly["b1"];

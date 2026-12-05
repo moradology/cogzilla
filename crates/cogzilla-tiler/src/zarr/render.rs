@@ -11,15 +11,13 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
-use cogzilla_zarr::{SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
+use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::PolygonMask;
 
-use crate::engine_stats::EngineStats;
 use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandSlabKey, SlabKey,
     ZarrGpuSourceKey,
 };
-use crate::zarr::cache::ZarrCaches;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_coords::{
     BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
@@ -33,8 +31,8 @@ pub use super::render_encode::{
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
-    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, coord_range_hint,
-    effective_zarr_nodata, find_coord_meta, read_zarr_window, resolve_non_spatial_slices_parts,
+    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, coord_range_hint,
+    effective_zarr_nodata, find_coord_meta, resolve_non_spatial_slices_parts,
     resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 
@@ -580,32 +578,6 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     }
 }
 
-/// Parameters for [`render_zarr_rect_scalar_plane`].
-pub struct ZarrRectScalarParams<'a, Z: ZarrStore> {
-    pub store: &'a Z,
-    pub caches: &'a ZarrCaches,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub dst_crs: &'a CrsModel,
-    pub dst_bounds: [f64; 4],
-    pub out_w: u32,
-    pub out_h: u32,
-    pub opts: &'a ZarrRenderOpts,
-    pub spec: ZarrRenderSpec,
-    pub mode_override: Option<ResampleMode>,
-    pub gpu: Option<&'a dyn TemporalCubeGpu>,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrRectScalarParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrRectScalarParams")
-            .field("out_w", &self.out_w)
-            .field("out_h", &self.out_h)
-            .finish_non_exhaustive()
-    }
-}
-
 pub(crate) struct ZarrRectScalarTarget<'a> {
     pub geo: &'a ZarrGeo,
     pub selection: &'a ZarrBandSelection,
@@ -617,30 +589,6 @@ pub(crate) struct ZarrRectScalarTarget<'a> {
     pub spec: ZarrRenderSpec,
     pub mode_override: Option<ResampleMode>,
     pub gpu: Option<&'a dyn TemporalCubeGpu>,
-}
-
-pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
-    params: ZarrRectScalarParams<'_, Z>,
-) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let caps = ZarrCaps::from_env();
-    let ctx = ZarrVarCtx::new(params.store, params.caches, params.sel_var);
-    render_zarr_rect_scalar_with_ctx(
-        ctx,
-        ZarrRectScalarTarget {
-            geo: params.geo,
-            selection: params.selection,
-            dst_crs: params.dst_crs,
-            dst_bounds: params.dst_bounds,
-            out_w: params.out_w,
-            out_h: params.out_h,
-            opts: params.opts,
-            spec: params.spec,
-            mode_override: params.mode_override,
-            gpu: params.gpu,
-        },
-        &caps,
-    )
-    .await
 }
 
 pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
@@ -723,38 +671,6 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
-/// Parameters for coordinate-based Zarr raster rendering.
-pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store_url: &'a str,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub dst_crs: &'a CrsModel,
-    pub dst_bounds: [f64; 4],
-    pub dst_epsg: u16,
-    pub out_w: u32,
-    pub out_h: u32,
-    pub poly_mask: Option<&'a PolygonMask>,
-    pub opts: &'a ZarrRenderOpts,
-    pub spec: &'a ZarrRenderSpec,
-    pub fmt: OutputFormat,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrCoordsRenderParams")
-            .field("store_url", &self.store_url)
-            .field("out_w", &self.out_w)
-            .field("out_h", &self.out_h)
-            .finish_non_exhaustive()
-    }
-}
-
 pub(crate) struct ZarrCoordsTarget<'a> {
     pub geo: &'a ZarrGeo,
     pub selection: &'a ZarrBandSelection,
@@ -767,38 +683,6 @@ pub(crate) struct ZarrCoordsTarget<'a> {
     pub opts: &'a ZarrRenderOpts,
     pub spec: &'a ZarrRenderSpec,
     pub fmt: OutputFormat,
-}
-
-#[cfg(test)]
-pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
-    params: &ZarrCoordsRenderParams<'_, Z>,
-) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
-    let caps = ZarrCaps::from_env();
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(params.store, params.caches, params.sel_var),
-        params.gpu,
-        params.stats,
-        params.store_url,
-        params.validator,
-    );
-    render_zarr_coords_with_ctx(
-        ctx,
-        &ZarrCoordsTarget {
-            geo: params.geo,
-            selection: params.selection,
-            dst_crs: params.dst_crs,
-            dst_bounds: params.dst_bounds,
-            dst_epsg: params.dst_epsg,
-            out_w: params.out_w,
-            out_h: params.out_h,
-            poly_mask: params.poly_mask,
-            opts: params.opts,
-            spec: params.spec,
-            fmt: params.fmt,
-        },
-        &caps,
-    )
-    .await
 }
 
 pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
@@ -1040,6 +924,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zarr::cache::ZarrCaches;
     use cogzilla_raster::SampleType;
     use cogzilla_zarr::{ArrayMeta, MemoryStore, ZarrHierarchy, resolve_geo, select_variable};
 
@@ -1146,15 +1031,15 @@ mod tests {
                 ..ZarrRenderOpts::default()
             };
 
-            // 1. NPY output
-            let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-                gpu: None,
-                stats: None,
-                caches: &caches,
-                store_url: "mem://u64",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
+            let caps = ZarrCaps::from_env();
+            let ctx = ZarrExecCtx::new(
+                ZarrVarCtx::new(&store, &caches, &sel_var),
+                None,
+                None,
+                "mem://u64",
+                "v1",
+            );
+            let target = |fmt| ZarrCoordsTarget {
                 geo: &geo,
                 selection: &selection,
                 dst_crs: &dst_crs,
@@ -1165,10 +1050,13 @@ mod tests {
                 poly_mask: None,
                 opts: &opts,
                 spec: &spec,
-                fmt: OutputFormat::Npy,
-            })
-            .await
-            .unwrap();
+                fmt,
+            };
+
+            // 1. NPY output
+            let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
+                .await
+                .unwrap();
 
             let (hdr, body) = parse_npy_header_and_body(&npy);
             assert!(hdr.contains("'descr': '<u8'"), "unexpected header: {hdr}");
@@ -1190,28 +1078,9 @@ mod tests {
             }
 
             // 2. GeoTIFF output
-            let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-                gpu: None,
-                stats: None,
-                caches: &caches,
-                store_url: "mem://u64",
-                validator: "v1",
-                store: &store,
-                sel_var: &sel_var,
-                geo: &geo,
-                selection: &selection,
-                dst_crs: &dst_crs,
-                dst_bounds,
-                dst_epsg: 4326,
-                out_w: 2,
-                out_h: 2,
-                poly_mask: None,
-                opts: &opts,
-                spec: &spec,
-                fmt: OutputFormat::RawF32,
-            })
-            .await
-            .unwrap();
+            let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+                .await
+                .unwrap();
 
             let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
             let ifd = &cog.ifds[0];
@@ -1271,15 +1140,15 @@ mod tests {
             ..ZarrRenderOpts::default()
         };
 
-        // 1. NPY output
-        let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: None,
-            stats: None,
-            caches: &caches,
-            store_url: "mem://i64",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
+        let caps = ZarrCaps::from_env();
+        let ctx = ZarrExecCtx::new(
+            ZarrVarCtx::new(&store, &caches, &sel_var),
+            None,
+            None,
+            "mem://i64",
+            "v1",
+        );
+        let target = |fmt| ZarrCoordsTarget {
             geo: &geo,
             selection: &selection,
             dst_crs: &dst_crs,
@@ -1290,10 +1159,13 @@ mod tests {
             poly_mask: None,
             opts: &opts,
             spec: &spec,
-            fmt: OutputFormat::Npy,
-        })
-        .await
-        .unwrap();
+            fmt,
+        };
+
+        // 1. NPY output
+        let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
+            .await
+            .unwrap();
 
         let (hdr, body) = parse_npy_header_and_body(&npy);
         assert!(hdr.contains("'descr': '<i8'"), "unexpected header: {hdr}");
@@ -1309,28 +1181,9 @@ mod tests {
         assert_eq!(&words[4..8], &[i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
 
         // 2. GeoTIFF output
-        let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: None,
-            stats: None,
-            caches: &caches,
-            store_url: "mem://i64",
-            validator: "v1",
-            store: &store,
-            sel_var: &sel_var,
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt: OutputFormat::RawF32,
-        })
-        .await
-        .unwrap();
+        let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+            .await
+            .unwrap();
 
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         let ifd = &cog.ifds[0];
