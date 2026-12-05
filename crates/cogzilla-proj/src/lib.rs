@@ -38,6 +38,7 @@
 //! ```
 
 pub mod crs;
+pub mod datum;
 pub mod ellipsoid;
 pub mod epsg;
 mod epsg_def;
@@ -48,6 +49,7 @@ pub mod gcp;
 pub mod geodesic;
 pub mod parse;
 pub mod plan;
+mod projection_spec;
 pub mod rpc;
 mod wkt;
 mod zoom;
@@ -55,6 +57,7 @@ mod zoom;
 pub use cogzilla_raster::mercator;
 pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Size, ValueRange};
 pub use crs::{CrsModel, ErrorKind, LonDomain, ProjError, parse_linear_unit_metres};
+pub use projection_spec::{ProjectionMethod, ProjectionSpec};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
 pub use wkt::{

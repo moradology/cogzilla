@@ -542,6 +542,48 @@ impl CrsModel {
         )
     }
 
+    /// Approximate metadata reconciliation check for comparing two CRS declarations from the same
+    /// dataset (for example, WKT vs. PROJJSON or authority-less extension parameters).
+    ///
+    /// Returns `true` when `self == other`, or when both are unshifted `Geostationary` /
+    /// `Mollweide` models whose physical parameters agree within standard metadata rounding
+    /// tolerances (1 m on semi-axes / satellite height / metre-scaled offsets, `1e-3°` on wrapped
+    /// central meridian, `1e-6` relative linear unit difference, and identical sweep axis).
+    pub fn compatible_for_metadata(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let ang_close = |r1: f64, r2: f64| {
+            let mut d = (r1.to_degrees() - r2.to_degrees()) % 360.0;
+            if d > 180.0 {
+                d -= 360.0;
+            } else if d < -180.0 {
+                d += 360.0;
+            }
+            d.abs() <= 1e-3
+        };
+        match (self, other) {
+            (Self::Geostationary(ga), Self::Geostationary(gb)) => {
+                ga.sweep == gb.sweep
+                    && (ga.h - gb.h).abs() <= 1.0
+                    && (ga.a - gb.a).abs() <= 1.0
+                    && (ga.b - gb.b).abs() <= 1.0
+                    && ang_close(ga.lon0, gb.lon0)
+                    && (ga.false_easting * ga.unit - gb.false_easting * gb.unit).abs() <= 1.0
+                    && (ga.false_northing * ga.unit - gb.false_northing * gb.unit).abs() <= 1.0
+                    && (ga.unit - gb.unit).abs() / ga.unit.max(gb.unit) <= 1e-6
+            }
+            (Self::Mollweide(ma), Self::Mollweide(mb)) => {
+                (ma.a - mb.a).abs() <= 1.0
+                    && ang_close(ma.lon0, mb.lon0)
+                    && (ma.false_easting * ma.unit - mb.false_easting * mb.unit).abs() <= 1.0
+                    && (ma.false_northing * ma.unit - mb.false_northing * mb.unit).abs() <= 1.0
+                    && (ma.unit - mb.unit).abs() / ma.unit.max(mb.unit) <= 1e-6
+            }
+            _ => false,
+        }
+    }
+
     /// Anything this crate cannot place correctly is an error. Coordinates are
     /// treated as WGS84 with no datum shift, so a CRS is only accepted when its
     /// datum is WGS84 or one that agrees with it to about two metres (NAD83,
@@ -2099,99 +2141,146 @@ pub(crate) fn build_projected_model_in_crs_units(
     p: &[f64; 7],
 ) -> CrsModel {
     use crate::epsg_extended::ExtMethod as M;
-    match method {
-        M::Tm => {
-            let mut m = TransverseMercator::new(ellip, p[1], p[0], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::TransverseMercator(m)
-        }
-        M::Lcc2sp => {
-            let mut m = LambertConformalConic::new_2sp(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-            m.unit = unit;
-            CrsModel::LambertConformalConic(m)
-        }
-        M::Lcc1sp => {
-            let mut m = LambertConformalConic::new_1sp(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::LambertConformalConic(m)
-        }
-        M::Albers => {
-            let mut m = AlbersEqualArea::new(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-            m.unit = unit;
-            CrsModel::Albers(m)
-        }
-        M::PolarTs => {
-            let mut m = PolarStereographic::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::PolarStereographic(m)
-        }
-        M::PolarK => {
-            let mut m =
-                PolarStereographic::new_pole_scale(ellip, p[0] < 0.0, p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::PolarStereographic(m)
-        }
-        M::Laea => {
-            let mut m = LambertAzimuthalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Laea(m)
-        }
-        M::Sinusoidal => {
-            let mut m = Sinusoidal::new(ellip, p[0], p[1], p[2]);
-            m.unit = unit;
-            CrsModel::Sinusoidal(m)
-        }
-        M::Cea => {
-            let mut m = CylindricalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::CylindricalEqualArea(m)
-        }
-        M::EqualEarth => {
-            let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
-            m.unit = unit;
-            CrsModel::EqualEarth(m)
-        }
-        M::OmercA | M::OmercB => {
-            let mut m = HotineObliqueMercator::new(HotineObliqueMercatorParams {
-                ellip,
+    use crate::projection_spec::{ProjectionMethod as PM, ProjectionSpec};
+
+    let (pm, false_easting, false_northing) = match method {
+        M::Tm => (
+            PM::TransverseMercator {
+                lat0_deg: p[0],
+                lon0_deg: p[1],
+                k0: p[2],
+            },
+            p[3],
+            p[4],
+        ),
+        M::Lcc2sp => (
+            PM::Lcc2sp {
+                lat1_deg: p[0],
+                lat2_deg: p[1],
+                lat0_deg: p[2],
+                lon0_deg: p[3],
+            },
+            p[4],
+            p[5],
+        ),
+        M::Lcc1sp => (
+            PM::Lcc1sp {
+                lat0_deg: p[0],
+                lon0_deg: p[1],
+                k0: p[2],
+            },
+            p[3],
+            p[4],
+        ),
+        M::Albers => (
+            PM::Albers {
+                lat1_deg: p[0],
+                lat2_deg: p[1],
+                lat0_deg: p[2],
+                lon0_deg: p[3],
+            },
+            p[4],
+            p[5],
+        ),
+        M::PolarTs => (
+            PM::PolarStandardParallel {
+                lat_ts_deg: p[0],
+                lon0_deg: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+        M::PolarK => (
+            PM::PolarPoleScale {
+                south: p[0] < 0.0,
+                k0: p[1],
+                lon0_deg: p[2],
+            },
+            p[3],
+            p[4],
+        ),
+        M::Laea => (
+            PM::LambertAzimuthalEqualArea {
+                lat0_deg: p[0],
+                lon0_deg: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+        M::Sinusoidal => (PM::Sinusoidal { lon0_deg: p[0] }, p[1], p[2]),
+        M::Cea => (
+            PM::CylindricalEqualArea {
+                lat_ts_deg: p[0],
+                lon0_deg: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+        M::EqualEarth => (PM::EqualEarth { lon0_deg: p[0] }, p[1], p[2]),
+        M::OmercA | M::OmercB => (
+            PM::HotineObliqueMercator {
                 lat0_deg: p[0],
                 lonc_deg: p[1],
                 alpha_deg: p[2],
                 gamma_deg: p[3],
                 k0: p[4],
-                false_easting: p[5],
-                false_northing: p[6],
                 no_uoff: matches!(method, M::OmercA),
-            });
-            m.unit = unit;
-            CrsModel::HotineObliqueMercator(m)
-        }
-        M::Merc1sp => {
-            let mut m = Mercator::new_1sp(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Mercator(m)
-        }
-        M::Merc2sp => {
-            let mut m = Mercator::new_2sp(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Mercator(m)
-        }
-        M::Eqc => {
-            let mut m = Equirectangular::new(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::Equirectangular(m)
-        }
-        M::ObliqueStere => {
-            let mut m = ObliqueStereographic::new(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::ObliqueStereographic(m)
-        }
-        M::Somerc => {
-            let mut m = SwissObliqueMercator::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::SwissObliqueMercator(m)
-        }
+            },
+            p[5],
+            p[6],
+        ),
+        M::Merc1sp => (
+            PM::Mercator1sp {
+                lon0_deg: p[0],
+                k0: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+        M::Merc2sp => (
+            PM::Mercator2sp {
+                lat_ts_deg: p[0],
+                lon0_deg: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+        M::Eqc => (
+            PM::Equirectangular {
+                lat_ts_deg: p[0],
+                lat0_deg: p[1],
+                lon0_deg: p[2],
+            },
+            p[3],
+            p[4],
+        ),
+        M::ObliqueStere => (
+            PM::ObliqueStereographic {
+                lat0_deg: p[0],
+                lon0_deg: p[1],
+                k0: p[2],
+            },
+            p[3],
+            p[4],
+        ),
+        M::Somerc => (
+            PM::SwissObliqueMercator {
+                lat0_deg: p[0],
+                lon0_deg: p[1],
+            },
+            p[2],
+            p[3],
+        ),
+    };
+
+    ProjectionSpec {
+        method: pm,
+        ellipsoid: ellip,
+        metres_per_unit: unit,
+        false_easting,
+        false_northing,
     }
+    .build_base()
 }
 
 /// Construct a [`CrsModel::Mollweide`] from metre-denominated false easting/northing offsets,
@@ -2203,15 +2292,23 @@ pub(crate) fn build_mollweide_from_metres(
     fn_m: f64,
     unit_m: f64,
 ) -> (CrsModel, u16) {
-    let mut m = crate::ellipsoid::Mollweide::new(ellip, lon0_deg, fe_m / unit_m, fn_m / unit_m);
-    m.unit = unit_m;
-    let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
+    use crate::projection_spec::{ProjectionMethod, ProjectionSpec};
+
+    let model = ProjectionSpec {
+        method: ProjectionMethod::Mollweide { lon0_deg },
+        ellipsoid: ellip,
+        metres_per_unit: unit_m,
+        false_easting: fe_m / unit_m,
+        false_northing: fn_m / unit_m,
+    }
+    .build_base();
+    let is_world_mollweide = (ellip.a - Ellipsoid::WGS84.a).abs() <= 1.0
         && lon0_deg.abs() <= 1e-9
         && fe_m.abs() <= 1e-6
         && fn_m.abs() <= 1e-6
         && (unit_m - 1.0).abs() <= 1e-9;
     let code = if is_world_mollweide { 54009 } else { 0 };
-    (CrsModel::Mollweide(m), code)
+    (model, code)
 }
 
 /// Construct a [`CrsModel::Geostationary`] from metre-denominated height and false
@@ -2225,16 +2322,21 @@ pub(crate) fn build_geostationary_from_metres(
     fn_m: f64,
     unit_m: f64,
 ) -> (CrsModel, u16) {
-    let mut g = crate::ellipsoid::Geostationary::new(
-        ellip,
-        h_m,
-        lon0_deg,
-        sweep,
-        fe_m / unit_m,
-        fn_m / unit_m,
-    );
-    g.unit = unit_m;
-    (CrsModel::Geostationary(g), 0)
+    use crate::projection_spec::{ProjectionMethod, ProjectionSpec};
+
+    let model = ProjectionSpec {
+        method: ProjectionMethod::Geostationary {
+            height_m: h_m,
+            lon0_deg,
+            sweep,
+        },
+        ellipsoid: ellip,
+        metres_per_unit: unit_m,
+        false_easting: fe_m / unit_m,
+        false_northing: fn_m / unit_m,
+    }
+    .build_base();
+    (model, 0)
 }
 
 impl EpsgDef {
