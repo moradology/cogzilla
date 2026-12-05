@@ -1924,7 +1924,7 @@ mod tests {
         insert_speckle_10x5_store(&mem, "mem://vec_3857.zarr");
         let caches = Arc::new(ZarrCaches::new());
         let reader = ZarrReader::open(
-            &mem, &caches, None, None, "mem://vec_3857.zarr", Some("amp"), None,
+            &mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://vec_3857.zarr", Some("amp"), None,
             &ZarrOpenOpts::default(),
         )
         .await
