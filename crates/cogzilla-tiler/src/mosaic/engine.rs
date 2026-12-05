@@ -309,14 +309,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.render_mosaic_scenes_style_with_report(scenes, dispatch).await
     }
 
@@ -455,14 +448,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         self.mosaic_scene_values_style(scenes, dispatch, each).await
     }
 
@@ -506,14 +492,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, 1, true).await?.0)
     }
 
@@ -537,14 +516,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ahead: usize,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
     }
 

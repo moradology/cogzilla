@@ -66,14 +66,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
-        let dispatch = TileDispatch {
-            tile: req.tile,
-            tile_size: req.tile_size,
-            style: &style,
-            resample: req.resample,
-            format: req.format,
-            unscale: req.unscale,
-        };
+        let dispatch = req.dispatch(&style);
         Ok(self.render_multi_cog_tile_style_with_ortho_and_path(cogs, dispatch, ortho).await?.0)
     }
 
