@@ -678,7 +678,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         let f32_bands: usize = req.style.output_bands();
 
         // 1-scene fast path: zero-decode JPEG/WebP passthrough & 8-bit indexed PLTE PNG.
-        if scenes.len() == 1 && scenes[0].len() == 1 {
+        if scenes.len() == 1
+            && scenes[0].len() == 1
+            && !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        {
             let cog = self.open_cog(&scenes[0][0]).await.map_err(|e| match e {
                 TilerError::Io(io) => asset_fetch_error(&scenes[0][0], io),
                 other => other,
