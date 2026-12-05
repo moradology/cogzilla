@@ -1826,24 +1826,18 @@ mod tests {
             },
             0,
         );
-        let release = tokio::spawn({
-            let released = Arc::clone(&released);
-            let gate = Arc::clone(&gate);
-            let entered = Arc::clone(&entered);
-            let signaled = Arc::clone(&signaled);
-            async move {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    entered.notified().await;
-                    signaled.notified().await;
-                })
-                .await
-                .expect("s1 must make progress while s0 is gated under ahead=2");
-                released.store(true, Ordering::SeqCst);
-                gate.notify_waiters();
-            }
-        });
-        let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
-        release.await.unwrap();
+        let release = async {
+            entered.notified().await;
+            signaled.notified().await;
+            released.store(true, Ordering::SeqCst);
+            gate.notify_waiters();
+        };
+        let (selection, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(pt.mosaic(&tiler, &scenes), release)
+        })
+        .await
+        .expect("s1 must make progress while s0 is gated under ahead=2");
+        let (sel, _, _) = selection.unwrap().unwrap();
         assert!(sel.values.iter().all(|&v| v == 11.0));
         assert!(opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
 

@@ -4239,18 +4239,19 @@ mod tests {
             },
         );
         // Release scene 0 ONLY after scene 1 has completed a store read concurrently.
-        let release = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                entered.notified().await;
-                signaled.notified().await;
-            })
-            .await
-            .expect("rear scene must progress while head scene is gated");
+        let opts = ReadOpts::default();
+        let release = async {
+            entered.notified().await;
+            signaled.notified().await;
             released.store(true, Ordering::SeqCst);
             gate.notify_waiters();
-        });
-        let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
-        release.await.unwrap();
+        };
+        let (buf, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(reader.read(&geobox, &opts), release)
+        })
+        .await
+        .expect("rear scene must progress while head scene is gated");
+        let buf = buf.unwrap();
         assert!(buf.band_to_f32(0).unwrap().iter().all(|&v| v == 11.0));
 
         // 4. Cancellation drops in-flight reads and never opens rear scenes.
