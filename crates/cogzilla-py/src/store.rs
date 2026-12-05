@@ -46,6 +46,27 @@ impl PyByteStore {
     }
 }
 
+macro_rules! dispatch_store {
+    ($this:expr, $s:ident => $body:expr) => {
+        match $this {
+            Self::Native($s) => $body,
+            Self::Memory($s) => $body,
+        }
+    };
+    (cog_block $this:expr, $s:ident => $method:ident($($arg:expr),* $(,)?)) => {
+        match $this {
+            Self::Native($s) => <CogStore as CogBlockStore>::$method($s.as_ref(), $($arg),*),
+            Self::Memory($s) => <MemoryByteStore as CogBlockStore>::$method(&$s, $($arg),*),
+        }
+    };
+    (cog_block_async $this:expr, $s:ident => $method:ident($($arg:expr),* $(,)?)) => {
+        match $this {
+            Self::Native($s) => <CogStore as CogBlockStore>::$method($s.as_ref(), $($arg),*).await,
+            Self::Memory($s) => <MemoryByteStore as CogBlockStore>::$method(&$s, $($arg),*).await,
+        }
+    };
+}
+
 impl ByteStore for PyByteStore {
     fn get_range(
         &self,
@@ -53,14 +74,8 @@ impl ByteStore for PyByteStore {
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.get_range(&uri_owned, offset, len).await,
-                Self::Memory(m) => m.get_range(&uri_owned, offset, len).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.get_range(&uri, offset, len).await) }
     }
 
     fn get_range_validated(
@@ -70,20 +85,9 @@ impl ByteStore for PyByteStore {
         len: u64,
         validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        let val_owned = validator.cloned();
+        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
         async move {
-            match this {
-                Self::Native(s) => {
-                    s.get_range_validated(&uri_owned, offset, len, val_owned.as_ref())
-                        .await
-                }
-                Self::Memory(m) => {
-                    m.get_range_validated(&uri_owned, offset, len, val_owned.as_ref())
-                        .await
-                }
-            }
+            dispatch_store!(this, s => s.get_range_validated(&uri, offset, len, val.as_ref()).await)
         }
     }
 
@@ -92,28 +96,16 @@ impl ByteStore for PyByteStore {
         uri: &str,
         suffix_len: u64,
     ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.get_suffix(&uri_owned, suffix_len).await,
-                Self::Memory(m) => m.get_suffix(&uri_owned, suffix_len).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.get_suffix(&uri, suffix_len).await) }
     }
 
     fn get_size(
         &self,
         uri: &str,
     ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.get_size(&uri_owned).await,
-                Self::Memory(m) => m.get_size(&uri_owned).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.get_size(&uri).await) }
     }
 
     fn get_ranges(
@@ -122,15 +114,8 @@ impl ByteStore for PyByteStore {
         reqs: &[TileByteReq],
         max_concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        let reqs_owned = reqs.to_vec();
-        async move {
-            match this {
-                Self::Native(s) => s.get_ranges(&uri_owned, &reqs_owned, max_concurrency).await,
-                Self::Memory(m) => m.get_ranges(&uri_owned, &reqs_owned, max_concurrency).await,
-            }
-        }
+        let (this, uri, reqs) = (self.clone(), uri.to_string(), reqs.to_vec());
+        async move { dispatch_store!(this, s => s.get_ranges(&uri, &reqs, max_concurrency).await) }
     }
 
     fn get_ranges_validated(
@@ -140,21 +125,17 @@ impl ByteStore for PyByteStore {
         max_concurrency: usize,
         validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        let reqs_owned = reqs.to_vec();
-        let val_owned = validator.cloned();
+        let (this, uri, reqs, val) = (
+            self.clone(),
+            uri.to_string(),
+            reqs.to_vec(),
+            validator.cloned(),
+        );
         async move {
-            match this {
-                Self::Native(s) => {
-                    s.get_ranges_validated(&uri_owned, &reqs_owned, max_concurrency, val_owned.as_ref())
-                        .await
-                }
-                Self::Memory(m) => {
-                    m.get_ranges_validated(&uri_owned, &reqs_owned, max_concurrency, val_owned.as_ref())
-                        .await
-                }
-            }
+            dispatch_store!(
+                this,
+                s => s.get_ranges_validated(&uri, &reqs, max_concurrency, val.as_ref()).await
+            )
         }
     }
 
@@ -163,14 +144,8 @@ impl ByteStore for PyByteStore {
         uri: &str,
         max_bytes: usize,
     ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.get_bytes_capped(&uri_owned, max_bytes).await,
-                Self::Memory(m) => m.get_bytes_capped(&uri_owned, max_bytes).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.get_bytes_capped(&uri, max_bytes).await) }
     }
 
     fn list_prefix(
@@ -178,21 +153,12 @@ impl ByteStore for PyByteStore {
         uri_prefix: &str,
         max_keys: usize,
     ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let prefix_owned = uri_prefix.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.list_prefix(&prefix_owned, max_keys).await,
-                Self::Memory(m) => m.list_prefix(&prefix_owned, max_keys).await,
-            }
-        }
+        let (this, prefix) = (self.clone(), uri_prefix.to_string());
+        async move { dispatch_store!(this, s => s.list_prefix(&prefix, max_keys).await) }
     }
 
     fn store_id(&self) -> u64 {
-        match self {
-            Self::Native(s) => s.store_id(),
-            Self::Memory(m) => m.store_id(),
-        }
+        dispatch_store!(self, s => s.store_id())
     }
 }
 
@@ -209,14 +175,8 @@ impl CogBlockStore for PyByteStore {
         uri: &str,
         id: u64,
     ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => <CogStore as CogBlockStore>::open_cog(s.as_ref(), &uri_owned, id).await,
-                Self::Memory(m) => <MemoryByteStore as CogBlockStore>::open_cog(&m, &uri_owned, id).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(cog_block_async this, s => open_cog(&uri, id)) }
     }
 
     async fn get_blocks(
@@ -227,30 +187,7 @@ impl CogBlockStore for PyByteStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        match self {
-            Self::Native(s) => {
-                <CogStore as CogBlockStore>::get_blocks(
-                    s.as_ref(),
-                    cache,
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_indices,
-                )
-                .await
-            }
-            Self::Memory(m) => {
-                <MemoryByteStore as CogBlockStore>::get_blocks(
-                    m,
-                    cache,
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_indices,
-                )
-                .await
-            }
-        }
+        dispatch_store!(cog_block_async self, s => get_blocks(cache, raw_cache, cog, ifd_idx, tile_indices))
     }
 
     async fn get_blocks_unmasked(
@@ -261,30 +198,7 @@ impl CogBlockStore for PyByteStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        match self {
-            Self::Native(s) => {
-                <CogStore as CogBlockStore>::get_blocks_unmasked(
-                    s.as_ref(),
-                    cache,
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_indices,
-                )
-                .await
-            }
-            Self::Memory(m) => {
-                <MemoryByteStore as CogBlockStore>::get_blocks_unmasked(
-                    m,
-                    cache,
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_indices,
-                )
-                .await
-            }
-        }
+        dispatch_store!(cog_block_async self, s => get_blocks_unmasked(cache, raw_cache, cog, ifd_idx, tile_indices))
     }
 
     fn try_get_blocks_sync(
@@ -294,14 +208,7 @@ impl CogBlockStore for PyByteStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Option<Vec<Option<Arc<DecodedTile>>>>, IoError> {
-        match self {
-            Self::Native(s) => {
-                <CogStore as CogBlockStore>::try_get_blocks_sync(s.as_ref(), cache, cog, ifd_idx, tile_indices)
-            }
-            Self::Memory(m) => {
-                <MemoryByteStore as CogBlockStore>::try_get_blocks_sync(m, cache, cog, ifd_idx, tile_indices)
-            }
-        }
+        dispatch_store!(cog_block self, s => try_get_blocks_sync(cache, cog, ifd_idx, tile_indices))
     }
 
     async fn get_raw_block(
@@ -313,32 +220,7 @@ impl CogBlockStore for PyByteStore {
         offset: u64,
         byte_len: u32,
     ) -> Result<Bytes, IoError> {
-        match self {
-            Self::Native(s) => {
-                <CogStore as CogBlockStore>::get_raw_block(
-                    s.as_ref(),
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_idx,
-                    offset,
-                    byte_len,
-                )
-                .await
-            }
-            Self::Memory(m) => {
-                <MemoryByteStore as CogBlockStore>::get_raw_block(
-                    m,
-                    raw_cache,
-                    cog,
-                    ifd_idx,
-                    tile_idx,
-                    offset,
-                    byte_len,
-                )
-                .await
-            }
-        }
+        dispatch_store!(cog_block_async self, s => get_raw_block(raw_cache, cog, ifd_idx, tile_idx, offset, byte_len))
     }
 
     async fn sample_coarse_blocks(
@@ -350,38 +232,11 @@ impl CogBlockStore for PyByteStore {
         max_tiles: usize,
         apply_mask: bool,
     ) -> Result<CoarseBlockSample, IoError> {
-        match self {
-            Self::Native(s) => {
-                <CogStore as CogBlockStore>::sample_coarse_blocks(
-                    s.as_ref(),
-                    cache,
-                    raw_cache,
-                    cog,
-                    bands_1based,
-                    max_tiles,
-                    apply_mask,
-                )
-                .await
-            }
-            Self::Memory(m) => {
-                <MemoryByteStore as CogBlockStore>::sample_coarse_blocks(
-                    m,
-                    cache,
-                    raw_cache,
-                    cog,
-                    bands_1based,
-                    max_tiles,
-                    apply_mask,
-                )
-                .await
-            }
-        }
+        dispatch_store!(cog_block_async self, s => sample_coarse_blocks(cache, raw_cache, cog, bands_1based, max_tiles, apply_mask))
     }
+
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
-        match self {
-            Self::Native(s) => <CogStore as CogBlockStore>::with_nodata(s.as_ref(), cog, nodata),
-            Self::Memory(m) => <MemoryByteStore as CogBlockStore>::with_nodata(m, cog, nodata),
-        }
+        dispatch_store!(cog_block self, s => with_nodata(cog, nodata))
     }
 
     fn with_rpc(
@@ -389,10 +244,7 @@ impl CogBlockStore for PyByteStore {
         cog: &Arc<OpenedCog>,
         rpc: cogzilla_tiler::RpcCoeffs,
     ) -> Arc<OpenedCog> {
-        match self {
-            Self::Native(s) => <CogStore as CogBlockStore>::with_rpc(s.as_ref(), cog, rpc),
-            Self::Memory(m) => <MemoryByteStore as CogBlockStore>::with_rpc(m, cog, rpc),
-        }
+        dispatch_store!(cog_block self, s => with_rpc(cog, rpc))
     }
 }
 
@@ -404,49 +256,28 @@ impl ZarrByteStore for PyByteStore {
         uri_prefix: &str,
         max_keys: usize,
     ) -> impl Future<Output = Result<Option<Vec<String>>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let prefix = uri_prefix.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.zarr_list_prefix(&prefix, max_keys).await,
-                Self::Memory(m) => m.zarr_list_prefix(&prefix, max_keys).await,
-            }
-        }
+        let (this, prefix) = (self.clone(), uri_prefix.to_string());
+        async move { dispatch_store!(this, s => s.zarr_list_prefix(&prefix, max_keys).await) }
     }
 
     fn zarr_head_validator(
         &self,
         uri: &str,
     ) -> impl Future<Output = Option<String>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.zarr_head_validator(&uri_owned).await,
-                Self::Memory(m) => m.zarr_head_validator(&uri_owned).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.zarr_head_validator(&uri).await) }
     }
 
     fn zarr_remote_cache_ttl(&self) -> Duration {
-        match self {
-            Self::Native(s) => s.zarr_remote_cache_ttl(),
-            Self::Memory(m) => m.zarr_remote_cache_ttl(),
-        }
+        dispatch_store!(self, s => s.zarr_remote_cache_ttl())
     }
 
     fn zarr_max_open_uris(&self) -> usize {
-        match self {
-            Self::Native(s) => s.zarr_max_open_uris(),
-            Self::Memory(m) => m.zarr_max_open_uris(),
-        }
+        dispatch_store!(self, s => s.zarr_max_open_uris())
     }
 
     fn zarr_is_local_fs(&self) -> bool {
-        match self {
-            Self::Native(s) => s.zarr_is_local_fs(),
-            Self::Memory(m) => m.zarr_is_local_fs(),
-        }
+        dispatch_store!(self, s => s.zarr_is_local_fs())
     }
 
     fn zarr_fetch_ranges(
@@ -454,15 +285,8 @@ impl ZarrByteStore for PyByteStore {
         uri: &str,
         ranges: &[(u64, u64)],
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        let reqs = ranges.to_vec();
-        async move {
-            match this {
-                Self::Native(s) => s.zarr_fetch_ranges(&uri_owned, &reqs).await,
-                Self::Memory(m) => m.zarr_fetch_ranges(&uri_owned, &reqs).await,
-            }
-        }
+        let (this, uri, reqs) = (self.clone(), uri.to_string(), ranges.to_vec());
+        async move { dispatch_store!(this, s => s.zarr_fetch_ranges(&uri, &reqs).await) }
     }
 
     fn zarr_fetch_suffix_with_size(
@@ -470,13 +294,9 @@ impl ZarrByteStore for PyByteStore {
         uri: &str,
         suffix_bytes: u64,
     ) -> impl Future<Output = Result<Option<(Bytes, u64)>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
+        let (this, uri) = (self.clone(), uri.to_string());
         async move {
-            match this {
-                Self::Native(s) => s.zarr_fetch_suffix_with_size(&uri_owned, suffix_bytes).await,
-                Self::Memory(m) => m.zarr_fetch_suffix_with_size(&uri_owned, suffix_bytes).await,
-            }
+            dispatch_store!(this, s => s.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await)
         }
     }
 
@@ -484,14 +304,8 @@ impl ZarrByteStore for PyByteStore {
         &self,
         uri: &str,
     ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.zarr_fetch_size(&uri_owned).await,
-                Self::Memory(m) => m.zarr_fetch_size(&uri_owned).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.zarr_fetch_size(&uri).await) }
     }
 
     fn zarr_fetch_range(
@@ -500,14 +314,8 @@ impl ZarrByteStore for PyByteStore {
         start: u64,
         end: u64,
     ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            match this {
-                Self::Native(s) => s.zarr_fetch_range(&uri_owned, start, end).await,
-                Self::Memory(m) => m.zarr_fetch_range(&uri_owned, start, end).await,
-            }
-        }
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.zarr_fetch_range(&uri, start, end).await) }
     }
 }
 

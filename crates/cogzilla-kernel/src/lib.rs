@@ -135,6 +135,12 @@ pub mod pixel_selection;
 pub mod png_fast;
 pub mod point_expr;
 pub mod render;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) mod simd_f32;
 pub mod source;
 pub mod vector;
 pub mod webp_fast;
@@ -163,10 +169,12 @@ pub use render::{
     encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_header, encode_npy_typed,
     encode_npy_typed_f64, encode_npy_typed_f64_with, f32_npy_shape,
     is_valid_mask_sample, retype_f32_npy, retype_f32_npy_with, retype_value_with_mask,
-    encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel, encode_terrain_rgb,
-    encode_terrarium_rgb, dem_gradient, eval_dem_stencil, eval_horizon_plane,
-    eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane, eval_shaded_relief_pixel,
-    HorizonModulateParams, HorizonPlaneGrid, ShadedReliefStyle,
+    encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel, encode_terrain_plane_rgba,
+    encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_scalar_plane,
+    eval_dem_stencil, eval_horizon_plane, eval_horizon_plane_with_clean,
+    eval_shaded_relief_horizon_plane, eval_shaded_relief_pixel, eval_shaded_relief_plane,
+    eval_shaded_relief_plane_rgba, DemPlaneGrid, HorizonModulateParams, HorizonPlaneGrid,
+    ShadedReliefStyle,
     eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr, oklab_modulate_rgb,
     oklab_modulate_rgb_horizon, lowpass_pan_box_into, pansharpen_hpm_strip, pansharpen_pixel,
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,

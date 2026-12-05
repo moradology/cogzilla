@@ -399,41 +399,39 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let (cfg_bytes, cfg_validator) = fetch_icechunk_config_bytes_and_validator(&backing).await?;
-    let expected_validator = format!("icechunk:{snapshot_id}|{cfg_validator}");
-    if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
-        if entry.base_validator != expected_validator {
-            return None;
+    // Read the clear epoch before `config.yaml`, and start over if a clear lands while queued
+    // behind another opener: that opener's insert is fenced off, so going on would reopen the
+    // snapshot once per queued request without ever caching it.
+    let (start_epoch, cfg_bytes, expected_validator, _guard) = loop {
+        let start_epoch = caches.hierarchies.clear_epoch();
+        let (cfg_bytes, cfg_validator) = fetch_icechunk_config_bytes_and_validator(&backing).await?;
+        let expected_validator = format!("icechunk:{snapshot_id}|{cfg_validator}");
+        let lookup_cached = || {
+            caches.hierarchies.get_mut_if(&hkey, |entry| {
+                if entry.base_validator != expected_validator {
+                    return None;
+                }
+                let vs = entry.virtual_store.as_ref()?;
+                entry.fetched_at = Timestamp::now();
+                caches.hierarchies.touch(entry);
+                Some((
+                    ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                    Arc::clone(&entry.hierarchy),
+                    entry.validator.clone(),
+                ))
+            })
+        };
+        if let Some(hit) = lookup_cached() {
+            return Ok(hit);
         }
-        let vs = entry.virtual_store.as_ref()?;
-        entry.fetched_at = Timestamp::now();
-        caches.hierarchies.touch(entry);
-        Some((
-            ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-            Arc::clone(&entry.hierarchy),
-            entry.validator.clone(),
-        ))
-    }) {
-        return Ok(hit);
-    }
-
-    let _guard = caches.hierarchies.lock_inflight(&hkey).await;
-    if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
-        if entry.base_validator != expected_validator {
-            return None;
+        let guard = caches.hierarchies.lock_inflight(&hkey).await;
+        if let Some(hit) = lookup_cached() {
+            return Ok(hit);
         }
-        let vs = entry.virtual_store.as_ref()?;
-        entry.fetched_at = Timestamp::now();
-        caches.hierarchies.touch(entry);
-        Some((
-            ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-            Arc::clone(&entry.hierarchy),
-            entry.validator.clone(),
-        ))
-    }) {
-        return Ok(hit);
-    }
-    let start_epoch = caches.hierarchies.clear_epoch();
+        if caches.hierarchies.clear_epoch() == start_epoch {
+            break (start_epoch, cfg_bytes, expected_validator, guard);
+        }
+    };
 
     let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
     let ice = IcechunkStore::open_snapshot_with_config_bytes(
@@ -644,8 +642,11 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             if caches.refs.get_fresh(&default_rkey, *is_remote, ttl).is_some() {
                 return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
             }
-            if (!*is_remote || ttl > Duration::ZERO)
-                && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
+            let lookup_cached = || {
+                if *is_remote && ttl == Duration::ZERO {
+                    return None;
+                }
+                caches.hierarchies.get_if(url, |entry| {
                     if *is_remote && entry.fetched_at.elapsed() >= ttl {
                         return None;
                     }
@@ -660,32 +661,22 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         entry.validator.clone(),
                     ))
                 })
-            {
-                return Ok(hit);
-            }
-
-            let _guard = caches.hierarchies.lock_inflight(url).await;
-
-            if (!*is_remote || ttl > Duration::ZERO)
-                && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
-                    if *is_remote && entry.fetched_at.elapsed() >= ttl {
-                        return None;
-                    }
-                    caches.hierarchies.touch(entry);
-                    let out_store = match &entry.virtual_store {
-                        Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.with_cache_scope(&entry.validator),
-                    };
-                    Some((
-                        out_store,
-                        Arc::clone(&entry.hierarchy),
-                        entry.validator.clone(),
-                    ))
-                })
-            {
-                return Ok(hit);
-            }
-            let start_epoch = caches.hierarchies.clear_epoch();
+            };
+            let (start_epoch, _guard) = loop {
+                if let Some(hit) = lookup_cached() {
+                    return Ok(hit);
+                }
+                let start_epoch = caches.hierarchies.clear_epoch();
+                let guard = caches.hierarchies.lock_inflight(url).await;
+                if let Some(hit) = lookup_cached() {
+                    return Ok(hit);
+                }
+                if caches.hierarchies.clear_epoch() != start_epoch {
+                    drop(guard);
+                    continue;
+                }
+                break (start_epoch, guard);
+            };
 
             let mut remote_validator = String::new();
             if *is_remote {

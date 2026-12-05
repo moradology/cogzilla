@@ -40,12 +40,29 @@ pub fn build_wmts_capabilities(
     build_wmts_capabilities_multi(&[(tms, minzoom, maxzoom)], Some(tms), params)
 }
 
+fn query_suffix(raw: &str) -> String {
+    if raw.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw}")
+    }
+}
+
 /// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document advertising one or more TileMatrixSets.
 /// When `explicit_tms` is `None` (root `/{family}/WMTSCapabilities.xml`), advertises a `<Layer>`
 /// and `<TileMatrixSet>` for every entry in `tms_entries` (all 13 supported TMSs).
 pub fn build_wmts_capabilities_multi(
     tms_entries: &[(&str, u8, u8)],
     explicit_tms: Option<&str>,
+    params: &WmtsParams<'_>,
+) -> String {
+    build_wmts_capabilities_inner(tms_entries, explicit_tms, "cogeo", params)
+}
+
+fn build_wmts_capabilities_inner(
+    tms_entries: &[(&str, u8, u8)],
+    explicit_tms: Option<&str>,
+    single_layer_id: &str,
     params: &WmtsParams<'_>,
 ) -> String {
     let WmtsParams {
@@ -66,16 +83,8 @@ pub fn build_wmts_capabilities_multi(
         String::new()
     };
     let media_type = wmts_media_type(tile_format);
-    let q_tile = if tile_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{tile_query}")
-    };
-    let q_cap = if capabilities_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{capabilities_query}")
-    };
+    let q_tile = query_suffix(tile_query);
+    let q_cap = query_suffix(capabilities_query);
     let capabilities_url = if let Some(tms) = explicit_tms {
         format!("{origin}/{family}/{tms}/WMTSCapabilities.xml{q_cap}")
     } else {
@@ -103,7 +112,7 @@ pub fn build_wmts_capabilities_multi(
         .zip(&layer_titles)
         .map(|(&(tms, minzoom, maxzoom), layer_title)| WmtsLayerSpec {
             title: layer_title.as_str(),
-            identifier: if multi { tms } else { "cogeo" },
+            identifier: if multi { tms } else { single_layer_id },
             style_id: "default",
             style_title: None,
             bounds,
@@ -147,11 +156,8 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     };
     let (minzoom, maxzoom) = cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
     let origin = normalize_http_origin(host);
-    let tile_url = if raw_query.is_empty() {
-        format!("{origin}/cog/tiles/{tms}/{{z}}/{{x}}/{{y}}")
-    } else {
-        format!("{origin}/cog/tiles/{tms}/{{z}}/{{x}}/{{y}}?{raw_query}")
-    };
+    let qs = query_suffix(raw_query);
+    let tile_url = format!("{origin}/cog/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}");
     let count = full.samples_per_pixel as usize;
     let band_descriptions: Vec<_> = (0..count)
         .map(|i| {
@@ -208,11 +214,7 @@ pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
         wgs,
     } = *params;
     let origin = normalize_http_origin(host);
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let qs = query_suffix(raw_query);
     build_tilejson_3(&TileJsonSpec {
         name: Some(item_id),
         version: "1.0.0",
@@ -223,42 +225,50 @@ pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
     })
 }
 
+fn build_zarr_tileset_entry(
+    tms: &TmsDef,
+    origin: &str,
+    wgs84: [f64; 4],
+    qs: &str,
+    limits: Option<Vec<Value>>,
+) -> Value {
+    let mut doc = json!({
+        "title": format!("Zarr tileset ({})", tms.id),
+        "dataType": "map",
+        "crs": tms.crs_uri,
+        "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
+        "boundingBox": {
+            "lowerLeft": [wgs84[0], wgs84[1]],
+            "upperRight": [wgs84[2], wgs84[3]],
+            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+        },
+        "links": [
+            {
+                "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
+                "rel": "self",
+                "type": "application/json",
+            },
+            {
+                "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
+                "rel": "item",
+                "templated": true,
+            },
+        ],
+    });
+    if let (Some(limits), Some(obj)) = (limits, doc.as_object_mut()) {
+        obj.insert("tileMatrixSetLimits".into(), Value::Array(limits));
+    }
+    doc
+}
+
 /// Build the OGC Tilesets list JSON for `/zarr/tiles`.
 pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) -> Value {
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let qs = query_suffix(raw_query);
     let tilesets: Vec<Value> = ALL_TMS
         .iter()
-        .map(|tms| {
-            json!({
-                "title": format!("Zarr tileset ({})", tms.id),
-                "dataType": "map",
-                "crs": tms.crs_uri,
-                "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
-                "boundingBox": {
-                    "lowerLeft": [wgs84[0], wgs84[1]],
-                    "upperRight": [wgs84[2], wgs84[3]],
-                    "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-                },
-                "links": [
-                    {
-                        "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
-                        "rel": "self",
-                        "type": "application/json",
-                    },
-                    {
-                        "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
-                        "rel": "item",
-                        "templated": true,
-                    },
-                ],
-            })
-        })
+        .map(|tms| build_zarr_tileset_entry(tms, &origin, wgs84, &qs, None))
         .collect();
     json!({ "tilesets": tilesets })
 }
@@ -286,35 +296,8 @@ pub fn build_zarr_tileset_json(
             }))
         })
         .collect();
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
-    json!({
-        "title": format!("Zarr tileset ({})", tms.id),
-        "dataType": "map",
-        "crs": tms.crs_uri,
-        "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
-        "tileMatrixSetLimits": limits,
-        "boundingBox": {
-            "lowerLeft": [wgs84[0], wgs84[1]],
-            "upperRight": [wgs84[2], wgs84[3]],
-            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-        },
-        "links": [
-            {
-                "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
-                "rel": "self",
-                "type": "application/json",
-            },
-            {
-                "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
-                "rel": "item",
-                "templated": true,
-            },
-        ],
-    })
+    let qs = query_suffix(raw_query);
+    build_zarr_tileset_entry(tms, &origin, wgs84, &qs, Some(limits))
 }
 
 /// Build a TileJSON 3.0 document for `/zarr/{tms}/tilejson.json`.
@@ -328,11 +311,7 @@ pub fn build_zarr_tilejson(
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let qs = query_suffix(raw_query);
     let tile_url = format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
     build_tilejson_3(&TileJsonSpec {
         name: Some(var_name),
@@ -361,64 +340,28 @@ pub fn build_zarr_wmts_xml(
     var_name: &str,
     opts: &ZarrWmtsOptions<'_>,
 ) -> String {
-    let ZarrWmtsOptions {
-        host,
-        raw_query,
-        tile_format,
-        tile_scale,
-        use_epsg,
-    } = *opts;
-    let origin = normalize_http_origin(host);
-    let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
-    let eff_fmt = if tile_format.is_empty() {
-        "png"
-    } else {
-        tile_format
-    };
-    let scale = tile_scale.clamp(1, 4);
-    let scale_str = if scale > 1 {
-        format!("@{scale}x")
-    } else {
-        String::new()
-    };
-    let tile_q = filter_tile_template_query(raw_query);
-    let q_tile = if tile_q.is_empty() {
-        String::new()
-    } else {
-        format!("?{tile_q}")
-    };
-    let q_cap = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
-    let capabilities_url = format!("{origin}/zarr/{}/WMTSCapabilities.xml{q_cap}", tms.id);
-    let tile_base_url = format!("{origin}/zarr/tiles/{}", tms.id);
-    let tile_template = format!(
-        "{origin}/zarr/tiles/{}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}{scale_str}.{eff_fmt}{q_tile}",
-        tms.id
-    );
-    let layer = WmtsLayerSpec {
-        title: var_name,
-        identifier: var_name,
-        style_id: "default",
-        style_title: None,
-        bounds: wgs84,
-        tms_id: tms.id,
-        minzoom: minz,
-        maxzoom: maxz,
-        media_type: wmts_media_type(eff_fmt),
-        tile_template,
-    };
-    build_wmts_capabilities_xml(&WmtsCapabilitiesSpec {
-        service_title: var_name,
-        capabilities_url: &capabilities_url,
-        tile_base_url: &tile_base_url,
-        tile_scale: scale,
-        use_epsg,
-        layers: &[layer],
-    })
+    let tile_q = filter_tile_template_query(opts.raw_query);
+    build_wmts_capabilities_inner(
+        &[(tms.id, minz, maxz)],
+        Some(tms.id),
+        var_name,
+        &WmtsParams {
+            host: opts.host,
+            family: "zarr",
+            title: var_name,
+            bounds: geo.wgs84_bounds(),
+            tile_format: if opts.tile_format.is_empty() {
+                "png"
+            } else {
+                opts.tile_format
+            },
+            tile_scale: opts.tile_scale.clamp(1, 4),
+            tile_query: &tile_q,
+            capabilities_query: opts.raw_query,
+            use_epsg: opts.use_epsg,
+        },
+    )
 }
 
 #[cfg(test)]

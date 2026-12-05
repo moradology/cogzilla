@@ -652,29 +652,35 @@ impl<S: CogBlockStore> TilerContext<S> {
         let f32_bands: usize = req.style.output_bands();
 
         // 1-scene fast path: zero-decode JPEG/WebP passthrough & 8-bit indexed PLTE PNG.
+        // `RawF64` / `NpyF64` stay on it only for sources the single-COG renderer encodes
+        // exactly (wide types, incl. exact 64-bit integers); narrower ones need the f64 mosaic
+        // path below to be widened and typed (#2031).
         if scenes.len() == 1 && scenes[0].len() == 1 {
             let cog = self.open_cog(&scenes[0][0]).await.map_err(|e| match e {
                 TilerError::Io(io) => asset_fetch_error(&scenes[0][0], io),
                 other => other,
             })?;
-            let folded = fold_scene_unscale(&cog, req.style, req.unscale);
-            let scene_req = TileDispatch {
-                style: folded.as_ref().unwrap_or(req.style),
-                ..req
-            };
-            let (bytes, path) = self
-                .render_tile_style_with_ortho_and_path(
-                    &cog,
-                    scene_req,
-                    &crate::ortho::OrthoOptions::default(),
-                )
-                .await?;
-            // A tile the scene does not reach comes back as the shared empty tile. With a
-            // terrain `nodata_height` that goes on to the general path, which fills it.
-            let unfilled = req.style.terrain_nodata_fill().is_some()
-                && bytes.as_ptr() == empty_tile_bytes(req.tile_size, req.format, f32_bands).as_ptr();
-            if !unfilled {
-                return Ok((bytes, Vec::new(), path));
+            let f64_out = matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
+            if !f64_out || cog.index.full_res().sample_type.needs_f64() {
+                let folded = fold_scene_unscale(&cog, req.style, req.unscale);
+                let scene_req = TileDispatch {
+                    style: folded.as_ref().unwrap_or(req.style),
+                    ..req
+                };
+                let (bytes, path) = self
+                    .render_tile_style_with_ortho_and_path(
+                        &cog,
+                        scene_req,
+                        &crate::ortho::OrthoOptions::default(),
+                    )
+                    .await?;
+                // A tile the scene does not reach comes back as the shared empty tile. With a
+                // terrain `nodata_height` that goes on to the general path, which fills it.
+                let unfilled = req.style.terrain_nodata_fill().is_some()
+                    && bytes.as_ptr() == empty_tile_bytes(req.tile_size, req.format, f32_bands).as_ptr();
+                if !unfilled {
+                    return Ok((bytes, Vec::new(), path));
+                }
             }
         }
 

@@ -6,12 +6,12 @@ use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use cogzilla_kernel::{ExprProgram, SpectralExpr};
 use cogzilla_raster::SampleType;
 
-use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
+use crate::algorithms::lookup_algorithm;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
-use crate::algorithm_math;
+use crate::algorithm_math::{self, AlgorithmExprChannels};
 use crate::style::resolve::compose_algorithm_over_expression;
 
 use super::{
@@ -80,67 +80,34 @@ fn build_auto_channels(
         return build_auto_channels(&next, default_bands, sample_type);
     }
     if let Some(def) = pq.algorithm.as_deref().and_then(lookup_algorithm) {
-        if def.kind == AlgorithmKind::Dem {
+        if def.rejects_percentile_rescale() {
             return Err(TilerError::BadRequest(format!(
                 "rescale=auto / percentile rescale is not supported with terrain/DEM algorithm '{}'",
                 def.name
             )));
         }
-        let alg_lower = def.name.to_ascii_lowercase();
-        let alg = alg_lower.as_str();
-        let bands: Vec<u16> = if !pq.bidx.is_empty() {
-            pq.bidx.clone()
-        } else {
-            (1..=default_bands.clamp(1, 16)).collect()
-        };
-        let whole = algorithm_math::whole_numbers(sample_type, pq.unscale);
-        let source_range = default_rescale_for_dtype(sample_type, true);
-        if matches!(
-            def.id,
-            AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor
-        ) && bands.len() >= 3
-        {
-            let mut ch = Vec::with_capacity(3);
-            for &b in &bands[..3] {
-                let (expr, range) =
-                    algorithm_math::integer_band(alg, b, whole, pq.cast_dtype.as_deref());
-                let prog = ExprProgram::compile(&expr).map_err(TilerError::BadRequest)?;
-                ch.push(AutoChannel::Expr {
-                    raw: expr,
-                    prog,
-                    fallback: range.unwrap_or(source_range),
-                });
-            }
-            return Ok((ch, true));
-        }
-        let expr_str = algorithm_math::band_math(
-            alg,
-            &bands,
-            whole,
+        return match algorithm_math::algorithm_expr_channels(
+            def,
+            &pq.bidx,
+            default_bands,
+            sample_type,
+            pq.unscale,
             pq.cast_dtype.as_deref(),
             pq.threshold,
-        )
-        .map_err(TilerError::BadRequest)?;
-        let fallback = match def.id {
-            AlgorithmId::NormalizedIndex => (-1.0, 1.0),
-            AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor => {
-                algorithm_math::integer_band(alg, bands[0], whole, pq.cast_dtype.as_deref())
-                    .1
-                    .unwrap_or(source_range)
+        )? {
+            AlgorithmExprChannels::Rgb(channels) => {
+                let mut ch = Vec::with_capacity(3);
+                for (raw, fallback) in channels {
+                    let prog = ExprProgram::compile(&raw).map_err(TilerError::BadRequest)?;
+                    ch.push(AutoChannel::Expr { raw, prog, fallback });
+                }
+                Ok((ch, true))
             }
-            AlgorithmId::Bitonal => (0.0, 255.0),
-            AlgorithmId::Sum => (source_range.0, source_range.1 * bands.len() as f32),
-            _ => source_range,
+            AlgorithmExprChannels::Single(raw, fallback) => {
+                let prog = ExprProgram::compile(&raw).map_err(TilerError::BadRequest)?;
+                Ok((vec![AutoChannel::Expr { raw, prog, fallback }], false))
+            }
         };
-        let prog = ExprProgram::compile(&expr_str).map_err(TilerError::BadRequest)?;
-        return Ok((
-            vec![AutoChannel::Expr {
-                raw: expr_str,
-                prog,
-                fallback,
-            }],
-            false,
-        ));
     }
 
     if let Some(raw_expr) = &pq.expr_raw {
@@ -1019,7 +986,14 @@ mod tests {
         let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
         assert!(!is_three);
         assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].fallback(), (0.0, 255.0));
         assert_eq!(ch[0].needed_stack_bands(), vec![2]);
+
+        // Recognized non-expr algorithm -> BadRequest("is not band math")
+        let mut q = default_query();
+        q.algorithm = Some("lee".into());
+        let err = build_auto_channels(&q, 1, SampleType::Float32).unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("is not band math")));
 
         // Unknown algorithm name falls through to band selection
         let mut q = default_query();

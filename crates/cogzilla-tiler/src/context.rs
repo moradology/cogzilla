@@ -175,6 +175,8 @@ struct CachedValidatedEntry<V> {
     value: Arc<V>,
     #[cfg(not(target_arch = "wasm32"))]
     validator: Option<CacheValidator>,
+    #[cfg(not(target_arch = "wasm32"))]
+    insert_id: u64,
     stamp: AtomicU64,
 }
 
@@ -221,7 +223,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     pub fn get(&self, key: &str) -> Option<Arc<V>> {
         self.map.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
+            entry.stamp.fetch_max(ts, Ordering::Relaxed);
             Arc::clone(&entry.value)
         })
     }
@@ -232,13 +234,30 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Arc<V>, Option<CacheValidator>)> {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            (Arc::clone(&entry.value), entry.validator.clone())
-        })
+    pub(crate) fn get_fresh(&self, key: &str, source_uri: &str) -> Option<Arc<V>> {
+        self.get_fresh_with(key, |v| v.is_fresh(source_uri))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_fresh_with(
+        &self,
+        key: &str,
+        mut is_fresh: impl FnMut(&CacheValidator) -> bool,
+    ) -> Option<Arc<V>> {
+        for _ in 0..4 {
+            let (value, validator, insert_id) = self.map.with_value(key, |e| {
+                let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                e.stamp.fetch_max(ts, Ordering::Relaxed);
+                (Arc::clone(&e.value), e.validator.clone(), e.insert_id)
+            })?;
+            if validator.as_ref().is_some_and(&mut is_fresh) {
+                return Some(value);
+            }
+            if self.map.remove_if(key, |_, e| e.insert_id == insert_id).is_some() {
+                return None;
+            }
+        }
+        None
     }
 
     fn evict_if_full(&self, incoming_key: &str) {
@@ -253,7 +272,12 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         }
     }
 
-    pub fn insert(&self, key: String, value: Arc<V>) {
+    fn insert_entry(
+        &self,
+        key: String,
+        value: Arc<V>,
+        #[cfg(not(target_arch = "wasm32"))] validator: Option<CacheValidator>,
+    ) {
         self.evict_if_full(&key);
         let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         self.map.insert(
@@ -261,10 +285,19 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
             CachedValidatedEntry {
                 value,
                 #[cfg(not(target_arch = "wasm32"))]
-                validator: None,
+                validator,
+                #[cfg(not(target_arch = "wasm32"))]
+                insert_id: ts,
                 stamp: AtomicU64::new(ts),
             },
         );
+    }
+
+    pub fn insert(&self, key: String, value: Arc<V>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.insert_entry(key, value, None);
+        #[cfg(target_arch = "wasm32")]
+        self.insert_entry(key, value);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -274,16 +307,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         value: Arc<V>,
         validator: CacheValidator,
     ) {
-        self.evict_if_full(&key);
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedValidatedEntry {
-                value,
-                validator: Some(validator),
-                stamp: AtomicU64::new(ts),
-            },
-        );
+        self.insert_entry(key, value, Some(validator));
     }
 
     pub fn remove(&self, key: &str) -> Option<Arc<V>> {
@@ -1156,6 +1180,29 @@ mod runtime_tests {
         assert!(!caches.mosaicjson_cache.contains_key("mosaic-1"));
         assert!(caches.mosaicjson_cache.contains_key("mosaic-2"));
         assert!(caches.mosaicjson_cache.contains_key(&extra));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cache: BoundedValidatedCache<&'static str, 8> = BoundedValidatedCache::new(8);
+            let stale = CacheValidator::Local(LocalStamp::AlwaysStale);
+            let fresh = CacheValidator::Remote { fetched_at: std::time::Instant::now() };
+            cache.insert_with_validator("k".into(), Arc::new("v0"), stale.clone());
+            assert!(cache.get_fresh("k", "https://example.invalid/k").is_none());
+            assert!(!cache.contains_key("k"));
+
+            cache.insert_with_validator("k".into(), Arc::new("v1-stale"), stale);
+            let mut checks = 0usize;
+            let hit = cache.get_fresh_with("k", |v| {
+                checks += 1;
+                if checks == 1 {
+                    cache.insert_with_validator("k".into(), Arc::new("v2-fresh"), fresh.clone());
+                }
+                v.is_fresh("https://example.invalid/k")
+            });
+            assert_eq!(hit.as_deref(), Some(&"v2-fresh"));
+            assert_eq!(checks, 2);
+            assert_eq!(cache.get_fresh("k", "https://example.invalid/k").as_deref(), Some(&"v2-fresh"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

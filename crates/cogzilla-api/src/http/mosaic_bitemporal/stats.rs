@@ -34,17 +34,20 @@ where
     statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
 
     let (cat_bounds, stats_opts, pq_shared) = (catalog.bounds_wgs84(), build_stats_options(&pq, false)?, Arc::new(pq.clone()));
+    let failed_sink = statistics::FailedAssetSink::default();
     let compute_for_mask = {
-        let (eng_m, cat_m, win_m, opts_m, pq_m) = (Arc::clone(engine), Arc::clone(&catalog), Arc::clone(&windows), stats_opts.clone(), Arc::clone(&pq_shared));
+        let (eng_m, cat_m, win_m, opts_m, pq_m, sink_m) = (Arc::clone(engine), Arc::clone(&catalog), Arc::clone(&windows), stats_opts.clone(), Arc::clone(&pq_shared), failed_sink.clone());
         Arc::new(move |mask: Arc<PolygonMask>, bbox: [f64; 4]| {
-            let (eng, cat_c, wins_c, opts, pq_c) = (Arc::clone(&eng_m), Arc::clone(&cat_m), Arc::clone(&win_m), opts_m.clone(), Arc::clone(&pq_m));
+            let (eng, cat_c, wins_c, opts, pq_c, sink) = (Arc::clone(&eng_m), Arc::clone(&cat_m), Arc::clone(&win_m), opts_m.clone(), Arc::clone(&pq_m), sink_m.clone());
             async move {
                 let r_opts = temporal_raster_opts(&pq_c)?;
-                compute_temporal_mask_stats_native(
+                let (val, used, failed) = compute_temporal_mask_stats_native(
                     &eng.tiler, cat_c.as_ref(), &wins_c, &r_opts, &mask, bbox, pq_c.max_size, pq_c.width, pq_c.height, &opts,
                     |cog| resolve_resample(Some(&eng), &pq_c, Some(cog), 4326),
                     |b, cogs| apply_unscale_cogs(b, cogs, None),
-                ).await
+                ).await?;
+                sink.extend(failed);
+                Ok((val, used))
             }
         })
     };
@@ -57,7 +60,7 @@ where
     }
     if *method == Method::GET || body_bytes.is_empty() {
         let wgs_bbox = cat_bounds.ok_or_else(|| EngineError::BadRequest("GET /statistics on temporal catalog requires catalog bounds or POST GeoJSON geometry".into()))?;
-        let (val, used) = compute_temporal_global_stats_native(
+        let (val, used, failed) = compute_temporal_global_stats_native(
             &engine.tiler, catalog.as_ref(), &windows, &temporal_raster_opts(&pq)?, wgs_bbox,
             pq.max_size, pq.width, pq.height, &stats_opts,
             |cog| resolve_resample(Some(engine), &pq, Some(cog), 4326),
@@ -65,7 +68,10 @@ where
         ).await?;
         let mut resp = plain_resp(StatusCode::OK, Bytes::from(val.to_string()), "application/json");
         attach_x_assets(&mut resp, &used);
+        crate::tile_cache::attach_failed_assets(&mut resp, &failed);
         return Ok(resp);
     }
-    crate::http::statistics::dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
+    let mut resp = statistics::dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await?;
+    failed_sink.attach(&mut resp);
+    Ok(resp)
 }

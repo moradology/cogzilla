@@ -198,8 +198,7 @@ pub(crate) fn prepare_mask_slots_into_lease(
                     u64::MAX,
                 ))
             })?;
-        crate::zarr::zonal::ensure_zarr_lease(budget, req_lease, peak_bytes)
-            .map_err(zarr_err_to_tiler_err)?;
+        crate::work::resize_lease(budget, req_lease, cogzilla_raster::WorkingMemorySite::NativeZonal, peak_bytes)?;
     }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
@@ -353,6 +352,34 @@ impl std::fmt::Debug for ZarrPointsTimeseriesParams<'_> {
     }
 }
 
+pub(crate) async fn for_each_timeseries_slab(
+    store: Arc<dyn ZarrStore>,
+    caches: &ZarrCaches,
+    store_prefix: String,
+    meta: Arc<ArrayMeta>,
+    plan: Arc<TemporalChunkPlan>,
+    active_chunks: Vec<(u32, u32)>,
+    mut on_slab: impl FnMut(&TimeseriesTzSlab),
+) -> Result<(), TilerError> {
+    let caps = ZarrCaps::from_env();
+    let mut stream = stream_timeseries_chunks(
+        store,
+        store_prefix,
+        meta,
+        plan,
+        active_chunks,
+        16,
+        &caps,
+    )
+    .map_err(zarr_err_to_tiler_err)?;
+    while let Some(slab_res) = stream.next().await {
+        let slab = slab_res.map_err(zarr_err_to_tiler_err)?;
+        caches.record_timeseries_slab_metrics(&slab);
+        on_slab(&slab);
+    }
+    Ok(())
+}
+
 /// Extract chunk-amortized timeseries at one or more WGS84 `(lon, lat)` points.
 pub async fn timeseries_at_points(
     params: ZarrPointsTimeseriesParams<'_>,
@@ -372,47 +399,17 @@ pub async fn timeseries_at_points(
     } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
-    let ifd_w = meta.shape[dims.x_axis] as usize;
-    let ifd_h = meta.shape[dims.y_axis] as usize;
-    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
-
-    let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut active_chunks: Vec<(u32, u32)> = Vec::new();
-    let mut point_slots: Vec<Option<(usize, usize, usize)>> =
-        Vec::with_capacity(points_lonlat.len());
-
-    for &(lon, lat) in points_lonlat {
-        let slot = normalize_geographic_lon(lon)
-            .and_then(|nlon| geo.lonlat_to_pixel(nlon, lat))
-            .and_then(|(cf, rf)| {
-                if !cf.is_finite() || !rf.is_finite() {
-                    return None;
-                }
-                let col = cf.floor() as isize;
-                let row = rf.floor() as isize;
-                if col < 0 || row < 0 || col >= ifd_w as isize || row >= ifd_h as isize {
-                    return None;
-                }
-                let col = col as usize;
-                let row = row as usize;
-                let tx = (col / tile_w) as u32;
-                let ty = (row / tile_h) as u32;
-                let lx = col % tile_w;
-                let ly = row % tile_h;
-                let key = (ty, tx);
-                let slab_slot = if let Some(&idx) = active_map.get(&key) {
-                    idx
-                } else {
-                    let idx = active_chunks.len();
-                    active_chunks.push((tx, ty));
-                    active_map.insert(key, idx);
-                    idx
-                };
-                Some((slab_slot, lx, ly))
-            });
-        point_slots.push(slot);
-    }
+    let norm_pts: Vec<(f64, f64)> = points_lonlat
+        .iter()
+        .map(|&(lon, lat)| (normalize_geographic_lon(lon).unwrap_or(f64::NAN), lat))
+        .collect();
+    let prepared = PreparedPointTimeseries::prepare_batch(
+        &meta,
+        dims,
+        geo,
+        &norm_pts,
+        PointResample::Nearest,
+    )?;
 
     let n_slices = resolved.raw_slices.len();
     let mut times = Vec::with_capacity(n_slices);
@@ -424,47 +421,35 @@ pub async fn timeseries_at_points(
         })
         .collect();
 
-    if active_chunks.is_empty() {
+    if prepared.active_chunks.is_empty() {
         for &(slice_idx, _) in &resolved.raw_slices {
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
             for s in &mut series {
                 s.values.push(None);
             }
         }
-        return Ok(TimeseriesPointsOutput {
-            variable: var_name.to_string(),
-            time_dimension: resolved.time_dim_name.clone(),
-            times,
-            series,
-        });
-    }
-
-    let caps = ZarrCaps::from_env();
-    let mut stream = stream_timeseries_chunks(
-        store,
-        store_prefix,
-        meta,
-        Arc::clone(&plan),
-        active_chunks,
-        16,
-        &caps,
-    )
-    .map_err(zarr_err_to_tiler_err)?;
-
-    while let Some(slab_res) = stream.next().await {
-        let slab = slab_res.map_err(zarr_err_to_tiler_err)?;
-        caches.record_timeseries_slab_metrics(&slab);
-        for s in &slab.slices {
-            times.push(slice_time_label(&resolved.time_labels, s.slice_idx));
-            for (pt_idx, slot_opt) in point_slots.iter().enumerate() {
-                let val = slot_opt.and_then(|(slab_slot, lx, ly)| {
-                    let bytes = slab.chunks[slab_slot].as_deref()?;
-                    let v = plan.decode_sample(bytes, s.lz, ly, lx);
-                    v.is_finite().then_some(v)
-                });
-                series[pt_idx].values.push(val);
-            }
-        }
+    } else {
+        for_each_timeseries_slab(
+            store,
+            caches,
+            store_prefix,
+            meta,
+            Arc::clone(&plan),
+            prepared.active_chunks.clone(),
+            |slab| {
+                for s in &slab.slices {
+                    times.push(slice_time_label(&resolved.time_labels, s.slice_idx));
+                    for (pt_idx, pc) in prepared.pixel_coords.iter().enumerate() {
+                        let val = pc.and_then(|(col_f, row_f)| {
+                            let v = prepared.eval_point(slab, &plan, s.lz, col_f, row_f);
+                            v.is_finite().then_some(v)
+                        });
+                        series[pt_idx].values.push(val);
+                    }
+                }
+            },
+        )
+        .await?;
     }
 
     Ok(TimeseriesPointsOutput {
@@ -522,34 +507,15 @@ pub async fn timeseries_over_zones(
     } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
-    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
-
-    let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut active_chunks: Vec<(u32, u32)> = Vec::new();
-    let mut prepared: Vec<PreparedFeatureSlots> = Vec::with_capacity(zones.len());
-    let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
-    let mut cumulative_retained = 0u64;
-    for mask in zones {
-        prepared.push(prepare_mask_slots_into_lease(
-            &ZarrMaskSlotParams {
-                meta: &meta,
-                dims,
-                geo,
-                mask,
-                area_weighted,
-                empty_if_outside: true,
-                tile_w,
-                tile_h,
-            },
-            Some(&caches.working_mem),
-            &mut req_lease,
-            &mut cumulative_retained,
-            &mut active_map,
-            &mut active_chunks,
-        )?);
-    }
-    let _req_lease = req_lease;
+    let prepared = PreparedZonesTimeseries::prepare_masks(
+        &meta,
+        dims,
+        geo,
+        &plan,
+        zones,
+        area_weighted,
+        Some(&caches.working_mem),
+    )?;
 
     let n_slices = resolved.raw_slices.len();
     let mut times = Vec::with_capacity(n_slices);
@@ -557,10 +523,10 @@ pub async fn timeseries_over_zones(
     let mut acc = StreamingZonalAcc::new();
     let _ = stats_opts;
 
-    if active_chunks.is_empty() {
+    if prepared.active_chunks.is_empty() {
         for &(slice_idx, _) in &resolved.raw_slices {
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
-            for (zi, feat) in prepared.iter().enumerate() {
+            for (zi, feat) in prepared.features_slots.iter().enumerate() {
                 acc.reset();
                 out_zones[zi].push(acc.finalize_json(
                     feat.geom_kind,
@@ -569,37 +535,26 @@ pub async fn timeseries_over_zones(
                 ));
             }
         }
-        return Ok(TimeseriesZonesOutput {
-            variable: var_name.to_string(),
-            time_dimension: resolved.time_dim_name.clone(),
-            times,
-            zones: out_zones,
-        });
-    }
-
-    let caps = ZarrCaps::from_env();
-    let mut stream = stream_timeseries_chunks(
-        store,
-        store_prefix,
-        meta,
-        Arc::clone(&plan),
-        active_chunks,
-        16,
-        &caps,
-    )
-    .map_err(zarr_err_to_tiler_err)?;
-
-    while let Some(slab_res) = stream.next().await {
-        let slab = slab_res.map_err(zarr_err_to_tiler_err)?;
-        caches.record_timeseries_slab_metrics(&slab);
-        for s in &slab.slices {
-            times.push(slice_time_label(&resolved.time_labels, s.slice_idx));
-            for (zi, feat) in prepared.iter().enumerate() {
-                out_zones[zi].push(eval_zone_slice_stats(
-                    feat, &slab, &plan, s.lz, var_name, &mut acc,
-                ));
-            }
-        }
+    } else {
+        for_each_timeseries_slab(
+            store,
+            caches,
+            store_prefix,
+            meta,
+            Arc::clone(&plan),
+            prepared.active_chunks.clone(),
+            |slab| {
+                for s in &slab.slices {
+                    times.push(slice_time_label(&resolved.time_labels, s.slice_idx));
+                    for (zi, feat) in prepared.features_slots.iter().enumerate() {
+                        out_zones[zi].push(eval_zone_slice_stats(
+                            feat, slab, &plan, s.lz, var_name, &mut acc,
+                        ));
+                    }
+                }
+            },
+        )
+        .await?;
     }
 
     Ok(TimeseriesZonesOutput {
@@ -663,6 +618,28 @@ pub struct PreparedPointTimeseries {
 }
 
 impl PreparedPointTimeseries {
+    fn from_proj(
+        proj: ZarrPointProjection,
+        mode: PointResample,
+        pixel_coords: Vec<Option<(f64, f64)>>,
+        touched_chunks: HashSet<(u32, u32)>,
+    ) -> Self {
+        let mut active_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
+        active_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
+        let chunk_to_slot: HashMap<(u32, u32), usize> = active_chunks
+            .iter()
+            .enumerate()
+            .map(|(i, &coord)| (coord, i))
+            .collect();
+        Self {
+            proj,
+            mode,
+            pixel_coords,
+            active_chunks,
+            chunk_to_slot,
+        }
+    }
+
     /// Plan a single `(px, py)` point in `coord_crs` (or WGS84 if `None`), returning `NotFound`
     /// when outside the dataset bounds.
     pub fn prepare_single(
@@ -674,25 +651,16 @@ impl PreparedPointTimeseries {
         coord_crs: Option<u16>,
         mode: PointResample,
     ) -> Result<Self, TilerError> {
-        let (norm_lon, lat) = if let Some(epsg) = coord_crs {
+        let (lon, lat) = if let Some(epsg) = coord_crs {
             let src_crs = CrsModel::from_epsg(epsg).map_err(|e| {
                 TilerError::BadRequest(format!("unsupported coord_crs EPSG:{epsg}: {e}"))
             })?;
-            let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-            (
-                normalize_geographic_lon(lon).ok_or_else(|| {
-                    TilerError::NotFound(format!("longitude {px} out of range"))
-                })?,
-                lat,
-            )
+            src_crs.to_lonlat_deg(px, py)
         } else {
-            (
-                normalize_geographic_lon(px).ok_or_else(|| {
-                    TilerError::NotFound(format!("longitude {px} out of range"))
-                })?,
-                py,
-            )
+            (px, py)
         };
+        let norm_lon = normalize_geographic_lon(lon)
+            .ok_or_else(|| TilerError::NotFound(format!("longitude {px} out of range")))?;
 
         let proj = ZarrPointProjection::new(meta, dims.x_axis, dims.y_axis, geo)
             .map_err(zarr_err_to_tiler_err)?;
@@ -707,22 +675,12 @@ impl PreparedPointTimeseries {
                 "point ({px}, {py}) outside Zarr dataset bounds"
             )));
         }
-
-        let mut active_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
-        active_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
-        let chunk_to_slot: HashMap<(u32, u32), usize> = active_chunks
-            .iter()
-            .enumerate()
-            .map(|(i, &coord)| (coord, i))
-            .collect();
-
-        Ok(Self {
+        Ok(Self::from_proj(
             proj,
             mode,
-            pixel_coords: vec![Some((col_f, row_f))],
-            active_chunks,
-            chunk_to_slot,
-        })
+            vec![Some((col_f, row_f))],
+            touched_chunks,
+        ))
     }
 
     /// Plan a batch of normalized WGS84 `(lon, lat)` points; out-of-bounds points yield `None`.
@@ -746,22 +704,7 @@ impl PreparedPointTimeseries {
                 pixel_coords.push(None);
             }
         }
-
-        let mut active_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
-        active_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
-        let chunk_to_slot: HashMap<(u32, u32), usize> = active_chunks
-            .iter()
-            .enumerate()
-            .map(|(i, &coord)| (coord, i))
-            .collect();
-
-        Ok(Self {
-            proj,
-            mode,
-            pixel_coords,
-            active_chunks,
-            chunk_to_slot,
-        })
+        Ok(Self::from_proj(proj, mode, pixel_coords, touched_chunks))
     }
 
     /// Evaluate the stencil for point `idx` at local slice `lz` inside `slab`.
@@ -835,6 +778,51 @@ pub struct PreparedZonesTimeseries {
 }
 
 impl PreparedZonesTimeseries {
+    /// Plan a slice of pre-built [`PolygonMask`] zones under a single working-memory lease.
+    pub fn prepare_masks(
+        meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        geo: &ZarrGeo,
+        plan: &TemporalChunkPlan,
+        zones: &[PolygonMask],
+        area_weighted: bool,
+        working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    ) -> Result<Self, TilerError> {
+        let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
+        let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
+        let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        let mut active_chunks: Vec<(u32, u32)> = Vec::new();
+        let mut features_slots: Vec<PreparedFeatureSlots> = Vec::with_capacity(zones.len());
+        let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        let mut cumulative_retained = 0u64;
+        for mask in zones {
+            features_slots.push(prepare_mask_slots_into_lease(
+                &ZarrMaskSlotParams {
+                    meta,
+                    dims,
+                    geo,
+                    mask,
+                    area_weighted,
+                    empty_if_outside: true,
+                    tile_w,
+                    tile_h,
+                },
+                working_mem,
+                &mut req_lease,
+                &mut cumulative_retained,
+                &mut active_map,
+                &mut active_chunks,
+            )?);
+        }
+        Ok(Self {
+            is_fc: false,
+            features_slots,
+            fc_meta: Vec::new(),
+            active_chunks,
+            _work_lease: req_lease,
+        })
+    }
+
     pub fn prepare(
         sel_var: &SelectedVariable<'_>,
         geo: &ZarrGeo,
@@ -850,55 +838,32 @@ impl PreparedZonesTimeseries {
 
         let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         let mut active_chunks: Vec<(u32, u32)> = Vec::new();
-        let mut features_slots: Vec<PreparedFeatureSlots> = Vec::new();
-        let mut fc_meta: Vec<(Option<Value>, Value)> = Vec::new();
-        let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
-        let mut cumulative_retained = 0u64;
-
-        if is_fc {
-            let feats = geojson
+        let (feats, empty_if_outside): (Vec<&Value>, bool) = if is_fc {
+            let arr = geojson
                 .get("features")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
                     TilerError::BadRequest("GeoJSON FeatureCollection missing 'features'".into())
                 })?;
-            features_slots.reserve(feats.len());
-            fc_meta.reserve(feats.len());
-            for feat in feats {
-                let prepared = prepare_feature_slots_with_working_mem(
-                    &ZarrFeatureSlotParams {
-                        meta: sel_var.meta,
-                        sel_var,
-                        geo,
-                        geojson: feat,
-                        coord_crs_model,
-                        area_weighted,
-                        empty_if_outside: true,
-                        tile_w,
-                        tile_h,
-                    },
-                    working_mem,
-                    &mut req_lease,
-                    &mut cumulative_retained,
-                    &mut active_map,
-                    &mut active_chunks,
-                )?;
-                features_slots.push(prepared);
-                fc_meta.push((
-                    feat.get("id").cloned(),
-                    feat.get("properties").cloned().unwrap_or_else(|| json!({})),
-                ));
-            }
+            (arr.iter().collect(), true)
         } else {
+            (vec![geojson], false)
+        };
+        let mut features_slots: Vec<PreparedFeatureSlots> = Vec::with_capacity(feats.len());
+        let mut fc_meta: Vec<(Option<Value>, Value)> =
+            Vec::with_capacity(if is_fc { feats.len() } else { 0 });
+        let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        let mut cumulative_retained = 0u64;
+        for feat in feats {
             let prepared = prepare_feature_slots_with_working_mem(
                 &ZarrFeatureSlotParams {
                     meta: sel_var.meta,
                     sel_var,
                     geo,
-                    geojson,
+                    geojson: feat,
                     coord_crs_model,
                     area_weighted,
-                    empty_if_outside: false,
+                    empty_if_outside,
                     tile_w,
                     tile_h,
                 },
@@ -909,6 +874,12 @@ impl PreparedZonesTimeseries {
                 &mut active_chunks,
             )?;
             features_slots.push(prepared);
+            if is_fc {
+                fc_meta.push((
+                    feat.get("id").cloned(),
+                    feat.get("properties").cloned().unwrap_or_else(|| json!({})),
+                ));
+            }
         }
 
         Ok(Self {

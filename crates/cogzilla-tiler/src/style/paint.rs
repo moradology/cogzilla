@@ -201,6 +201,96 @@ impl Paint {
     }
 }
 
+/// Colorize a single scalar `f32` plane into a packed `plane.len() * 4` RGBA buffer using
+/// `rescale`, `colormap` (or `custom` LUT), and optional `formula`.
+///
+/// Non-finite values (`NaN`, `±Inf`) map to transparent `[0, 0, 0, 0]`. When `custom` is `None`,
+/// `formula` is pre-composed via [`formula_levels`] (matching rio-tiler order with zero per-pixel
+/// formula evaluation); when `custom` is `Some`, `formula` is applied to the RGBA output.
+pub fn paint_scalar_rgba(
+    plane: &[f32],
+    rescale: (f32, f32),
+    colormap: ColormapName,
+    custom: Option<&cogzilla_kernel::CustomColormap>,
+    formula: Option<&ColorFormula>,
+) -> Vec<u8> {
+    let (rmin, rmax) = rescale;
+    let mut rgba = vec![0u8; plane.len() * 4];
+    if let Some(custom) = custom {
+        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+        for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
+            if val.is_finite() {
+                px.copy_from_slice(&custom.lookup(val, rmin, inv));
+            }
+        }
+        if let Some(cf) = formula {
+            cf.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    let lut = colormap.lut();
+    let cf_lut = formula.map(formula_levels);
+    for (px, &val) in rgba.chunks_exact_mut(4).zip(plane) {
+        if val.is_finite() {
+            let mut idx = usize::from(rescale_byte(val, rmin, rmax));
+            if let Some(ref t) = cf_lut {
+                idx = usize::from(t[idx]);
+            }
+            let c = lut.rgb[idx];
+            px.copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    rgba
+}
+
+/// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
+/// per-band numeric rescales, colormap, custom LUT, and color formula.
+pub fn paint_selected(
+    mut selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    rescales: &[(f32, f32)],
+    colormap: ColormapName,
+    custom: Option<&cogzilla_kernel::CustomColormap>,
+    formula: Option<&ColorFormula>,
+) -> Vec<u8> {
+    let three = selected.bands >= 3;
+    let paint = match (Paint::of(bands), bands) {
+        (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
+        (Some(p @ Paint::Gray { .. }), _) if !three => p,
+        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => {
+            Paint::Rgb { min: *rescale_min, max: *rescale_max }
+        }
+        (_, RenderStyle::MultiBand { .. }) if three && !rescales.is_empty() => {
+            let r0 = rescales[0];
+            let r1 = rescales.get(1).copied().unwrap_or(r0);
+            let r2 = rescales.get(2).copied().unwrap_or(r0);
+            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+        }
+        (_, RenderStyle::MultiBand { .. }) if !three && !rescales.is_empty() => {
+            let (min, max) = rescales[0];
+            Paint::Gray { min, max, colormap }
+        }
+        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
+        _ => Paint::Gray { min: 0.0, max: 255.0, colormap },
+    };
+    if three {
+        selected.bands = 3;
+        let mut rgba = paint.rgba(&selected, pixels);
+        if let Some(f) = formula {
+            f.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return rgba;
+    }
+    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
+        return paint_scalar_rgba(&selected.values[..pixels.min(selected.values.len())], (min, max), colormap, Some(custom), formula);
+    }
+    match formula {
+        Some(f) => paint.rgba_through(&selected, pixels, &formula_levels(f)),
+        None => paint.rgba(&selected, pixels),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

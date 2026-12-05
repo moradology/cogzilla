@@ -51,6 +51,92 @@ impl Default for AdaptiveGridBounds {
     }
 }
 
+impl AdaptiveGridBounds {
+    #[inline(always)]
+    fn record(&mut self, uu: f32, vv: f32, fw: f32, fh: f32, in_interior: bool) {
+        if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+            if in_interior {
+                self.any_in = true;
+            }
+            self.min_u = self.min_u.min(uu);
+            self.max_u = self.max_u.max(uu);
+            self.min_v = self.min_v.min(vv);
+            self.max_v = self.max_v.max(vv);
+        }
+    }
+}
+
+#[inline(always)]
+fn wrap_rad_pi(d: f64) -> f64 {
+    (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
+
+#[inline(always)]
+fn checked_src_bounds(
+    min_u: f32,
+    max_u: f32,
+    min_v: f32,
+    max_v: f32,
+    ifd_w: u32,
+    ifd_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    let c0 = (min_u.floor() as i32).max(0);
+    let c1 = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+    let r0 = (min_v.floor() as i32).max(0);
+    let r1 = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+    (c0 <= c1 && r0 <= r1).then_some((c0, c1, r0, r1))
+}
+
+#[inline(always)]
+fn cell_minmax(grid: &[f32; GRID_DIM * GRID_DIM], i00: usize) -> (f32, f32) {
+    let (a, b, c, d) = (
+        grid[i00],
+        grid[i00 + 1],
+        grid[i00 + GRID_DIM],
+        grid[i00 + GRID_DIM + 1],
+    );
+    (a.min(b).min(c).min(d), a.max(b).max(c).max(d))
+}
+
+#[inline(always)]
+fn fill_axis<const N: usize>(
+    mut eval: impl FnMut(usize) -> f64,
+    scale: f64,
+    offset: f64,
+) -> (Box<[f32; N]>, f32, f32) {
+    let mut out = Box::new([0.0f32; N]);
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0..N {
+        let val = (scale * eval(i) + offset - 0.5) as f32;
+        out[i] = val;
+        lo = lo.min(val);
+        hi = hi.max(val);
+    }
+    (out, lo, hi)
+}
+
+#[inline(always)]
+fn sample_grid_2d(
+    cell_px: f64,
+    mut eval: impl FnMut(f64, f64) -> (f32, f32),
+) -> ([f32; GRID_DIM * GRID_DIM], [f32; GRID_DIM * GRID_DIM], bool) {
+    let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
+    let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
+    let mut all_finite = true;
+    for gy in 0..GRID_DIM {
+        let py_f = (gy as f64) * cell_px;
+        for gx in 0..GRID_DIM {
+            let (uu, vv) = eval((gx as f64) * cell_px, py_f);
+            grid_u[gy * GRID_DIM + gx] = uu;
+            grid_v[gy * GRID_DIM + gx] = vv;
+            if !uu.is_finite() || !vv.is_finite() {
+                all_finite = false;
+            }
+        }
+    }
+    (grid_u, grid_v, all_finite)
+}
+
 /// Inclusive cell rectangle `[x0..=x1, y0..=y1]` and its 4 pre-projected corners `(c00, c10, c01, c11)`.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveCell {
@@ -128,15 +214,13 @@ pub fn fill_cell<F, G>(
                 let (uu, vv) = project_px(px, py);
                 *u_slot = uu;
                 *v_slot = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    if row_in_interior && px >= interior_x0 && px < interior_x1 {
-                        bounds.any_in = true;
-                    }
-                    bounds.min_u = bounds.min_u.min(uu);
-                    bounds.max_u = bounds.max_u.max(uu);
-                    bounds.min_v = bounds.min_v.min(vv);
-                    bounds.max_v = bounds.max_v.max(vv);
-                }
+                bounds.record(
+                    uu,
+                    vv,
+                    fw,
+                    fh,
+                    row_in_interior && px >= interior_x0 && px < interior_x1,
+                );
             }
         }
         return;
@@ -173,27 +257,12 @@ pub fn fill_cell<F, G>(
             // Fast empty-cell reject when all 5 sample points lie strictly outside on
             // the same side and curvature is bounded.
             let margin = 2.0 + err_m * 2.0;
-            let all_left = c00.0 < -margin
-                && c10.0 < -margin
-                && c01.0 < -margin
-                && c11.0 < -margin
-                && cm.0 < -margin;
-            let all_right = c00.0 > fw + margin
-                && c10.0 > fw + margin
-                && c01.0 > fw + margin
-                && c11.0 > fw + margin
-                && cm.0 > fw + margin;
-            let all_above = c00.1 < -margin
-                && c10.1 < -margin
-                && c01.1 < -margin
-                && c11.1 < -margin
-                && cm.1 < -margin;
-            let all_below = c00.1 > fh + margin
-                && c10.1 > fh + margin
-                && c01.1 > fh + margin
-                && c11.1 > fh + margin
-                && cm.1 > fh + margin;
-            if (all_left || all_right || all_above || all_below) && err_m < 4.0 {
+            let pts = [c00, c10, c01, c11, cm];
+            let all_outside = pts.iter().all(|p| p.0 < -margin)
+                || pts.iter().all(|p| p.0 > fw + margin)
+                || pts.iter().all(|p| p.1 < -margin)
+                || pts.iter().all(|p| p.1 > fh + margin);
+            if all_outside && err_m < 4.0 {
                 return;
             }
 
@@ -305,16 +374,14 @@ pub fn fill_cell<F, G>(
                                 let vv = lv + dv * dxf;
                                 *u_slot = uu;
                                 *v_slot = vv;
-                                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                                    let px = x0 + dx;
-                                    if row_in_interior && px >= interior_x0 && px < interior_x1 {
-                                        bounds.any_in = true;
-                                    }
-                                    bounds.min_u = bounds.min_u.min(uu);
-                                    bounds.max_u = bounds.max_u.max(uu);
-                                    bounds.min_v = bounds.min_v.min(vv);
-                                    bounds.max_v = bounds.max_v.max(vv);
-                                }
+                                let px = x0 + dx;
+                                bounds.record(
+                                    uu,
+                                    vv,
+                                    fw,
+                                    fh,
+                                    row_in_interior && px >= interior_x0 && px < interior_x1,
+                                );
                             }
                         }
                     }
@@ -649,57 +716,20 @@ pub enum CoordPlan<const N: usize> {
 
 impl<const N: usize> std::fmt::Debug for CoordPlan<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Separable1D {
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds,
-                ..
-            } => f
-                .debug_struct("CoordPlan::Separable1D")
-                .field("n", &N)
-                .field("src_min_col", src_min_col)
-                .field("src_max_col", src_max_col)
-                .field("src_min_row", src_min_row)
-                .field("src_max_row", src_max_row)
-                .field("all_in_bounds", all_in_bounds)
-                .finish_non_exhaustive(),
-            Self::Grid2D {
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds,
-                ..
-            } => f
-                .debug_struct("CoordPlan::Grid2D")
-                .field("n", &N)
-                .field("src_min_col", src_min_col)
-                .field("src_max_col", src_max_col)
-                .field("src_min_row", src_min_row)
-                .field("src_max_row", src_max_row)
-                .field("all_in_bounds", all_in_bounds)
-                .finish_non_exhaustive(),
-            Self::Exact2D {
-                u,
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds,
-                ..
-            } => f
-                .debug_struct("CoordPlan::Exact2D")
-                .field("len", &u.len())
-                .field("src_min_col", src_min_col)
-                .field("src_max_col", src_max_col)
-                .field("src_min_row", src_min_row)
-                .field("src_max_row", src_max_row)
-                .field("all_in_bounds", all_in_bounds)
-                .finish_non_exhaustive(),
-        }
+        let (name, size_key, size_val) = match self {
+            Self::Separable1D { .. } => ("CoordPlan::Separable1D", "n", N),
+            Self::Grid2D { .. } => ("CoordPlan::Grid2D", "n", N),
+            Self::Exact2D { u, .. } => ("CoordPlan::Exact2D", "len", u.len()),
+        };
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = self.src_pixel_bounds();
+        f.debug_struct(name)
+            .field(size_key, &size_val)
+            .field("src_min_col", &src_min_col)
+            .field("src_max_col", &src_max_col)
+            .field("src_min_row", &src_min_row)
+            .field("src_max_row", &src_max_row)
+            .field("all_in_bounds", &self.all_in_bounds())
+            .finish_non_exhaustive()
     }
 }
 
@@ -723,11 +753,7 @@ impl<const N: usize> CoordPlan<N> {
         let step_y = (max_y - min_y) / (N as f64);
         let mut u = vec![f32::NAN; N * N].into_boxed_slice();
         let mut v = vec![f32::NAN; N * N].into_boxed_slice();
-        let mut min_u = f32::INFINITY;
-        let mut max_u = f32::NEG_INFINITY;
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        let mut any_in = false;
+        let mut bounds = AdaptiveGridBounds::default();
         let fw = ifd_w as f32;
         let fh = ifd_h as f32;
         for py in 0..N {
@@ -742,26 +768,15 @@ impl<const N: usize> CoordPlan<N> {
                     let vv = (row - 0.5) as f32;
                     u[row_off + px] = uu;
                     v[row_off + px] = vv;
-                    if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                        any_in = true;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    bounds.record(uu, vv, fw, fh, true);
                 }
             }
         }
-        if !any_in {
+        if !bounds.any_in {
             return None;
         }
-        let src_min_col = (min_u.floor() as i32).max(0);
-        let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-        let src_min_row = (min_v.floor() as i32).max(0);
-        let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-        if src_min_col > src_max_col || src_min_row > src_max_row {
-            return None;
-        }
+        let (src_min_col, src_max_col, src_min_row, src_max_row) =
+            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
         Some(Self::Exact2D {
             u,
             v,
@@ -800,10 +815,7 @@ impl<const N: usize> CoordPlan<N> {
         let straddles_branch_cut = branch_lon0.is_some_and(|lon0| {
             let (lon_w, _) = mercator_to_lonlat_rad(min_x + 0.5 * step_x, max_y);
             let (lon_e, _) = mercator_to_lonlat_rad(max_x - 0.5 * step_x, max_y);
-            let wrap = |d: f64| {
-                (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
-            };
-            wrap(lon_w - lon0) > 0.0 && wrap(lon_e - lon0) < 0.0
+            wrap_rad_pi(lon_w - lon0) > 0.0 && wrap_rad_pi(lon_e - lon0) < 0.0
         });
 
         if crs_to_pixel.is_axis_aligned()
@@ -818,145 +830,84 @@ impl<const N: usize> CoordPlan<N> {
                     | CrsModel::Mercator(_)
             )
         {
-            let mut u = Box::new([0.0f32; N]);
-            let mut v = Box::new([0.0f32; N]);
-
-            let mut min_u = f32::INFINITY;
-            let mut max_u = f32::NEG_INFINITY;
-            let mut min_v = f32::INFINITY;
-            let mut max_v = f32::NEG_INFINITY;
-
-            match crs {
+            let mx_at = |px: usize| min_x + (px as f64 + 0.5) * step_x;
+            let my_at = |py: usize| max_y - (py as f64 + 0.5) * step_y;
+            let (u, min_u, max_u, v, min_v, max_v) = match crs {
                 CrsModel::Epsg3857 => {
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let uu = (crs_to_pixel.a * mx + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let vv = (crs_to_pixel.e * my + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
+                    let (v, lo_v, hi_v) = fill_axis::<N>(my_at, crs_to_pixel.e, crs_to_pixel.f);
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 CrsModel::WorldMercator => {
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let uu = (crs_to_pixel.a * mx + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let (_, sy) = crs.from_3857(0.0, my);
-                        let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
+                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                        |py| crs.from_3857(0.0, my_at(py)).1,
+                        crs_to_pixel.e,
+                        crs_to_pixel.f,
+                    );
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 CrsModel::Geographic => {
                     let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let (lon, _) = mercator_to_lonlat_deg(mx, 0.0);
-                        let lon = lon_domain.wrap_lon_into_domain(lon);
-                        let uu = (crs_to_pixel.a * lon + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let (_, lat) = mercator_to_lonlat_deg(0.0, my);
-                        let vv = (crs_to_pixel.e * lat + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                        |px| lon_domain.wrap_lon_into_domain(mercator_to_lonlat_deg(mx_at(px), 0.0).0),
+                        crs_to_pixel.a,
+                        crs_to_pixel.c,
+                    );
+                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                        |py| mercator_to_lonlat_deg(0.0, my_at(py)).1,
+                        crs_to_pixel.e,
+                        crs_to_pixel.f,
+                    );
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 CrsModel::CylindricalEqualArea(cea) => {
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let (lon, _) = mercator_to_lonlat_rad(mx, 0.0);
-                        let sx = cea.forward_x(lon);
-                        let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let (_, lat) = mercator_to_lonlat_rad(0.0, my);
-                        let sy = cea.forward_y(lat);
-                        let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                        |px| cea.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
+                        crs_to_pixel.a,
+                        crs_to_pixel.c,
+                    );
+                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                        |py| cea.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
+                        crs_to_pixel.e,
+                        crs_to_pixel.f,
+                    );
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 CrsModel::Equirectangular(eqc) => {
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let (lon, _) = mercator_to_lonlat_rad(mx, 0.0);
-                        let sx = eqc.forward_x(lon);
-                        let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let (_, lat) = mercator_to_lonlat_rad(0.0, my);
-                        let sy = eqc.forward_y(lat);
-                        let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                        |px| eqc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
+                        crs_to_pixel.a,
+                        crs_to_pixel.c,
+                    );
+                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                        |py| eqc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
+                        crs_to_pixel.e,
+                        crs_to_pixel.f,
+                    );
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 CrsModel::Mercator(merc) => {
-                    for px in 0..N {
-                        let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let (lon, _) = mercator_to_lonlat_rad(mx, 0.0);
-                        let sx = merc.forward_x(lon);
-                        let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
-                        u[px] = uu;
-                        min_u = min_u.min(uu);
-                        max_u = max_u.max(uu);
-                    }
-                    for py in 0..N {
-                        let my = max_y - (py as f64 + 0.5) * step_y;
-                        let (_, lat) = mercator_to_lonlat_rad(0.0, my);
-                        let sy = merc.forward_y(lat);
-                        let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
-                        v[py] = vv;
-                        min_v = min_v.min(vv);
-                        max_v = max_v.max(vv);
-                    }
+                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                        |px| merc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
+                        crs_to_pixel.a,
+                        crs_to_pixel.c,
+                    );
+                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                        |py| merc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
+                        crs_to_pixel.e,
+                        crs_to_pixel.f,
+                    );
+                    (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
                 _ => unreachable!(),
-            }
-
-            // Exact bilinear pixel footprint `[floor(min), floor(max) + 1]`.
-            // Use saturating arithmetic so extreme low-zoom coordinates on high-res COGs
-            // (|u| > i32::MAX) never panic in debug or wrap to i32::MIN in release.
-            let src_min_col = (min_u.floor() as i32).max(0);
-            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-            let src_min_row = (min_v.floor() as i32).max(0);
-            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+            };
 
             if max_u < -0.5 || min_u > (ifd_w as f32 - 0.5) || max_v < -0.5 || min_v > (ifd_h as f32 - 0.5) {
                 return None;
             }
-            if src_min_col > src_max_col || src_min_row > src_max_row {
-                return None;
-            }
+            let (src_min_col, src_max_col, src_min_row, src_max_row) =
+                checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
 
             let all_in_bounds = min_u >= 0.0
                 && min_v >= 0.0
@@ -978,37 +929,45 @@ impl<const N: usize> CoordPlan<N> {
             // If all 289 control points are finite, return `Grid2D` (or `None` if strictly outside
             // the raster); if any control point hits a projection domain boundary, fall through
             // to adaptive `Exact2D` so boundary 16x16 blocks are never dropped or smeared.
+            let tile_center = || mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
             let near_singularity = match crs.unshifted() {
                 CrsModel::Laea(p) if p.pole == 0 => {
-                    let (lon_c, lat_c) =
-                        mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+                    let (lon_c, lat_c) = tile_center();
                     let cos_dist = p.lat0.sin() * lat_c.sin()
                         + p.lat0.cos() * lat_c.cos() * (lon_c - p.lon0).cos();
                     1.0 + cos_dist < 0.02
                 }
                 CrsModel::ObliqueStereographic(p) => {
-                    let (lon_c, lat_c) =
-                        mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+                    let (lon_c, lat_c) = tile_center();
                     let cos_dist = p.sin_chi0 * lat_c.sin()
                         + p.cos_chi0 * lat_c.cos() * (lon_c - p.lon0).cos();
                     1.0 + cos_dist < 0.05
                 }
                 CrsModel::SwissObliqueMercator(p) => {
-                    let (lon_c, lat_c) =
-                        mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+                    let (lon_c, lat_c) = tile_center();
                     let sin_br = p.cos_b0 * lat_c.sin()
                         - p.sin_b0 * lat_c.cos() * (lon_c - p.lon0).cos();
                     sin_br.abs() > 0.98
                 }
                 CrsModel::Geostationary(p) => {
-                    let (lon_c, lat_c) =
-                        mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+                    let (lon_c, lat_c) = tile_center();
                     let cos_psi = lat_c.cos() * (lon_c - p.lon0).cos();
                     cos_psi < (p.a / p.big_h) + 0.08
                 }
                 _ => false,
             };
             let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
+            let eval_px_uv = |px_f: f64, py_f: f64| -> (f32, f32) {
+                let mx = min_x + (px_f + 0.5) * step_x;
+                let my = max_y - (py_f + 0.5) * step_y;
+                let (sx, sy) = crs.from_3857(mx, my);
+                let sx = lon_domain.wrap_lon_into_domain(sx);
+                if !sx.is_finite() || !sy.is_finite() {
+                    return (f32::NAN, f32::NAN);
+                }
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                ((col - 0.5) as f32, (row - 0.5) as f32)
+            };
             // Error-bounded `Grid2D` promotion: try the compact 17x17 bilinear control grid
             // starting at `z >= 2` (not only `z > 8`), verifying `<= 0.05 px` midpoint accuracy
             // for `z <= 8` (after `grid2d_has_seam_or_curvature`) so low-zoom smooth tiles avoid
@@ -1018,32 +977,8 @@ impl<const N: usize> CoordPlan<N> {
                 && !straddles_branch_cut
                 && !near_singularity;
             if try_grid_2d {
-                let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
-                let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
-                let mut all_finite = true;
-
                 let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-                for gy in 0..GRID_DIM {
-                    let py_f = (gy as f64) * cell_px;
-                    let my = max_y - (py_f + 0.5) * step_y;
-                    for gx in 0..GRID_DIM {
-                        let px_f = (gx as f64) * cell_px;
-                        let mx = min_x + (px_f + 0.5) * step_x;
-                        let (sx, sy) = crs.from_3857(mx, my);
-                        let sx = lon_domain.wrap_lon_into_domain(sx);
-                        let (uu, vv) = if sx.is_finite() && sy.is_finite() {
-                            let (col, row) = crs_to_pixel.forward(sx, sy);
-                            ((col - 0.5) as f32, (row - 0.5) as f32)
-                        } else {
-                            (f32::NAN, f32::NAN)
-                        };
-                        grid_u[gy * GRID_DIM + gx] = uu;
-                        grid_v[gy * GRID_DIM + gx] = vv;
-                        if !uu.is_finite() || !vv.is_finite() {
-                            all_finite = false;
-                        }
-                    }
-                }
+                let (grid_u, grid_v, mut all_finite) = sample_grid_2d(cell_px, eval_px_uv);
                 if all_finite
                     && grid2d_has_seam_or_curvature(&grid_u, &grid_v, ifd_w as f32, ifd_h as f32)
                 {
@@ -1097,16 +1032,10 @@ impl<const N: usize> CoordPlan<N> {
                                 continue;
                             }
                             let check_pt = |fx: f64, fy: f64, bi_u: f32, bi_v: f32| -> bool {
-                                let mx = min_x + ((gx_i as f64 + fx) * cell_px + 0.5) * step_x;
-                                let my = max_y - ((gy_i as f64 + fy) * cell_px + 0.5) * step_y;
-                                let (sx, sy) = crs.from_3857(mx, my);
-                                let sx = lon_domain.wrap_lon_into_domain(sx);
-                                if !sx.is_finite() || !sy.is_finite() {
-                                    return false;
-                                }
-                                let (col, row) = crs_to_pixel.forward(sx, sy);
-                                let ex_u = (col - 0.5) as f32;
-                                let ex_v = (row - 0.5) as f32;
+                                let (ex_u, ex_v) = eval_px_uv(
+                                    (gx_i as f64 + fx) * cell_px,
+                                    (gy_i as f64 + fy) * cell_px,
+                                );
                                 ex_u.is_finite()
                                     && ex_v.is_finite()
                                     && (ex_u - bi_u).abs() <= 0.045
@@ -1141,17 +1070,7 @@ impl<const N: usize> CoordPlan<N> {
 
             // Low-zoom projected tile (z=0..8) or z>=9 tile straddling a projection boundary:
             // adaptive error-bounded quadtree subdivision.
-            let project_px = |px: usize, py: usize| -> (f32, f32) {
-                let mx = min_x + (px as f64 + 0.5) * step_x;
-                let my = max_y - (py as f64 + 0.5) * step_y;
-                let (sx, sy) = crs.from_3857(mx, my);
-                let sx = lon_domain.wrap_lon_into_domain(sx);
-                if !sx.is_finite() || !sy.is_finite() {
-                    return (f32::NAN, f32::NAN);
-                }
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                ((col - 0.5) as f32, (row - 0.5) as f32)
-            };
+            let project_px = |px: usize, py: usize| eval_px_uv(px as f64, py as f64);
             let geos_limb_guard = match crs.unshifted() {
                 CrsModel::Geostationary(p) => Some((p.lon0, (p.b / p.big_h) - 0.02)),
                 _ => None,
@@ -1176,12 +1095,8 @@ impl<const N: usize> CoordPlan<N> {
                 } else {
                     lat_min.abs().min(lat_max.abs())
                 };
-                let wrap = |d: f64| {
-                    (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI
-                };
-                let dl_l = wrap(lon_l - lon0);
-                let dl_r = wrap(lon_r - lon0);
+                let dl_l = wrap_rad_pi(lon_l - lon0);
+                let dl_r = wrap_rad_pi(lon_r - lon0);
                 let min_abs_dlon = if dl_l <= 0.0 && dl_r >= 0.0 {
                     0.0
                 } else {
@@ -1230,22 +1145,8 @@ impl<const N: usize> CoordPlan<N> {
         let try_grid_2d =
             tile.z > 8 && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)));
         if try_grid_2d {
-            let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
-            let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
-            let mut all_finite = true;
             let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-            for gy in 0..GRID_DIM {
-                let py_f = (gy as f64) * cell_px;
-                for gx in 0..GRID_DIM {
-                    let px_f = (gx as f64) * cell_px;
-                    let (uu, vv) = eval_px_uv(px_f, py_f);
-                    grid_u[gy * GRID_DIM + gx] = uu;
-                    grid_v[gy * GRID_DIM + gx] = vv;
-                    if !uu.is_finite() || !vv.is_finite() {
-                        all_finite = false;
-                    }
-                }
-            }
+            let (grid_u, grid_v, all_finite) = sample_grid_2d(cell_px, eval_px_uv);
 
             if all_finite {
                 let fw = ifd_w as f32;
@@ -1280,22 +1181,8 @@ impl<const N: usize> CoordPlan<N> {
                     'cells: for gy_i in 0..(GRID_DIM - 1) {
                         for gx_i in 0..(GRID_DIM - 1) {
                             let i00 = gy_i * GRID_DIM + gx_i;
-                            let cu_min = grid_u[i00]
-                                .min(grid_u[i00 + 1])
-                                .min(grid_u[i00 + GRID_DIM])
-                                .min(grid_u[i00 + GRID_DIM + 1]);
-                            let cu_max = grid_u[i00]
-                                .max(grid_u[i00 + 1])
-                                .max(grid_u[i00 + GRID_DIM])
-                                .max(grid_u[i00 + GRID_DIM + 1]);
-                            let cv_min = grid_v[i00]
-                                .min(grid_v[i00 + 1])
-                                .min(grid_v[i00 + GRID_DIM])
-                                .min(grid_v[i00 + GRID_DIM + 1]);
-                            let cv_max = grid_v[i00]
-                                .max(grid_v[i00 + 1])
-                                .max(grid_v[i00 + GRID_DIM])
-                                .max(grid_v[i00 + GRID_DIM + 1]);
+                            let (cu_min, cu_max) = cell_minmax(&grid_u, i00);
+                            let (cv_min, cv_max) = cell_minmax(&grid_v, i00);
                             if cu_max < -4.0 || cu_min > fw + 4.0 || cv_max < -4.0 || cv_min > fh + 4.0
                             {
                                 continue;
@@ -1406,14 +1293,8 @@ impl<const N: usize> CoordPlan<N> {
             return None;
         }
 
-        let src_min_col = (min_u.floor() as i32).max(0);
-        let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-        let src_min_row = (min_v.floor() as i32).max(0);
-        let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-
-        if src_min_col > src_max_col || src_min_row > src_max_row {
-            return None;
-        }
+        let (src_min_col, src_max_col, src_min_row, src_max_row) =
+            checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
 
         let all_in_bounds = min_u >= 0.0
             && min_v >= 0.0
@@ -1458,17 +1339,8 @@ impl<const N: usize> CoordPlan<N> {
         if !bounds.any_in {
             return None;
         }
-        let src_min_col = (bounds.min_u.floor() as i32).max(0);
-        let src_max_col = (bounds.max_u.floor() as i32)
-            .saturating_add(1)
-            .min(ifd_w as i32 - 1);
-        let src_min_row = (bounds.min_v.floor() as i32).max(0);
-        let src_max_row = (bounds.max_v.floor() as i32)
-            .saturating_add(1)
-            .min(ifd_h as i32 - 1);
-        if src_min_col > src_max_col || src_min_row > src_max_row {
-            return None;
-        }
+        let (src_min_col, src_max_col, src_min_row, src_max_row) =
+            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
 
         Some(Self::Exact2D {
             u,

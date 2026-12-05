@@ -9,8 +9,8 @@ use crate::algorithms::{
     DEFAULT_BITONAL_THRESHOLD, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS,
     DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ,
     DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER, DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS,
-    DEFAULT_HORIZON_RADIUS, DEFAULT_LUPTON_Q, DEFAULT_LUPTON_STRETCH,
-    DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
+    DEFAULT_HORIZON_RADIUS, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
+    DEFAULT_PENUMBRA_DEG,
     DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
     DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
     DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
@@ -237,15 +237,10 @@ impl BandAlgorithm {
                 }
                 Self::Contours { increment, thickness, minz, maxz }
             }
-            AlgorithmId::LuptonRgb => Self::LuptonRgb {
-                q: alg_params::number(params, "q")
-                    .or_else(|| alg_params::number(params, "Q"))
-                    .unwrap_or(DEFAULT_LUPTON_Q) as f32,
-                stretch: num("stretch", DEFAULT_LUPTON_STRETCH) as f32,
-                minimum: alg_params::float3(params, "minimum")
-                    .or_else(|| alg_params::float3(params, "min"))
-                    .unwrap_or([0.0; 3]),
-            },
+            AlgorithmId::LuptonRgb => {
+                let p = alg_params::lupton_params(Some(params));
+                Self::LuptonRgb { q: p.q, stretch: p.stretch, minimum: p.minimum }
+            }
             AlgorithmId::Pansharpen => {
                 let method_str = alg_params::string(params, "method").unwrap_or("brovey");
                 let method = PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
@@ -339,6 +334,7 @@ impl BandAlgorithm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithms::{DEFAULT_LUPTON_Q, DEFAULT_LUPTON_STRETCH};
     use serde_json::json;
 
     fn parse(name: &str, v: Value) -> BandAlgorithm {
@@ -366,6 +362,11 @@ mod tests {
         assert_eq!(
             parse("lupton_rgb", json!({"q": 4.0, "minimum": ["1", 2.5, 3]})),
             BandAlgorithm::LuptonRgb { q: 4.0, stretch: 0.5, minimum: [1.0, 2.5, 3.0] }
+        );
+        // Canonical keys win over aliases when both are present (`q` > `Q`, `minimum` > `min`)
+        assert_eq!(
+            parse("lupton_rgb", json!({"q": 3.0, "Q": 9.0, "minimum": [1.0, 2.0, 3.0], "min": 5.0})),
+            BandAlgorithm::LuptonRgb { q: 3.0, stretch: 0.5, minimum: [1.0, 2.0, 3.0] }
         );
 
         // Pansharpen: method trimming, float_list weights, and sigma delegated to PansharpenParams::with_hpm_sigma

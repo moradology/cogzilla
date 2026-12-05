@@ -37,7 +37,7 @@ use crate::statistics::compute_statistics_with_options_and_ortho;
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use crate::vector::{
-    ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode, expanded_corner_bbox,
+    ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode,
     extract_vector_geojson, extract_vector_mvt,
 };
 
@@ -81,11 +81,8 @@ impl<S: CogBlockStore> CogReader<S> {
         use crate::output::product::ValidatedProduct;
 
         let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-        let geobox = if plan.buffer_px > 0 {
-            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
+        let geobox =
+            crate::plan::grid::ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
         let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
         let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
@@ -129,7 +126,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     crate::reader::check_geotiff_render_dims(&geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                     let envelope = grid.envelope();
-                    let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+                    let (raw, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &self.ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
@@ -187,12 +184,11 @@ impl<S: CogBlockStore> CogReader<S> {
                         [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
                     )
                     .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
-                    let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
                     return Ok((
                         EncodedOutput {
                             bytes: tif_bytes,
                             content_type: "image/tiff; application=geotiff",
-                            path,
+                            path: receipt.to_render_path(),
                         },
                         receipt,
                     ));
@@ -257,7 +253,7 @@ impl<S: CogBlockStore> CogReader<S> {
         }
 
         // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-        let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+        let (bytes, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
             &self.ctx,
             std::slice::from_ref(&cog),
             &crate::bbox::BboxRenderRequest {
@@ -280,12 +276,11 @@ impl<S: CogBlockStore> CogReader<S> {
             grid.general_affine(),
         )
         .await?;
-        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
         Ok((
             EncodedOutput {
                 bytes,
                 content_type: raster_content_type(raster_fmt),
-                path,
+                path: receipt.to_render_path(),
             },
             receipt,
         ))
@@ -846,40 +841,42 @@ pub(crate) fn raster_buffer_to_statistics(
     stats
 }
 
-/// Convert a public [`VectorExtractMode`] into the internal vector extraction engine enum.
+/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(W + 1) x (H + 1)`
+/// exact tile-corner vertices when `corner_lattice` is enabled for contours/isobands.
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-#[inline]
-pub(crate) fn to_vector_extract_mode(mode: VectorExtractMode) -> VecMode {
-    match mode {
-        VectorExtractMode::Contours => VecMode::Contours,
-        VectorExtractMode::Isobands => VecMode::Isobands,
-        VectorExtractMode::Polygonize => VecMode::Polygonize,
-    }
-}
-
-/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(N + 1) x (N + 1)`
-/// exact tile-corner vertices when `corner_lattice` is enabled.
-#[cfg(feature = "stac")]
 pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
+    mode: VectorExtractMode,
     corner_lattice: bool,
 ) -> Result<GeoBox, TilerError> {
     let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
         .require_axis_aligned("vector extraction")?;
-    if corner_lattice {
-        let n = target_geobox.width.max(target_geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(bbox, n);
-        GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), n_verts, n_verts)
-            .map_err(TilerError::from)
-    } else {
-        GeoBox::from_bbox(
-            bbox,
-            target_geobox.crs.clone(),
-            target_geobox.width,
-            target_geobox.height,
+    let (w, h) = (target_geobox.width, target_geobox.height);
+    let (out_bbox, out_w, out_h) = if corner_lattice && mode != VectorExtractMode::Polygonize {
+        let w_verts = w
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice width overflow".into()))?;
+        let h_verts = h
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice height overflow".into()))?;
+        let (dx, dy) = (
+            (bbox[2] - bbox[0]) / f64::from(w),
+            (bbox[3] - bbox[1]) / f64::from(h),
+        );
+        (
+            [
+                bbox[0] - 0.5 * dx,
+                bbox[1] - 0.5 * dy,
+                bbox[2] + 0.5 * dx,
+                bbox[3] + 0.5 * dy,
+            ],
+            w_verts,
+            h_verts,
         )
-        .map_err(TilerError::from)
-    }
+    } else {
+        (bbox, w, h)
+    };
+    GeoBox::from_bbox(out_bbox, target_geobox.crs.clone(), out_w, out_h).map_err(TilerError::from)
 }
 
 /// Parameters for [`encode_vector_grid`].
@@ -895,6 +892,7 @@ pub(crate) struct EncodeVectorGridParams<'a> {
     pub(crate) mvt_buffer: i32,
     pub(crate) corner_lattice: bool,
     pub(crate) format: &'a TilerOutputFormat,
+    pub(crate) geojson_crs: Option<&'a CrsModel>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -930,21 +928,15 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
-    let (render_bbox, grid_w, grid_h) = if *corner_lattice {
-        let n = geobox.width.max(geobox.height);
-        let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
-        (exp_bbox, n_verts, n_verts)
-    } else {
-        (tile_bbox, geobox.width, geobox.height)
-    };
+    let sample_geobox = vector_sample_geobox(geobox, *mode, *corner_lattice)?;
     let grid_vals = sample_cog_scalar_grid_with_ortho(
         ctx,
         cogs,
         &crate::vector::CogScalarGridRequest {
-            render_bbox,
-            grid_crs: &geobox.crs,
-            width: grid_w,
-            height: grid_h,
+            render_bbox: sample_geobox.bounds(),
+            grid_crs: &sample_geobox.crs,
+            width: sample_geobox.width,
+            height: sample_geobox.height,
             bands: &band_req,
             resample: plan.resample,
             nodata_override,
@@ -958,13 +950,14 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
         &EncodeVectorGridParams {
             target_geobox: geobox,
             clip_bbox: tile_bbox,
-            grid_w,
-            grid_h,
+            grid_w: sample_geobox.width,
+            grid_h: sample_geobox.height,
             mode: *mode,
             spec,
             mvt_buffer: *mvt_buffer,
             corner_lattice: *corner_lattice,
             format: &plan.format,
+            geojson_crs: None,
         },
     )
 }
@@ -985,15 +978,19 @@ pub(crate) fn encode_vector_grid(
         mvt_buffer,
         corner_lattice,
         format,
+        geojson_crs,
     } = *params;
     let grid_bbox = target_geobox.bounds();
-    let grid = if corner_lattice {
-        ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+    let (w, h) = (grid_w as usize, grid_h as usize);
+    let grid = if mode == VectorExtractMode::Polygonize {
+        ContourGrid::from_pixel_classes(grid_bbox, w, h, grid_vals)
+    } else if corner_lattice {
+        ContourGrid::from_vertex_corners(grid_bbox, w, h, grid_vals)
     } else {
-        ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+        ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
     }
     .map_err(TilerError::BadRequest)?;
-    let vec_mode = to_vector_extract_mode(mode);
+    let vec_mode = VecMode::from(mode);
     let vec_spec = VectorContourSpec::from_opts(
         Some(f64::from(spec.increment)),
         spec.minz.map(f64::from),
@@ -1006,7 +1003,7 @@ pub(crate) fn encode_vector_grid(
         TilerOutputFormat::GeoJson => extract_vector_geojson(
             &grid,
             &target_geobox.crs,
-            &CrsModel::Geographic,
+            geojson_crs.unwrap_or(&CrsModel::Geographic),
             vec_mode,
             &vec_spec,
         )?,
@@ -1189,141 +1186,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 );
             }
 
-            let (style, out_bands, band_meta) = match &opts.bands {
-                BandSelection::All => {
-                    let indices: Vec<u16> = (1..=full.samples_per_pixel.max(1)).collect();
-                    let meta = band_meta_builder.build_band_meta(&indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                BandSelection::Indices(indices) => {
-                    if indices.is_empty() {
-                        return Err(TilerError::BadRequest(
-                            "band selection indices must be non-empty".into(),
-                        ));
-                    }
-                    let meta = band_meta_builder.build_band_meta(indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                BandSelection::Expr(prog) => (
-                    RenderStyle::ExprVm {
-                        prog: prog.clone(),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![BandMeta {
-                        name: "expr".into(),
-                        source_sample_type: SampleType::Float32,
-                        ..BandMeta::default()
-                    }],
-                ),
-                BandSelection::ExprMulti(progs) => {
-                    let n = progs.len();
-                    let meta = (0..n)
-                        .map(|i| BandMeta {
-                            name: format!("expr_{}", i + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..BandMeta::default()
-                        })
-                        .collect();
-                    (
-                        RenderStyle::ExprMulti {
-                            progs: progs.clone(),
-                        },
-                        n,
-                        meta,
-                    )
-                }
-                BandSelection::Complex { band_1based, mode } => (
-                    RenderStyle::Complex {
-                        band_1based: *band_1based,
-                        mode: mode.unwrap_or(ComplexMode::Amplitude),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    band_meta_builder.build_band_meta(&[*band_1based]),
-                ),
-                BandSelection::ComplexCoherence {
-                    bands_1based,
-                    window,
-                } => (
-                    RenderStyle::ComplexCoherence {
-                        bands_1based: *bands_1based,
-                        window: *window,
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![BandMeta {
-                        name: "coherence".into(),
-                        source_sample_type: SampleType::Float32,
-                        ..BandMeta::default()
-                    }],
-                ),
-                BandSelection::Speckle {
-                    bands_1based,
-                    algorithm,
-                    post,
-                } => {
-                    let req = RenderStyle::Speckle {
-                        bands_1based: bands_1based.clone(),
-                        algorithm: *algorithm,
-                        post: *post,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                        colormap: ColormapName::Grayscale,
-                    };
-                    let n = req.output_bands();
-                    let meta = (0..n)
-                        .map(|i| BandMeta {
-                            name: format!("speckle_{}", i + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..BandMeta::default()
-                        })
-                        .collect();
-                    (req, n, meta)
-                }
-                BandSelection::Pansharpen {
-                    bands_1based,
-                    band_count,
-                    params,
-                    ms_resample,
-                } => (
-                    RenderStyle::Pansharpen {
-                        bands_1based: *bands_1based,
-                        band_count: *band_count,
-                        params: *params,
-                        ms_resample: *ms_resample,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                    },
-                    3,
-                    band_meta_builder.build_band_meta(&bands_1based[..3]),
-                ),
-            };
+            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+                &opts.bands,
+                full.samples_per_pixel.max(1),
+                |indices| band_meta_builder.build_band_meta(indices),
+            )?;
 
             let raw = if matches!(style, RenderStyle::SingleBand { .. })
                 && nodata_f32.is_none()
@@ -2834,5 +2701,69 @@ mod tests {
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
         );
+
+        // 6. render_with_receipt reports non-XYZ bbox GPU decisions (NotAttempted / Declined / Gpu).
+        use crate::dispatch::{ExecutionReceipt, GpuDecision};
+        let receipt_style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 40.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let receipt_plans = [
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawF32)),
+            RenderPlan::new(receipt_style, TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default())),
+        ];
+        // 600x600 takes the bulk prepare/await path (`w * h > 512 * 512`).
+        let bulk = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 600, 600).unwrap();
+        #[allow(unused_mut)]
+        let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> = vec![(
+            None,
+            ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+        )];
+        #[cfg(feature = "gpu")]
+        if let Some(g) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+            let mut g_never = Arc::try_unwrap(g).expect("unique GpuBackend");
+            g_never.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
+            let mut g_always = Arc::try_unwrap(
+                crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"),
+            )
+            .expect("unique GpuBackend");
+            g_always.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            cases.push((Some(Arc::new(g_never)), ExecutionReceipt::fused_cpu(GpuDecision::Declined)));
+            cases.push((Some(Arc::new(g_always)), ExecutionReceipt::gpu()));
+        } else {
+            assert!(
+                std::env::var_os("COGZILLA_REQUIRE_GPU").is_none(),
+                "COGZILLA_REQUIRE_GPU is set but GPU backend failed to initialize"
+            );
+        }
+        for (gpu, expected) in cases {
+            let mut c = TilerContext::new(store.clone(), 1024 * 1024);
+            c.gpu = gpu.clone();
+            let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
+            // A declined render counts its policy decline once, even when the bulk path's
+            // prepare step declined before the CPU fallback.
+            #[cfg(feature = "gpu")]
+            let forced_cpu = || {
+                gpu.as_ref().map(|g| {
+                    g.fallback_snapshot().policy_declines
+                        [crate::GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                })
+            };
+            #[cfg(not(feature = "gpu"))]
+            let forced_cpu = || None::<u64>;
+            for geobox in [&north_up, &bulk] {
+                for p in &receipt_plans {
+                    let before = forced_cpu();
+                    let (out, receipt) = r.render_with_receipt(geobox, p).await.unwrap();
+                    assert_eq!(receipt, expected, "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    assert_eq!(out.path, expected.to_render_path());
+                    if expected == ExecutionReceipt::fused_cpu(GpuDecision::Declined) {
+                        assert_eq!(forced_cpu(), before.map(|n| n + 1), "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    }
+                }
+            }
+        }
     }
 }

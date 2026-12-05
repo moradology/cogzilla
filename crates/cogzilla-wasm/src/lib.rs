@@ -364,6 +364,69 @@ mod browser_bindings {
         u32::try_from(engine().block_cache_bytes()).unwrap_or(u32::MAX)
     }
 
+    fn parse_json_or_default<T: Default + serde::de::DeserializeOwned>(
+        raw: &str,
+        label: &str,
+    ) -> Result<T, JsValue> {
+        if raw.trim().is_empty() {
+            Ok(T::default())
+        } else {
+            serde_json::from_str(raw).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid {label}: {e}")))
+            })
+        }
+    }
+
+    macro_rules! wasm_tile_json_export {
+        ($(#[$meta:meta])* $fn_name:ident, $opts_ty:ty, $method:ident) => {
+            $(#[$meta])*
+            #[wasm_bindgen]
+            pub async fn $fn_name(
+                url: String,
+                z: u8,
+                x: u32,
+                y: u32,
+                options_json: String,
+            ) -> Result<js_sys::Uint8Array, JsValue> {
+                let opts: $opts_ty = parse_json_or_default(&options_json, "options_json")?;
+                let bytes = engine().$method(&url, z, x, y, &opts).await.map_err(to_js_error)?;
+                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+            }
+        };
+    }
+
+    macro_rules! wasm_tile_handle_exports {
+        ($(#[$meta:meta])* $fn_name:ident, $cancel_name:ident, $method:ident) => {
+            $(#[$meta])*
+            #[wasm_bindgen]
+            pub async fn $fn_name(
+                url: String,
+                z: u8,
+                x: u32,
+                y: u32,
+                handle: u32,
+            ) -> Result<js_sys::Uint8Array, JsValue> {
+                let bytes = engine().$method(&url, z, x, y, handle).await.map_err(to_js_error)?;
+                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+            }
+
+            #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+            pub fn $cancel_name(
+                request_id: u32,
+                url: String,
+                z: u8,
+                x: u32,
+                y: u32,
+                handle: u32,
+            ) -> js_sys::Promise {
+                let eng = engine();
+                start_cancelable(request_id, async move {
+                    eng.$method(&url, z, x, y, handle).await
+                })
+            }
+        };
+    }
+
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
     #[wasm_bindgen]
     pub async fn open_cog(url: String) -> Result<JsValue, JsValue> {
@@ -371,29 +434,11 @@ mod browser_bindings {
         serialize_to_js(&meta)
     }
 
-    /// Render a 256×256 PNG tile directly in the browser (single-COG, multi-COG expression,
-    /// DEM/SAR algorithms, or multi-scene mosaic).
-    #[wasm_bindgen]
-    pub async fn render_tile(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let opts: RenderOptions = if options_json.trim().is_empty() {
-            RenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
-        let bytes = engine()
-            .render_tile(&url, z, x, y, &opts)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
+    wasm_tile_json_export!(
+        /// Render a 256×256 PNG tile directly in the browser (single-COG, multi-COG expression,
+        /// DEM/SAR algorithms, or multi-scene mosaic).
+        render_tile, RenderOptions, render_tile
+    );
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
     #[wasm_bindgen]
@@ -402,13 +447,7 @@ mod browser_bindings {
         variable: String,
         sel_json: String,
     ) -> Result<JsValue, JsValue> {
-        let sel: Vec<String> = if sel_json.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(&sel_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid sel_json: {e}")))
-            })?
-        };
+        let sel: Vec<String> = parse_json_or_default(&sel_json, "sel_json")?;
         let meta = engine()
             .open_zarr(&url, &variable, &sel)
             .await
@@ -416,40 +455,16 @@ mod browser_bindings {
         serialize_to_js(&meta)
     }
 
-    /// Render a 256×256 PNG tile from a Zarr v2/v3 variable directly in the browser.
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
-            ZarrRenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
-        let bytes = engine()
-            .render_zarr_tile(&url, z, x, y, &opts)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
+    wasm_tile_json_export!(
+        /// Render a 256×256 PNG tile from a Zarr v2/v3 variable directly in the browser.
+        render_zarr_tile, ZarrRenderOptions, render_zarr_tile
+    );
 
     /// Pre-parse and validate `RenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_tile_with_handle`] to avoid per-tile JSON deserialization.
     #[wasm_bindgen]
     pub fn compile_render_options(options_json: String) -> Result<u32, JsValue> {
-        let opts: RenderOptions = if options_json.trim().is_empty() {
-            RenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
+        let opts: RenderOptions = parse_json_or_default(&options_json, "options_json")?;
         engine().compile_render_options(opts).map_err(to_js_error)
     }
 
@@ -459,94 +474,21 @@ mod browser_bindings {
         engine().drop_render_options(handle);
     }
 
-    /// Render a 256×256 PNG tile using a pre-compiled handle from [`compile_render_options`].
-    #[wasm_bindgen]
-    pub async fn render_tile_with_handle(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = engine()
-            .render_tile_with_handle(&url, z, x, y, handle)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
+    wasm_tile_handle_exports!(
+        /// Render a 256×256 PNG tile using a pre-compiled handle from [`compile_render_options`].
+        render_tile_with_handle, render_tile_with_handle_cancelable, render_tile_with_handle
+    );
 
-    /// Cancelable variant of [`render_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
-    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
-    pub fn render_tile_with_handle_cancelable(
-        request_id: u32,
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> js_sys::Promise {
-        let eng = engine();
-        start_cancelable(
-            request_id,
-            async move { eng.render_tile_with_handle(&url, z, x, y, handle).await },
-        )
-    }
+    wasm_tile_json_export!(
+        /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
+        render_tile_rgba, RenderOptions, render_tile_rgba
+    );
 
-    /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
-    #[wasm_bindgen]
-    pub async fn render_tile_rgba(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let opts: RenderOptions = if options_json.trim().is_empty() {
-            RenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
-        let bytes = engine()
-            .render_tile_rgba(&url, z, x, y, &opts)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
-
-    /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) using a pre-compiled handle from
-    /// [`compile_render_options`].
-    #[wasm_bindgen]
-    pub async fn render_tile_rgba_with_handle(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = engine()
-            .render_tile_rgba_with_handle(&url, z, x, y, handle)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
-
-    /// Cancelable variant of [`render_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
-    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
-    pub fn render_tile_rgba_with_handle_cancelable(
-        request_id: u32,
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> js_sys::Promise {
-        let eng = engine();
-        start_cancelable(request_id, async move {
-            eng.render_tile_rgba_with_handle(&url, z, x, y, handle).await
-        })
-    }
+    wasm_tile_handle_exports!(
+        /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) using a pre-compiled handle from
+        /// [`compile_render_options`].
+        render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable, render_tile_rgba_with_handle
+    );
 
     /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
     /// uncompressed RGBA8 buffer (`(K * 256) * 256 * 4` bytes) (#1932 Workstream 4).
@@ -627,13 +569,7 @@ mod browser_bindings {
     /// for use with [`render_zarr_tile_with_handle`].
     #[wasm_bindgen]
     pub fn compile_zarr_options(options_json: String) -> Result<u32, JsValue> {
-        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
-            ZarrRenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
+        let opts: ZarrRenderOptions = parse_json_or_default(&options_json, "options_json")?;
         engine().compile_zarr_options(opts).map_err(to_js_error)
     }
 
@@ -643,94 +579,21 @@ mod browser_bindings {
         engine().drop_zarr_options(handle);
     }
 
-    /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_with_handle(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = engine()
-            .render_zarr_tile_with_handle(&url, z, x, y, handle)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
+    wasm_tile_handle_exports!(
+        /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
+        render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, render_zarr_tile_with_handle
+    );
 
-    /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
-    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
-    pub fn render_zarr_tile_with_handle_cancelable(
-        request_id: u32,
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> js_sys::Promise {
-        let eng = engine();
-        start_cancelable(request_id, async move {
-            eng.render_zarr_tile_with_handle(&url, z, x, y, handle).await
-        })
-    }
+    wasm_tile_json_export!(
+        /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
+        render_zarr_tile_rgba, ZarrRenderOptions, render_zarr_tile_rgba
+    );
 
-    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_rgba(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
-            ZarrRenderOptions::default()
-        } else {
-            serde_json::from_str(&options_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
-            })?
-        };
-        let bytes = engine()
-            .render_zarr_tile_rgba(&url, z, x, y, &opts)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
-
-    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
-    /// from [`compile_zarr_options`].
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_rgba_with_handle(
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = engine()
-            .render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
-
-    /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
-    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
-    pub fn render_zarr_tile_rgba_with_handle_cancelable(
-        request_id: u32,
-        url: String,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> js_sys::Promise {
-        let eng = engine();
-        start_cancelable(request_id, async move {
-            eng.render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
-                .await
-        })
-    }
+    wasm_tile_handle_exports!(
+        /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
+        /// from [`compile_zarr_options`].
+        render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_rgba_with_handle
+    );
 
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
     /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).

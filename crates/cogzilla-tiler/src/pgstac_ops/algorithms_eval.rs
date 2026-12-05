@@ -186,7 +186,6 @@ impl BandAlgorithm {
                     shadow_radius: (*shadow_radius).clamp(8, 64) as u8,
                     penumbra_deg: *penumbra_deg as f32,
                 };
-                let plane = &bands[0];
                 let sr_style = cogzilla_kernel::ShadedReliefStyle {
                     min_val: *minz as f32,
                     inv_range: inv,
@@ -194,38 +193,23 @@ impl BandAlgorithm {
                     custom: None,
                     alg,
                 };
-                let rgba: Vec<[u8; 4]> = if alg.uses_horizon_lighting() {
+                let (padded, halo) = if alg.uses_horizon_lighting() {
                     let r = alg.halo_pixels().max(1) as usize;
-                    let padded = pad_f64_to_f32(plane, width, height, r);
-                    cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                        &padded,
-                        cogzilla_kernel::HorizonPlaneGrid {
-                            w: width,
-                            h: height,
-                            halo: r,
-                            dx_m: pixel.0.abs().max(1e-9) as f32,
-                            dy_m: pixel.1.abs().max(1e-9) as f32,
-                        },
-                        sr_style,
-                        false,
-                    )
+                    (pad_f64_to_f32(&bands[0], width, height, r), r)
                 } else {
-                    let at = |r: isize, c: isize| -> f32 {
-                        if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
-                            plane[r as usize * width + c as usize] as f32
-                        } else {
-                            f32::NAN
-                        }
-                    };
-                    (0..height as isize)
-                        .flat_map(|r| (0..width as isize).map(move |c| {
-                            cogzilla_kernel::eval_shaded_relief_pixel(
-                                [at(r - 1, c), at(r, c - 1), at(r, c), at(r, c + 1), at(r + 1, c)],
-                                sr_style,
-                            )
-                        }))
-                        .collect()
+                    (bands[0].iter().map(|&v| v as f32).collect(), 0)
                 };
+                let rgba = cogzilla_kernel::eval_shaded_relief_plane(
+                    &padded,
+                    cogzilla_kernel::DemPlaneGrid {
+                        w: width,
+                        h: height,
+                        halo,
+                        dx_m: pixel.0.abs().max(1e-9) as f32,
+                        dy_m: pixel.1.abs().max(1e-9) as f32,
+                    },
+                    sr_style,
+                );
                 let mut out = [Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len)];
                 for px in rgba {
                     let vals = if px[3] == 0 { [f64::NAN; 3] } else { [px[0], px[1], px[2]].map(f64::from) };
@@ -265,14 +249,10 @@ impl BandAlgorithm {
                 one(crop(aspect, width, height, *buffer), "aspect")
             }
             Self::Curvature { kind, buffer, z } => {
-                let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
-                let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
                 let alg = cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 };
-                one(crop(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, alg), width, height, *buffer), "curvature")
+                one(crop(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), width, height, *buffer), "curvature")
             }
             Self::Tri | Self::TriNormalized | Self::Roughness | Self::RoughnessNormalized => {
-                let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
-                let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
                 let (alg, label) = match self {
                     Self::Tri => (cogzilla_raster::DemAlgorithm::Tri { normalize: false }, "tri"),
                     Self::TriNormalized => (cogzilla_raster::DemAlgorithm::Tri { normalize: true }, "tri"),
@@ -282,39 +262,19 @@ impl BandAlgorithm {
                     }
                     _ => unreachable!(),
                 };
-                one(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, alg), label)
+                one(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), label)
             }
             Self::Tpi { radius } | Self::TpiScaled { radius, .. } => {
                 let (radius_m, normalize) = match self {
                     Self::TpiScaled { radius_m, normalize, .. } => (*radius_m, *normalize),
                     _ => (None, false),
                 };
-                let px_size = 0.5 * (pixel.0.abs() + pixel.1.abs());
-                let resolved = cogzilla_raster::DemAlgorithm::Tpi {
+                let alg = cogzilla_raster::DemAlgorithm::Tpi {
                     radius: (*radius).clamp(1, 32) as u8,
                     radius_m,
                     normalize,
-                }
-                .resolve_for_pixel_size(px_size);
-                let resolved_r = match resolved {
-                    cogzilla_raster::DemAlgorithm::Tpi { radius, .. } => usize::from(radius),
-                    _ => 1,
                 };
-                if resolved_r <= 1 {
-                    let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
-                    let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
-                    one(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, resolved), "tpi")
-                } else {
-                    let padded = pad_f64_to_f32(&bands[0], width, height, resolved_r);
-                    let mut plane = cogzilla_kernel::eval_tpi_windowed(&padded, width, height, resolved_r);
-                    if normalize {
-                        let inv_r = 1.0 / ((resolved_r as f32) * (px_size.max(1e-9) as f32));
-                        for v in &mut plane {
-                            *v *= inv_r;
-                        }
-                    }
-                    one(f32_plane_to_f64(plane), "tpi")
-                }
+                one(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), "tpi")
             }
             Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } => {
                 let (r, alg, label) = match self {
@@ -332,11 +292,7 @@ impl BandAlgorithm {
                     }
                     _ => unreachable!(),
                 };
-                let padded = pad_f64_to_f32(&bands[0], width, height, r);
-                let out_f32 = cogzilla_kernel::eval_horizon_plane(
-                    &padded, width, height, r, pixel.0.abs().max(1e-9) as f32, pixel.1.abs().max(1e-9) as f32, alg,
-                );
-                one(f32_plane_to_f64(out_f32), label)
+                one(eval_dem_f64(&bands[0], width, height, pixel, r, alg), label)
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
@@ -508,30 +464,31 @@ fn f32_plane_to_f64(src: Vec<f32>) -> Vec<f64> {
     src.into_iter().map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) }).collect()
 }
 
-fn eval_dem_3x3_f64(
+fn eval_dem_f64(
     src: &[f64],
     width: usize,
     height: usize,
-    inv_dx: f32,
-    inv_dy: f32,
+    pixel: (f64, f64),
+    halo: usize,
     alg: cogzilla_raster::DemAlgorithm,
 ) -> Vec<f64> {
-    let mut out = vec![f64::NAN; width * height];
-    let at = |rr: usize, cc: usize, ok: bool| if ok { src[rr * width + cc] as f32 } else { f32::NAN };
-    for r in 0..height {
-        let (rm, rp) = (r.saturating_sub(1), (r + 1).min(height.saturating_sub(1)));
-        for c in 0..width {
-            let (cm, cp) = (c.saturating_sub(1), (c + 1).min(width.saturating_sub(1)));
-            let stencil = cogzilla_kernel::DemStencil3x3::new(
-                at(rm, cm, r > 0 && c > 0), at(rm, c, r > 0), at(rm, cp, r > 0 && c + 1 < width),
-                at(r, cm, c > 0), src[r * width + c] as f32, at(r, cp, c + 1 < width),
-                at(rp, cm, r + 1 < height && c > 0), at(rp, c, r + 1 < height), at(rp, cp, r + 1 < height && c + 1 < width),
-            );
-            let v = cogzilla_kernel::eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
-            out[r * width + c] = if v.is_nan() { f64::NAN } else { f64::from(v) };
-        }
-    }
-    out
+    let padded = if halo > 0 {
+        pad_f64_to_f32(src, width, height, halo)
+    } else {
+        src.iter().map(|&v| v as f32).collect()
+    };
+    let out_f32 = cogzilla_kernel::eval_dem_scalar_plane(
+        &padded,
+        cogzilla_kernel::DemPlaneGrid {
+            w: width,
+            h: height,
+            halo,
+            dx_m: pixel.0.abs().max(1e-9) as f32,
+            dy_m: pixel.1.abs().max(1e-9) as f32,
+        },
+        alg,
+    );
+    f32_plane_to_f64(out_f32)
 }
 
 #[cfg(test)]

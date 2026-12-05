@@ -748,6 +748,54 @@ fn parent_group_path(array_path: &str) -> &str {
     }
 }
 
+fn copy_window_rows(
+    window: &PixelWindow,
+    cw: &ChunkWindow,
+    planes: &[Option<Vec<u8>>],
+    elem_size: usize,
+    mut on_row: impl FnMut(usize, &[u8]),
+) {
+    let out_w = window.width() as usize;
+    let tile_w = cw.tile_w as usize;
+    for gy in 0..cw.grid_h {
+        let chunk_y0 = (cw.ty0 + gy) * cw.tile_h;
+        let y_lo = window.row_start().max(chunk_y0);
+        let y_hi = window.row_end().min(chunk_y0 + cw.tile_h);
+        for gx in 0..cw.grid_w {
+            let Some(plane_bytes) = planes[(gy * cw.grid_w + gx) as usize].as_deref() else {
+                continue;
+            };
+            let chunk_x0 = (cw.tx0 + gx) * cw.tile_w;
+            let x_lo = window.col_start().max(chunk_x0);
+            let copy_cols = (window.col_end().min(chunk_x0 + cw.tile_w) - x_lo) as usize;
+            let src_col = (x_lo - chunk_x0) as usize;
+            let dst_col = (x_lo - window.col_start()) as usize;
+            for y in y_lo..y_hi {
+                let src_off = ((y - chunk_y0) as usize * tile_w + src_col) * elem_size;
+                let dst_idx = (y - window.row_start()) as usize * out_w + dst_col;
+                on_row(dst_idx, &plane_bytes[src_off..src_off + copy_cols * elem_size]);
+            }
+        }
+    }
+}
+
+fn assemble_typed<T: Copy, const N: usize>(
+    window: &PixelWindow,
+    cw: &ChunkWindow,
+    planes: &[Option<Vec<u8>>],
+    total: usize,
+    fill: T,
+    decode: impl Fn([u8; N]) -> T,
+) -> Vec<T> {
+    let mut out = vec![fill; total];
+    copy_window_rows(window, cw, planes, N, |dst_idx, bytes| {
+        for (dst, &chunk) in out[dst_idx..].iter_mut().zip(bytes.as_chunks::<N>().0) {
+            *dst = decode(chunk);
+        }
+    });
+    out
+}
+
 fn assemble_window_data(
     window: &PixelWindow,
     cw: &ChunkWindow,
@@ -755,18 +803,8 @@ fn assemble_window_data(
     meta: &ArrayMeta,
 ) -> Result<ZarrWindowData, ZarrError> {
     let dtype = meta.dtype;
-    let fill_value = meta.fill_value;
-    let exact_fill_i64 = if dtype == SampleType::Int64 {
-        meta.storage_fill_i64()
-    } else {
-        None
-    };
-    let exact_fill_u64 = if dtype == SampleType::Uint64 {
-        meta.storage_fill_u64()
-    } else {
-        None
-    };
-    let complex_fill = meta.storage_fill_complex();
+    let fv = meta.fill_value.unwrap_or(0.0);
+    let complex_fill = meta.storage_fill_complex().unwrap_or((fv, 0.0));
     let out_w = window.width() as usize;
     let out_h = window.height() as usize;
     let total = out_w
@@ -774,205 +812,82 @@ fn assemble_window_data(
         .ok_or_else(|| ZarrError::InvalidSelection {
             detail: format!("window pixel count overflows usize ({out_w}×{out_h})"),
         })?;
-    let elem_size = dtype.bytes_per_sample();
 
-    let copy_into = |out_write: &mut dyn FnMut(usize, &[u8])| {
-        for gy in 0..cw.grid_h {
-            let ty = cw.ty0 + gy;
-            let chunk_y0 = ty * cw.tile_h;
-            let chunk_y1 = chunk_y0 + cw.tile_h;
-            let y_lo = window.row_start().max(chunk_y0);
-            let y_hi = window.row_end().min(chunk_y1);
-            for gx in 0..cw.grid_w {
-                let tx = cw.tx0 + gx;
-                let slot = (gy * cw.grid_w + gx) as usize;
-                let Some(plane_bytes) = planes[slot].as_deref() else {
-                    continue;
-                };
-                let chunk_x0 = tx * cw.tile_w;
-                let chunk_x1 = chunk_x0 + cw.tile_w;
-                let x_lo = window.col_start().max(chunk_x0);
-                let x_hi = window.col_end().min(chunk_x1);
-                let copy_cols = (x_hi - x_lo) as usize;
-                let tile_w = cw.tile_w as usize;
-                for y in y_lo..y_hi {
-                    let src_row = (y - chunk_y0) as usize;
-                    let src_col = (x_lo - chunk_x0) as usize;
-                    let dst_row = (y - window.row_start()) as usize;
-                    let dst_col = (x_lo - window.col_start()) as usize;
-                    let src_off = (src_row * tile_w + src_col) * elem_size;
-                    let dst_idx = dst_row * out_w + dst_col;
-                    out_write(dst_idx, &plane_bytes[src_off..src_off + copy_cols * elem_size]);
-                }
-            }
-        }
-    };
-
-    let fv = fill_value.unwrap_or(0.0);
-    match dtype {
+    Ok(match dtype {
         SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
-            let fill = fv as u8;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
+            let mut out = vec![fv as u8; total];
+            copy_window_rows(window, cw, planes, 1, |dst_idx, bytes| {
                 out[dst_idx..dst_idx + bytes.len()].copy_from_slice(bytes);
             });
-            Ok(ZarrWindowData::U8(out))
+            ZarrWindowData::U8(out)
         }
-        SampleType::Int8 => {
-            let fill = fv as i8;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, &b) in bytes.iter().enumerate() {
-                    out[dst_idx + i] = b as i8;
-                }
-            });
-            Ok(ZarrWindowData::I8(out))
-        }
+        SampleType::Int8 => ZarrWindowData::I8(assemble_typed(window, cw, planes, total, fv as i8, |[b]| b as i8)),
         SampleType::Uint12 | SampleType::Uint16 => {
-            let fill = fv as u16;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(2).enumerate() {
-                    out[dst_idx + i] = u16::from_ne_bytes([c[0], c[1]]);
-                }
-            });
-            Ok(ZarrWindowData::U16(out))
+            ZarrWindowData::U16(assemble_typed(window, cw, planes, total, fv as u16, u16::from_ne_bytes))
         }
-        SampleType::Int16 => {
-            let fill = fv as i16;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(2).enumerate() {
-                    out[dst_idx + i] = i16::from_ne_bytes([c[0], c[1]]);
-                }
-            });
-            Ok(ZarrWindowData::I16(out))
-        }
-        SampleType::Uint32 => {
-            let fill = fv as u32;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(4).enumerate() {
-                    out[dst_idx + i] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                }
-            });
-            Ok(ZarrWindowData::U32(out))
-        }
-        SampleType::Int32 => {
-            let fill = fv as i32;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(4).enumerate() {
-                    out[dst_idx + i] = i32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                }
-            });
-            Ok(ZarrWindowData::I32(out))
-        }
+        SampleType::Int16 => ZarrWindowData::I16(assemble_typed(window, cw, planes, total, fv as i16, i16::from_ne_bytes)),
+        SampleType::Uint32 => ZarrWindowData::U32(assemble_typed(window, cw, planes, total, fv as u32, u32::from_ne_bytes)),
+        SampleType::Int32 => ZarrWindowData::I32(assemble_typed(window, cw, planes, total, fv as i32, i32::from_ne_bytes)),
         SampleType::Uint64 => {
-            let fill = exact_fill_u64.unwrap_or(fv as u64);
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(8).enumerate() {
-                    out[dst_idx + i] =
-                        u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                }
-            });
-            Ok(ZarrWindowData::U64(out))
+            let fill = meta.storage_fill_u64().unwrap_or(fv as u64);
+            ZarrWindowData::U64(assemble_typed(window, cw, planes, total, fill, u64::from_ne_bytes))
         }
         SampleType::Int64 => {
-            let fill = exact_fill_i64.unwrap_or(fv as i64);
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(8).enumerate() {
-                    out[dst_idx + i] =
-                        i64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                }
-            });
-            Ok(ZarrWindowData::I64(out))
+            let fill = meta.storage_fill_i64().unwrap_or(fv as i64);
+            ZarrWindowData::I64(assemble_typed(window, cw, planes, total, fill, i64::from_ne_bytes))
         }
-        SampleType::Float16 => {
-            let fill = half::f16::from_f64(fv).to_f32();
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(2).enumerate() {
-                    out[dst_idx + i] = half::f16::from_ne_bytes([c[0], c[1]]).to_f32();
-                }
-            });
-            Ok(ZarrWindowData::F32(out))
-        }
-        SampleType::Float32 => {
-            let fill = fv as f32;
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(4).enumerate() {
-                    out[dst_idx + i] = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                }
-            });
-            Ok(ZarrWindowData::F32(out))
-        }
-        SampleType::Float64 => {
-            let mut out = vec![fv; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(8).enumerate() {
-                    out[dst_idx + i] =
-                        f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                }
-            });
-            Ok(ZarrWindowData::F64(out))
-        }
-        SampleType::CInt16 => {
-            let (re, im) = complex_fill.unwrap_or((fv, 0.0));
-            let fill = (re as f32, im as f32);
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(4).enumerate() {
-                    let re = f32::from(i16::from_ne_bytes([c[0], c[1]]));
-                    let im = f32::from(i16::from_ne_bytes([c[2], c[3]]));
-                    out[dst_idx + i] = (re, im);
-                }
-            });
-            Ok(ZarrWindowData::ComplexF32(out))
-        }
-        SampleType::CFloat32 => {
-            let (re, im) = complex_fill.unwrap_or((fv, 0.0));
-            let fill = (re as f32, im as f32);
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(8).enumerate() {
-                    let re = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                    let im = f32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
-                    out[dst_idx + i] = (re, im);
-                }
-            });
-            Ok(ZarrWindowData::ComplexF32(out))
-        }
-        SampleType::CInt32 => {
-            let fill = complex_fill.unwrap_or((fv, 0.0));
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(8).enumerate() {
-                    let re = f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
-                    let im = f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]]));
-                    out[dst_idx + i] = (re, im);
-                }
-            });
-            Ok(ZarrWindowData::ComplexF64(out))
-        }
-        SampleType::CFloat64 => {
-            let fill = complex_fill.unwrap_or((fv, 0.0));
-            let mut out = vec![fill; total];
-            copy_into(&mut |dst_idx, bytes| {
-                for (i, c) in bytes.chunks_exact(16).enumerate() {
-                    let re = f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                    let im = f64::from_ne_bytes([
-                        c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
-                    ]);
-                    out[dst_idx + i] = (re, im);
-                }
-            });
-            Ok(ZarrWindowData::ComplexF64(out))
-        }
-    }
+        SampleType::Float16 => ZarrWindowData::F32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            half::f16::from_f64(fv).to_f32(),
+            |b| half::f16::from_ne_bytes(b).to_f32(),
+        )),
+        SampleType::Float32 => ZarrWindowData::F32(assemble_typed(window, cw, planes, total, fv as f32, f32::from_ne_bytes)),
+        SampleType::Float64 => ZarrWindowData::F64(assemble_typed(window, cw, planes, total, fv, f64::from_ne_bytes)),
+        SampleType::CInt16 => ZarrWindowData::ComplexF32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            (complex_fill.0 as f32, complex_fill.1 as f32),
+            |c: [u8; 4]| (f32::from(i16::from_ne_bytes([c[0], c[1]])), f32::from(i16::from_ne_bytes([c[2], c[3]]))),
+        )),
+        SampleType::CFloat32 => ZarrWindowData::ComplexF32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            (complex_fill.0 as f32, complex_fill.1 as f32),
+            |c: [u8; 8]| (
+                f32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+            ),
+        )),
+        SampleType::CInt32 => ZarrWindowData::ComplexF64(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            complex_fill,
+            |c: [u8; 8]| (
+                f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+                f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]])),
+            ),
+        )),
+        SampleType::CFloat64 => ZarrWindowData::ComplexF64(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            complex_fill,
+            |c: [u8; 16]| (
+                f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+                f64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+            ),
+        )),
+    })
 }
 
 #[inline]
@@ -986,6 +901,18 @@ fn is_f64_valid(v: f64, nodata: &[f64], valid_range: ValidRangeFilter) -> bool {
     !valid_range.rejects_f64(v)
 }
 
+fn mark_f64_valid<T: Copy>(
+    vals: &[T],
+    valid: &mut [bool],
+    nodata: &[f64],
+    valid_range: ValidRangeFilter,
+    to_f64: impl Fn(T) -> f64,
+) {
+    for (&v, ok) in vals.iter().zip(valid.iter_mut()) {
+        *ok = is_f64_valid(to_f64(v), nodata, valid_range);
+    }
+}
+
 fn compute_cf_validity(
     dtype: SampleType,
     data: &ZarrWindowData,
@@ -996,36 +923,13 @@ fn compute_cf_validity(
     valid: &mut [bool],
 ) {
     match data {
-        ZarrWindowData::U8(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
-        ZarrWindowData::I8(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
-        ZarrWindowData::U16(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
-        ZarrWindowData::I16(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
-        ZarrWindowData::U32(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
-        ZarrWindowData::I32(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_range);
-            }
-        }
+        ZarrWindowData::U8(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::I8(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::U16(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::I16(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::U32(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::I32(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
+        ZarrWindowData::F64(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, |v| v),
         ZarrWindowData::I64(vals) => {
             let exact = match exact_int64_nodata {
                 Some(ExactInt64NodataList::I64(list)) => list.as_slice(),
@@ -1059,10 +963,7 @@ fn compute_cf_validity(
                         SampleType::Float16 => half::f16::from_f64(v).to_f32(),
                         _ => v as f32,
                     };
-                    if v.is_finite() && !q.is_finite() {
-                        return None;
-                    }
-                    Some(q)
+                    (v.is_finite() == q.is_finite() || !v.is_finite()).then_some(q)
                 })
                 .collect();
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
@@ -1071,37 +972,38 @@ fn compute_cf_validity(
                     && !valid_range.rejects_f64(f64::from(*v));
             }
         }
-        ZarrWindowData::F64(vals) => {
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(*v, nodata_values, valid_range);
-            }
-        }
         ZarrWindowData::ComplexF32(vals) => {
             for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                if !re.is_finite() || !im.is_finite() {
-                    *ok = false;
-                } else {
-                    *ok = !complex_nodata.iter().any(|&(nd_re, nd_im)| {
-                        !nd_re.is_nan()
-                            && !nd_im.is_nan()
-                            && re == (nd_re as f32)
-                            && im == (nd_im as f32)
+                *ok = re.is_finite()
+                    && im.is_finite()
+                    && !complex_nodata.iter().any(|&(nr, ni)| {
+                        !nr.is_nan() && !ni.is_nan() && re == (nr as f32) && im == (ni as f32)
                     });
-                }
             }
         }
         ZarrWindowData::ComplexF64(vals) => {
             for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                if !re.is_finite() || !im.is_finite() {
-                    *ok = false;
-                } else {
-                    *ok = !complex_nodata.iter().any(|&(nd_re, nd_im)| {
-                        !nd_re.is_nan() && !nd_im.is_nan() && re == nd_re && im == nd_im
-                    });
-                }
+                *ok = re.is_finite()
+                    && im.is_finite()
+                    && !complex_nodata
+                        .iter()
+                        .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni);
             }
         }
     }
+}
+
+fn scale_slice<T: Copy>(
+    vals: &[T],
+    valid: &[bool],
+    scale: f64,
+    offset: f64,
+    to_f64: impl Fn(T) -> f64,
+) -> Vec<f64> {
+    vals.iter()
+        .zip(valid)
+        .map(|(&x, &ok)| if ok { to_f64(x) * scale + offset } else { f64::NAN })
+        .collect()
 }
 
 fn scale_window_to_f64(
@@ -1110,68 +1012,19 @@ fn scale_window_to_f64(
     scale: f64,
     offset: f64,
 ) -> Vec<f64> {
-    let apply = |raw: f64, ok: bool| if ok { raw * scale + offset } else { f64::NAN };
     match data {
-        ZarrWindowData::U8(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::I8(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::U16(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::I16(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::U32(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::I32(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::U64(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(x as f64, ok))
-            .collect(),
-        ZarrWindowData::I64(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(x as f64, ok))
-            .collect(),
-        ZarrWindowData::F32(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(f64::from(x), ok))
-            .collect(),
-        ZarrWindowData::F64(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&x, &ok)| apply(x, ok))
-            .collect(),
-        ZarrWindowData::ComplexF32(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&(r, i), &ok)| apply(f64::from(r).hypot(f64::from(i)), ok))
-            .collect(),
-        ZarrWindowData::ComplexF64(v) => v
-            .iter()
-            .zip(valid)
-            .map(|(&(r, i), &ok)| apply(r.hypot(i), ok))
-            .collect(),
+        ZarrWindowData::U8(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::I8(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::U16(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::I16(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::U32(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::I32(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::U64(v) => scale_slice(v, valid, scale, offset, |x| x as f64),
+        ZarrWindowData::I64(v) => scale_slice(v, valid, scale, offset, |x| x as f64),
+        ZarrWindowData::F32(v) => scale_slice(v, valid, scale, offset, f64::from),
+        ZarrWindowData::F64(v) => scale_slice(v, valid, scale, offset, |x| x),
+        ZarrWindowData::ComplexF32(v) => scale_slice(v, valid, scale, offset, |(r, i)| f64::from(r).hypot(f64::from(i))),
+        ZarrWindowData::ComplexF64(v) => scale_slice(v, valid, scale, offset, |(r, i)| r.hypot(i)),
     }
 }
 

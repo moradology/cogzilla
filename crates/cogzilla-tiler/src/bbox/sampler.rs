@@ -457,6 +457,11 @@ impl<'a> BboxSampler<'a> {
         let ring = self.sample_halo_ring(src, halo);
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb;
+        let (dx_m, dy_m) = if algorithm.uses_horizon_lighting() {
+            self.dem_dxy(algorithm)
+        } else {
+            (1.0, 1.0)
+        };
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
             min_val: rescale.0,
             inv_range: inv,
@@ -464,43 +469,17 @@ impl<'a> BboxSampler<'a> {
             custom: custom_lut,
             alg: algorithm,
         };
-        if algorithm.uses_horizon_lighting() {
-            let (dx_m, dy_m) = self.dem_dxy(algorithm);
-            let all_fin = ring.iter().all(|v| v.is_finite());
-            return cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                &ring,
-                cogzilla_kernel::HorizonPlaneGrid {
-                    w: self.w,
-                    h: self.h,
-                    halo,
-                    dx_m,
-                    dy_m,
-                },
-                sr_style,
-                all_fin,
-            );
-        }
-        let rw = self.w + 2 * halo;
-        let mut out = vec![[0u8; 4]; self.w * self.h];
-        for py in 0..self.h {
-            let r0 = (py + halo - 1) * rw;
-            let r1 = (py + halo) * rw;
-            let r2 = (py + halo + 1) * rw;
-            for px in 0..self.w {
-                let c = px + halo;
-                out[py * self.w + px] = cogzilla_kernel::eval_shaded_relief_pixel(
-                    [
-                        ring[r0 + c],
-                        ring[r1 + c - 1],
-                        ring[r1 + c],
-                        ring[r1 + c + 1],
-                        ring[r2 + c],
-                    ],
-                    sr_style,
-                );
-            }
-        }
-        out
+        cogzilla_kernel::eval_shaded_relief_plane(
+            &ring,
+            cogzilla_kernel::DemPlaneGrid {
+                w: self.w,
+                h: self.h,
+                halo,
+                dx_m,
+                dy_m,
+            },
+            sr_style,
+        )
     }
 
     pub(super) fn eval_dem_scalar_plane(
@@ -509,46 +488,20 @@ impl<'a> BboxSampler<'a> {
         algorithm: DemAlgorithm,
     ) -> Vec<f32> {
         let (dx_m, dy_m) = self.dem_dxy(algorithm);
-        if algorithm.is_horizon() {
-            let halo = algorithm.halo_pixels().max(1) as usize;
-            let ring = self.sample_halo_ring(src, halo);
-            cogzilla_kernel::eval_horizon_plane(&ring, self.w, self.h, halo, dx_m, dy_m, algorithm)
-        } else if let cogzilla_raster::DemAlgorithm::Tpi {
-            radius, normalize, ..
-        } = algorithm.resolve_for_pixel_size(dx_m as f64)
-            && radius > 1
-        {
-            let halo = usize::from(radius);
-            let ring = self.sample_halo_ring(src, halo);
-            let mut plane = cogzilla_kernel::eval_tpi_windowed(&ring, self.w, self.h, halo);
-            if normalize {
-                let inv_r = 1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9));
-                for v in &mut plane {
-                    *v *= inv_r;
-                }
-            }
-            plane
-        } else {
-            let ring = self.sample_halo_ring(src, 1);
-            let rw = self.w + 2;
-            let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
-            let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
-            let mut plane = vec![f32::NAN; self.w * self.h];
-            for py in 0..self.h {
-                let r0 = py * rw;
-                let r1 = (py + 1) * rw;
-                let r2 = (py + 2) * rw;
-                for px in 0..self.w {
-                    plane[py * self.w + px] = cogzilla_kernel::eval_dem_stencil(
-                        cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
-                        inv_dx,
-                        inv_dy,
-                        resolved,
-                    );
-                }
-            }
-            plane
-        }
+        let resolved = algorithm.resolve_for_pixel_size(0.5 * (f64::from(dx_m) + f64::from(dy_m)));
+        let halo = resolved.halo_pixels().max(1) as usize;
+        let ring = self.sample_halo_ring(src, halo);
+        cogzilla_kernel::eval_dem_scalar_plane(
+            &ring,
+            cogzilla_kernel::DemPlaneGrid {
+                w: self.w,
+                h: self.h,
+                halo,
+                dx_m,
+                dy_m,
+            },
+            resolved,
+        )
     }
 
     pub(super) fn eval_spectral_plane(&self, expr: SpectralExpr, bands_1based: &[u16]) -> Vec<f32> {

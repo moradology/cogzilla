@@ -42,58 +42,100 @@ pub struct DecodedWkb {
     pub polygons: Vec<Polygon>,
 }
 
-/// Structured error returned when decoding an ISO WKB / EWKB geometry.
-///
-/// Distinguishes valid-but-unsupported ISO WKB geometry types (`kind > 7`, such as curves and
-/// surfaces) and non-finite coordinates from genuinely malformed, truncated, or trailing-garbage
-/// payloads so callers with an existing valid row `bbox` can fall back cleanly without failing the
-/// whole row group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WkbDecodeError {
-    /// Valid ISO WKB geometry type outside the supported simple-feature subset (`kind > 7`,
-    /// e.g. `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`,
-    /// `PolyhedralSurface`, `TIN`, `Triangle`).
-    UnsupportedType(String),
-    /// Geometry contains a non-finite coordinate (`NaN` or `±Inf` outside `POINT EMPTY`).
-    NonFinite(String),
-    /// Genuinely empty, truncated, corrupted, over-nested, or trailing-garbage WKB payload.
-    Malformed(String),
+pub use cogzilla_raster::wkb::WkbDecodeError;
+
+use cogzilla_raster::wkb::{WkbCoordIter, WkbVisitor, walk_wkb};
+
+#[inline]
+fn extend_envelope(env: &mut Option<[f64; 4]>, [x, y]: [f64; 2]) -> Result<(), WkbDecodeError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(WkbDecodeError::NonFinite(
+            "non-finite coordinate in WKB geometry".into(),
+        ));
+    }
+    *env = Some(match *env {
+        Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        None => [x, y, x, y],
+    });
+    Ok(())
 }
 
-impl std::fmt::Display for WkbDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedType(msg) | Self::NonFinite(msg) | Self::Malformed(msg) => {
-                f.write_str(msg)
+struct CatalogWkbVisitor<'a> {
+    env: Option<[f64; 4]>,
+    polygons: Option<&'a mut Vec<Polygon>>,
+    current_polygon: Option<Polygon>,
+}
+
+impl WkbVisitor for CatalogWkbVisitor<'_> {
+    #[inline]
+    fn on_point(&mut self, xy: [f64; 2]) -> Result<(), WkbDecodeError> {
+        if !(xy[0].is_nan() && xy[1].is_nan()) {
+            extend_envelope(&mut self.env, xy)?;
+        }
+        Ok(())
+    }
+
+    fn on_linestring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        for xy in coords {
+            extend_envelope(&mut self.env, xy)?;
+        }
+        Ok(())
+    }
+
+    fn begin_polygon(&mut self, num_rings: usize) -> Result<(), WkbDecodeError> {
+        if self.polygons.is_some() {
+            self.current_polygon = Some(Polygon::with_capacity(num_rings));
+        }
+        Ok(())
+    }
+
+    fn on_ring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        let mut ring = self.current_polygon.as_ref().map(|_| Ring::with_capacity(coords.len()));
+        for xy in coords {
+            extend_envelope(&mut self.env, xy)?;
+            if let Some(r) = ring.as_mut() {
+                r.push(xy);
             }
         }
+        if let (Some(poly), Some(r)) = (self.current_polygon.as_mut(), ring) {
+            poly.push(r);
+        }
+        Ok(())
+    }
+
+    fn end_polygon(&mut self) -> Result<(), WkbDecodeError> {
+        if let (Some(out), Some(poly)) = (self.polygons.as_mut(), self.current_polygon.take()) {
+            out.push(poly);
+        }
+        Ok(())
     }
 }
 
-impl std::error::Error for WkbDecodeError {}
+fn walk_catalog_wkb(
+    wkb: &[u8],
+    polygons: Option<&mut Vec<Polygon>>,
+) -> Result<Option<[f64; 4]>, WkbDecodeError> {
+    let mut visitor = CatalogWkbVisitor {
+        env: None,
+        polygons,
+        current_polygon: None,
+    };
+    let consumed = walk_wkb(wkb, true, &mut visitor)?;
+    if consumed != wkb.len() {
+        return Err(WkbDecodeError::Malformed(format!(
+            "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
+            wkb.len() - consumed
+        )));
+    }
+    Ok(visitor.env)
+}
 
 /// Decode both the 2D `[xmin, ymin, xmax, ymax]` envelope and any polygons of an ISO WKB / EWKB
 /// geometry in a single checked pass, returning a structured [`WkbDecodeError`].
 pub fn decode_wkb_structured(wkb: &[u8]) -> Result<DecodedWkb, WkbDecodeError> {
-    if wkb.is_empty() {
-        return Err(WkbDecodeError::Malformed(
-            "empty WKB geometry buffer".into(),
-        ));
-    }
-    let mut reader = Wkb { bytes: wkb, at: 0 };
-    let mut env = None;
     let mut polygons = Vec::new();
-    reader.walk_geometry(&mut env, Some(&mut polygons), None, 0)?;
-    if reader.remaining() != 0 {
-        return Err(WkbDecodeError::Malformed(format!(
-            "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
-            reader.remaining()
-        )));
-    }
-    Ok(DecodedWkb {
-        envelope: env,
-        polygons,
-    })
+    let envelope = walk_catalog_wkb(wkb, Some(&mut polygons))?;
+    Ok(DecodedWkb { envelope, polygons })
 }
 
 /// Decode both the 2D `[xmin, ymin, xmax, ymax]` envelope and any polygons of an ISO WKB / EWKB
@@ -120,229 +162,7 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
 /// - `Ok(None)` for a valid empty geometry (e.g., `POINT EMPTY`, `LINESTRING EMPTY`, empty collection).
 /// - `Err(reason)` for malformed, truncated, unsupported, or trailing-garbage WKB payloads.
 pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
-    if wkb.is_empty() {
-        return Err("empty WKB geometry buffer".into());
-    }
-    let mut reader = Wkb { bytes: wkb, at: 0 };
-    let mut env = None;
-    reader
-        .walk_geometry(&mut env, None, None, 0)
-        .map_err(|e| e.to_string())?;
-    if reader.remaining() != 0 {
-        return Err(format!(
-            "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
-            reader.remaining()
-        ));
-    }
-    Ok(env)
-}
-
-struct Wkb<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl Wkb<'_> {
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.at)
-    }
-
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let end = self.at.checked_add(n)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
-    }
-
-    fn take_err(&mut self, n: usize) -> Result<&[u8], WkbDecodeError> {
-        self.take(n)
-            .ok_or_else(|| WkbDecodeError::Malformed("truncated WKB geometry payload".to_string()))
-    }
-
-    fn u32(&mut self, little: bool) -> Option<u32> {
-        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
-        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
-    }
-
-    fn u32_err(&mut self, little: bool) -> Result<u32, WkbDecodeError> {
-        self.u32(little)
-            .ok_or_else(|| WkbDecodeError::Malformed("truncated WKB geometry payload".to_string()))
-    }
-
-    fn f64(&mut self, little: bool) -> Option<f64> {
-        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
-        Some(if little { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) })
-    }
-
-    fn f64_err(&mut self, little: bool) -> Result<f64, WkbDecodeError> {
-        self.f64(little)
-            .ok_or_else(|| WkbDecodeError::Malformed("truncated WKB geometry payload".to_string()))
-    }
-
-    fn read_point_xy_err(&mut self, little: bool, dims: usize) -> Result<[f64; 2], WkbDecodeError> {
-        let x = self.f64_err(little)?;
-        let y = self.f64_err(little)?;
-        if dims > 2 {
-            self.take_err((dims - 2) * 8)?;
-        }
-        Ok([x, y])
-    }
-
-    fn extend_envelope(env: &mut Option<[f64; 4]>, x: f64, y: f64) -> Result<(), WkbDecodeError> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err(WkbDecodeError::NonFinite(
-                "non-finite coordinate in WKB geometry".into(),
-            ));
-        }
-        *env = Some(match *env {
-            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-            None => [x, y, x, y],
-        });
-        Ok(())
-    }
-
-    fn walk_geometry(
-        &mut self,
-        env: &mut Option<[f64; 4]>,
-        mut polygons: Option<&mut Vec<Polygon>>,
-        expected_kind: Option<u32>,
-        depth: u8,
-    ) -> Result<(), WkbDecodeError> {
-        if depth > 8 {
-            return Err(WkbDecodeError::Malformed(
-                "WKB geometry nesting depth exceeds limit".into(),
-            ));
-        }
-        let order = self.take_err(1)?[0];
-        let little = match order {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(WkbDecodeError::Malformed(format!(
-                    "invalid WKB byte order tag {order}"
-                )));
-            }
-        };
-        let code = self.u32_err(little)?;
-        // EWKB carries Z, M and SRID as flag bits; ISO adds 1000, 2000 or 3000 to the type.
-        let (has_z, has_m, has_srid) = (
-            code & 0x8000_0000 != 0,
-            code & 0x4000_0000 != 0,
-            code & 0x2000_0000 != 0,
-        );
-        let plain = code & 0x0FFF_FFFF;
-        let (kind, iso_dims) = match plain / 1000 {
-            0 => (plain, 0),
-            1 | 2 => (plain % 1000, 1),
-            3 => (plain % 1000, 2),
-            _ => {
-                return Err(WkbDecodeError::Malformed(format!(
-                    "unsupported WKB geometry type code {code}"
-                )));
-            }
-        };
-        if let Some(expected) = expected_kind
-            && kind != expected
-        {
-            return Err(WkbDecodeError::Malformed(format!(
-                "unexpected child WKB geometry type {kind}, expected {expected}"
-            )));
-        }
-        let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
-        if has_srid {
-            self.u32_err(little)?;
-        }
-        let point_bytes = dims * 8;
-        match kind {
-            1 => {
-                let [x, y] = self.read_point_xy_err(little, dims)?;
-                if !(x.is_nan() && y.is_nan()) {
-                    Self::extend_envelope(env, x, y)?;
-                }
-                Ok(())
-            }
-            2 => {
-                let n = self.u32_err(little)? as usize;
-                let need = n.checked_mul(point_bytes).ok_or_else(|| {
-                    WkbDecodeError::Malformed("WKB LineString vertex count overflow".to_string())
-                })?;
-                if need > self.remaining() {
-                    return Err(WkbDecodeError::Malformed(
-                        "truncated WKB LineString payload".into(),
-                    ));
-                }
-                for _ in 0..n {
-                    let [x, y] = self.read_point_xy_err(little, dims)?;
-                    Self::extend_envelope(env, x, y)?;
-                }
-                Ok(())
-            }
-            3 => {
-                let rings = self.u32_err(little)? as usize;
-                let min_hdr = rings.checked_mul(4).ok_or_else(|| {
-                    WkbDecodeError::Malformed("WKB Polygon ring count overflow".to_string())
-                })?;
-                if min_hdr > self.remaining() {
-                    return Err(WkbDecodeError::Malformed(
-                        "truncated WKB Polygon payload".into(),
-                    ));
-                }
-                let mut polygon = polygons.as_ref().map(|_| Polygon::with_capacity(rings));
-                for _ in 0..rings {
-                    let n = self.u32_err(little)? as usize;
-                    let need = n.checked_mul(point_bytes).ok_or_else(|| {
-                        WkbDecodeError::Malformed(
-                            "WKB Polygon ring vertex count overflow".to_string(),
-                        )
-                    })?;
-                    if need > self.remaining() {
-                        return Err(WkbDecodeError::Malformed(
-                            "truncated WKB Polygon ring payload".into(),
-                        ));
-                    }
-                    let mut ring = polygon.as_ref().map(|_| Ring::with_capacity(n));
-                    for _ in 0..n {
-                        let [x, y] = self.read_point_xy_err(little, dims)?;
-                        Self::extend_envelope(env, x, y)?;
-                        if let Some(ref mut r) = ring {
-                            r.push([x, y]);
-                        }
-                    }
-                    if let (Some(p), Some(r)) = (polygon.as_mut(), ring) {
-                        p.push(r);
-                    }
-                }
-                if let (Some(out), Some(p)) = (polygons, polygon) {
-                    out.push(p);
-                }
-                Ok(())
-            }
-            4..=7 => {
-                let n = self.u32_err(little)? as usize;
-                if n > self.remaining() / 5 {
-                    return Err(WkbDecodeError::Malformed(
-                        "truncated WKB collection payload".into(),
-                    ));
-                }
-                let child_expected = match kind {
-                    4 => Some(1),
-                    5 => Some(2),
-                    6 => Some(3),
-                    _ => None,
-                };
-                for _ in 0..n {
-                    self.walk_geometry(env, polygons.as_deref_mut(), child_expected, depth + 1)?;
-                }
-                Ok(())
-            }
-            0 => Err(WkbDecodeError::Malformed(
-                "invalid WKB geometry type 0".into(),
-            )),
-            _ => Err(WkbDecodeError::UnsupportedType(format!(
-                "unsupported WKB geometry type {kind}"
-            ))),
-        }
-    }
+    walk_catalog_wkb(wkb, None).map_err(|e| e.to_string())
 }
 
 /// The samples of a request and which of them a footprint has covered so far.

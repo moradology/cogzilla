@@ -3,6 +3,12 @@
 mod pred1;
 mod pred2;
 mod pred3;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod simd_ops;
 
 #[cfg(test)]
 mod tests;
@@ -262,202 +268,31 @@ pub(super) fn check_complex_f64(
 }
 
 // ============================================================================
-// Shared Byte-Level Prefix-Sum Kernels (NEON / AVX2 / Scalar)
+// Shared Byte-Level Prefix-Sum Kernels (NEON / AVX2 / WASM simd128 / Scalar)
 // ============================================================================
 
-/// 16-lane NEON Kogge-Stone prefix sum for stride-1 byte streams.
+/// Portable SIMD 16-lane Kogge-Stone prefix sum for stride-1 byte streams.
 ///
 /// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory on AArch64).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(super) unsafe fn prefix_sum_stride1_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
+/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+pub(super) unsafe fn prefix_sum_stride1_simd(row: &mut [u8]) {
+    use simd_ops::decode;
     let len = row.len();
     let ptr = row.as_mut_ptr();
-    // SAFETY: NEON is mandatory on `aarch64`; pure register intrinsic.
-    let zero = unsafe { vdupq_n_u8(0) };
-    let mut carry = zero;
-    let mut i = 0usize;
-
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`;
-        // `vld1q_u8`/`vst1q_u8` accept unaligned byte pointers.
-        unsafe {
-            let mut v = vld1q_u8(ptr.add(i));
-            v = vaddq_u8(v, vextq_u8::<15>(zero, v));
-            v = vaddq_u8(v, vextq_u8::<14>(zero, v));
-            v = vaddq_u8(v, vextq_u8::<12>(zero, v));
-            v = vaddq_u8(v, vextq_u8::<8>(zero, v));
-            v = vaddq_u8(v, carry);
-            vst1q_u8(ptr.add(i), v);
-            carry = vdupq_laneq_u8::<15>(v);
-        }
-        i += 16;
-    }
-
-    if i < len {
-        let mut acc = if i > 0 { row[i - 1] } else { 0 };
-        for b in &mut row[i..] {
-            acc = acc.wrapping_add(*b);
-            *b = acc;
-        }
-    }
-}
-
-/// 16-lane NEON Kogge-Stone prefix sum for stride-3 interleaved byte streams (e.g. 3-band chunky
-/// float32 Predictor 3 rows) using `vld3q_u8`/`vst3q_u8` to deinterleave all 3 channels in hardware.
-///
-/// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory on AArch64).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(super) unsafe fn prefix_sum_stride3_neon(row: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    // SAFETY: NEON is mandatory on `aarch64`; pure register intrinsic.
-    let zero = unsafe { vdupq_n_u8(0) };
-    let mut c0 = zero;
-    let mut c1 = zero;
-    let mut c2 = zero;
-    let mut i = 0usize;
-
-    while i + 48 <= len {
-        // SAFETY: `i + 48 <= len` guarantees 48 readable/writable bytes at `ptr.add(i)`;
-        // `vld3q_u8`/`vst3q_u8` accept unaligned byte pointers.
-        unsafe {
-            let mut v = vld3q_u8(ptr.add(i));
-            macro_rules! kstone {
-                ($ch:expr, $carry:expr) => {
-                    $ch = vaddq_u8($ch, vextq_u8::<15>(zero, $ch));
-                    $ch = vaddq_u8($ch, vextq_u8::<14>(zero, $ch));
-                    $ch = vaddq_u8($ch, vextq_u8::<12>(zero, $ch));
-                    $ch = vaddq_u8($ch, vextq_u8::<8>(zero, $ch));
-                    $ch = vaddq_u8($ch, $carry);
-                    $carry = vdupq_laneq_u8::<15>($ch);
-                };
-            }
-            kstone!(v.0, c0);
-            kstone!(v.1, c1);
-            kstone!(v.2, c2);
-            vst3q_u8(ptr.add(i), v);
-        }
-        i += 48;
-    }
-
-    if i < len {
-        let mut idx = i.max(3);
-        while idx < len {
-            row[idx] = row[idx].wrapping_add(row[idx - 3]);
-            idx += 1;
-        }
-    }
-}
-
-/// 16-lane AVX2/SSSE3 Kogge-Stone prefix sum for stride-1 byte streams.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` before invoking.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn prefix_sum_stride1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    let mut carry = _mm_setzero_si128();
-    let bcast_last = _mm_set1_epi8(15);
-    let mut i = 0usize;
-
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes at `ptr.add(i)` with unaligned load.
-        let mut v = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
-        v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
-        v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
-        v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
-        v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
-        v = _mm_add_epi8(v, carry);
-        // SAFETY: `i + 16 <= len` guarantees 16 writable bytes at `ptr.add(i)` with unaligned store.
-        unsafe { _mm_storeu_si128(ptr.add(i) as *mut __m128i, v) };
-        carry = _mm_shuffle_epi8(v, bcast_last);
-        i += 16;
-    }
-    if i < len {
-        let mut acc = if i > 0 { row[i - 1] } else { 0 };
-        for b in &mut row[i..] {
-            acc = acc.wrapping_add(*b);
-            *b = acc;
-        }
-    }
-}
-
-/// 12-byte (4-triplet) AVX2/SSSE3 Kogge-Stone prefix sum for stride-3 interleaved byte streams
-/// (3-band chunky float32 Predictor 3 rows on x86_64 cloud servers).
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` before invoking.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn prefix_sum_stride3_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    let mut carry = _mm_setzero_si128();
-    // Broadcast lanes [9, 10, 11] across all four 3-byte triplets in lanes 0..12.
-    let bcast_last3 = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
-    let mut i = 0usize;
-
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes at `ptr.add(i)` with unaligned load.
-        let mut v = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
-        v = _mm_add_epi8(v, _mm_slli_si128::<3>(v));
-        v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
-        v = _mm_add_epi8(v, carry);
-        // Write exact 12 bytes (8 + 4) so bytes i+12..i+16 are never clobbered before next load.
-        // SAFETY: `i + 16 <= len` guarantees 12 writable bytes at `ptr.add(i)` and unaligned writes.
-        unsafe {
-            _mm_storel_epi64(ptr.add(i) as *mut __m128i, v);
-            (ptr.add(i + 8) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(v));
-        }
-        carry = _mm_shuffle_epi8(v, bcast_last3);
-        i += 12;
-    }
-
-    if i < len {
-        let mut idx = i.max(3);
-        while idx < len {
-            row[idx] = row[idx].wrapping_add(row[idx - 3]);
-            idx += 1;
-        }
-    }
-}
-
-/// 16-lane WASM SIMD128 Kogge-Stone prefix sum for stride-1 byte streams.
-///
-/// # Safety
-/// Must be called on `wasm32` with `simd128` enabled.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) unsafe fn prefix_sum_stride1_wasm(row: &mut [u8]) {
-    use core::arch::wasm32::*;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    let zero = u8x16_splat(0);
-    let mut carry = zero;
+    // SAFETY: Caller guarantees target SIMD availability.
+    let mut carry = unsafe { decode::carry1_zero() };
     let mut i = 0usize;
 
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`.
-        unsafe {
-            let mut v = v128_load(ptr.add(i) as *const v128);
-            v = u8x16_add(v, i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(zero, v));
-            v = u8x16_add(v, i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(zero, v));
-            v = u8x16_add(v, i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(zero, v));
-            v = u8x16_add(v, i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(zero, v));
-            v = u8x16_add(v, carry);
-            v128_store(ptr.add(i) as *mut v128, v);
-            carry = i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(v, v);
-        }
+        unsafe { decode::prefix_sum_u8_stride1_16(ptr.add(i), &mut carry) };
         i += 16;
     }
 
@@ -470,32 +305,30 @@ pub(super) unsafe fn prefix_sum_stride1_wasm(row: &mut [u8]) {
     }
 }
 
-/// 12-byte WASM SIMD128 Kogge-Stone prefix sum for stride-3 interleaved byte streams.
+/// Portable SIMD Kogge-Stone prefix sum for stride-3 interleaved byte streams
+/// (48-byte `vld3q_u8`/`vst3q_u8` on NEON; 16-byte load / 12-byte commit on AVX2 & WASM `simd128`).
 ///
 /// # Safety
-/// Must be called on `wasm32` with `simd128` enabled.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) unsafe fn prefix_sum_stride3_wasm(row: &mut [u8]) {
-    use core::arch::wasm32::*;
+/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+pub(super) unsafe fn prefix_sum_stride3_simd(row: &mut [u8]) {
+    use simd_ops::decode;
     let len = row.len();
     let ptr = row.as_mut_ptr();
-    let zero = u8x16_splat(0);
-    let mut carry = zero;
+    // SAFETY: Caller guarantees target SIMD availability.
+    let mut carry = unsafe { decode::carry3_zero() };
     let mut i = 0usize;
 
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes and 12 writable bytes at `ptr.add(i)`.
-        unsafe {
-            let mut v = v128_load(ptr.add(i) as *const v128);
-            v = u8x16_add(v, i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(zero, v));
-            v = u8x16_add(v, i8x16_shuffle::<10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25>(zero, v));
-            v = u8x16_add(v, carry);
-            v128_store64_lane::<0>(v, ptr.add(i) as *mut u64);
-            v128_store32_lane::<2>(v, ptr.add(i + 8) as *mut u32);
-            carry = i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 16, 16, 16, 16>(v, zero);
-        }
-        i += 12;
+    while i + decode::STRIDE3_READ_BYTES <= len {
+        // SAFETY: `i + STRIDE3_READ_BYTES <= len` guarantees readable/writable chunk bytes at `ptr.add(i)`.
+        unsafe { decode::prefix_sum_u8_stride3_chunk(ptr.add(i), &mut carry) };
+        i += decode::STRIDE3_ADVANCE_BYTES;
     }
 
     if i < len {
@@ -786,8 +619,8 @@ mod unit_tests {
                 let mut expected = input.clone();
                 let mut got = input;
                 prefix_sum_scalar(&mut expected, 1);
-                // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride1_neon`.
-                unsafe { prefix_sum_stride1_neon(&mut got) };
+                // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride1_simd`.
+                unsafe { prefix_sum_stride1_simd(&mut got) };
                 assert_eq!(got, expected, "stride1 NEON mismatch len={len} pattern={pattern}");
             }
         }
@@ -812,8 +645,8 @@ mod unit_tests {
                 let mut expected = input.clone();
                 let mut got = input;
                 prefix_sum_scalar(&mut expected, 3);
-                // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride3_neon`.
-                unsafe { prefix_sum_stride3_neon(&mut got) };
+                // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride3_simd`.
+                unsafe { prefix_sum_stride3_simd(&mut got) };
                 assert_eq!(got, expected, "stride3 NEON mismatch len={len} pattern={pattern}");
             }
         }
@@ -840,8 +673,8 @@ mod unit_tests {
                 let mut expected = input.clone();
                 let mut got = input;
                 prefix_sum_scalar(&mut expected, 1);
-                // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride1_avx2`.
-                unsafe { prefix_sum_stride1_avx2(&mut got) };
+                // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride1_simd`.
+                unsafe { prefix_sum_stride1_simd(&mut got) };
                 assert_eq!(got, expected, "stride1 AVX2 mismatch len={len} pattern={pattern}");
             }
         }
@@ -869,8 +702,8 @@ mod unit_tests {
                 let mut expected = input.clone();
                 let mut got = input;
                 prefix_sum_scalar(&mut expected, 3);
-                // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride3_avx2`.
-                unsafe { prefix_sum_stride3_avx2(&mut got) };
+                // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride3_simd`.
+                unsafe { prefix_sum_stride3_simd(&mut got) };
                 assert_eq!(got, expected, "stride3 AVX2 mismatch len={len} pattern={pattern}");
             }
         }

@@ -632,7 +632,7 @@ pub(super) async fn handle_get_contours(
         ortho: Default::default(),
     };
     let out = reader
-        .render(&geobox, &plan)
+        .render_vector_in_crs(&geobox, &plan, &geobox.crs)
         .await
         .map_err(tiler_err_to_zarr_err)?;
     debug_assert_ne!(out.path, RenderPath::Generic);

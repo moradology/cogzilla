@@ -3,13 +3,8 @@
 //! Backed by static Rust tables generated offline from PROJ's `proj.db` by
 //! `benches/gen_epsg_table.py` (zero runtime SQLite or C dependencies).
 
-use crate::crs::CrsModel;
-use crate::ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
-    HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams,
-    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, ObliqueStereographic,
-    PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
-};
+use crate::crs::{CrsModel, build_projected_model_in_crs_units};
+use crate::ellipsoid::{Ellipsoid, HelmertTransform};
 use crate::epsg::unit_metres;
 use crate::epsg_extended_table::{
     EXTENDED_ELLIPSOIDS, EXTENDED_GCS_TABLE, EXTENDED_HELMERTS, EXTENDED_PARAM_POOL,
@@ -105,99 +100,7 @@ pub fn lookup_projected(code: u16) -> Option<(CrsModel, u8)> {
     let unit = unit_metres(def.unit);
     let p: [f64; 7] = std::array::from_fn(|i| EXTENDED_PARAM_POOL[def.p[i] as usize]);
 
-    let inner = match def.method {
-        ExtMethod::Tm => {
-            let mut m = TransverseMercator::new(ellip, p[1], p[0], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::TransverseMercator(m)
-        }
-        ExtMethod::Lcc2sp => {
-            let mut m = LambertConformalConic::new_2sp(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-            m.unit = unit;
-            CrsModel::LambertConformalConic(m)
-        }
-        ExtMethod::Lcc1sp => {
-            let mut m = LambertConformalConic::new_1sp(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::LambertConformalConic(m)
-        }
-        ExtMethod::Albers => {
-            let mut m = AlbersEqualArea::new(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-            m.unit = unit;
-            CrsModel::Albers(m)
-        }
-        ExtMethod::PolarTs => {
-            let mut m = PolarStereographic::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::PolarStereographic(m)
-        }
-        ExtMethod::PolarK => {
-            let mut m =
-                PolarStereographic::new_pole_scale(ellip, p[0] < 0.0, p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::PolarStereographic(m)
-        }
-        ExtMethod::Laea => {
-            let mut m = LambertAzimuthalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Laea(m)
-        }
-        ExtMethod::Sinusoidal => {
-            let mut m = Sinusoidal::new(ellip, p[0], p[1], p[2]);
-            m.unit = unit;
-            CrsModel::Sinusoidal(m)
-        }
-        ExtMethod::Cea => {
-            let mut m = CylindricalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::CylindricalEqualArea(m)
-        }
-        ExtMethod::EqualEarth => {
-            let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
-            m.unit = unit;
-            CrsModel::EqualEarth(m)
-        }
-        ExtMethod::OmercA | ExtMethod::OmercB => {
-            let mut m = HotineObliqueMercator::new(HotineObliqueMercatorParams {
-                ellip,
-                lat0_deg: p[0],
-                lonc_deg: p[1],
-                alpha_deg: p[2],
-                gamma_deg: p[3],
-                k0: p[4],
-                false_easting: p[5],
-                false_northing: p[6],
-                no_uoff: matches!(def.method, ExtMethod::OmercA),
-            });
-            m.unit = unit;
-            CrsModel::HotineObliqueMercator(m)
-        }
-        ExtMethod::Merc1sp => {
-            let mut m = Mercator::new_1sp(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Mercator(m)
-        }
-        ExtMethod::Merc2sp => {
-            let mut m = Mercator::new_2sp(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::Mercator(m)
-        }
-        ExtMethod::Eqc => {
-            let mut m = Equirectangular::new(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::Equirectangular(m)
-        }
-        ExtMethod::ObliqueStere => {
-            let mut m = ObliqueStereographic::new(ellip, p[0], p[1], p[2], p[3], p[4]);
-            m.unit = unit;
-            CrsModel::ObliqueStereographic(m)
-        }
-        ExtMethod::Somerc => {
-            let mut m = SwissObliqueMercator::new(ellip, p[0], p[1], p[2], p[3]);
-            m.unit = unit;
-            CrsModel::SwissObliqueMercator(m)
-        }
-    };
+    let inner = build_projected_model_in_crs_units(def.method, ellip, unit, &p);
 
     let model = if def.shift_idx == SHIFT_NONE {
         inner
@@ -278,6 +181,7 @@ pub fn reverse_lookup(model: &CrsModel) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ellipsoid::TransverseMercator;
 
     fn first_gap_code(codes: impl Iterator<Item = u16>) -> u16 {
         let mut prev = None;

@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
-use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
+use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     try_write_geotiff_affine_with_options,
@@ -13,12 +14,14 @@ use cogzilla_tiff::geotiff::{
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::buffer::{BandBuffer, RasterBuffer, RasterPlanes, RasterStorage};
+use crate::buffer::{BandBuffer, BandMeta, RasterBuffer, RasterPlanes, RasterStorage};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
+use crate::output::product::ValidatedProduct;
+use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
 };
 
 /// Zero-vtable async dataset reader trait implemented by all 7 live readers:
@@ -127,6 +130,125 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
     }
 }
 
+/// Translate a [`BandSelection`] into `(RenderStyle, output_band_count, Vec<BandMeta>)`
+/// for COG and Multi-COG `DatasetReader::read` implementations.
+pub(crate) fn resolve_band_selection(
+    selection: &BandSelection,
+    available_bands: u16,
+    build_band_meta: impl Fn(&[u16]) -> Vec<BandMeta>,
+) -> Result<(RenderStyle, usize, Vec<BandMeta>), TilerError> {
+    let f32_meta = |name: String| BandMeta {
+        name,
+        source_sample_type: SampleType::Float32,
+        ..BandMeta::default()
+    };
+    match selection {
+        BandSelection::All | BandSelection::Indices(_) => {
+            let indices: Vec<u16> = match selection {
+                BandSelection::All => (1..=available_bands).collect(),
+                BandSelection::Indices(v) if v.is_empty() => {
+                    return Err(TilerError::BadRequest(
+                        "band selection indices must be non-empty".into(),
+                    ));
+                }
+                BandSelection::Indices(v) => v.clone(),
+                _ => unreachable!(),
+            };
+            let meta = build_band_meta(&indices);
+            let n = indices.len();
+            let style = if n == 1 {
+                RenderStyle::SingleBand {
+                    band_1based: indices[0],
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                }
+            } else {
+                RenderStyle::MultiBand {
+                    bands_1based: indices,
+                }
+            };
+            Ok((style, n, meta))
+        }
+        BandSelection::Expr(prog) => Ok((
+            RenderStyle::ExprVm {
+                prog: prog.clone(),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            vec![f32_meta("expr".into())],
+        )),
+        BandSelection::ExprMulti(progs) => {
+            let n = progs.len();
+            let meta = (1..=n).map(|i| f32_meta(format!("expr_{i}"))).collect();
+            Ok((
+                RenderStyle::ExprMulti {
+                    progs: progs.clone(),
+                },
+                n,
+                meta,
+            ))
+        }
+        BandSelection::Complex { band_1based, mode } => Ok((
+            RenderStyle::Complex {
+                band_1based: *band_1based,
+                mode: mode.unwrap_or(ComplexMode::Amplitude),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            build_band_meta(&[*band_1based]),
+        )),
+        BandSelection::ComplexCoherence {
+            bands_1based,
+            window,
+        } => Ok((
+            RenderStyle::ComplexCoherence {
+                bands_1based: *bands_1based,
+                window: *window,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            1,
+            vec![f32_meta("coherence".into())],
+        )),
+        BandSelection::Speckle {
+            bands_1based,
+            algorithm,
+            post,
+        } => {
+            let style = RenderStyle::Speckle {
+                bands_1based: bands_1based.clone(),
+                algorithm: *algorithm,
+                post: *post,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                colormap: ColormapName::Grayscale,
+            };
+            let n = style.output_bands();
+            let meta = (1..=n).map(|i| f32_meta(format!("speckle_{i}"))).collect();
+            Ok((style, n, meta))
+        }
+        BandSelection::Pansharpen {
+            bands_1based,
+            band_count,
+            params,
+            ms_resample,
+        } => Ok((
+            RenderStyle::Pansharpen {
+                bands_1based: *bands_1based,
+                band_count: *band_count,
+                params: *params,
+                ms_resample: *ms_resample,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+            },
+            3,
+            build_band_meta(&bands_1based[..3]),
+        )),
+    }
+}
+
 /// Generic fallback helper executing [`DatasetReader::read`] followed by [`encode_raster_buffer`],
 /// returning [`EncodedOutput`] with [`RenderPath::Generic`].
 ///
@@ -136,13 +258,9 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
-    let target_geobox = if plan.buffer_px > 0 {
-        geobox
-            .pad_pixels(plan.buffer_px)
-            .unwrap_or_else(|_| geobox.clone())
-    } else {
-        geobox.clone()
-    };
+    let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+    let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+    ValidatedGrid::try_new(&target_geobox)?;
     let bands = match &plan.style {
         RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
         RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
@@ -166,7 +284,7 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         ortho: plan.ortho.clone(),
     };
     let buf = reader.read(&target_geobox, &read_opts).await?;
-    encode_raster_buffer(&buf, plan)
+    encode_raster_buffer_validated(&buf, plan, product)
 }
 
 /// Maximum single-axis dimension supported by the bbox GeoTIFF renderers.
@@ -515,38 +633,46 @@ pub fn encode_raster_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
-    if let TilerOutputFormat::GeoTiff(opts) = &plan.format {
-        return encode_geotiff_from_buffer(buf, *opts, plan.return_mask);
-    }
+    let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+    encode_raster_buffer_validated(buf, plan, product)
+}
 
-    let w = buf.width();
-    let h = buf.height();
-    let n = buf.pixels();
-    let c = buf.bands().max(1);
-
-    if let TilerOutputFormat::Raster(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) =
-        &plan.format
-    {
-        let shape = crate::buffer::ChwShape::new(c, h, w);
-        let total_samples = shape
-            .samples()
-            .ok_or_else(|| TilerError::BadRequest("CHW raster sample count overflow".into()))?;
-        let mut vals = Vec::with_capacity(total_samples);
-        for b in 0..c {
-            let p = buf
-                .band_to_f64(b)
-                .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-            if p.len() != n {
-                return Err(TilerError::BadRequest(format!(
-                    "band plane {b} length mismatch: expected {n} samples, got {}",
-                    p.len()
-                )));
-            }
-            vals.extend_from_slice(&p);
+fn encode_raster_buffer_validated(
+    buf: &RasterBuffer,
+    plan: &RenderPlan,
+    product: ValidatedProduct,
+) -> Result<EncodedOutput, TilerError> {
+    let (w, h, n, c) = (buf.width(), buf.height(), buf.pixels(), buf.bands().max(1));
+    match product {
+        ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => {
+            return Err(TilerError::NotImplemented(
+                "vector tile rendering requires a specialized DatasetReader::render implementation"
+                    .into(),
+            ));
         }
-        return match fmt {
-            OutputFormat::NpyF64 => Ok(EncodedOutput {
-                bytes: cogzilla_kernel::encode_npy_typed_f64(
+        ValidatedProduct::GeoTiff(opts) => {
+            return encode_geotiff_from_buffer(buf, opts, plan.return_mask);
+        }
+        ValidatedProduct::Numeric(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
+            let shape = crate::buffer::ChwShape::new(c, h, w);
+            let total_samples = shape.samples().ok_or_else(|| {
+                TilerError::BadRequest("CHW raster sample count overflow".into())
+            })?;
+            let mut vals = Vec::with_capacity(total_samples);
+            for b in 0..c {
+                let p = buf
+                    .band_to_f64(b)
+                    .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+                if p.len() != n {
+                    return Err(TilerError::BadRequest(format!(
+                        "band plane {b} length mismatch: expected {n} samples, got {}",
+                        p.len()
+                    )));
+                }
+                vals.extend_from_slice(&p);
+            }
+            let bytes = match fmt {
+                OutputFormat::NpyF64 => cogzilla_kernel::encode_npy_typed_f64(
                     &vals,
                     c,
                     h,
@@ -555,149 +681,129 @@ pub fn encode_raster_buffer(
                     None,
                     plan.return_mask,
                 ),
-                content_type: raster_content_type(OutputFormat::NpyF64),
-                path: RenderPath::Generic,
-            }),
-            OutputFormat::RawF64 => {
-                let out_bytes = shape.byte_len(8).ok_or_else(|| {
-                    TilerError::BadRequest("CHW f64 raster byte length overflow".into())
-                })?;
-                let mut out = Vec::with_capacity(out_bytes);
-                for &v in &vals {
-                    out.extend_from_slice(&v.to_le_bytes());
+                OutputFormat::RawF64 => {
+                    let out_bytes = shape.byte_len(8).ok_or_else(|| {
+                        TilerError::BadRequest("CHW f64 raster byte length overflow".into())
+                    })?;
+                    let mut out = Vec::with_capacity(out_bytes);
+                    for &v in &vals {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    bytes::Bytes::from(out)
                 }
-                Ok(EncodedOutput {
-                    bytes: bytes::Bytes::from(out),
-                    content_type: raster_content_type(OutputFormat::RawF64),
-                    path: RenderPath::Generic,
-                })
-            }
-            _ => unreachable!(),
-        };
+                _ => unreachable!(),
+            };
+            return Ok(EncodedOutput {
+                bytes,
+                content_type: raster_content_type(fmt),
+                path: RenderPath::Generic,
+            });
+        }
+        ValidatedProduct::Numeric(_)
+        | ValidatedProduct::AutoVisual
+        | ValidatedProduct::Visual(_) => {}
     }
 
-    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
-    for b in 0..c {
-        let p = buf
-            .band_to_f32(b)
-            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-        planes.push(p);
-    }
+    let planes: Vec<Vec<f32>> = (0..c)
+        .map(|b| {
+            buf.band_to_f32(b)
+                .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))
+        })
+        .collect::<Result<_, _>>()?;
     let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let alpha = buf.mask.to_alpha_vec(n);
 
-    match &plan.format {
-        TilerOutputFormat::GeoTiff(_)
-        | TilerOutputFormat::Raster(OutputFormat::RawF64 | OutputFormat::NpyF64) => {
-            unreachable!("handled above")
-        }
-        TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
-            bytes: encode_npy_f32_planes(&plane_refs, w, h),
-            content_type: raster_content_type(OutputFormat::Npy),
-            path: RenderPath::Generic,
-        }),
-        TilerOutputFormat::Raster(OutputFormat::RawF32) => {
-            let mut out = Vec::with_capacity(c * n * 4);
-            for p in &plane_refs {
-                for &v in *p {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF32),
-                path: RenderPath::Generic,
-            })
-        }
-        TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {
-            let mut rgba = vec![0u8; n * 4];
-            match &plan.style {
-                RenderStyle::Rgb {
-                    rescale_min,
-                    rescale_max,
-                    ..
-                }
-                | RenderStyle::ExprRgb {
-                    rescale_min,
-                    rescale_max,
-                    ..
-                } if plane_refs.len() >= 3 => {
-                    for i in 0..n {
-                        for k in 0..3 {
-                            let v = plane_refs[k][i];
-                            let lo = rescale_min[k];
-                            let hi = rescale_max[k];
-                            let t = if (hi - lo).abs() > 1e-12 {
-                                ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            rgba[i * 4 + k] = (t * 255.0).round() as u8;
-                        }
-                        rgba[i * 4 + 3] = alpha[i];
+    if let ValidatedProduct::Numeric(fmt) = product {
+        let bytes = match fmt {
+            OutputFormat::Npy => encode_npy_f32_planes(&plane_refs, w, h),
+            OutputFormat::RawF32 => {
+                let mut out = Vec::with_capacity(c * n * 4);
+                for p in &plane_refs {
+                    for &v in *p {
+                        out.extend_from_slice(&v.to_le_bytes());
                     }
                 }
-                RenderStyle::SingleBand {
-                    rescale, colormap, ..
-                }
-                | RenderStyle::ExprVm {
-                    rescale, colormap, ..
-                } => {
-                    let lut = colormap.lut().rgb;
-                    let (lo, hi) = *rescale;
-                    let inv = if (hi - lo).abs() > 1e-12 {
-                        1.0 / (hi - lo)
+                bytes::Bytes::from(out)
+            }
+            _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
+        };
+        return Ok(EncodedOutput {
+            bytes,
+            content_type: raster_content_type(fmt),
+            path: RenderPath::Generic,
+        });
+    }
+
+    let alpha = buf.mask.to_alpha_vec(n);
+    let mut rgba = vec![0u8; n * 4];
+    match &plan.style {
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        }
+        | RenderStyle::ExprRgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } if plane_refs.len() >= 3 => {
+            for i in 0..n {
+                for k in 0..3 {
+                    let v = plane_refs[k][i];
+                    let lo = rescale_min[k];
+                    let hi = rescale_max[k];
+                    let t = if (hi - lo).abs() > 1e-12 {
+                        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    for i in 0..n {
-                        let idx = (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round()
-                            as usize;
-                        let rgb = lut[idx.min(255)];
-                        rgba[i * 4] = rgb[0];
-                        rgba[i * 4 + 1] = rgb[1];
-                        rgba[i * 4 + 2] = rgb[2];
-                        rgba[i * 4 + 3] = alpha[i];
-                    }
+                    rgba[i * 4 + k] = (t * 255.0).round() as u8;
                 }
-                RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
-                    for i in 0..n {
-                        let v = (plane_refs[0][i].clamp(0.0, 255.0)).round() as u8;
-                        rgba[i * 4] = v;
-                        rgba[i * 4 + 1] = v;
-                        rgba[i * 4 + 2] = v;
-                        rgba[i * 4 + 3] = alpha[i];
-                    }
-                }
-                other => {
-                    return Err(TilerError::NotImplemented(format!(
-                        "encode_raster_buffer does not support style {}",
-                        other.variant_name()
-                    )));
-                }
+                rgba[i * 4 + 3] = alpha[i];
             }
-            let fmt = match &plan.format {
-                TilerOutputFormat::Auto => {
-                    if plan.return_mask && alpha.iter().any(|&a| a < 255) {
-                        OutputFormat::Png
-                    } else {
-                        OutputFormat::Jpeg { quality: 85 }
-                    }
-                }
-                TilerOutputFormat::Raster(f) => *f,
-                _ => OutputFormat::Png,
-            };
-            Ok(EncodedOutput {
-                bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
-                content_type: raster_content_type(fmt),
-                path: RenderPath::Generic,
-            })
         }
-        TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => Err(TilerError::NotImplemented(
-            "vector tile rendering requires a specialized DatasetReader::render implementation"
-                .into(),
-        )),
+        RenderStyle::SingleBand {
+            rescale, colormap, ..
+        }
+        | RenderStyle::ExprVm {
+            rescale, colormap, ..
+        } => {
+            let lut = colormap.lut().rgb;
+            let (lo, hi) = *rescale;
+            let inv = if (hi - lo).abs() > 1e-12 {
+                1.0 / (hi - lo)
+            } else {
+                0.0
+            };
+            for i in 0..n {
+                let idx =
+                    (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
+                let rgb = lut[idx.min(255)];
+                rgba[i * 4] = rgb[0];
+                rgba[i * 4 + 1] = rgb[1];
+                rgba[i * 4 + 2] = rgb[2];
+                rgba[i * 4 + 3] = alpha[i];
+            }
+        }
+        other => {
+            return Err(TilerError::NotImplemented(format!(
+                "encode_raster_buffer does not support style {}",
+                other.variant_name()
+            )));
+        }
     }
+    let fmt = match product {
+        ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {
+            OutputFormat::Png
+        }
+        ValidatedProduct::AutoVisual => OutputFormat::Jpeg { quality: 85 },
+        ValidatedProduct::Visual(f) => f,
+        _ => unreachable!("visual arm only handles AutoVisual and Visual"),
+    };
+    Ok(EncodedOutput {
+        bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
+        content_type: raster_content_type(fmt),
+        path: RenderPath::Generic,
+    })
 }
 
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
@@ -804,6 +910,7 @@ mod tests {
     use crate::cog::TilerContext;
     use crate::cog_reader::CogReader;
     use crate::ortho::OrthoOptions;
+    use crate::plan::TilerOutputFormat;
 
     fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
         let w = 32u32;
@@ -1048,6 +1155,37 @@ mod tests {
             matches!(encode_err, Err(TilerError::NotImplemented(_))),
             "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
         );
+
+        for (style, fmt) in [
+            (RenderStyle::MultiBand { bands_1based: vec![1] }, TilerOutputFormat::Raster(OutputFormat::Png)),
+            (RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] }, TilerOutputFormat::Auto),
+        ] {
+            let bad = RenderPlan::new(style, fmt);
+            assert!(matches!(render_via_read(&reader, &geobox, &bad).await, Err(TilerError::BadRequest(_))));
+            assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));
+        }
+
+        let two_band_buf = RasterBuffer {
+            geobox: geobox.clone(),
+            storage: RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::from_f32_planes(&[&vec![1.5_f32; 64], &vec![42.25_f32; 64]]),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default(); 2],
+        };
+        let npy_plan = RenderPlan::new(
+            RenderStyle::MultiBand { bands_1based: vec![1, 2] },
+            TilerOutputFormat::Raster(OutputFormat::Npy),
+        );
+        let npy = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
+        assert_eq!(npy.content_type, raster_content_type(OutputFormat::Npy));
+        assert!(npy.bytes.starts_with(b"\x93NUMPY"));
+        let hdr_len = u16::from_le_bytes([npy.bytes[8], npy.bytes[9]]) as usize;
+        assert!(std::str::from_utf8(&npy.bytes[10..10 + hdr_len]).unwrap().contains("(2, 8, 8)"));
+        let vals: Vec<f32> = npy.bytes[10 + hdr_len..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(vals.len(), 128);
+        assert!(vals[..64].iter().all(|&v| v == 1.5) && vals[64..].iter().all(|&v| v == 42.25));
     }
 
     #[test]

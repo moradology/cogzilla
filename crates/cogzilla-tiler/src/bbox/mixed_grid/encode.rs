@@ -391,16 +391,10 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
         }
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
-            for (i, &v) in ev.terrain_plane(*band_1based).iter().enumerate() {
-                if !v.is_nan() {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-                }
-            }
-            // A `nodata_height` is written as data where there was no sample.
-            if let Some(fill) = bands.terrain_nodata_fill() {
-                crate::encode::fill_clear_pixels(&mut rgba, fill);
-            }
+            rgba = cogzilla_kernel::encode_terrain_plane_rgba(
+                ev.terrain_plane(*band_1based),
+                *algorithm,
+            );
         }
         RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {
             let nb = expr.required_bands();

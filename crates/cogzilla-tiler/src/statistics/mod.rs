@@ -16,6 +16,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_raster::{WorkingMemoryLease, WorkingMemorySite};
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
@@ -26,10 +27,36 @@ use crate::cog::BandRequest;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
+use crate::work::resize_lease;
 
 use self::cpu::{CpuStatsParams, compute_statistics_cpu};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
+
+/// Returns `true` when `scale` or `offset` cannot be represented without precision loss in `f32`,
+/// requiring the exact `f64` CPU statistics path instead of `f32` GPU/CPU fast paths.
+#[inline]
+pub(crate) fn scale_offset_needs_f64(scale: f64, offset: f64) -> bool {
+    scale != f64::from(scale as f32) || offset != f64::from(offset as f32)
+}
+
+/// Whether unscaling 0-based band `b0` of `cog` needs `f64` (see [`scale_offset_needs_f64`]).
+#[inline]
+pub(crate) fn band_unscale_needs_f64(cog: &OpenedCog, b0: usize) -> bool {
+    scale_offset_needs_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0))
+}
+
+/// The default histogram edge type for a band of `sample_type`. Values kept in `f64` because
+/// `f32` cannot hold the scale/offset (`f64_unscale`) take the edges of `f64` samples.
+#[inline]
+pub(crate) fn band_hist_dtype(
+    sample_type: cogzilla_raster::SampleType,
+    unscale: bool,
+    f64_unscale: bool,
+) -> HistDtype {
+    let st = if f64_unscale { cogzilla_raster::SampleType::Float64 } else { sample_type };
+    HistDtype::for_sample_type(st, unscale)
+}
 
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
 /// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
@@ -235,14 +262,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
                 .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
                 .unwrap_or(u64::MAX);
-            let _poly_lease = if poly_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
-                    poly_est,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let mut _poly_lease = WorkingMemoryLease::inert();
+            resize_lease(&engine.working_mem, &mut _poly_lease, WorkingMemorySite::StatisticsPolygonPlanes, poly_est)?;
             let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
             let grid_opts = if let Some(ref exprs) = opts.expressions {
                 let expr_dtype = exprs.first().map(|(desc, _)| {
@@ -393,14 +414,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     u64::MAX,
                 ))
             })?;
-            let _burn_lease = if burn_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-                engine.working_mem.try_acquire_at(
-                    cogzilla_raster::WorkingMemorySite::StatisticsCoverage,
-                    burn_bytes,
-                )?
-            } else {
-                cogzilla_raster::WorkingMemoryLease::inert()
-            };
+            let mut _burn_lease = WorkingMemoryLease::inert();
+            resize_lease(&engine.working_mem, &mut _burn_lease, WorkingMemorySite::StatisticsCoverage, burn_bytes)?;
             pm.rasterize_all_touched_bits(
                 out_w as usize,
                 out_h as usize,

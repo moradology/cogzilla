@@ -190,40 +190,33 @@ impl<S: CogBlockStore> TilerContext<S> {
             && !req.unscale
             && crate::output::select::supports_exact_f64_resample(req.resample)
             && cog.index.full_res().sample_type.needs_f64()
+            && let Some(b1) = req.style.direct_band_indices()
         {
-            let bands_1based: Option<Vec<u16>> = match req.style {
-                RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
-                RenderStyle::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
-                RenderStyle::MultiBand { bands_1based } => Some(bands_1based.clone()),
-                _ => None,
-            };
-            if let Some(b1) = bands_1based {
-                let kind = cog.index.full_res().sample_type;
-                let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                let bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
-                    self,
-                    cog,
-                    &crate::exact_f64::ExactF64RenderRequest {
-                        bbox: [minx, miny, maxx, maxy],
-                        dst_crs: &CrsModel::Epsg3857,
-                        native_preview: false,
-                        width: req.tile_size,
-                        height: req.tile_size,
-                        poly_mask: None,
-                        bands_1based: &b1,
-                        resample: req.resample,
-                        nodata_override: None,
-                        unscale: req.unscale,
-                        out_kind: kind,
-                        return_mask: true,
-                        as_raw_f64: matches!(req.format, OutputFormat::RawF64),
-                        allow_empty: true,
-                        ortho,
-                    },
-                ))
-                .await?;
-                return Ok((bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
-            }
+            let kind = cog.index.full_res().sample_type;
+            let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
+            let bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
+                self,
+                cog,
+                &crate::exact_f64::ExactF64RenderRequest {
+                    bbox: [minx, miny, maxx, maxy],
+                    dst_crs: &CrsModel::Epsg3857,
+                    native_preview: false,
+                    width: req.tile_size,
+                    height: req.tile_size,
+                    poly_mask: None,
+                    bands_1based: b1,
+                    resample: req.resample,
+                    nodata_override: None,
+                    unscale: req.unscale,
+                    out_kind: kind,
+                    return_mask: true,
+                    as_raw_f64: matches!(req.format, OutputFormat::RawF64),
+                    allow_empty: true,
+                    ortho,
+                },
+            ))
+            .await?;
+            return Ok((bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
         }
         let has_alpha_channel = {
             let full = cog.index.full_res();

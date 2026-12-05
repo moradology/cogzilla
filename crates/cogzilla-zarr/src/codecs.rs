@@ -335,6 +335,70 @@ fn resolve_stage_plan(
 
 /// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
 /// inner chunks of a v3 shard).
+fn verify_trailing_checksum(
+    buf: &mut Vec<u8>,
+    codec: &str,
+    chunk_key: &str,
+    compute: fn(&[u8]) -> u32,
+) -> Result<(), ZarrError> {
+    let Some((body, tail)) = buf.split_last_chunk::<4>() else {
+        return Err(ZarrError::Codec {
+            codec: codec.into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!("truncated {codec} payload: {} bytes (need >= 4)", buf.len()),
+        });
+    };
+    let expected = u32::from_le_bytes(*tail);
+    let actual = compute(body);
+    let body_len = body.len();
+    if actual != expected {
+        return Err(ZarrError::Codec {
+            codec: codec.into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!("{codec} mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"),
+        });
+    }
+    buf.truncate(body_len);
+    Ok(())
+}
+
+fn decompress_bytes_stage(
+    codec: &str,
+    buf: &[u8],
+    exact_expected: Option<usize>,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    let map_codec_err = |e: cogzilla_codec::CodecError| ZarrError::Codec {
+        codec: codec.into(),
+        chunk_key: chunk_key.into(),
+        detail: e.to_string(),
+    };
+    let run_capped = |f: fn(&[u8], usize) -> Result<Vec<u8>, cogzilla_codec::CodecError>| {
+        match exact_expected {
+            Some(exp) => f(buf, exp).map_err(map_codec_err),
+            None => decompress_bounded(buf, codec, chunk_key, |s, cap| {
+                f(s, cap).map_err(map_codec_err)
+            }),
+        }
+    };
+    match codec {
+        "gzip" => run_capped(|s, cap| {
+            cogzilla_codec::inflate_to_vec(s, cap, cogzilla_codec::DeflateWrapper::Gzip)
+        }),
+        "zlib" => run_capped(|s, cap| {
+            cogzilla_codec::inflate_to_vec(s, cap, cogzilla_codec::DeflateWrapper::Zlib)
+        }),
+        "zstd" => run_capped(cogzilla_codec::zstd_to_vec),
+        "lz4" => decompress_lz4(buf, exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES), chunk_key),
+        "blosc" => crate::blosc::decompress_blosc(
+            buf,
+            exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
+            chunk_key,
+        ),
+        _ => unreachable!("unexpected bytes-to-bytes codec {codec:?}"),
+    }
+}
+
 pub fn decode_chunk_with_shape(
     meta: &ArrayMeta,
     chunk_shape: &[u64],
@@ -354,97 +418,19 @@ pub fn decode_chunk_with_shape(
         let stage_expected = stage
             .wire_bytes
             .saturating_add(stage.pending_checksum_bytes);
+        let exact_expected = (!stage.after_pcodec).then_some(stage_expected);
         match &stage.op {
             StageOp::Crc32c => {
-                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
-                    });
-                };
-                let expected_crc = u32::from_le_bytes(*tail);
-                let actual_crc = crate::codec_primitives::crc32c(body);
-                let body_len = body.len();
-                if actual_crc != expected_crc {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_trailing_checksum(&mut buf, "crc32c", chunk_key, crate::codec_primitives::crc32c)?;
             }
             StageOp::Fletcher32 => {
-                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
-                    return Err(ZarrError::Codec {
-                        codec: "fletcher32".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "truncated fletcher32 payload: {} bytes (need >= 4)",
-                            buf.len()
-                        ),
-                    });
-                };
-                let expected_sum = u32::from_le_bytes(*tail);
-                let actual_sum = hdf5_fletcher32(body);
-                let body_len = body.len();
-                if actual_sum != expected_sum {
-                    return Err(ZarrError::Codec {
-                        codec: "fletcher32".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "fletcher32 checksum mismatch (expected 0x{expected_sum:08x}, got 0x{actual_sum:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_trailing_checksum(&mut buf, "fletcher32", chunk_key, hdf5_fletcher32)?;
             }
-            StageOp::Gzip => {
-                buf = if stage.after_pcodec {
-                    decompress_bounded(&buf, "gzip", chunk_key, |s, cap| {
-                        decompress_gzip(s, cap, chunk_key)
-                    })?
-                } else {
-                    decompress_gzip(&buf, stage_expected, chunk_key)?
-                };
-            }
-            StageOp::Zlib => {
-                buf = if stage.after_pcodec {
-                    decompress_bounded(&buf, "zlib", chunk_key, |s, cap| {
-                        decompress_zlib(s, cap, chunk_key)
-                    })?
-                } else {
-                    decompress_zlib(&buf, stage_expected, chunk_key)?
-                };
-            }
-            StageOp::Zstd => {
-                buf = if stage.after_pcodec {
-                    decompress_bounded(&buf, "zstd", chunk_key, |s, cap| {
-                        decompress_zstd(s, cap, chunk_key)
-                    })?
-                } else {
-                    decompress_zstd(&buf, stage_expected, chunk_key)?
-                };
-            }
-            StageOp::Lz4 => {
-                let cap = if stage.after_pcodec {
-                    MAX_DECODED_CHUNK_BYTES
-                } else {
-                    stage_expected
-                };
-                buf = decompress_lz4(&buf, cap, chunk_key)?;
-            }
-            StageOp::Blosc => {
-                let cap = if stage.after_pcodec {
-                    MAX_DECODED_CHUNK_BYTES
-                } else {
-                    stage_expected
-                };
-                buf = crate::blosc::decompress_blosc(&buf, cap, chunk_key)?;
-            }
+            StageOp::Gzip => buf = decompress_bytes_stage("gzip", &buf, exact_expected, chunk_key)?,
+            StageOp::Zlib => buf = decompress_bytes_stage("zlib", &buf, exact_expected, chunk_key)?,
+            StageOp::Zstd => buf = decompress_bytes_stage("zstd", &buf, exact_expected, chunk_key)?,
+            StageOp::Lz4 => buf = decompress_bytes_stage("lz4", &buf, exact_expected, chunk_key)?,
+            StageOp::Blosc => buf = decompress_bytes_stage("blosc", &buf, exact_expected, chunk_key)?,
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
                 buf = unshuffle_bytes(&buf, elem_size, chunk_key)?;
@@ -627,58 +613,10 @@ pub fn decode_string_chunk(
         match canonical_codec_name(&codec.name) {
             "vlen-utf8" => {}
             "crc32c" => {
-                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
-                    });
-                };
-                let expected_crc = u32::from_le_bytes(*tail);
-                let actual_crc = crate::codec_primitives::crc32c(body);
-                let body_len = body.len();
-                if actual_crc != expected_crc {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_trailing_checksum(&mut buf, "crc32c", chunk_key, crate::codec_primitives::crc32c)?;
             }
-            "gzip" => {
-                buf = match fixed_expected {
-                    Some(exp) => decompress_gzip(&buf, exp, chunk_key)?,
-                    None => decompress_bounded(&buf, "gzip", chunk_key, |s, cap| {
-                        decompress_gzip(s, cap, chunk_key)
-                    })?,
-                };
-            }
-            "zlib" => {
-                buf = match fixed_expected {
-                    Some(exp) => decompress_zlib(&buf, exp, chunk_key)?,
-                    None => decompress_bounded(&buf, "zlib", chunk_key, |s, cap| {
-                        decompress_zlib(s, cap, chunk_key)
-                    })?,
-                };
-            }
-            "zstd" => {
-                buf = match fixed_expected {
-                    Some(exp) => decompress_zstd(&buf, exp, chunk_key)?,
-                    None => decompress_bounded(&buf, "zstd", chunk_key, |s, cap| {
-                        decompress_zstd(s, cap, chunk_key)
-                    })?,
-                };
-            }
-            "lz4" => {
-                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
-                buf = decompress_lz4(&buf, cap, chunk_key)?;
-            }
-            "blosc" => {
-                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
-                buf = crate::blosc::decompress_blosc(&buf, cap, chunk_key)?;
+            c @ ("gzip" | "zlib" | "zstd" | "lz4" | "blosc") => {
+                buf = decompress_bytes_stage(c, &buf, fixed_expected, chunk_key)?;
             }
             "bytes" => {
                 if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
@@ -862,34 +800,6 @@ fn convert_endian_to_native(buf: &mut [u8], elem_size: usize, stored: Endianness
     for chunk in buf.chunks_exact_mut(elem_size) {
         chunk.reverse();
     }
-}
-
-fn decompress_gzip(src: &[u8], expected: usize, chunk_key: &str) -> Result<Vec<u8>, ZarrError> {
-    cogzilla_codec::inflate_to_vec(src, expected, cogzilla_codec::DeflateWrapper::Gzip).map_err(
-        |e| ZarrError::Codec {
-            codec: "gzip".into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        },
-    )
-}
-
-fn decompress_zlib(src: &[u8], expected: usize, chunk_key: &str) -> Result<Vec<u8>, ZarrError> {
-    cogzilla_codec::inflate_to_vec(src, expected, cogzilla_codec::DeflateWrapper::Zlib).map_err(
-        |e| ZarrError::Codec {
-            codec: "zlib".into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        },
-    )
-}
-
-fn decompress_zstd(src: &[u8], expected: usize, chunk_key: &str) -> Result<Vec<u8>, ZarrError> {
-    cogzilla_codec::zstd_to_vec(src, expected).map_err(|e| ZarrError::Codec {
-        codec: "zstd".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
-    })
 }
 
 /// Decompress LZ4: supports both standard LZ4 frames (magic `0x184D2204`) and numcodecs's
@@ -1517,15 +1427,14 @@ impl PlaneSlicePlan {
         src: &[u8],
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
-        let out = match comp {
-            PlaneCompressor::Gzip => decompress_gzip(src, self.wire_total_bytes, chunk_key)?,
-            PlaneCompressor::Zlib => decompress_zlib(src, self.wire_total_bytes, chunk_key)?,
-            PlaneCompressor::Zstd => decompress_zstd(src, self.wire_total_bytes, chunk_key)?,
-            PlaneCompressor::Lz4 => decompress_lz4(src, self.wire_total_bytes, chunk_key)?,
-            PlaneCompressor::Blosc => {
-                crate::blosc::decompress_blosc(src, self.wire_total_bytes, chunk_key)?
-            }
+        let codec = match comp {
+            PlaneCompressor::Gzip => "gzip",
+            PlaneCompressor::Zlib => "zlib",
+            PlaneCompressor::Zstd => "zstd",
+            PlaneCompressor::Lz4 => "lz4",
+            PlaneCompressor::Blosc => "blosc",
         };
+        let out = decompress_bytes_stage(codec, src, Some(self.wire_total_bytes), chunk_key)?;
         if out.len() < self.wire_total_bytes {
             return Err(ZarrError::Codec {
                 codec: "chunk".into(),

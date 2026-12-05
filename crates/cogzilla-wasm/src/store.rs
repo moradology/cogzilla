@@ -185,6 +185,188 @@ impl PrefixReloadState {
 }
 
 #[cfg(target_arch = "wasm32")]
+struct SharedCell<T>(std::rc::Rc<std::cell::RefCell<T>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SharedCell<T>(std::sync::Arc<std::sync::RwLock<T>>);
+
+impl<T> Clone for SharedCell<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Default> Default for SharedCell<T> {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(std::rc::Rc::new(std::cell::RefCell::new(T::default())))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(std::sync::Arc::new(std::sync::RwLock::new(T::default())))
+        }
+    }
+}
+
+impl<T> SharedCell<T> {
+    #[inline]
+    fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        #[cfg(target_arch = "wasm32")]
+        {
+            f(&self.0.borrow())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            f(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    #[inline]
+    fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(target_arch = "wasm32")]
+        {
+            f(&mut self.0.borrow_mut())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            f(&mut self.0.write().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+}
+
+/// Browser/host byte store with `local://` overlay, per-prefix reload-once tracking,
+/// and telemetry counters (`cache_hits`, `cache_misses`, `remote_bytes_fetched`).
+///
+/// - On `wasm32`: wraps `cogzilla_tiler::FetchByteStore` with lazy `Blob`/`File.slice()`
+///   local handles, single-flight `Promise` coalescing, and cross-tile range coalescing.
+/// - On native host targets: wraps [`cogzilla_tiler::MemoryByteStore`] with reload URI recording.
+#[derive(Clone, Default)]
+pub struct WasmByteStore {
+    backend: imp::Backend,
+    local: SharedCell<FxHashMap<String, Bytes>>,
+    telemetry: SharedCell<StoreTelemetrySnapshot>,
+    cache_reload: bool,
+    ignore_prefix_reload: bool,
+    reload_prefixes: SharedCell<PrefixReloadState>,
+}
+
+impl WasmByteStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return a shallow clone that bypasses local range/in-flight caches and sets
+    /// `RequestInit.cache = "reload"` on every browser `fetch()` call (recorded in
+    /// `reload_uris()` on host targets for unit testing).
+    pub fn with_cache_reload(&self) -> Self {
+        Self {
+            backend: self.backend.with_cache_reload(),
+            local: self.local.clone(),
+            telemetry: self.telemetry.clone(),
+            cache_reload: true,
+            ignore_prefix_reload: false,
+            reload_prefixes: self.reload_prefixes.clone(),
+        }
+    }
+
+    /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
+    /// selectors never issue `cache: "reload"` fetches.
+    pub fn without_prefix_reload(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.cache_reload = false;
+        cloned.ignore_prefix_reload = true;
+        cloned
+    }
+
+    /// Mark a store base URL prefix so the next fetch of each URL under that prefix
+    /// sends `cache: "reload"` once before returning to normal cached fetches.
+    pub fn mark_prefix_needs_reload(&self, base_url: &str) {
+        self.reload_prefixes.write(|p| p.mark_prefix(base_url));
+        self.backend.on_mark_prefix_reload(base_url);
+    }
+
+    /// Clear all active per-prefix reload-once state.
+    pub fn clear_reload_prefixes(&self) {
+        self.reload_prefixes.write(PrefixReloadState::clear);
+    }
+
+    fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
+        if self.ignore_prefix_reload {
+            return None;
+        }
+        self.reload_prefixes
+            .read(|p| p.check_needs_reload(uri, reval_key))
+    }
+
+    fn reload_ticket(&self, uri: &str, reval_key: &str) -> Option<Option<ReloadTicket>> {
+        if self.cache_reload {
+            Some(None)
+        } else {
+            self.check_needs_reload(uri, reval_key).map(Some)
+        }
+    }
+
+    fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
+        self.reload_prefixes
+            .write(|p| p.mark_revalidated(reval_key, ticket));
+    }
+
+    pub fn coalescer_config(&self) -> CoalescerConfig {
+        self.backend.coalescer_config()
+    }
+
+    pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
+        self.backend.set_coalescer_config(cfg);
+    }
+
+    pub fn compressed_range_cache_bytes(&self) -> usize {
+        self.backend.compressed_range_cache_bytes()
+    }
+
+    pub fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
+        self.backend.set_compressed_range_cache_bytes(max_bytes);
+    }
+
+    pub fn clear_compressed_range_cache(&self) {
+        self.backend.clear_compressed_range_cache();
+    }
+
+    /// Evict cached compressed ranges and known total size for a single URI
+    /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation), and detach
+    /// any pre-invalidation in-flight promises for that URI.
+    pub fn invalidate_uri(&self, uri: &str) {
+        self.backend.invalidate_uri(uri);
+    }
+
+    pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
+        let key = uri.into();
+        self.backend.remove_local_blob(&key);
+        self.local.write(|m| {
+            m.insert(key, bytes.into());
+        });
+    }
+
+    pub fn remove_local(&self, uri: &str) -> Option<Bytes> {
+        self.backend.remove_local_blob(uri);
+        self.local.write(|m| m.remove(uri))
+    }
+
+    pub fn clear_local(&self) {
+        self.local.write(FxHashMap::clear);
+        self.backend.clear_local_blobs();
+    }
+
+    pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {
+        self.telemetry.read(|t| *t)
+    }
+
+    fn lookup_local(&self, uri: &str) -> Option<Bytes> {
+        self.local.read(|m| m.get(uri).cloned())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
     use std::cell::RefCell;
@@ -281,27 +463,69 @@ mod imp {
         }
     }
 
-    #[derive(Default)]
-    struct Telemetry {
-        cache_hits: u64,
-        cache_misses: u64,
-        remote_bytes_fetched: u64,
-    }
-
-    /// Single-threaded `wasm32` byte store wrapping [`FetchByteStore`] with `local://`
-    /// drag-and-drop overlay (both in-memory `Bytes` and lazy `Blob`/`File.slice()` handles),
-    /// single-flight `Promise` coalescing, and cross-tile range coalescing.
     #[derive(Clone, Default)]
-    pub struct WasmByteStore {
+    pub(super) struct Backend {
         inner: FetchByteStore,
-        local: Rc<RefCell<FxHashMap<String, Bytes>>>,
         local_blobs: Rc<RefCell<FxHashMap<String, web_sys::Blob>>>,
         in_flight: Rc<RefCell<InFlight>>,
-        telemetry: Rc<RefCell<Telemetry>>,
         coalescer: WasmRangeCoalescer,
-        cache_reload: bool,
-        ignore_prefix_reload: bool,
-        reload_prefixes: Rc<RefCell<PrefixReloadState>>,
+    }
+
+    impl Backend {
+        pub(super) fn with_cache_reload(&self) -> Self {
+            Self {
+                inner: self.inner.with_cache_reload(),
+                local_blobs: Rc::clone(&self.local_blobs),
+                in_flight: Rc::clone(&self.in_flight),
+                coalescer: self.coalescer.clone(),
+            }
+        }
+
+        pub(super) fn on_mark_prefix_reload(&self, base_url: &str) {
+            if let Some(prefix) = normalize_reload_prefix(base_url) {
+                self.in_flight.borrow_mut().detach_prefix(&prefix);
+            }
+        }
+
+        pub(super) fn coalescer_config(&self) -> CoalescerConfig {
+            self.coalescer.config()
+        }
+
+        pub(super) fn set_coalescer_config(&self, cfg: CoalescerConfig) {
+            self.coalescer.set_config(cfg);
+        }
+
+        pub(super) fn compressed_range_cache_bytes(&self) -> usize {
+            self.coalescer.range_cache().borrow().max_bytes()
+        }
+
+        pub(super) fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
+            self.coalescer
+                .range_cache()
+                .borrow_mut()
+                .set_max_bytes(max_bytes);
+        }
+
+        pub(super) fn clear_compressed_range_cache(&self) {
+            self.coalescer.range_cache().borrow_mut().clear();
+        }
+
+        pub(super) fn invalidate_uri(&self, uri: &str) {
+            self.coalescer
+                .range_cache()
+                .borrow_mut()
+                .invalidate_uri(uri);
+            self.inner.invalidate_known_size(uri);
+            self.in_flight.borrow_mut().detach_uri(uri);
+        }
+
+        pub(super) fn remove_local_blob(&self, uri: &str) {
+            self.local_blobs.borrow_mut().remove(uri);
+        }
+
+        pub(super) fn clear_local_blobs(&self) {
+            self.local_blobs.borrow_mut().clear();
+        }
     }
 
     async fn read_blob_slice(
@@ -328,129 +552,45 @@ mod imp {
     }
 
     impl WasmByteStore {
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        /// Return a shallow clone that bypasses local range/in-flight caches and sets
-        /// `RequestInit.cache = "reload"` on every browser `fetch()` call.
-        pub fn with_cache_reload(&self) -> Self {
-            Self {
-                inner: self.inner.with_cache_reload(),
-                local: Rc::clone(&self.local),
-                local_blobs: Rc::clone(&self.local_blobs),
-                in_flight: Rc::clone(&self.in_flight),
-                telemetry: Rc::clone(&self.telemetry),
-                coalescer: self.coalescer.clone(),
-                cache_reload: true,
-                ignore_prefix_reload: false,
-                reload_prefixes: Rc::clone(&self.reload_prefixes),
-            }
-        }
-
-        /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
-        /// selectors never issue `cache: "reload"` fetches.
-        pub fn without_prefix_reload(&self) -> Self {
-            let mut cloned = self.clone();
-            cloned.cache_reload = false;
-            cloned.ignore_prefix_reload = true;
-            cloned
-        }
-
-        /// Mark a store base URL prefix so the next fetch of each URL under that prefix
-        /// sends `cache: "reload"` once (refreshing `SharedFetchPool` / browser HTTP caches
-        /// after a dynamic `latest` rollover) before returning to normal cached fetches.
-        pub fn mark_prefix_needs_reload(&self, base_url: &str) {
-            self.reload_prefixes.borrow_mut().mark_prefix(base_url);
-            if let Some(prefix) = normalize_reload_prefix(base_url) {
-                self.in_flight.borrow_mut().detach_prefix(&prefix);
-            }
-        }
-
-        /// Clear all active per-prefix reload-once state.
-        pub fn clear_reload_prefixes(&self) {
-            self.reload_prefixes.borrow_mut().clear();
-        }
-
-        fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
-            if self.ignore_prefix_reload {
-                return None;
-            }
-            self.reload_prefixes.borrow().check_needs_reload(uri, reval_key)
-        }
-
-        fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
-            self.reload_prefixes
-                .borrow_mut()
-                .mark_revalidated(reval_key, ticket);
-        }
-
-        pub fn coalescer_config(&self) -> CoalescerConfig {
-            self.coalescer.config()
-        }
-
-        pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
-            self.coalescer.set_config(cfg);
-        }
-
-        pub fn compressed_range_cache_bytes(&self) -> usize {
-            self.coalescer.range_cache().borrow().max_bytes()
-        }
-
-        pub fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
-            self.coalescer.range_cache().borrow_mut().set_max_bytes(max_bytes);
-        }
-
-        pub fn clear_compressed_range_cache(&self) {
-            self.coalescer.range_cache().borrow_mut().clear();
-        }
-
-        /// Evict cached compressed ranges and known total size for a single URI
-        /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation), and detach
-        /// any pre-invalidation in-flight promises for that URI.
-        pub fn invalidate_uri(&self, uri: &str) {
-            self.coalescer.range_cache().borrow_mut().invalidate_uri(uri);
-            self.inner.invalidate_known_size(uri);
-            self.in_flight.borrow_mut().detach_uri(uri);
-        }
-
-        pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
-            let key = uri.into();
-            self.local_blobs.borrow_mut().remove(&key);
-            self.local.borrow_mut().insert(key, bytes.into());
-        }
-
         pub fn register_local_blob(&self, uri: impl Into<String>, blob: web_sys::Blob) {
             let key = uri.into();
-            self.local.borrow_mut().remove(&key);
-            self.local_blobs.borrow_mut().insert(key, blob);
-        }
-
-        pub fn remove_local(&self, uri: &str) -> Option<Bytes> {
-            self.local_blobs.borrow_mut().remove(uri);
-            self.local.borrow_mut().remove(uri)
-        }
-
-        pub fn clear_local(&self) {
-            self.local.borrow_mut().clear();
-            self.local_blobs.borrow_mut().clear();
-        }
-
-        pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {
-            let t = self.telemetry.borrow();
-            StoreTelemetrySnapshot {
-                cache_hits: t.cache_hits,
-                cache_misses: t.cache_misses,
-                remote_bytes_fetched: t.remote_bytes_fetched,
-            }
-        }
-
-        fn lookup_local(&self, uri: &str) -> Option<Bytes> {
-            self.local.borrow().get(uri).cloned()
+            self.local.write(|m| {
+                m.remove(&key);
+            });
+            self.backend.local_blobs.borrow_mut().insert(key, blob);
         }
 
         fn lookup_local_blob(&self, uri: &str) -> Option<web_sys::Blob> {
-            self.local_blobs.borrow().get(uri).cloned()
+            self.backend.local_blobs.borrow().get(uri).cloned()
+        }
+
+        async fn run_reload<T, Fut>(
+            &self,
+            uri: &str,
+            reval_key: &str,
+            ticket: Option<ReloadTicket>,
+            fetch: impl FnOnce(FetchByteStore) -> Fut,
+            bytes_and_reval: impl FnOnce(&T) -> (u64, bool),
+        ) -> Result<T, IoError>
+        where
+            Fut: Future<Output = Result<T, IoError>>,
+        {
+            let reload_inner = if self.cache_reload {
+                self.backend.inner.clone()
+            } else {
+                self.backend.inner.with_cache_reload()
+            };
+            self.invalidate_uri(uri);
+            self.telemetry.write(|t| t.cache_misses += 1);
+            let val = fetch(reload_inner).await?;
+            let (n, should_reval) = bytes_and_reval(&val);
+            if n > 0 {
+                self.telemetry.write(|t| t.remote_bytes_fetched += n);
+            }
+            if should_reval && let Some(ref ticket) = ticket {
+                self.mark_revalidated(reval_key, ticket);
+            }
+            Ok(val)
         }
 
         async fn singleflight<K, T, F, Fut, B>(
@@ -500,13 +640,15 @@ mod imp {
                 }
             }
 
-            let existing = map_of(&mut self.in_flight.borrow_mut()).get(&key).cloned();
+            let existing = map_of(&mut self.backend.in_flight.borrow_mut())
+                .get(&key)
+                .cloned();
             let entry = if let Some(hit) = existing {
-                self.telemetry.borrow_mut().cache_hits += 1;
+                self.telemetry.write(|t| t.cache_hits += 1);
                 hit.subscribers.set(hit.subscribers.get().saturating_add(1));
                 hit
             } else {
-                self.telemetry.borrow_mut().cache_misses += 1;
+                self.telemetry.write(|t| t.cache_misses += 1);
                 let (ac, sig) = match create_abort_controller() {
                     Some((a, s)) => (Some(a), Some(s)),
                     None => (None, None),
@@ -514,8 +656,8 @@ mod imp {
                 let outcome: Rc<RefCell<Option<Result<T, ClonedIoError>>>> =
                     Rc::new(RefCell::new(None));
                 let outcome_w = Rc::clone(&outcome);
-                let telemetry = Rc::clone(&self.telemetry);
-                let in_flight = Rc::clone(&self.in_flight);
+                let telemetry = self.telemetry.clone();
+                let in_flight = Rc::clone(&self.backend.in_flight);
                 let key_w = key.clone();
                 let entry_ref: Rc<RefCell<Option<FlightSlot<T>>>> = Rc::new(RefCell::new(None));
                 let entry_ref_w = Rc::clone(&entry_ref);
@@ -524,7 +666,7 @@ mod imp {
                         Ok(val) => {
                             let n = remote_bytes(&val);
                             if n > 0 {
-                                telemetry.borrow_mut().remote_bytes_fetched += n;
+                                telemetry.write(|t| t.remote_bytes_fetched += n);
                             }
                             Ok(val)
                         }
@@ -547,12 +689,13 @@ mod imp {
                     abort_controller: ac,
                 });
                 *entry_ref.borrow_mut() = Some(Rc::clone(&created));
-                map_of(&mut self.in_flight.borrow_mut()).insert(key.clone(), Rc::clone(&created));
+                map_of(&mut self.backend.in_flight.borrow_mut())
+                    .insert(key.clone(), Rc::clone(&created));
                 created
             };
 
             let _sub_guard = SubscriberGuard {
-                in_flight: Rc::clone(&self.in_flight),
+                in_flight: Rc::clone(&self.backend.in_flight),
                 map_of,
                 key,
                 entry: Rc::clone(&entry),
@@ -614,80 +757,66 @@ mod imp {
                         total_size: Some(total),
                     });
                 }
-                let inner = store.inner.clone();
                 let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    let reload_inner = if store.cache_reload {
-                        inner
-                    } else {
-                        inner.with_cache_reload()
-                    };
-                    store.invalidate_uri(&uri_owned);
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let rr = reload_inner
-                        .get_range_validated_with_signal(
+                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                    return store
+                        .run_reload(
                             &uri_owned,
-                            offset,
-                            len,
-                            validator_owned.as_ref(),
-                            None,
+                            &reval_key,
+                            ticket,
+                            |inner| {
+                                let uri = uri_owned.clone();
+                                let val = validator_owned.clone();
+                                async move {
+                                    inner
+                                        .get_range_validated_with_signal(
+                                            &uri,
+                                            offset,
+                                            len,
+                                            val.as_ref(),
+                                            None,
+                                        )
+                                        .await
+                                }
+                            },
+                            |rr| (rr.bytes.len() as u64, true),
                         )
-                        .await?;
-                    let n = rr.bytes.len() as u64;
-                    if n > 0 {
-                        store.telemetry.borrow_mut().remote_bytes_fetched += n;
-                    }
-                    if let Some(ref ticket) = reload_ticket {
-                        store.mark_revalidated(&reval_key, ticket);
-                    }
-                    return Ok(rr);
+                        .await;
                 }
-                let key: RangeFlightKey = (
-                    uri_owned.clone(),
-                    offset,
-                    len,
-                    validator_owned.as_ref().and_then(|v| v.etag.clone()),
-                    validator_owned.as_ref().and_then(|v| v.last_modified.clone()),
-                );
-                if store.coalescer.config().enabled {
-                    let coalescer = store.coalescer.clone();
-                    let telemetry = Rc::clone(&store.telemetry);
+                let inner = store.backend.inner.clone();
+                let res = if store.backend.coalescer.config().enabled {
+                    let coalescer = store.backend.coalescer.clone();
+                    let telemetry = store.telemetry.clone();
                     if let Some(hit) = coalescer.range_cache().borrow_mut().get(
                         &uri_owned,
                         offset,
                         len,
                         validator_owned.as_ref(),
                     ) {
-                        telemetry.borrow_mut().cache_hits += 1;
+                        telemetry.write(|t| t.cache_hits += 1);
                         return Ok(hit);
                     }
-                    telemetry.borrow_mut().cache_misses += 1;
-                    let res = coalescer
+                    telemetry.write(|t| t.cache_misses += 1);
+                    coalescer
                         .fetch_range(
                             inner,
                             uri_owned.clone(),
                             offset,
                             len,
                             validator_owned,
-                            move |n| {
-                                telemetry.borrow_mut().remote_bytes_fetched += n;
-                            },
+                            move |n| telemetry.write(|t| t.remote_bytes_fetched += n),
                         )
-                        .await;
-                    if let Err(ref err) = res
-                        && matches!(err.root(), IoError::SourceChanged { .. })
-                    {
-                        store.invalidate_uri(&uri_owned);
-                    }
-                    res
+                        .await
                 } else {
-                    let uri_for_err = uri_owned.clone();
-                    let res = store
+                    let key: RangeFlightKey = (
+                        uri_owned.clone(),
+                        offset,
+                        len,
+                        validator_owned.as_ref().and_then(|v| v.etag.clone()),
+                        validator_owned.as_ref().and_then(|v| v.last_modified.clone()),
+                    );
+                    let uri_req = uri_owned.clone();
+                    store
                         .singleflight(
                             |f| &mut f.ranges,
                             key,
@@ -696,7 +825,7 @@ mod imp {
                             move |signal| async move {
                                 inner
                                     .get_range_validated_with_signal(
-                                        &uri_owned,
+                                        &uri_req,
                                         offset,
                                         len,
                                         validator_owned.as_ref(),
@@ -705,14 +834,14 @@ mod imp {
                                     .await
                             },
                         )
-                        .await;
-                    if let Err(ref err) = res
-                        && matches!(err.root(), IoError::SourceChanged { .. })
-                    {
-                        store.invalidate_uri(&uri_for_err);
-                    }
-                    res
+                        .await
+                };
+                if let Err(ref err) = res
+                    && matches!(err.root(), IoError::SourceChanged { .. })
+                {
+                    store.invalidate_uri(&uri_owned);
                 }
+                res
             }
         }
 
@@ -764,7 +893,7 @@ mod imp {
                         .map(|r| slice_local_range(&local, r.offset, u64::from(r.len)).bytes)
                         .collect());
                 }
-                let cfg = store.coalescer.config();
+                let cfg = store.backend.coalescer.config();
                 if cfg.enabled {
                     let futs = indexed.into_iter().map(|r| {
                         let s = store.clone();
@@ -850,35 +979,29 @@ mod imp {
                         total_size: Some(total),
                     }));
                 }
-                let inner = store.inner.clone();
                 let reval_key = format!("{uri_owned}\0s:{suffix_len}");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    let reload_inner = if store.cache_reload {
-                        inner
-                    } else {
-                        inner.with_cache_reload()
-                    };
-                    store.invalidate_uri(&uri_owned);
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let res = reload_inner
-                        .get_suffix_with_signal(&uri_owned, suffix_len, None)
-                        .await?;
-                    if let Some(ref rr) = res {
-                        let n = rr.bytes.len() as u64;
-                        if n > 0 {
-                            store.telemetry.borrow_mut().remote_bytes_fetched += n;
-                        }
-                        if let Some(ref ticket) = reload_ticket {
-                            store.mark_revalidated(&reval_key, ticket);
-                        }
-                    }
-                    return Ok(res);
+                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                    return store
+                        .run_reload(
+                            &uri_owned,
+                            &reval_key,
+                            ticket,
+                            |inner| {
+                                let uri = uri_owned.clone();
+                                async move {
+                                    inner.get_suffix_with_signal(&uri, suffix_len, None).await
+                                }
+                            },
+                            |res| {
+                                (
+                                    res.as_ref().map_or(0, |rr| rr.bytes.len() as u64),
+                                    res.is_some(),
+                                )
+                            },
+                        )
+                        .await;
                 }
+                let inner = store.backend.inner.clone();
                 let key = (uri_owned.clone(), suffix_len);
                 store
                     .singleflight(
@@ -909,27 +1032,22 @@ mod imp {
                 if let Some(blob) = store.lookup_local_blob(&uri_owned) {
                     return Ok(Some(blob.size().max(0.0) as u64));
                 }
-                let inner = store.inner.clone();
                 let reval_key = format!("{uri_owned}\0size");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    let reload_inner = if store.cache_reload {
-                        inner
-                    } else {
-                        inner.with_cache_reload()
-                    };
-                    store.invalidate_uri(&uri_owned);
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let size = reload_inner.get_size_with_signal(&uri_owned, None).await?;
-                    if let Some(ref ticket) = reload_ticket {
-                        store.mark_revalidated(&reval_key, ticket);
-                    }
-                    return Ok(size);
+                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                    return store
+                        .run_reload(
+                            &uri_owned,
+                            &reval_key,
+                            ticket,
+                            |inner| {
+                                let uri = uri_owned.clone();
+                                async move { inner.get_size_with_signal(&uri, None).await }
+                            },
+                            |_| (0, true),
+                        )
+                        .await;
                 }
+                let inner = store.backend.inner.clone();
                 let key = uri_owned.clone();
                 store
                     .singleflight(
@@ -966,32 +1084,25 @@ mod imp {
                     }
                     return read_blob_slice(&blob, 0, total).await;
                 }
-                let inner = store.inner.clone();
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &uri_owned)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    let reload_inner = if store.cache_reload {
-                        inner
-                    } else {
-                        inner.with_cache_reload()
-                    };
-                    store.invalidate_uri(&uri_owned);
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let bytes = reload_inner
-                        .get_bytes_capped_with_signal(&uri_owned, max_bytes, None)
-                        .await?;
-                    let n = bytes.len() as u64;
-                    if n > 0 {
-                        store.telemetry.borrow_mut().remote_bytes_fetched += n;
-                    }
-                    if let Some(ref ticket) = reload_ticket {
-                        store.mark_revalidated(&uri_owned, ticket);
-                    }
-                    return Ok(bytes);
+                if let Some(ticket) = store.reload_ticket(&uri_owned, &uri_owned) {
+                    return store
+                        .run_reload(
+                            &uri_owned,
+                            &uri_owned,
+                            ticket,
+                            |inner| {
+                                let uri = uri_owned.clone();
+                                async move {
+                                    inner
+                                        .get_bytes_capped_with_signal(&uri, max_bytes, None)
+                                        .await
+                                }
+                            },
+                            |bytes| (bytes.len() as u64, true),
+                        )
+                        .await;
                 }
+                let inner = store.backend.inner.clone();
                 let key = (uri_owned.clone(), max_bytes);
                 store
                     .singleflight(
@@ -1014,185 +1125,85 @@ mod imp {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, RwLock};
-
     use cogzilla_tiler::MemoryByteStore;
 
-    #[derive(Default)]
-    struct AtomicTelemetry {
-        cache_hits: AtomicU64,
-        cache_misses: AtomicU64,
-        remote_bytes_fetched: AtomicU64,
+    #[derive(Clone, Default)]
+    pub(super) struct Backend {
+        inner: MemoryByteStore,
+        coalescer_config: SharedCell<CoalescerConfig>,
+        reload_uris: SharedCell<Vec<String>>,
     }
 
-    /// Host-target [`WasmByteStore`] backed by [`MemoryByteStore`] plus the same `local://`
-    /// overlay and telemetry surface as the `wasm32` store.
-    #[derive(Clone, Default)]
-    pub struct WasmByteStore {
-        inner: MemoryByteStore,
-        local: Arc<RwLock<FxHashMap<String, Bytes>>>,
-        telemetry: Arc<AtomicTelemetry>,
-        coalescer_config: Arc<RwLock<CoalescerConfig>>,
-        cache_reload: bool,
-        ignore_prefix_reload: bool,
-        reload_uris: Arc<RwLock<Vec<String>>>,
-        reload_prefixes: Arc<RwLock<PrefixReloadState>>,
+    impl Backend {
+        pub(super) fn with_cache_reload(&self) -> Self {
+            self.clone()
+        }
+
+        pub(super) fn on_mark_prefix_reload(&self, _base_url: &str) {}
+
+        pub(super) fn coalescer_config(&self) -> CoalescerConfig {
+            self.coalescer_config.read(|c| *c)
+        }
+
+        pub(super) fn set_coalescer_config(&self, cfg: CoalescerConfig) {
+            self.coalescer_config.write(|c| *c = cfg);
+        }
+
+        pub(super) fn compressed_range_cache_bytes(&self) -> usize {
+            crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES
+        }
+
+        pub(super) fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
+
+        pub(super) fn clear_compressed_range_cache(&self) {}
+
+        pub(super) fn invalidate_uri(&self, _uri: &str) {}
+
+        pub(super) fn remove_local_blob(&self, _uri: &str) {}
+
+        pub(super) fn clear_local_blobs(&self) {}
     }
 
     impl WasmByteStore {
-        pub fn new() -> Self {
-            Self {
-                inner: MemoryByteStore::new(),
-                local: Arc::new(RwLock::new(FxHashMap::default())),
-                telemetry: Arc::new(AtomicTelemetry::default()),
-                coalescer_config: Arc::new(RwLock::new(CoalescerConfig::default())),
-                cache_reload: false,
-                ignore_prefix_reload: false,
-                reload_uris: Arc::new(RwLock::new(Vec::new())),
-                reload_prefixes: Arc::new(RwLock::new(PrefixReloadState::default())),
-            }
-        }
-
-        /// Return a shallow clone that marks fetches as `cache: "reload"` (recorded in
-        /// `reload_uris()` on host targets for unit testing).
-        pub fn with_cache_reload(&self) -> Self {
-            Self {
-                inner: self.inner.clone(),
-                local: Arc::clone(&self.local),
-                telemetry: Arc::clone(&self.telemetry),
-                coalescer_config: Arc::clone(&self.coalescer_config),
-                cache_reload: true,
-                ignore_prefix_reload: false,
-                reload_uris: Arc::clone(&self.reload_uris),
-                reload_prefixes: Arc::clone(&self.reload_prefixes),
-            }
-        }
-
-        /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
-        /// selectors never issue `cache: "reload"` fetches.
-        pub fn without_prefix_reload(&self) -> Self {
-            let mut cloned = self.clone();
-            cloned.cache_reload = false;
-            cloned.ignore_prefix_reload = true;
-            cloned
-        }
-
-        /// Mark a store base URL prefix so the next fetch of each URL under that prefix
-        /// sends `cache: "reload"` once before returning to normal cached fetches.
-        pub fn mark_prefix_needs_reload(&self, base_url: &str) {
-            self.reload_prefixes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_prefix(base_url);
-        }
-
-        /// Clear all active per-prefix reload-once state.
-        pub fn clear_reload_prefixes(&self) {
-            self.reload_prefixes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
-
-        fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
-            if self.ignore_prefix_reload {
-                return None;
-            }
-            self.reload_prefixes
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .check_needs_reload(uri, reval_key)
-        }
-
-        fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
-            self.reload_prefixes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_revalidated(reval_key, ticket);
-        }
-
         /// URIs fetched through a `with_cache_reload()` handle (host test helper).
         pub fn reload_uris(&self) -> Vec<String> {
-            self.reload_uris
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+            self.backend.reload_uris.read(Clone::clone)
         }
 
         /// Clear recorded `reload_uris` (host test helper).
         pub fn clear_reload_uris(&self) {
-            self.reload_uris
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.backend.reload_uris.write(Vec::clear);
         }
-
-        pub fn coalescer_config(&self) -> CoalescerConfig {
-            *self
-                .coalescer_config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-        }
-
-        pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
-            *self
-                .coalescer_config
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = cfg;
-        }
-
-        pub fn compressed_range_cache_bytes(&self) -> usize {
-            crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES
-        }
-
-        pub fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
-
-        pub fn clear_compressed_range_cache(&self) {}
-
-        /// Evict cached compressed ranges and known total size for a single URI.
-        pub fn invalidate_uri(&self, _uri: &str) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
-            self.inner.insert(uri, bytes);
+            self.backend.inner.insert(uri, bytes);
         }
 
-        pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
-            self.local
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(uri.into(), bytes.into());
-        }
-
-        pub fn remove_local(&self, uri: &str) -> Option<Bytes> {
-            self.local
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(uri)
-        }
-
-        pub fn clear_local(&self) {
-            self.local
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
-
-        pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {
-            StoreTelemetrySnapshot {
-                cache_hits: self.telemetry.cache_hits.load(Ordering::Relaxed),
-                cache_misses: self.telemetry.cache_misses.load(Ordering::Relaxed),
-                remote_bytes_fetched: self.telemetry.remote_bytes_fetched.load(Ordering::Relaxed),
+        async fn run_host_fetch<T, Fut>(
+            &self,
+            uri: &str,
+            reval_key: &str,
+            fetch: Fut,
+            bytes_and_reval: impl FnOnce(&T) -> (u64, bool),
+        ) -> Result<T, IoError>
+        where
+            Fut: Future<Output = Result<T, IoError>>,
+        {
+            let reload_ticket = self.reload_ticket(uri, reval_key);
+            if reload_ticket.is_some() {
+                self.backend.reload_uris.write(|v| v.push(uri.to_string()));
             }
-        }
-
-        fn lookup_local(&self, uri: &str) -> Option<Bytes> {
-            self.local
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(uri)
-                .cloned()
+            self.telemetry.write(|t| t.cache_misses += 1);
+            let val = fetch.await?;
+            let (n, should_reval) = bytes_and_reval(&val);
+            if n > 0 {
+                self.telemetry.write(|t| t.remote_bytes_fetched += n);
+            }
+            if should_reval && let Some(Some(ref ticket)) = reload_ticket {
+                self.mark_revalidated(reval_key, ticket);
+            }
+            Ok(val)
         }
     }
 
@@ -1221,31 +1232,17 @@ mod imp {
                     return Ok(slice_local_range(&local, offset, len));
                 }
                 let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    store
-                        .reload_uris
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(uri_owned.clone());
-                }
-                store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let rr = store
-                    .inner
-                    .get_range_validated(&uri_owned, offset, len, val_owned.as_ref())
-                    .await?;
+                let fut = store.backend.inner.get_range_validated(
+                    &uri_owned,
+                    offset,
+                    len,
+                    val_owned.as_ref(),
+                );
                 store
-                    .telemetry
-                    .remote_bytes_fetched
-                    .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
-                if let Some(ref ticket) = reload_ticket {
-                    store.mark_revalidated(&reval_key, ticket);
-                }
-                Ok(rr)
+                    .run_host_fetch(&uri_owned, &reval_key, fut, |rr| {
+                        (rr.bytes.len() as u64, true)
+                    })
+                    .await
             }
         }
 
@@ -1261,30 +1258,15 @@ mod imp {
                     return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
                 let reval_key = format!("{uri_owned}\0s:{suffix_len}");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    store
-                        .reload_uris
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(uri_owned.clone());
-                }
-                store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let res = store.inner.get_suffix(&uri_owned, suffix_len).await?;
-                if let Some(ref rr) = res {
-                    store
-                        .telemetry
-                        .remote_bytes_fetched
-                        .fetch_add(rr.bytes.len() as u64, Ordering::Relaxed);
-                    if let Some(ref ticket) = reload_ticket {
-                        store.mark_revalidated(&reval_key, ticket);
-                    }
-                }
-                Ok(res)
+                let fut = store.backend.inner.get_suffix(&uri_owned, suffix_len);
+                store
+                    .run_host_fetch(&uri_owned, &reval_key, fut, |res| {
+                        (
+                            res.as_ref().map_or(0, |rr| rr.bytes.len() as u64),
+                            res.is_some(),
+                        )
+                    })
+                    .await
             }
         }
 
@@ -1299,24 +1281,10 @@ mod imp {
                     return Ok(Some(local.len() as u64));
                 }
                 let reval_key = format!("{uri_owned}\0size");
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &reval_key)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    store
-                        .reload_uris
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(uri_owned.clone());
-                }
-                store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let size = store.inner.get_size(&uri_owned).await?;
-                if let Some(ref ticket) = reload_ticket {
-                    store.mark_revalidated(&reval_key, ticket);
-                }
-                Ok(size)
+                let fut = store.backend.inner.get_size(&uri_owned);
+                store
+                    .run_host_fetch(&uri_owned, &reval_key, fut, |_| (0, true))
+                    .await
             }
         }
 
@@ -1331,34 +1299,14 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return check_local_capped(local, max_bytes);
                 }
-                let reload_ticket = if store.cache_reload {
-                    None
-                } else {
-                    store.check_needs_reload(&uri_owned, &uri_owned)
-                };
-                if store.cache_reload || reload_ticket.is_some() {
-                    store
-                        .reload_uris
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(uri_owned.clone());
-                }
-                store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let bytes = store.inner.get_bytes_capped(&uri_owned, max_bytes).await?;
+                let fut = store.backend.inner.get_bytes_capped(&uri_owned, max_bytes);
                 store
-                    .telemetry
-                    .remote_bytes_fetched
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                if let Some(ref ticket) = reload_ticket {
-                    store.mark_revalidated(&uri_owned, ticket);
-                }
-                Ok(bytes)
+                    .run_host_fetch(&uri_owned, &uri_owned, fut, |b| (b.len() as u64, true))
+                    .await
             }
         }
     }
 }
-
-pub use imp::WasmByteStore;
 
 impl CogBlockStore for WasmByteStore {}
 impl ZarrByteStore for WasmByteStore {}
