@@ -414,13 +414,13 @@ pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
     assets: &[NativeStacAsset<S>],
 ) -> Option<[f64; 4]> {
     let default_ortho = OrthoOptions::default();
-    let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut bounds = crate::stac::server_ops::BoundsUnionAccumulator::new();
     for asset in assets {
         if let Ok(b) = asset.wgs84_bounds_with_ortho(tiler, &default_ortho) {
-            acc = [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])];
+            bounds.include(b);
         }
     }
-    acc.iter().all(|v| v.is_finite()).then_some(acc)
+    bounds.finish()
 }
 
 #[cfg(test)]
