@@ -179,10 +179,17 @@ impl std::fmt::Debug for GpuContext {
     }
 }
 
+/// Serializes `wgpu` instance creation, adapter enumeration, and device requests across threads.
+///
+/// Concurrent Vulkan instance/device creation can deadlock inside NVIDIA's Vulkan driver
+/// (`[vkrt]` / `[vkps]` / `[vkcf]` internal locks; see issue #2018).
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
 impl GpuContext {
     /// Enumerate available GPU adapters (hardware adapters first, excluding software CPU renderers
     /// unless `allow_software` is true).
     pub fn list_adapters(allow_software: bool) -> Vec<GpuAdapterInfo> {
+        let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = Self::create_instance();
         Self::enumerate_hardware(&instance, allow_software)
             .into_iter()
@@ -227,39 +234,44 @@ impl GpuContext {
                 .and_then(|s| s.trim().parse::<usize>().ok())
         });
 
-        let instance = Self::create_instance();
         let allow_software = options.allow_software || env_truthy("COGZILLA_ALLOW_SOFTWARE_GPU");
-        let adapters = Self::enumerate_hardware(&instance, allow_software);
         let chosen_idx = requested_index.unwrap_or(0);
-        let adapter = adapters
-            .into_iter()
-            .nth(chosen_idx)
-            .ok_or(GpuError::NoAdapter {
-                requested_index: Some(chosen_idx),
-            })?;
 
-        let info = GpuAdapterInfo::from_wgpu(chosen_idx, &adapter.get_info());
-        let adapter_limits = adapter.limits();
+        let (device, queue, info) = {
+            let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let instance = Self::create_instance();
+            let adapters = Self::enumerate_hardware(&instance, allow_software);
+            let adapter = adapters
+                .into_iter()
+                .nth(chosen_idx)
+                .ok_or(GpuError::NoAdapter {
+                    requested_index: Some(chosen_idx),
+                })?;
 
-        // Request generous storage buffer limits (up to 512 MiB per binding if supported)
-        // so 4096x4096+ f32 slabs and outputs fit comfortably.
-        let limits = wgpu::Limits {
-            max_storage_buffer_binding_size: adapter_limits
-                .max_storage_buffer_binding_size
-                .min(512 * 1024 * 1024),
-            max_buffer_size: adapter_limits.max_buffer_size.min(512 * 1024 * 1024),
-            ..wgpu::Limits::default()
+            let info = GpuAdapterInfo::from_wgpu(chosen_idx, &adapter.get_info());
+            let adapter_limits = adapter.limits();
+
+            // Request generous storage buffer limits (up to 512 MiB per binding if supported)
+            // so 4096x4096+ f32 slabs and outputs fit comfortably.
+            let limits = wgpu::Limits {
+                max_storage_buffer_binding_size: adapter_limits
+                    .max_storage_buffer_binding_size
+                    .min(512 * 1024 * 1024),
+                max_buffer_size: adapter_limits.max_buffer_size.min(512 * 1024 * 1024),
+                ..wgpu::Limits::default()
+            };
+
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("cogzilla-gpu-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            ))?;
+            (device, queue, info)
         };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("cogzilla-gpu-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))?;
 
         let health = Arc::new(GpuHealth::new());
         {
@@ -587,5 +599,69 @@ mod tests {
             GpuAdapterInfo::from_wgpu(3, &make_raw(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan));
         assert!(!lavapipe.unified_memory);
         assert!(lavapipe.is_software());
+    }
+
+    #[test]
+    fn gpu_init_lock_serializes_concurrent_init_calls() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 4;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let in_critical = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let in_critical = Arc::clone(&in_critical);
+                let max_concurrent = Arc::clone(&max_concurrent);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let active = in_critical.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_concurrent.fetch_max(active, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    in_critical.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "GPU_INIT_LOCK must serialize concurrent callers"
+        );
+    }
+
+    #[test]
+    fn concurrent_gpu_context_new_default_serializes_cleanly() {
+        use std::sync::Barrier;
+
+        let Some(_probe) = test_gpu_context("concurrent_gpu_context_new_default_serializes_cleanly")
+        else {
+            return;
+        };
+
+        const THREADS: usize = 4;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let ctx = GpuContext::new_default()
+                        .expect("concurrent GpuContext::new_default must succeed");
+                    assert!(ctx.is_healthy());
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("concurrent GpuContext init thread must not panic");
+        }
     }
 }
