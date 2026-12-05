@@ -176,6 +176,7 @@ fn apply_algorithm_params_obj(
     pq.algorithm_params = Some(obj);
 }
 
+#[derive(Default)]
 pub(super) struct ParseOpts<'a> {
     pub(super) dialect: QueryDialect,
     pub(super) zarr: Option<&'a mut ZarrParams>,
@@ -189,38 +190,12 @@ pub(super) struct ParseOpts<'a> {
 }
 
 pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
-    parse_query_with_opts(
-        q,
-        ParseOpts {
-            dialect: QueryDialect::StandardCogzilla,
-            zarr: None,
-            pmtiles: None,
-            #[cfg(feature = "pgstac")]
-            pairs_out: None,
-            #[cfg(feature = "pgstac")]
-            normalize_numbers: false,
-            #[cfg(feature = "pgstac")]
-            normalized_query_out: None,
-        },
-    )
+    parse_query_with_opts(q, ParseOpts::default())
 }
 
 #[cfg(test)]
 pub(super) fn parse_query_with_dialect(q: Option<&str>, dialect: QueryDialect) -> ParsedQuery {
-    parse_query_with_opts(
-        q,
-        ParseOpts {
-            dialect,
-            zarr: None,
-            pmtiles: None,
-            #[cfg(feature = "pgstac")]
-            pairs_out: None,
-            #[cfg(feature = "pgstac")]
-            normalize_numbers: false,
-            #[cfg(feature = "pgstac")]
-            normalized_query_out: None,
-        },
-    )
+    parse_query_with_opts(q, ParseOpts { dialect, ..ParseOpts::default() })
 }
 
 pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) -> ParsedQuery {

@@ -1709,81 +1709,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_1983_pgstac_delayed_head_order_and_cancellation() {
-        use cogzilla_io::{ByteStore, IoError, RangeResponse};
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-
-        struct InFlightGuard(Arc<AtomicUsize>);
-        impl Drop for InFlightGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        #[derive(Clone)]
-        struct GatedStore {
-            inner: MemoryByteStore,
-            opened: Arc<Mutex<Vec<String>>>,
-            active: Arc<AtomicUsize>,
-            gate_prefix: String,
-            signal_uri: Option<String>,
-            released: Arc<AtomicBool>,
-            gate: Arc<tokio::sync::Notify>,
-            entered: Arc<tokio::sync::Notify>,
-            signaled: Arc<tokio::sync::Notify>,
-        }
-
-        impl GatedStore {
-            async fn maybe_gate(&self, uri: &str) -> InFlightGuard {
-                self.opened.lock().unwrap().push(uri.to_string());
-                self.active.fetch_add(1, Ordering::SeqCst);
-                let guard = InFlightGuard(Arc::clone(&self.active));
-                if uri.starts_with(&self.gate_prefix) && !self.released.load(Ordering::SeqCst) {
-                    let notified = self.gate.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if !self.released.load(Ordering::SeqCst) {
-                        self.entered.notify_one();
-                        notified.await;
-                    }
-                }
-                guard
-            }
-
-            fn maybe_signal(&self, uri: &str) {
-                if self.signal_uri.as_deref() == Some(uri) {
-                    self.signaled.notify_one();
-                }
-            }
-        }
-
-        impl ByteStore for GatedStore {
-            async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_range(uri, offset, len).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_suffix(&self, uri: &str, len: u64) -> Result<Option<RangeResponse>, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_suffix(uri, len).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_size(uri).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<bytes::Bytes, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_bytes_capped(uri, max_bytes).await;
-                self.maybe_signal(uri);
-                res
-            }
-        }
-        impl CogBlockStore for GatedStore {}
+        use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
 
         let tile = TileCoord { z: 4, x: 5, y: 6 };
         let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
@@ -1807,80 +1733,38 @@ mod tests {
 
         // 1. Small tile First opens two ahead: s1 completes before s0 is released, yet s0 wins
         //    and s2 is untouched.
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let released = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let signaled = Arc::new(tokio::sync::Notify::new());
-        let tiler = TilerContext::new(
-            GatedStore {
-                inner: mem.clone(),
-                opened: Arc::clone(&opened),
-                active: Arc::new(AtomicUsize::new(0)),
-                gate_prefix: "mem://1983_pg/s0".to_string(),
-                signal_uri: Some("mem://1983_pg/s1.tif".to_string()),
-                released: Arc::clone(&released),
-                gate: Arc::clone(&gate),
-                entered: Arc::clone(&entered),
-                signaled: Arc::clone(&signaled),
-            },
-            0,
+        let store = GatedStore::new(
+            mem.clone(),
+            GateMode::Prefix("mem://1983_pg/s0".to_string()),
+            Some("mem://1983_pg/s1.tif"),
         );
-        let release = tokio::spawn({
-            let released = Arc::clone(&released);
-            let gate = Arc::clone(&gate);
-            let entered = Arc::clone(&entered);
-            let signaled = Arc::clone(&signaled);
-            async move {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    entered.notified().await;
-                    signaled.notified().await;
-                })
-                .await
-                .expect("s1 must make progress while s0 is gated under ahead=2");
-                released.store(true, Ordering::SeqCst);
-                gate.notify_waiters();
-            }
-        });
+        let tiler = TilerContext::new(store.clone(), 0);
+        let release = store.clone().spawn_release_after_signal(
+            "s1 must make progress while s0 is gated under ahead=2",
+        );
         let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
         release.await.unwrap();
         assert!(sel.values.iter().all(|&v| v == 11.0));
-        assert!(opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
+        assert!(store.opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
 
         // 2. Cancelling while both two-ahead reads are in flight drops both and opens no s2.
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let tiler = TilerContext::new(
-            GatedStore {
-                inner: mem,
-                opened: Arc::clone(&opened),
-                active: Arc::clone(&active),
-                gate_prefix: "mem://1983_pg/".to_string(),
-                signal_uri: None,
-                released: Arc::new(AtomicBool::new(false)),
-                gate: Arc::clone(&gate),
-                entered: Arc::clone(&entered),
-                signaled: Arc::new(tokio::sync::Notify::new()),
-            },
-            0,
-        );
+        let store = GatedStore::new(mem, GateMode::Prefix("mem://1983_pg/".to_string()), None);
+        let tiler = TilerContext::new(store.clone(), 0);
         {
             let fut = pt.mosaic(&tiler, &scenes);
             tokio::pin!(fut);
             let wait_both = async {
-                while active.load(Ordering::SeqCst) < 2 {
-                    entered.notified().await;
+                while store.active.load(Ordering::SeqCst) < 2 {
+                    store.entered.notified().await;
                 }
             };
             tokio::select! {
                 _ = &mut fut => panic!("gated mosaic should not finish before release"),
                 _ = tokio::time::timeout(std::time::Duration::from_secs(5), wait_both) => {}
             }
-            assert_eq!(active.load(Ordering::SeqCst), 2);
+            assert_eq!(store.active.load(Ordering::SeqCst), 2);
         }
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert!(opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
+        assert_eq!(store.active.load(Ordering::SeqCst), 0);
+        assert!(store.opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
     }
 }

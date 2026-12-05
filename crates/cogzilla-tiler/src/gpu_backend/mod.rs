@@ -701,7 +701,6 @@ pub(super) struct EligibleGpuInputs {
 pub(super) struct GpuEligibility<'a> {
     pub(super) resample: Option<(ResampleMode, &'a BboxCoordSource<'a>, bool)>,
     pub(super) bands: Option<usize>,
-    pub(super) mosaic_scenes: Option<usize>,
     pub(super) color_formula: Option<&'a cogzilla_kernel::ColorFormula>,
     pub(super) expr: Option<&'a cogzilla_kernel::ExprProgram>,
 }
@@ -741,16 +740,6 @@ impl<'a> GpuEligibility<'a> {
             return Err(GpuEligibilityError::BandCountOutOfRange {
                 count,
                 max: MAX_GPU_BANDS,
-            });
-        }
-
-        if let Some(count) = self.mosaic_scenes
-            && !(MIN_GPU_MOSAIC_SCENES..=MAX_GPU_MOSAIC_SCENES).contains(&count)
-        {
-            return Err(GpuEligibilityError::MosaicScenesOutOfRange {
-                count,
-                min: MIN_GPU_MOSAIC_SCENES,
-                max: MAX_GPU_MOSAIC_SCENES,
             });
         }
 
@@ -813,12 +802,14 @@ impl<'a> GpuEligibility<'a> {
 
     #[inline]
     pub(super) fn mosaic_scenes(count: usize) -> Result<(), GpuEligibilityError> {
-        Self {
-            mosaic_scenes: Some(count),
-            ..Self::default()
+        if !(MIN_GPU_MOSAIC_SCENES..=MAX_GPU_MOSAIC_SCENES).contains(&count) {
+            return Err(GpuEligibilityError::MosaicScenesOutOfRange {
+                count,
+                min: MIN_GPU_MOSAIC_SCENES,
+                max: MAX_GPU_MOSAIC_SCENES,
+            });
         }
-        .check()
-        .map(|_| ())
+        Ok(())
     }
 
     #[inline]

@@ -904,27 +904,31 @@ mod tests {
         for tz in 0usize..2 {
             for ty in 0usize..2 {
                 for tx in 0usize..2 {
-                    let mut buf = Vec::with_capacity(2 * 2 * 2 * 4);
-                    for lt in 0usize..2 {
-                        let t = tz * 2 + lt;
-                        for ly in 0usize..2 {
-                            let row = ty * 2 + ly;
-                            for lx in 0usize..2 {
-                                let col = tx * 2 + lx;
-                                let v: f32 = if t >= 3 || (t == 1 && row == 0 && col == 0) {
-                                    -9999.0
-                                } else {
-                                    ((t + 1) * 100 + row * 10 + col) as f32
-                                };
-                                buf.extend_from_slice(&v.to_le_bytes());
-                            }
+                    let buf = f32_chunk_2x2x2(|lt, ly, lx| {
+                        let (t, row, col) = (tz * 2 + lt, ty * 2 + ly, tx * 2 + lx);
+                        if t >= 3 || (t == 1 && row == 0 && col == 0) {
+                            -9999.0
+                        } else {
+                            ((t + 1) * 100 + row * 10 + col) as f32
                         }
-                    }
+                    });
                     b = b.chunk("temp", &[tz, ty, tx], buf);
                 }
             }
         }
         b.build_memory()
+    }
+
+    fn f32_chunk_2x2x2(mut f: impl FnMut(usize, usize, usize) -> f32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(2 * 2 * 2 * 4);
+        for lt in 0..2 {
+            for ly in 0..2 {
+                for lx in 0..2 {
+                    buf.extend_from_slice(&f(lt, ly, lx).to_le_bytes());
+                }
+            }
+        }
+        buf
     }
 
     fn make_resolved_temporal_axis() -> ResolvedTemporalAxis {
@@ -1600,17 +1604,7 @@ mod tests {
             .array_meta("temp", &[2, 4, 8], &[2, 2, 2], "float32", &["time", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}));
         for ty in 0usize..2 {
             for tx in 0usize..4 {
-                let mut buf = Vec::with_capacity(2 * 2 * 2 * 4);
-                for t in 0usize..2 {
-                    for ly in 0usize..2 {
-                        let row = ty * 2 + ly;
-                        for lx in 0usize..2 {
-                            let col = tx * 2 + lx;
-                            let v = ((t + 1) * 100 + row * 10 + col) as f32;
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                }
+                let buf = f32_chunk_2x2x2(|t, ly, lx| ((t + 1) * 100 + (ty * 2 + ly) * 10 + (tx * 2 + lx)) as f32);
                 b = b.chunk("temp", &[0, ty, tx], buf);
             }
         }

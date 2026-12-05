@@ -799,21 +799,19 @@ mod tests {
         ];
 
         for op in all_ops {
-            let warm = policy.decide(&DispatchRequest {
+            let base = DispatchRequest {
                 op,
                 dst_pixels: 512 * 512,
                 upload_bytes: 0,
                 readback_bytes: 0,
                 batch_size: 1,
                 in_flight: 0,
-            });
+            };
+            let warm = policy.decide(&base);
             let with_transfer = policy.decide(&DispatchRequest {
-                op,
-                dst_pixels: 512 * 512,
                 upload_bytes: 1_000_000,
                 readback_bytes: 500_000,
-                batch_size: 1,
-                in_flight: 0,
+                ..base
             });
             assert!(warm.est_cpu_us.is_finite() && warm.est_cpu_us > 0.0);
             assert!(warm.est_gpu_us.is_finite() && warm.est_gpu_us > 0.0);
@@ -827,47 +825,30 @@ mod tests {
 
     #[test]
     fn policy_deterministic_cutoffs_for_stats_weighted_stats_and_jpeg() {
-        for (unified, expected) in [
-            (
-                true,
-                [
-                    (GpuOp::Stats, 512 * 1024),
-                    (GpuOp::WeightedStats, 512 * 512),
-                    (GpuOp::Jpeg, 1024 * 1024),
-                ],
-            ),
-            (
-                false,
-                [
-                    (GpuOp::Stats, 512 * 512),
-                    (GpuOp::WeightedStats, 256 * 256),
-                    (GpuOp::Jpeg, 512 * 512),
-                ],
-            ),
-        ] {
+        let rows = [
+            (GpuOp::Stats, 512 * 1024, 512 * 512),
+            (GpuOp::WeightedStats, 512 * 512, 256 * 256),
+            (GpuOp::Jpeg, 1024 * 1024, 512 * 512),
+        ];
+        for unified in [true, false] {
             let mut policy = DispatchPolicy::new(GpuProfile::synthetic(999_999.0, 0.5, 0.5, unified));
             policy.override_mode = PolicyOverride::Auto;
 
-            for (op, min_px) in expected {
-                let below = policy.decide(&DispatchRequest {
+            for (op, unified_min, discrete_min) in rows {
+                let min_px = if unified { unified_min } else { discrete_min };
+                let base = DispatchRequest {
                     op,
                     dst_pixels: min_px - 1,
                     upload_bytes: 0,
                     readback_bytes: 0,
                     batch_size: 1,
                     in_flight: 100, // busy queue must not change deterministic decision
-                });
+                };
+                let below = policy.decide(&base);
                 assert!(!below.use_gpu, "{op:?} unified={unified}");
                 assert_eq!(below.reason, DispatchReason::BelowSizeThreshold);
 
-                let at = policy.decide(&DispatchRequest {
-                    op,
-                    dst_pixels: min_px,
-                    upload_bytes: 0,
-                    readback_bytes: 0,
-                    batch_size: 1,
-                    in_flight: 100, // busy queue must not block deterministic GPU offload
-                });
+                let at = policy.decide(&DispatchRequest { dst_pixels: min_px, ..base });
                 assert!(at.use_gpu, "{op:?} unified={unified}");
                 assert_eq!(at.reason, DispatchReason::SizeThresholdMet);
             }

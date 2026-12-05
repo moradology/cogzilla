@@ -206,6 +206,14 @@ pub fn validate_crs_params_against_model_with_ellipsoid(
     validate_crs_params_against_expected(label, &expected, params)
 }
 
+fn declared_base_geog_datum(code: u16) -> Option<DeclaredDatum> {
+    if let Ok(geog_model) = CrsModel::from_epsg(code) {
+        Some(DeclaredDatum::Known(datum_from_model(code, &geog_model)))
+    } else {
+        classify_geog_epsg(code)
+    }
+}
+
 fn validate_crs_params_against_expected(
     target: &str,
     expected: &ExpectedEpsgParams,
@@ -254,24 +262,15 @@ fn validate_crs_params_against_expected(
     }
 
     // 3. Base geographic CRS EPSG code (for projected CRSes)
-    if let Some(base_geog) = params.base_geog_epsg {
-        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(
-                base_geog,
-                &geog_model,
-            )))
-        } else {
-            classify_geog_epsg(base_geog)
-        };
-        if let Some(d) = declared_datum
-            && !d.matches(expected.datum)
-        {
-            return Err(format!(
-                "base geographic CRS EPSG:{base_geog} ({}) contradicts {target} ({})",
-                d.label(),
-                expected.datum.label()
-            ));
-        }
+    if let Some(base_geog) = params.base_geog_epsg
+        && let Some(d) = declared_base_geog_datum(base_geog)
+        && !d.matches(expected.datum)
+    {
+        return Err(format!(
+            "base geographic CRS EPSG:{base_geog} ({}) contradicts {target} ({})",
+            d.label(),
+            expected.datum.label()
+        ));
     }
 
     // 4. Ellipsoid / Spheroid semi-major axis and inverse flattening
@@ -1171,20 +1170,12 @@ fn validate_wgs84_compatible_wkt_params(
             ));
         }
     }
-    if let Some(base_geog) = params.base_geog_epsg {
-        let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(
-                base_geog,
-                &geog_model,
-            )))
-        } else {
-            classify_geog_epsg(base_geog)
-        };
-        if !declared_datum.is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like)) {
-            return Err(format!(
-                "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
-            ));
-        }
+    if let Some(base_geog) = params.base_geog_epsg
+        && !declared_base_geog_datum(base_geog).is_some_and(|d| d.matches(ExpectedDatum::Wgs84Like))
+    {
+        return Err(format!(
+            "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
+        ));
     }
     if let Some((dx, dy, dz)) = params.towgs84_xyz
         && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)

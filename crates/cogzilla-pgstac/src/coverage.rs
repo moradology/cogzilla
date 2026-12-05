@@ -83,13 +83,18 @@ mod tests {
         assert_eq!(polys[0][1][1], [4.0, 2.0]);
 
         // Truncated coordinates, missing fields, and non-polygon geometry types return None.
-        assert_eq!(polygons_from_geojson(&json!({"type": "Polygon", "coordinates": [[[1]]]})), None);
-        assert_eq!(polygons_from_geojson(&json!({"type": "Polygon"})), None);
-        assert_eq!(polygons_from_geojson(&json!({"coordinates": []})), None);
-        assert_eq!(
-            polygons_from_geojson(&json!({"type": "LineString", "coordinates": [[0, 0], [1, 1]]})),
-            None
-        );
+        for bad in [
+            json!({"type": "Polygon", "coordinates": [[[1]]]}),
+            json!({"type": "Polygon"}),
+            json!({"coordinates": []}),
+            json!({"type": "LineString", "coordinates": [[0, 0], [1, 1]]}),
+            json!({
+                "type": "GeometryCollection",
+                "geometries": [{"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}]
+            }),
+        ] {
+            assert_eq!(polygons_from_geojson(&bad), None, "expected None for {bad}");
+        }
         assert_eq!(
             polygons_from_geojson(&json!({"type": "Polygon", "coordinates": []})),
             Some(vec![vec![]])
@@ -97,13 +102,6 @@ mod tests {
         assert_eq!(
             polygons_from_geojson(&json!({"type": "MultiPolygon", "coordinates": []})),
             Some(vec![])
-        );
-        assert_eq!(
-            polygons_from_geojson(&json!({
-                "type": "GeometryCollection",
-                "geometries": [{"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}]
-            })),
-            None
         );
     }
 }

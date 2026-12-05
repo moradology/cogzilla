@@ -1610,30 +1610,48 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrGeoResolveParams<'_, Z> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
-        let cache = ZarrHierarchyCache::new();
-        let max_open = 3usize;
-        let dummy = Arc::new(ZarrHierarchy {
+    fn empty_v3_hierarchy() -> Arc<ZarrHierarchy> {
+        Arc::new(ZarrHierarchy {
             version: cogzilla_zarr::ZarrVersion::V3,
             open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
             nodes: std::collections::BTreeMap::new(),
             unlistable_groups: std::collections::BTreeSet::new(),
-        });
-        let mk = |stamp: u64| CachedZarrStore {
-            hierarchy: Arc::clone(&dummy),
+        })
+    }
+
+    fn test_cached_store(
+        hierarchy: Arc<ZarrHierarchy>,
+        revision: ZarrSourceRevision,
+        stamp: u64,
+    ) -> CachedZarrStore {
+        CachedZarrStore {
+            hierarchy,
             virtual_store: None,
             parquet_revalidator: None,
-            revision: ZarrSourceRevision::Mutable {
-                root: ZarrRootRevision::Remote {
-                    object: RootObject::ZarrJson,
-                    validator: Arc::from("v1"),
-                },
-                data_generation: DataGeneration(1),
-            },
+            revision,
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
+        }
+    }
+
+    #[test]
+    fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
+        let cache = ZarrHierarchyCache::new();
+        let max_open = 3usize;
+        let dummy = empty_v3_hierarchy();
+        let mk = |stamp: u64| {
+            test_cached_store(
+                Arc::clone(&dummy),
+                ZarrSourceRevision::Mutable {
+                    root: ZarrRootRevision::Remote {
+                        object: RootObject::ZarrJson,
+                        validator: Arc::from("v1"),
+                    },
+                    data_generation: DataGeneration(1),
+                },
+                stamp,
+            )
         };
 
         for name in ["store_a", "store_b", "store_c"] {
@@ -1926,20 +1944,7 @@ mod tests {
             },
             data_generation: DataGeneration(1),
         };
-        let mk_entry = |val: &str| CachedZarrStore {
-            hierarchy: Arc::new(ZarrHierarchy {
-                version: cogzilla_zarr::ZarrVersion::V3,
-                open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
-                nodes: std::collections::BTreeMap::new(),
-                unlistable_groups: std::collections::BTreeSet::new(),
-            }),
-            virtual_store: None,
-            parquet_revalidator: None,
-            revision: mk_rev(val),
-            geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Timestamp::now(),
-            last_used: AtomicU64::new(1),
-        };
+        let mk_entry = |val: &str| test_cached_store(empty_v3_hierarchy(), mk_rev(val), 1);
 
         let epoch_v1 = hc.clear_epoch();
         hc.clear();
@@ -2156,12 +2161,6 @@ mod tests {
         );
 
         let hc = ZarrHierarchyCache::new();
-        let dummy = Arc::new(ZarrHierarchy {
-            version: cogzilla_zarr::ZarrVersion::V3,
-            open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
-            nodes: std::collections::BTreeMap::new(),
-            unlistable_groups: std::collections::BTreeSet::new(),
-        });
         let ice_cfg1 = ZarrSourceRevision::Icechunk {
             snapshot_id: Arc::from("snap-1"),
             config_digest: Some(Arc::from("cfg:1")),
@@ -2176,15 +2175,7 @@ mod tests {
         };
         hc.insert_and_evict(
             "https://example.com/repo#snap:snap-1".into(),
-            CachedZarrStore {
-                hierarchy: dummy,
-                virtual_store: None,
-                parquet_revalidator: None,
-                revision: ice_cfg1.clone(),
-                geo_cache: Arc::new(ZarrGeoCache::default()),
-                fetched_at: Timestamp::now(),
-                last_used: AtomicU64::new(1),
-            },
+            test_cached_store(empty_v3_hierarchy(), ice_cfg1.clone(), 1),
             8,
         );
         assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg1).is_some());
