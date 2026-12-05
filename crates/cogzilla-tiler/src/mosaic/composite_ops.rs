@@ -230,28 +230,25 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             first_lut = custom_lut.clone();
         }
         let resample = resolve_resample(&cogs[0]);
+        let make_scene_params = |fmt, styled: bool, return_mask: bool| SceneCrsBboxParams {
+            cogs: &cogs,
+            bbox,
+            dst_crs,
+            out_w,
+            out_h,
+            poly_mask,
+            bands: &bands,
+            resample,
+            fmt,
+            nodata: None,
+            custom_lut: styled.then_some(custom_lut.as_ref()).flatten(),
+            cf: styled.then_some(opts.color_formula).flatten(),
+            return_mask,
+            unscale: opts.unscale,
+        };
         if scenes.len() == 1 && method == Selection::First {
             let Some(d) = tracker.observe_render(
-                render_scene_crs_bbox(
-                    tiler,
-                    &SceneCrsBboxParams {
-                        cogs: &cogs,
-                        bbox,
-                        dst_crs,
-                        out_w,
-                        out_h,
-                        poly_mask,
-                        bands: &bands,
-                        resample,
-                        fmt: scene_fmt,
-                        nodata: None,
-                        custom_lut: custom_lut.as_ref(),
-                        cf: opts.color_formula,
-                        return_mask: opts.return_mask,
-                        unscale: opts.unscale,
-                    },
-                )
-                .await,
+                render_scene_crs_bbox(tiler, &make_scene_params(scene_fmt, true, opts.return_mask)).await,
                 scene,
                 true,
             )? else {
@@ -283,26 +280,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
             acc.merge_dtype(scene_rule);
             let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(
-                    tiler,
-                    &SceneCrsBboxParams {
-                        cogs: &cogs,
-                        bbox,
-                        dst_crs,
-                        out_w,
-                        out_h,
-                        poly_mask,
-                        bands: &bands,
-                        resample,
-                        fmt: OutputFormat::RawF64,
-                        nodata: None,
-                        custom_lut: None,
-                        cf: None,
-                        return_mask: true,
-                        unscale: opts.unscale,
-                    },
-                )
-                .await,
+                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF64, false, true)).await,
                 scene,
                 true,
             )? else {
@@ -334,26 +312,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 .collect();
             f64_dtype_rule = f64_dtype_rule.merge(scene_rule);
             let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(
-                    tiler,
-                    &SceneCrsBboxParams {
-                        cogs: &cogs,
-                        bbox,
-                        dst_crs,
-                        out_w,
-                        out_h,
-                        poly_mask,
-                        bands: &bands,
-                        resample,
-                        fmt: OutputFormat::RawF64,
-                        nodata: None,
-                        custom_lut: None,
-                        cf: None,
-                        return_mask: true,
-                        unscale: opts.unscale,
-                    },
-                )
-                .await,
+                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF64, false, true)).await,
                 scene,
                 true,
             )? else {
@@ -402,26 +361,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 "width, height, or band count",
             )?;
             let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(
-                    tiler,
-                    &SceneCrsBboxParams {
-                        cogs: &cogs,
-                        bbox,
-                        dst_crs,
-                        out_w,
-                        out_h,
-                        poly_mask,
-                        bands: &bands,
-                        resample,
-                        fmt: OutputFormat::RawF32,
-                        nodata: None,
-                        custom_lut: None,
-                        cf: None,
-                        return_mask: true,
-                        unscale: opts.unscale,
-                    },
-                )
-                .await,
+                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF32, false, true)).await,
                 scene,
                 true,
             )? else {
@@ -454,26 +394,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         }
         let Some(raw) = tracker.observe_render(
-            render_scene_crs_bbox(
-                tiler,
-                &SceneCrsBboxParams {
-                    cogs: &cogs,
-                    bbox,
-                    dst_crs,
-                    out_w,
-                    out_h,
-                    poly_mask,
-                    bands: &bands,
-                    resample,
-                    fmt: OutputFormat::RawRgba,
-                    nodata: None,
-                    custom_lut: custom_lut.as_ref(),
-                    cf: opts.color_formula,
-                    return_mask: true,
-                    unscale: opts.unscale,
-                },
-            )
-            .await,
+            render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawRgba, true, true)).await,
             scene,
             true,
         )? else {
@@ -500,66 +421,32 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     }
     let (used_assets, failed_assets) = (tracker.used_assets, tracker.failed_assets);
     let final_fmt = eff_fmt.unwrap_or(fmt);
-    if method == Selection::First
-        && matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
-    {
-        let default_nb = first_bands
-            .as_ref()
-            .map(|b| default_raw_band_count(b, method))
-            .unwrap_or(1);
-        let (out_nb, vals_f64, _, _, out_kind_f64) = match first_acc {
-            Some(acc) => acc.into_f64(default_nb),
-            None => (
-                default_nb,
-                vec![f64::NAN; default_nb * total_px],
-                Vec::new(),
-                0,
-                None,
-            ),
-        };
-        if matches!(final_fmt, OutputFormat::NpyF64) {
-            let kind = out_kind_f64.unwrap_or(SampleType::Float64);
-            let npy = cogzilla_kernel::encode_npy_typed_f64(
-                &vals_f64,
-                out_nb,
-                out_h as usize,
-                out_w as usize,
-                kind,
-                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
-                opts.return_mask,
-            );
-            let out = if ct == GEOTIFF_CONTENT_TYPE {
-                wrap_output(npy, final_fmt, true)
-            } else {
-                npy
-            };
-            return Ok((out, used_assets, failed_assets));
-        }
-        let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
-        for v in vals_f64 {
-            raw_buf.extend_from_slice(&v.to_le_bytes());
-        }
-        return Ok((
-            wrap_output(raw_buf.freeze(), final_fmt, true),
-            used_assets,
-            failed_assets,
-        ));
-    }
+    let default_nb = first_bands
+        .as_ref()
+        .map(|b| default_raw_band_count(b, method))
+        .unwrap_or(1);
     if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-        let (out_nb, mut vals_f64): (usize, Vec<f64>) = match fold_f64.and_then(Fold::finish) {
-            Some(Selected { bands, values }) => (bands, values),
-            None => {
-                let nb = first_bands
-                    .as_ref()
-                    .map(|b| default_raw_band_count(b, method))
-                    .unwrap_or(1);
-                let fill = if method == Selection::Count {
-                    0.0
-                } else {
-                    f64::NAN
-                };
-                (nb, vec![fill; nb * total_px])
-            }
+        let (out_nb, mut vals_f64, kind) = if method == Selection::First {
+            let (nb, vals, _, _, out_kind) = match first_acc {
+                Some(acc) => acc.into_f64(default_nb),
+                None => (default_nb, vec![f64::NAN; default_nb * total_px], Vec::new(), 0, None),
+            };
+            (nb, vals, out_kind.unwrap_or(SampleType::Float64))
+        } else {
+            let (nb, vals) = match fold_f64.and_then(Fold::finish) {
+                Some(Selected { bands, values }) => (bands, values),
+                None => {
+                    let fill = if method == Selection::Count { 0.0 } else { f64::NAN };
+                    (default_nb, vec![fill; default_nb * total_px])
+                }
+            };
+            let kind = match method {
+                Selection::Count => if scenes.len() <= 255 { SampleType::Uint8 } else { SampleType::Uint16 },
+                Selection::Stdev => SampleType::Float64,
+                Selection::Iqr => SampleType::Float32,
+                _ => f64_dtype_rule.resolve().unwrap_or(SampleType::Float64),
+            };
+            (nb, vals, kind)
         };
         if method == Selection::Count
             && let Some(mask) = poly_mask
@@ -571,19 +458,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
             }
         }
-        if matches!(final_fmt, OutputFormat::NpyF64) {
-            let kind = match method {
-                Selection::Count => {
-                    if scenes.len() <= 255 {
-                        SampleType::Uint8
-                    } else {
-                        SampleType::Uint16
-                    }
-                }
-                Selection::Stdev => SampleType::Float64,
-                Selection::Iqr => SampleType::Float32,
-                _ => f64_dtype_rule.resolve().unwrap_or(SampleType::Float64),
-            };
+        let body = if matches!(final_fmt, OutputFormat::NpyF64) {
             let npy = cogzilla_kernel::encode_npy_typed_f64(
                 &vals_f64,
                 out_nb,
@@ -593,28 +468,17 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
                 opts.return_mask,
             );
-            let out = if ct == GEOTIFF_CONTENT_TYPE {
-                wrap_output(npy, final_fmt, true)
-            } else {
-                npy
-            };
-            return Ok((out, used_assets, failed_assets));
-        }
-        let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
-        for v in vals_f64 {
-            raw_buf.extend_from_slice(&v.to_le_bytes());
-        }
-        return Ok((
-            wrap_output(raw_buf.freeze(), final_fmt, true),
-            used_assets,
-            failed_assets,
-        ));
+            if ct == GEOTIFF_CONTENT_TYPE { wrap_output(npy, final_fmt, true) } else { npy }
+        } else {
+            let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
+            for v in vals_f64 {
+                raw_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            wrap_output(raw_buf.freeze(), final_fmt, true)
+        };
+        return Ok((body, used_assets, failed_assets));
     }
-    if matches!(
-        final_fmt,
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-    ) || method != Selection::First
-    {
+    if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) || method != Selection::First {
         let gpu_selected = fold
             .as_ref()
             .and_then(|f| f.try_gpu_composite(tiler, out_w, out_h));
@@ -622,16 +486,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             match gpu_selected.or_else(|| fold.and_then(Fold::finish)) {
                 Some(Selected { bands, values }) => (bands, values),
                 None => {
-                    let nb = first_bands
-                        .as_ref()
-                        .map(|b| default_raw_band_count(b, method))
-                        .unwrap_or(1);
-                    let fill = if method == Selection::Count {
-                        0.0
-                    } else {
-                        f32::NAN
-                    };
-                    (nb, vec![fill; nb * total_px])
+                    let fill = if method == Selection::Count { 0.0 } else { f32::NAN };
+                    (default_nb, vec![fill; default_nb * total_px])
                 }
             };
         if method == Selection::Count
@@ -644,37 +500,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
             }
         }
-        if matches!(
-            final_fmt,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        ) {
-            if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-                let vals_f64: Vec<f64> = combined.into_iter().map(f64::from).collect();
-                if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
-                    return Ok((
-                        cogzilla_kernel::encode_npy_typed_f64(
-                            &vals_f64,
-                            out_nb,
-                            out_h as usize,
-                            out_w as usize,
-                            SampleType::Float64,
-                            None,
-                            opts.return_mask,
-                        ),
-                        used_assets,
-                        failed_assets,
-                    ));
-                }
-                let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
-                for v in vals_f64 {
-                    raw_buf.extend_from_slice(&v.to_le_bytes());
-                }
-                return Ok((
-                    wrap_output(raw_buf.freeze(), final_fmt, true),
-                    used_assets,
-                    failed_assets,
-                ));
-            }
+        if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
             let mut raw_buf = BytesMut::with_capacity(combined.len() * 4);
             for v in combined {
                 raw_buf.extend_from_slice(&v.to_le_bytes());
