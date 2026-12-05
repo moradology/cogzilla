@@ -562,6 +562,44 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
     }
 }
 
+async fn fetch_and_decode_cached<F>(
+    pmtiles: &PmTilesState,
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+    key_tag: &str,
+    decode: F,
+) -> Result<Option<CachedDecodedTile>, TilerError>
+where
+    F: FnOnce(&[u8], cogzilla_codec::ImageFormatHint)
+        -> Result<(CachedDecodedTile, usize), TilerError>,
+{
+    if !archive.header.tile_within_bounds(z, x, y) {
+        return Ok(None);
+    }
+    let hint = tile_type_image_hint(archive.header.tile_type)?;
+    let cache_key = format!(
+        "s{}:{key_tag}:{}#{}:{z}/{x}/{y}",
+        archive.store_id, archive.url, archive.validator
+    );
+    pmtiles
+        .decoded_tile_cache
+        .get_or_decode(&cache_key, || async {
+            let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
+                return Ok(None);
+            };
+            let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
+            let (entry, byte_len) = decode(&bytes, hint)?;
+            pmtiles
+                .metrics
+                .bytes_decoded
+                .fetch_add(byte_len as u64, Ordering::Relaxed);
+            Ok(Some(entry))
+        })
+        .await
+}
+
 pub async fn fetch_and_decode_elevation(
     pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
@@ -570,31 +608,13 @@ pub async fn fetch_and_decode_elevation(
     y: u32,
     encoding: TerrainEncoding,
 ) -> Result<Option<Arc<DecodedBand>>, TilerError> {
-    if !archive.header.tile_within_bounds(z, x, y) {
-        return Ok(None);
-    }
-    let hint = tile_type_image_hint(archive.header.tile_type)?;
-    let enc_lbl = encoding.as_str();
-    let cache_key = format!(
-        "s{}:elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
-        archive.store_id, archive.url, archive.validator
-    );
-    let cached = pmtiles
-        .decoded_tile_cache
-        .get_or_decode(&cache_key, || async {
-            let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
-                return Ok(None);
-            };
-            let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
-            let (_, _, band) =
-                decode_terrain_tile(&bytes, hint, encoding).map_err(map_codec_err)?;
-            pmtiles
-                .metrics
-                .bytes_decoded
-                .fetch_add(band.data.byte_len() as u64, Ordering::Relaxed);
-            Ok(Some(CachedDecodedTile::Elevation(Arc::new(band))))
-        })
-        .await?;
+    let tag = format!("elev:{}", encoding.as_str());
+    let cached = fetch_and_decode_cached(pmtiles, archive, z, x, y, &tag, |bytes, hint| {
+        let (_, _, band) = decode_terrain_tile(bytes, hint, encoding).map_err(map_codec_err)?;
+        let len = band.data.byte_len();
+        Ok((CachedDecodedTile::Elevation(Arc::new(band)), len))
+    })
+    .await?;
     Ok(cached.and_then(|c| match c {
         CachedDecodedTile::Elevation(b) => Some(b),
         CachedDecodedTile::Raster(_) => None,
@@ -609,32 +629,13 @@ pub async fn fetch_and_decode_raster(
     y: u32,
     apply_alpha_mask: bool,
 ) -> Result<Option<Arc<DecodedTile>>, TilerError> {
-    if !archive.header.tile_within_bounds(z, x, y) {
-        return Ok(None);
-    }
-    let hint = tile_type_image_hint(archive.header.tile_type)?;
-    let mask_tag = u8::from(apply_alpha_mask);
-    let cache_key = format!(
-        "s{}:rast:{mask_tag}:{}#{}:{z}/{x}/{y}",
-        archive.store_id, archive.url, archive.validator
-    );
-    let cached = pmtiles
-        .decoded_tile_cache
-        .get_or_decode(&cache_key, || async {
-            let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
-                return Ok(None);
-            };
-            let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
-            let tile =
-                decode_raster_tile(&bytes, hint, apply_alpha_mask).map_err(map_codec_err)?;
-            let byte_len: usize = tile.bands.iter().map(|b| b.data.byte_len()).sum();
-            pmtiles
-                .metrics
-                .bytes_decoded
-                .fetch_add(byte_len as u64, Ordering::Relaxed);
-            Ok(Some(CachedDecodedTile::Raster(Arc::new(tile))))
-        })
-        .await?;
+    let tag = format!("rast:{}", u8::from(apply_alpha_mask));
+    let cached = fetch_and_decode_cached(pmtiles, archive, z, x, y, &tag, |bytes, hint| {
+        let tile = decode_raster_tile(bytes, hint, apply_alpha_mask).map_err(map_codec_err)?;
+        let len: usize = tile.bands.iter().map(|b| b.data.byte_len()).sum();
+        Ok((CachedDecodedTile::Raster(Arc::new(tile)), len))
+    })
+    .await?;
     Ok(cached.and_then(|c| match c {
         CachedDecodedTile::Raster(t) => Some(t),
         CachedDecodedTile::Elevation(_) => None,
@@ -889,6 +890,82 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
 mod tests {
     use super::*;
     use cogzilla_pmtiles::PMTILES_HEADER_LEN;
+
+    macro_rules! delegate_byte_store_tail {
+        ($field:tt) => {
+            fn get_size(
+                &self,
+                uri: &str,
+            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend {
+                self.$field.get_size(uri)
+            }
+            fn get_bytes_capped(
+                &self,
+                uri: &str,
+                max_bytes: usize,
+            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
+                self.$field.get_bytes_capped(uri, max_bytes)
+            }
+            fn store_id(&self) -> u64 {
+                self.$field.store_id()
+            }
+        };
+    }
+
+    /// Store that swaps `uri` from `bytes_a` to `bytes_b` right before the first
+    /// validated fetch, deterministically triggering `IoError::SourceChanged`.
+    #[derive(Clone)]
+    struct SwapOnValidatedFetchStore {
+        inner: cogzilla_io::MemoryByteStore,
+        uri: String,
+        bytes_b: Bytes,
+        swapped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SwapOnValidatedFetchStore {
+        fn new(uri: &str, bytes_a: Vec<u8>, bytes_b: Vec<u8>) -> Self {
+            let inner = cogzilla_io::MemoryByteStore::new();
+            inner.insert(uri, bytes_a);
+            Self {
+                inner,
+                uri: uri.to_string(),
+                bytes_b: Bytes::from(bytes_b),
+                swapped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl ByteStore for SwapOnValidatedFetchStore {
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
+            self.inner.get_range(uri, offset, len)
+        }
+        fn get_range_validated(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+            validator: Option<&RemoteValidator>,
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
+            if validator.is_some() && !self.swapped.swap(true, Ordering::SeqCst) {
+                self.inner.insert(self.uri.clone(), self.bytes_b.clone());
+            }
+            self.inner.get_range_validated(uri, offset, len, validator)
+        }
+        fn get_suffix(
+            &self,
+            uri: &str,
+            suffix_len: u64,
+        ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + cogzilla_io::MaybeSend {
+            self.inner.get_suffix(uri, suffix_len)
+        }
+        delegate_byte_store_tail!(inner);
+    }
+    impl CogBlockStore for SwapOnValidatedFetchStore {}
 
     #[tokio::test]
     async fn pmtiles_open_isolates_distinct_cog_stores() {
@@ -1149,23 +1226,7 @@ mod tests {
             {
                 self.inner.get_suffix(uri, suffix_len)
             }
-            fn get_size(
-                &self,
-                uri: &str,
-            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_size(uri)
-            }
-            fn get_bytes_capped(
-                &self,
-                uri: &str,
-                max_bytes: usize,
-            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
-                self.inner.get_bytes_capped(uri, max_bytes)
-            }
-            fn store_id(&self) -> u64 {
-                self.inner.store_id()
-            }
+            delegate_byte_store_tail!(inner);
         }
 
         impl CogBlockStore for RenameAfterOpenStore {
@@ -1303,23 +1364,7 @@ mod tests {
                     Ok(opt)
                 }
             }
-            fn get_size(
-                &self,
-                uri: &str,
-            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.0.get_size(uri)
-            }
-            fn get_bytes_capped(
-                &self,
-                uri: &str,
-                max_bytes: usize,
-            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
-                self.0.get_bytes_capped(uri, max_bytes)
-            }
-            fn store_id(&self) -> u64 {
-                self.0.store_id()
-            }
+            delegate_byte_store_tail!(0);
         }
         impl CogBlockStore for UnversionedStore {}
 
@@ -1486,10 +1531,8 @@ mod tests {
 
     #[tokio::test]
     async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() {
-        use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::OutputFormat;
         use cogzilla_pmtiles::PmTilesBuilder;
-        use std::sync::atomic::AtomicBool;
 
         // Also verify is_source_changed unwraps TilerError::Shared.
         let shared_sc = TilerError::Shared(Arc::new(TilerError::Io(IoError::SourceChanged {
@@ -1543,77 +1586,8 @@ mod tests {
             }
         }
         let bytes_b = bb.build().unwrap();
-
-        /// Store that swaps URI from A to B right before the first validated tile fetch,
-        /// deterministically triggering `IoError::SourceChanged` mid-point-query.
-        #[derive(Clone)]
-        struct SwapOnValidatedFetchStore {
-            inner: MemoryByteStore,
-            uri: String,
-            bytes_b: Bytes,
-            swapped: Arc<AtomicBool>,
-        }
-
-        impl ByteStore for SwapOnValidatedFetchStore {
-            fn get_range(
-                &self,
-                uri: &str,
-                offset: u64,
-                len: u64,
-            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_range(uri, offset, len)
-            }
-            fn get_range_validated(
-                &self,
-                uri: &str,
-                offset: u64,
-                len: u64,
-                validator: Option<&RemoteValidator>,
-            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-            {
-                if validator.is_some() && !self.swapped.swap(true, Ordering::SeqCst) {
-                    self.inner.insert(self.uri.clone(), self.bytes_b.clone());
-                }
-                self.inner.get_range_validated(uri, offset, len, validator)
-            }
-            fn get_suffix(
-                &self,
-                uri: &str,
-                suffix_len: u64,
-            ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_suffix(uri, suffix_len)
-            }
-            fn get_size(
-                &self,
-                uri: &str,
-            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_size(uri)
-            }
-            fn get_bytes_capped(
-                &self,
-                uri: &str,
-                max_bytes: usize,
-            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
-                self.inner.get_bytes_capped(uri, max_bytes)
-            }
-            fn store_id(&self) -> u64 {
-                self.inner.store_id()
-            }
-        }
-        impl CogBlockStore for SwapOnValidatedFetchStore {}
-
         let uri = "mem://terrain/swap.pmtiles";
-        let mem = MemoryByteStore::new();
-        mem.insert(uri, bytes_a);
-        let store = SwapOnValidatedFetchStore {
-            inner: mem,
-            uri: uri.to_string(),
-            bytes_b: Bytes::from(bytes_b),
-            swapped: Arc::new(AtomicBool::new(false)),
-        };
+        let store = SwapOnValidatedFetchStore::new(uri, bytes_a, bytes_b);
         let pmtiles = PmTilesState::new();
 
         let sample = sample_pmtiles_point_elevation(
@@ -1631,10 +1605,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserves_b() {
-        use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::OutputFormat;
         use cogzilla_pmtiles::{PmTilesBuilder, encode_directory};
-        use std::sync::atomic::AtomicBool;
 
         let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
             let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
@@ -1704,75 +1676,8 @@ mod tests {
             .with_metadata(serde_json::json!({ "encoding": "terrainrgb" }));
         bb.add_tile(0, 0, 0, make_terrainrgb_png(625.0)).unwrap();
         let bytes_b = bb.build().unwrap();
-
-        #[derive(Clone)]
-        struct SwapOnRootDirFetchStore {
-            inner: MemoryByteStore,
-            uri: String,
-            bytes_b: Bytes,
-            swapped: Arc<AtomicBool>,
-        }
-
-        impl ByteStore for SwapOnRootDirFetchStore {
-            fn get_range(
-                &self,
-                uri: &str,
-                offset: u64,
-                len: u64,
-            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_range(uri, offset, len)
-            }
-            fn get_range_validated(
-                &self,
-                uri: &str,
-                offset: u64,
-                len: u64,
-                validator: Option<&RemoteValidator>,
-            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-            {
-                if validator.is_some() && !self.swapped.swap(true, Ordering::SeqCst) {
-                    self.inner.insert(self.uri.clone(), self.bytes_b.clone());
-                }
-                self.inner.get_range_validated(uri, offset, len, validator)
-            }
-            fn get_suffix(
-                &self,
-                uri: &str,
-                suffix_len: u64,
-            ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_suffix(uri, suffix_len)
-            }
-            fn get_size(
-                &self,
-                uri: &str,
-            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-            {
-                self.inner.get_size(uri)
-            }
-            fn get_bytes_capped(
-                &self,
-                uri: &str,
-                max_bytes: usize,
-            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
-                self.inner.get_bytes_capped(uri, max_bytes)
-            }
-            fn store_id(&self) -> u64 {
-                self.inner.store_id()
-            }
-        }
-        impl CogBlockStore for SwapOnRootDirFetchStore {}
-
         let uri = "mem://terrain/root-dir-swap.pmtiles";
-        let mem = MemoryByteStore::new();
-        mem.insert(uri, bytes_a);
-        let store = SwapOnRootDirFetchStore {
-            inner: mem,
-            uri: uri.to_string(),
-            bytes_b: Bytes::from(bytes_b),
-            swapped: Arc::new(AtomicBool::new(false)),
-        };
+        let store = SwapOnValidatedFetchStore::new(uri, bytes_a, bytes_b);
         let pmtiles = PmTilesState::new();
 
         // Point query must catch SourceChanged raised inside open_pmtiles (root dir fetch),
