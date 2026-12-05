@@ -16,7 +16,7 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_kernel::ResampleMode;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_proj::CrsModel;
 
