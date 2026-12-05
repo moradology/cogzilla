@@ -39,6 +39,20 @@ impl ContourGrid {
                 "contour grid must be at least 2x2 (got {width}x{height})"
             ));
         }
+        Self::from_pixel_classes(bbox, width, height, values)
+    }
+
+    /// Like [`Self::from_pixel_centers`] but accepts any non-empty grid, including a single row
+    /// or column: polygonization traces pixel edges and needs no 2x2 cell.
+    pub fn from_pixel_classes(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("pixel grid must be non-empty (got {width}x{height})"));
+        }
         if values.len() != width.saturating_mul(height) {
             return Err(format!(
                 "contour grid value length {} != {width} * {height}",

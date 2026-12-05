@@ -10,6 +10,7 @@ use super::expr::{
     ExprStatsParams, build_stats_separable_coords, compute_expression_statistics_cpu,
     stats_band_blocks,
 };
+use super::{band_hist_dtype, band_unscale_needs_f64, scale_offset_needs_f64};
 use super::tiles::StatsTiles;
 
 pub(super) struct CpuStatsParams<'a> {
@@ -22,13 +23,6 @@ pub(super) struct CpuStatsParams<'a> {
     pub(super) sample_dims: Option<(usize, usize)>,
     pub(super) opts: &'a StatsOptions,
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
-}
-
-/// Returns `true` when `scale` or `offset` cannot be represented without precision loss in `f32`,
-/// requiring the exact `f64` CPU statistics path instead of `f32` GPU/CPU fast paths.
-#[inline]
-fn scale_offset_needs_f64(scale: f64, offset: f64) -> bool {
-    scale != f64::from(scale as f32) || offset != f64::from(offset as f32)
 }
 
 pub(super) fn compute_statistics_cpu(
@@ -256,12 +250,7 @@ pub(super) fn compute_statistics_cpu(
 
     let mut per_band: Vec<BandStatsAcc> = (0..count)
         .map(|b| {
-            if unscale
-                && scale_offset_needs_f64(
-                    cog.index.band_scale_f64(b),
-                    cog.index.band_offset_f64(b),
-                )
-            {
+            if unscale && band_unscale_needs_f64(cog, b) {
                 BandStatsAcc::Floats64(Vec::with_capacity(capacity_hint))
             } else {
                 BandStatsAcc::for_sample_type(ifd.sample_type, capacity_hint)
@@ -527,7 +516,11 @@ pub(super) fn compute_statistics_cpu(
             nodata_override,
             description: &bname,
             opts,
-            dtype: Some(HistDtype::for_sample_type(ifd.sample_type, unscale)),
+            dtype: Some(band_hist_dtype(
+                ifd.sample_type,
+                unscale,
+                unscale && band_unscale_needs_f64(cog, b),
+            )),
         });
         out.insert(bname, val);
     }
@@ -1150,12 +1143,12 @@ mod tests {
             ],
         });
         let opts = StatsOptions::default();
-
-        // Check CPU-only path and (when available) with a live GPU backend attached.
-        let gpu_opt = crate::gpu::GpuBackend::try_init(16 * 1024 * 1024);
-        let backends: [Option<&crate::gpu::GpuBackend>; 2] = [None, gpu_opt.as_deref()];
-        for gpu in backends {
-            let json = compute_statistics_cpu(
+        let expr_opts = StatsOptions {
+            expressions: Some(vec![("b2".to_string(), ExprProgram::compile("b2").unwrap())]),
+            ..StatsOptions::default()
+        };
+        let run = |opts: &StatsOptions, gpu| {
+            compute_statistics_cpu(
                 &CpuStatsParams {
                     cog: &cog,
                     ifd_idx: 0,
@@ -1164,7 +1157,7 @@ mod tests {
                     nodata_override: None,
                     step: 1,
                     sample_dims: None,
-                    opts: &opts,
+                    opts,
                     gpu,
                 },
                 StatsTiles::Chunky {
@@ -1172,7 +1165,26 @@ mod tests {
                     tile_masks: None,
                     mask_total_pixels: 0,
                 },
-            );
+            )
+        };
+
+        // Exact zonal statistics unscale with the same full-precision coefficients.
+        assert_eq!(crate::zonal_native::scale_offset_f64(&cog, 1, true), Some((scale2, offset2)));
+
+        // Check CPU-only path and (when available) with a live GPU backend attached.
+        let mut gpu_opt = crate::gpu::GpuBackend::try_init(16 * 1024 * 1024);
+        // 256x256 is below the GPU's size threshold: force dispatch so the GPU path really runs.
+        if let Some(g) = gpu_opt.as_mut().and_then(Arc::get_mut) {
+            g.set_policy_always();
+        }
+        let backends: [Option<&crate::gpu::GpuBackend>; 2] = [None, gpu_opt.as_deref()];
+        for gpu in backends {
+            // Expression statistics take the f64 unscale too (the GPU's is f32).
+            let expr = &run(&expr_opts, gpu)["b1"];
+            assert_eq!(expr["min"].as_f64(), Some(1.0));
+            assert_eq!(expr["max"].as_f64(), Some(1.0));
+
+            let json = run(&opts, gpu);
 
             let b1 = &json["b1"];
             assert_eq!(b1["valid_pixels"].as_u64(), Some(n_px as u64));

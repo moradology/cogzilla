@@ -100,6 +100,52 @@ use cogzilla_tiff::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use dashmap::DashMap;
 
+fn finish_block_guard(
+    guard: Option<InFlightGuard>,
+    res: Result<DecodedTile, IoError>,
+) -> Result<Arc<DecodedTile>, IoError> {
+    match res {
+        Ok(decoded) => {
+            let arc = Arc::new(decoded);
+            if let Some(g) = guard {
+                g.complete(arc.clone());
+            }
+            Ok(arc)
+        }
+        Err(e) => {
+            let shared = Arc::new(e);
+            if let Some(g) = guard {
+                g.fail(shared.clone());
+            }
+            Err(IoError::Shared(shared))
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn read_local_block_bytes(src: &CogSource, offset: u64, count: u32) -> Result<Vec<u8>, IoError> {
+    src.read_local_exact(offset, count)?.ok_or_else(|| {
+        IoError::Tiff(TiffError::NeedMoreBytes {
+            required: offset.saturating_add(count as u64),
+            available: 0,
+        })
+    })
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn record_decode_join(
+    res: Result<Result<(usize, Arc<DecodedTile>), IoError>, tokio::task::JoinError>,
+    results: &mut [Option<Arc<DecodedTile>>],
+    err_slot: &mut Option<IoError>,
+    label: &str,
+) {
+    match res {
+        Ok(Ok((s, arc))) => results[s] = Some(arc),
+        Ok(Err(e)) => *err_slot = Some(e),
+        Err(e) => *err_slot = Some(IoError::Fs(std::io::Error::other(format!("{label}: {e}")))),
+    }
+}
+
 fn mark_tile_all_nodata(tile: &mut DecodedTile) {
     for b in &mut tile.bands {
         match b.data {
@@ -1791,22 +1837,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 Ok(tile)
             });
 
-            match decoded_res {
-                Ok(tile) => {
-                    let arc = Arc::new(tile);
-                    if let Some(g) = guard {
-                        g.complete(arc.clone());
-                    }
-                    results[slot] = Some(arc);
-                }
-                Err(err) => {
-                    let shared = Arc::new(err);
-                    if let Some(g) = guard {
-                        g.fail(shared.clone());
-                    }
-                    return Err(IoError::Shared(shared));
-                }
-            }
+            results[slot] = Some(finish_block_guard(guard, decoded_res)?);
         }
     }
 
@@ -3774,12 +3805,7 @@ impl CogStore {
                     let guard = self.cache.guard(key, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
-                        let Some(bytes) = cog_src.read_local_exact(offset, count)? else {
-                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                required: offset.saturating_add(count as u64),
-                                available: 0,
-                            }));
-                        };
+                        let bytes = read_local_block_bytes(cog_src, offset, count)?;
                         let mut decoded = decode_tile_rows_for_mode::<true>(
                             &bytes,
                             ifd,
@@ -3801,17 +3827,7 @@ impl CogStore {
                         )?;
                         Ok(decoded)
                     })();
-                    let decoded = match decode_res {
-                        Ok(d) => d,
-                        Err(e) => {
-                            let shared = Arc::new(e);
-                            guard.fail(shared.clone());
-                            return Err(IoError::Shared(shared));
-                        }
-                    };
-                    let arc = Arc::new(decoded);
-                    guard.complete(arc.clone());
-                    out[slot] = Some(arc);
+                    out[slot] = Some(finish_block_guard(Some(guard), decode_res)?);
                 }
                 LookupResult::Wait(_) => {
                     return Ok(None);
@@ -4099,12 +4115,7 @@ impl CogStore {
                     })?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        let Some(bytes) = src.read_local_exact(item.offset, item.count)? else {
-                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                required: item.offset.saturating_add(item.count as u64),
-                                available: 0,
-                            }));
-                        };
+                        let bytes = read_local_block_bytes(&src, item.offset, item.count)?;
                         Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
                             &bytes, &meta, byte_order, nodata, tidx, rows,
                         )?)
@@ -4117,35 +4128,12 @@ impl CogStore {
                     })?
                 }
                 .await;
-                match res {
-                    Ok(decoded) => {
-                        let arc = Arc::new(decoded);
-                        if let Some(guard) = item.guard {
-                            guard.complete(arc.clone());
-                        }
-                        Ok::<_, IoError>((item.slot, arc))
-                    }
-                    Err(e) => {
-                        let shared = Arc::new(e);
-                        if let Some(guard) = item.guard {
-                            guard.fail(shared.clone());
-                        }
-                        Err(IoError::Shared(shared))
-                    }
-                }
+                finish_block_guard(item.guard, res).map(|arc| (item.slot, arc))
             });
         }
 
         while let Some(res) = decode_set.join_next().await {
-            match res {
-                Ok(Ok((orig_slot, arc))) => results[orig_slot] = Some(arc),
-                Ok(Err(e)) => decode_err = Some(e),
-                Err(e) => {
-                    decode_err = Some(IoError::Fs(std::io::Error::other(format!(
-                        "heavy local decode task failed: {e}"
-                    ))));
-                }
-            }
+            record_decode_join(res, results, &mut decode_err, "heavy local decode task failed");
         }
         if let Some(e) = decode_err {
             return Err(e);
@@ -4169,15 +4157,7 @@ impl CogStore {
             if decode_set.len() >= ctx.num_workers
                 && let Some(res) = decode_set.join_next().await
             {
-                match res {
-                    Ok(Ok((s, arc))) => results[s] = Some(arc),
-                    Ok(Err(e)) => decode_err = Some(e),
-                    Err(e) => {
-                        decode_err = Some(IoError::Fs(std::io::Error::other(format!(
-                            "local decode task failed: {e}"
-                        ))));
-                    }
-                }
+                record_decode_join(res, results, &mut decode_err, "local decode task failed");
             }
             let rows = ctx.block_rows(item.slot);
             let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
@@ -4185,47 +4165,17 @@ impl CogStore {
             let meta = decode_meta.clone();
             decode_set.spawn(async move {
                 let res: Result<DecodedTile, IoError> = (|| {
-                    let Some(bytes) = src.read_local_exact(item.offset, item.count)? else {
-                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                            required: item.offset.saturating_add(item.count as u64),
-                            available: 0,
-                        }));
-                    };
+                    let bytes = read_local_block_bytes(&src, item.offset, item.count)?;
                     Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
                         &bytes, &meta, byte_order, nodata, tidx, rows,
                     )?)
                 })();
-                match res {
-                    Ok(decoded) => {
-                        let arc = Arc::new(decoded);
-                        if let Some(guard) = item.guard {
-                            guard.complete(arc.clone());
-                        }
-                        Ok::<_, IoError>((item.slot, arc))
-                    }
-                    Err(e) => {
-                        let shared = Arc::new(e);
-                        if let Some(guard) = item.guard {
-                            guard.fail(shared.clone());
-                        }
-                        Err(IoError::Shared(shared))
-                    }
-                }
+                finish_block_guard(item.guard, res).map(|arc| (item.slot, arc))
             });
         }
 
         while let Some(res) = decode_set.join_next().await {
-            match res {
-                Ok(Ok((orig_slot, arc))) => {
-                    results[orig_slot] = Some(arc);
-                }
-                Ok(Err(e)) => decode_err = Some(e),
-                Err(e) => {
-                    decode_err = Some(IoError::Fs(std::io::Error::other(format!(
-                        "local decode task failed: {e}"
-                    ))));
-                }
-            }
+            record_decode_join(res, results, &mut decode_err, "local decode task failed");
         }
         if let Some(e) = decode_err {
             return Err(e);
@@ -4246,12 +4196,7 @@ impl CogStore {
         let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
-                let Some(bytes) = ctx.cog_source.read_local_exact(item.offset, item.count)? else {
-                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                        required: item.offset.saturating_add(item.count as u64),
-                        available: 0,
-                    }));
-                };
+                let bytes = read_local_block_bytes(ctx.cog_source, item.offset, item.count)?;
                 let rows = ctx.block_rows(item.slot);
                 let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
                 let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
@@ -4271,21 +4216,7 @@ impl CogStore {
                 }
                 Ok(decoded)
             })();
-            let decoded = match decode_res {
-                Ok(d) => d,
-                Err(e) => {
-                    let shared = Arc::new(e);
-                    if let Some(guard) = item.guard {
-                        guard.fail(shared.clone());
-                    }
-                    return Err(IoError::Shared(shared));
-                }
-            };
-            let arc = Arc::new(decoded);
-            if let Some(guard) = item.guard {
-                guard.complete(arc.clone());
-            }
-            results[item.slot] = Some(arc);
+            results[item.slot] = Some(finish_block_guard(item.guard, decode_res)?);
         }
         Ok(())
     }
@@ -5096,17 +5027,7 @@ impl CogStore {
         }
 
         while let Some(res) = decode_set.join_next().await {
-            match res {
-                Ok(Ok((orig_slot, arc))) => {
-                    results[orig_slot] = Some(arc);
-                }
-                Ok(Err(e)) => fetch_err = Some(e),
-                Err(e) => {
-                    fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                        "remote decode task failed: {e}"
-                    ))));
-                }
-            }
+            record_decode_join(res, results, &mut fetch_err, "remote decode task failed");
         }
 
         if let Some(e) = fetch_err {
@@ -5147,15 +5068,7 @@ impl CogStore {
             if decode_set.len() >= ctx.num_workers
                 && let Some(res) = decode_set.join_next().await
             {
-                match res {
-                    Ok(Ok((s, arc))) => results[s] = Some(arc),
-                    Ok(Err(e)) => *fetch_err = Some(e),
-                    Err(e) => {
-                        *fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                            "remote decode task failed: {e}"
-                        ))));
-                    }
-                }
+                record_decode_join(res, results, fetch_err, "remote decode task failed");
             }
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;

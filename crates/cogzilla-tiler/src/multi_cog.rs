@@ -91,77 +91,70 @@ impl<S: CogBlockStore> TilerContext<S> {
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
             && crate::output::select::supports_exact_f64_resample(req.resample)
+            && let Some(b1) = req.style.direct_band_indices()
         {
-            let bands_1based: Option<Vec<u16>> = match req.style {
-                RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
-                RenderStyle::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
-                RenderStyle::MultiBand { bands_1based } => Some(bands_1based.clone()),
-                _ => None,
-            };
-            if let Some(b1) = bands_1based {
-                let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                let ts = req.tile_size as usize;
-                let n_px = ts * ts;
-                let mut vals = Vec::with_capacity(b1.len() * n_px);
-                let mut dtype_rule = crate::array_type::DtypeRule::empty();
-                for &band_1 in &b1 {
-                    let slot =
-                        crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
-                            .as_usize();
-                    let cog = &cogs[slot];
-                    let st = cog.index.full_res().sample_type;
-                    dtype_rule.insert(st);
-                    let plane_bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
-                        self,
-                        cog,
-                        &crate::bbox::ExactF64RenderRequest {
-                            bbox: [minx, miny, maxx, maxy],
-                            dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
-                            native_preview: false,
-                            width: req.tile_size,
-                            height: req.tile_size,
-                            poly_mask: None,
-                            bands_1based: &[1],
-                            resample: req.resample,
-                            nodata_override: None,
-                            unscale: false,
-                            out_kind: st,
-                            return_mask: true,
-                            as_raw_f64: true,
-                            allow_empty: true,
-                            ortho,
-                        },
-                    ))
-                    .await?;
-                    if plane_bytes.len() == n_px * 8 {
-                        for &chunk in plane_bytes.as_chunks::<8>().0 {
-                            vals.push(f64::from_le_bytes(chunk));
-                        }
-                    } else {
-                        vals.resize(vals.len() + n_px, f64::NAN);
+            let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
+            let ts = req.tile_size as usize;
+            let n_px = ts * ts;
+            let mut vals = Vec::with_capacity(b1.len() * n_px);
+            let mut dtype_rule = crate::array_type::DtypeRule::empty();
+            for &band_1 in b1 {
+                let slot =
+                    crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                        .as_usize();
+                let cog = &cogs[slot];
+                let st = cog.index.full_res().sample_type;
+                dtype_rule.insert(st);
+                let plane_bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
+                    self,
+                    cog,
+                    &crate::bbox::ExactF64RenderRequest {
+                        bbox: [minx, miny, maxx, maxy],
+                        dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
+                        native_preview: false,
+                        width: req.tile_size,
+                        height: req.tile_size,
+                        poly_mask: None,
+                        bands_1based: &[1],
+                        resample: req.resample,
+                        nodata_override: None,
+                        unscale: false,
+                        out_kind: st,
+                        return_mask: true,
+                        as_raw_f64: true,
+                        allow_empty: true,
+                        ortho,
+                    },
+                ))
+                .await?;
+                if plane_bytes.len() == n_px * 8 {
+                    for &chunk in plane_bytes.as_chunks::<8>().0 {
+                        vals.push(f64::from_le_bytes(chunk));
                     }
+                } else {
+                    vals.resize(vals.len() + n_px, f64::NAN);
                 }
-                if req.format == OutputFormat::RawF64 {
-                    let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
-                    for v in vals {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                    return Ok((out.freeze(), RenderPath::FusedCpu));
-                }
-                let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
-                return Ok((
-                    cogzilla_kernel::encode_npy_typed_f64(
-                        &vals,
-                        b1.len(),
-                        ts,
-                        ts,
-                        kind,
-                        None,
-                        true,
-                    ),
-                    RenderPath::FusedCpu,
-                ));
             }
+            if req.format == OutputFormat::RawF64 {
+                let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
+                for v in vals {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok((out.freeze(), RenderPath::FusedCpu));
+            }
+            let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
+            return Ok((
+                cogzilla_kernel::encode_npy_typed_f64(
+                    &vals,
+                    b1.len(),
+                    ts,
+                    ts,
+                    kind,
+                    None,
+                    true,
+                ),
+                RenderPath::FusedCpu,
+            ));
         }
         if matches!(
             req.format,
@@ -954,141 +947,11 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .collect();
             let nodata_f32: Option<f64> = None;
 
-            let (style, out_bands, band_meta) = match &opts.bands {
-                crate::plan::BandSelection::All => {
-                    let indices: Vec<u16> = (1..=(cogs.len() as u16)).collect();
-                    let meta = meta_builder.build_band_meta(&indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: cogzilla_kernel::ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                crate::plan::BandSelection::Indices(indices) => {
-                    if indices.is_empty() {
-                        return Err(TilerError::BadRequest(
-                            "band selection indices must be non-empty".into(),
-                        ));
-                    }
-                    let meta = meta_builder.build_band_meta(indices);
-                    let req = if indices.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: indices[0],
-                            rescale: (0.0, 1.0),
-                            colormap: cogzilla_kernel::ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: indices.clone(),
-                        }
-                    };
-                    (req, indices.len(), meta)
-                }
-                crate::plan::BandSelection::Expr(prog) => (
-                    RenderStyle::ExprVm {
-                        prog: prog.clone(),
-                        rescale: (0.0, 1.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![crate::buffer::BandMeta {
-                        name: "expr".into(),
-                        source_sample_type: cogzilla_raster::SampleType::Float32,
-                        ..crate::buffer::BandMeta::default()
-                    }],
-                ),
-                crate::plan::BandSelection::ExprMulti(progs) => {
-                    let n = progs.len();
-                    let meta = (0..n)
-                        .map(|i| crate::buffer::BandMeta {
-                            name: format!("expr_{}", i + 1),
-                            source_sample_type: cogzilla_raster::SampleType::Float32,
-                            ..crate::buffer::BandMeta::default()
-                        })
-                        .collect();
-                    (
-                        RenderStyle::ExprMulti {
-                            progs: progs.clone(),
-                        },
-                        n,
-                        meta,
-                    )
-                }
-                crate::plan::BandSelection::Complex { band_1based, mode } => (
-                    RenderStyle::Complex {
-                        band_1based: *band_1based,
-                        mode: mode.unwrap_or(cogzilla_kernel::ComplexMode::Amplitude),
-                        rescale: (0.0, 1.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
-                    1,
-                    meta_builder.build_band_meta(&[*band_1based]),
-                ),
-                crate::plan::BandSelection::ComplexCoherence {
-                    bands_1based,
-                    window,
-                } => (
-                    RenderStyle::ComplexCoherence {
-                        bands_1based: *bands_1based,
-                        window: *window,
-                        rescale: (0.0, 1.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
-                    1,
-                    vec![crate::buffer::BandMeta {
-                        name: "coherence".into(),
-                        source_sample_type: cogzilla_raster::SampleType::Float32,
-                        ..crate::buffer::BandMeta::default()
-                    }],
-                ),
-                crate::plan::BandSelection::Speckle {
-                    bands_1based,
-                    algorithm,
-                    post,
-                } => {
-                    let req = RenderStyle::Speckle {
-                        bands_1based: bands_1based.clone(),
-                        algorithm: *algorithm,
-                        post: *post,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    };
-                    let n = req.output_bands();
-                    let meta = (0..n)
-                        .map(|i| crate::buffer::BandMeta {
-                            name: format!("speckle_{}", i + 1),
-                            source_sample_type: cogzilla_raster::SampleType::Float32,
-                            ..crate::buffer::BandMeta::default()
-                        })
-                        .collect();
-                    (req, n, meta)
-                }
-                crate::plan::BandSelection::Pansharpen {
-                    bands_1based,
-                    band_count,
-                    params,
-                    ms_resample,
-                } => (
-                    RenderStyle::Pansharpen {
-                        bands_1based: *bands_1based,
-                        band_count: *band_count,
-                        params: *params,
-                        ms_resample: *ms_resample,
-                        rescale_min: [0.0; 3],
-                        rescale_max: [1.0; 3],
-                    },
-                    3,
-                    meta_builder.build_band_meta(&bands_1based[..3]),
-                ),
-            };
+            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+                &opts.bands,
+                cogs.len() as u16,
+                |indices| meta_builder.build_band_meta(indices),
+            )?;
 
             let raw = crate::bbox::render_crs_bbox_style_with_ortho(
                 &ctx,

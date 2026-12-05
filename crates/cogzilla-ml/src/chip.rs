@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cogzilla_tiler::geotiff::{
-    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     GeoTiffWriteOptions, write_geotiff_tiled_with_options,
     write_geotiff_typed_f32_chw_with_options,
 };
@@ -280,7 +280,7 @@ async fn fetch_modality<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
-    match spec.kind {
+    let buf = match spec.kind {
         ModalityKind::Zarr => {
             let mut zopts = ZarrOpenOpts::default_pinned();
             if let Some(ts) = patch_timestamp {
@@ -297,9 +297,7 @@ where
                 &zopts,
             )
             .await?;
-            let opts = build_modality_read_opts(spec, false, false)?;
-            let buf = reader.read(gbox, &opts).await?;
-            raster_buffer_to_evaluated(&spec.name, &buf)
+            reader.read(gbox, &build_modality_read_opts(spec, false, false)?).await?
         }
         ModalityKind::Stac => {
             if spec
@@ -329,9 +327,7 @@ where
                 spec.nodata,
             )
             .await?;
-            let opts = build_modality_read_opts(spec, false, false)?;
-            let buf = reader.read(gbox, &opts).await?;
-            raster_buffer_to_evaluated(&spec.name, &buf)
+            reader.read(gbox, &build_modality_read_opts(spec, false, false)?).await?
         }
         ModalityKind::Mosaic => {
             let catalog = open_mosaic_catalog(&ctx.store, spec, gbox, patch_scenes).await?;
@@ -340,17 +336,14 @@ where
                 ..MosaicQuery::default()
             };
             let reader = MosaicReader::new(ctx, catalog, query);
-            let opts = build_modality_read_opts(spec, true, true)?;
-            let buf = reader.read(gbox, &opts).await?;
-            raster_buffer_to_evaluated(&spec.name, &buf)
+            reader.read(gbox, &build_modality_read_opts(spec, true, true)?).await?
         }
         ModalityKind::Cog => {
             let reader = CogReader::open(ctx, &spec.uri).await?;
-            let opts = build_modality_read_opts(spec, true, true)?;
-            let buf = reader.read(gbox, &opts).await?;
-            raster_buffer_to_evaluated(&spec.name, &buf)
+            reader.read(gbox, &build_modality_read_opts(spec, true, true)?).await?
         }
-    }
+    };
+    raster_buffer_to_evaluated(&spec.name, &buf)
 }
 
 fn build_modality_read_opts(
@@ -563,60 +556,32 @@ pub fn encode_label_safetensors(
     let mut meta = BTreeMap::new();
     meta.insert("crs".into(), format!("EPSG:{}", patch.epsg));
     meta.insert("affine".into(), serde_json::to_string(&patch.affine)?);
-    match lbl {
-        BurnedLabels::I32 {
-            data,
-            width,
-            height,
-        } => {
-            let bytes = i32_slice_to_le_bytes(data);
-            let shape = [*height as usize, *width as usize];
-            Ok(encode_safetensors(
-                &[TensorEntry {
-                    name: "label",
-                    dtype: SafeTensorDtype::I32,
-                    shape: &shape,
-                    data: &bytes,
-                }],
-                &meta,
-            )?)
-        }
-        BurnedLabels::U32 {
-            data,
-            width,
-            height,
-        } => {
-            let bytes = u32_slice_to_le_bytes(data);
-            let shape = [*height as usize, *width as usize];
-            Ok(encode_safetensors(
-                &[TensorEntry {
-                    name: "label",
-                    dtype: SafeTensorDtype::U32,
-                    shape: &shape,
-                    data: &bytes,
-                }],
-                &meta,
-            )?)
-        }
-        BurnedLabels::FractionalF32 {
-            data,
-            classes,
-            width,
-            height,
-        } => {
-            let bytes = f32_slice_to_le_bytes(data);
-            let shape = [*classes, *height as usize, *width as usize];
-            Ok(encode_safetensors(
-                &[TensorEntry {
-                    name: "label",
-                    dtype: SafeTensorDtype::F32,
-                    shape: &shape,
-                    data: &bytes,
-                }],
-                &meta,
-            )?)
-        }
-    }
+    let (dtype, shape, bytes): (SafeTensorDtype, Vec<usize>, Vec<u8>) = match lbl {
+        BurnedLabels::I32 { data, width, height } => (
+            SafeTensorDtype::I32,
+            vec![*height as usize, *width as usize],
+            i32_slice_to_le_bytes(data),
+        ),
+        BurnedLabels::U32 { data, width, height } => (
+            SafeTensorDtype::U32,
+            vec![*height as usize, *width as usize],
+            u32_slice_to_le_bytes(data),
+        ),
+        BurnedLabels::FractionalF32 { data, classes, width, height } => (
+            SafeTensorDtype::F32,
+            vec![*classes, *height as usize, *width as usize],
+            f32_slice_to_le_bytes(data),
+        ),
+    };
+    Ok(encode_safetensors(
+        &[TensorEntry {
+            name: "label",
+            dtype,
+            shape: &shape,
+            data: &bytes,
+        }],
+        &meta,
+    )?)
 }
 
 /// Build the JSON sidecar metadata payload for a patch.
@@ -873,6 +838,83 @@ fn validate_or_write_resume_fingerprint(
     Ok(())
 }
 
+struct ChipRuntime<S: CogBlockStore> {
+    ctx: Arc<TilerContext<S>>,
+    zarr_caches: Arc<ZarrCaches>,
+    loaded_labels: Option<LoadedLabels>,
+    recipe: Arc<DatasetRecipe>,
+    min_valid: f64,
+}
+
+impl<S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static> ChipRuntime<S> {
+    async fn prepare(
+        store: S,
+        patches: &[ManifestPatch],
+        cfg: &ChipConfig,
+    ) -> Result<(Self, Vec<ManifestPatch>), MlError> {
+        for m in &cfg.recipe.modalities {
+            validate_filename_component("modality name", &m.name)?;
+        }
+        let ordered =
+            select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
+        for p in &ordered {
+            validate_patch_id(&p.patch_id)?;
+        }
+        let rt = Self {
+            ctx: Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024)),
+            zarr_caches: Arc::new(ZarrCaches::default()),
+            loaded_labels: preload_labels(store, &cfg.recipe).await?,
+            recipe: Arc::new(cfg.recipe.clone()),
+            min_valid: cfg.min_valid,
+        };
+        Ok((rt, ordered))
+    }
+
+    fn eval_stream(
+        &self,
+        patches: Vec<ManifestPatch>,
+        buffered: usize,
+    ) -> impl futures_util::Stream<Item = (String, Result<Option<EvaluatedPatch>, MlError>)> {
+        let ctx_s = self.ctx.clone();
+        let zc_s = self.zarr_caches.clone();
+        let rec_s = self.recipe.clone();
+        let lbl_s = self.loaded_labels.clone();
+        let min_valid = self.min_valid;
+        stream::iter(patches.into_iter().map(move |patch| {
+            let ctx_c = ctx_s.clone();
+            let zc = zc_s.clone();
+            let rec_c = rec_s.clone();
+            let lbl_c = lbl_s.clone();
+            let pid = patch.patch_id.clone();
+            async move {
+                let res =
+                    evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
+                (pid, res)
+            }
+        }))
+        .buffered(buffered)
+    }
+}
+
+fn handle_patch_error(
+    summary: &mut ChipSummary,
+    continue_on_error: bool,
+    patch_id: String,
+    err: MlError,
+) -> Result<(), MlError> {
+    if continue_on_error {
+        tracing::warn!(patch_id = %patch_id, error = %err, "skipping failed patch");
+        summary.patches_failed += 1;
+        summary.failed_patches.push(FailedPatch {
+            patch_id,
+            error: err.to_string(),
+        });
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
 /// Execute `cogzilla-ml chip` writing sharded WebDataset `.tar` archives or per-patch
 /// `.safetensors` / `.tif` files with atomic `--resume` checkpointing.
 pub async fn run_chip_with_store<S>(
@@ -883,22 +925,11 @@ pub async fn run_chip_with_store<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
-    for m in &cfg.recipe.modalities {
-        validate_filename_component("modality name", &m.name)?;
-    }
-    let ordered = select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
-    for p in &ordered {
-        validate_patch_id(&p.patch_id)?;
-    }
+    let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
     std::fs::create_dir_all(&cfg.out_dir)?;
     validate_or_write_resume_fingerprint(&ordered, cfg)?;
 
-    let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
-    let zarr_caches = Arc::new(ZarrCaches::default());
-    let loaded_labels = preload_labels(store, &cfg.recipe).await?;
-    let recipe = Arc::new(cfg.recipe.clone());
     let concurrency = cfg.concurrency.max(1);
-    let min_valid = cfg.min_valid;
     let mut summary = ChipSummary::default();
 
     match cfg.format {
@@ -1059,30 +1090,7 @@ where
                 let mut failed_ids: Vec<String> = Vec::new();
                 let mut newly_emitted_in_shard = 0usize;
 
-                let ctx_s = ctx.clone();
-                let zc_s = zarr_caches.clone();
-                let rec_s = recipe.clone();
-                let lbl_s = loaded_labels.clone();
-                let mut st = stream::iter(pending.into_iter().map(move |patch| {
-                    let ctx_c = ctx_s.clone();
-                    let zc = zc_s.clone();
-                    let rec_c = rec_s.clone();
-                    let lbl_c = lbl_s.clone();
-                    let pid = patch.patch_id.clone();
-                    async move {
-                        let res = evaluate_patch(
-                            ctx_c,
-                            zc,
-                            &patch,
-                            &rec_c,
-                            lbl_c.as_ref(),
-                            min_valid,
-                        )
-                        .await;
-                        (pid, res)
-                    }
-                }))
-                .buffered(concurrency);
+                let mut st = rt.eval_stream(pending, concurrency);
 
                 while let Some((patch_id, res)) = st.next().await {
                     summary.patches_processed += 1;
@@ -1098,17 +1106,13 @@ where
                             summary.patches_skipped_valid += 1;
                         }
                         Err(e) => {
-                            if cfg.continue_on_error {
-                                tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
-                                failed_ids.push(patch_id.clone());
-                                summary.patches_failed += 1;
-                                summary.failed_patches.push(FailedPatch {
-                                    patch_id,
-                                    error: e.to_string(),
-                                });
-                            } else {
-                                return Err(e);
-                            }
+                            handle_patch_error(
+                                &mut summary,
+                                cfg.continue_on_error,
+                                patch_id.clone(),
+                                e,
+                            )?;
+                            failed_ids.push(patch_id);
                         }
                     }
                 }
@@ -1162,19 +1166,7 @@ where
 
             // Stream directory outputs incrementally so peak RAM stays O(concurrency) instead of
             // buffering every pending patch in memory.
-            let mut st = stream::iter(todo.into_iter().map(move |patch| {
-                let ctx_c = ctx.clone();
-                let zc = zarr_caches.clone();
-                let rec_c = recipe.clone();
-                let lbl_c = loaded_labels.clone();
-                let pid = patch.patch_id.clone();
-                async move {
-                    let res =
-                        evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
-                    (pid, res)
-                }
-            }))
-            .buffered(concurrency);
+            let mut st = rt.eval_stream(todo, concurrency);
 
             while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
@@ -1187,16 +1179,7 @@ where
                         summary.patches_skipped_valid += 1;
                     }
                     Err(e) => {
-                        if cfg.continue_on_error {
-                            tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
-                            summary.patches_failed += 1;
-                            summary.failed_patches.push(FailedPatch {
-                                patch_id,
-                                error: e.to_string(),
-                            });
-                        } else {
-                            return Err(e);
-                        }
+                        handle_patch_error(&mut summary, cfg.continue_on_error, patch_id, e)?;
                     }
                 }
             }
@@ -1257,50 +1240,22 @@ fn encode_label_geotiff(
     let ts: u32 = 256;
     let opts = GeoTiffWriteOptions {
         compression: cogzilla_tiler::Compression::Deflate,
-        predictor: None,
         tile_size: Some(ts),
         overviews: false,
-        zstd_level: 3,
-        bigtiff: BigTiffMode::Auto,
+        ..Default::default()
     };
 
-    let (sample, bands, width, height, raw_bytes): (GeoTiffSample, usize, u32, u32, Vec<u8>) =
-        match lbl {
-            BurnedLabels::I32 {
-                data,
-                width,
-                height,
-            } => (
-                GeoTiffSample::I32,
-                1,
-                *width,
-                *height,
-                i32_slice_to_le_bytes(data),
-            ),
-            BurnedLabels::U32 {
-                data,
-                width,
-                height,
-            } => (
-                GeoTiffSample::U32,
-                1,
-                *width,
-                *height,
-                u32_slice_to_le_bytes(data),
-            ),
-            BurnedLabels::FractionalF32 {
-                data,
-                classes,
-                width,
-                height,
-            } => (
-                GeoTiffSample::F32,
-                *classes,
-                *width,
-                *height,
-                f32_slice_to_le_bytes(data),
-            ),
-        };
+    let (sample, bands, width, height, raw_bytes) = match lbl {
+        BurnedLabels::I32 { data, width, height } => {
+            (GeoTiffSample::I32, 1, *width, *height, i32_slice_to_le_bytes(data))
+        }
+        BurnedLabels::U32 { data, width, height } => {
+            (GeoTiffSample::U32, 1, *width, *height, u32_slice_to_le_bytes(data))
+        }
+        BurnedLabels::FractionalF32 { data, classes, width, height } => {
+            (GeoTiffSample::F32, *classes, *width, *height, f32_slice_to_le_bytes(data))
+        }
+    };
 
     let bands_u16 = u16::try_from(bands).map_err(|_| {
         MlError::InvalidArgument(format!("label band count {bands} exceeds GeoTIFF u16 limit"))
@@ -1348,41 +1303,29 @@ fn encode_label_geotiff(
 fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> Result<(), MlError> {
     let pid = &ep.patch.patch_id;
     validate_patch_id(pid)?;
-    match format {
-        ChipFormat::SafeTensorsDir => {
-            if let Some(primary) = ep.modalities.first() {
-                let bytes = encode_modality_safetensors(&ep.patch, primary)?;
-                write_atomic(&out_dir.join(format!("{pid}.safetensors")), &bytes)?;
-            }
-            for extra in ep.modalities.iter().skip(1) {
-                validate_filename_component("modality name", &extra.name)?;
-                let bytes = encode_modality_safetensors(&ep.patch, extra)?;
-                write_atomic(
-                    &out_dir.join(format!("{pid}.{}.safetensors", extra.name)),
-                    &bytes,
-                )?;
-            }
-            if let Some(ref lbl) = ep.label {
-                let bytes = encode_label_safetensors(&ep.patch, lbl)?;
-                write_atomic(&out_dir.join(format!("{pid}.mask.safetensors")), &bytes)?;
-            }
-        }
-        ChipFormat::GeoTiffDir => {
-            if let Some(primary) = ep.modalities.first() {
-                let tif = encode_modality_geotiff(&ep.patch, primary)?;
-                write_atomic(&out_dir.join(format!("{pid}.tif")), &tif)?;
-            }
-            for extra in ep.modalities.iter().skip(1) {
-                validate_filename_component("modality name", &extra.name)?;
-                let tif = encode_modality_geotiff(&ep.patch, extra)?;
-                write_atomic(&out_dir.join(format!("{pid}.{}.tif", extra.name)), &tif)?;
-            }
-            if let Some(ref lbl) = ep.label {
-                let tif = encode_label_geotiff(&ep.patch, lbl)?;
-                write_atomic(&out_dir.join(format!("{pid}.mask.tif")), &tif)?;
-            }
-        }
+    type ModEncoder = fn(&ManifestPatch, &EvaluatedModality) -> Result<bytes::Bytes, MlError>;
+    type LblEncoder = fn(&ManifestPatch, &BurnedLabels) -> Result<bytes::Bytes, MlError>;
+    let (ext, encode_mod, encode_lbl): (&str, ModEncoder, LblEncoder) = match format {
+        ChipFormat::SafeTensorsDir => (
+            "safetensors",
+            |p, m| encode_modality_safetensors(p, m).map(bytes::Bytes::from),
+            |p, l| encode_label_safetensors(p, l).map(bytes::Bytes::from),
+        ),
+        ChipFormat::GeoTiffDir => ("tif", encode_modality_geotiff, encode_label_geotiff),
         ChipFormat::WebDatasetTar => unreachable!(),
+    };
+    if let Some(primary) = ep.modalities.first() {
+        write_atomic(&out_dir.join(format!("{pid}.{ext}")), &encode_mod(&ep.patch, primary)?)?;
+    }
+    for extra in ep.modalities.iter().skip(1) {
+        validate_filename_component("modality name", &extra.name)?;
+        write_atomic(
+            &out_dir.join(format!("{pid}.{}.{ext}", extra.name)),
+            &encode_mod(&ep.patch, extra)?,
+        )?;
+    }
+    if let Some(ref lbl) = ep.label {
+        write_atomic(&out_dir.join(format!("{pid}.mask.{ext}")), &encode_lbl(&ep.patch, lbl)?)?;
     }
     let meta = patch_sidecar_json(ep)?;
     write_atomic(&out_dir.join(format!("{pid}.json")), &meta)?;
@@ -1401,34 +1344,16 @@ where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
     W: Write,
 {
-    for m in &cfg.recipe.modalities {
-        validate_filename_component("modality name", &m.name)?;
-    }
-    let ordered = select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
-    for p in &ordered {
-        validate_patch_id(&p.patch_id)?;
-    }
-    let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
-    let zarr_caches = Arc::new(ZarrCaches::default());
-    let loaded_labels = preload_labels(store, &cfg.recipe).await?;
-    let recipe = Arc::new(cfg.recipe.clone());
-    let min_valid = cfg.min_valid;
+    let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
     let prefetch = cfg.prefetch.max(1).min(cfg.concurrency.max(1) * 4);
 
     let mut tw = TarWriter::new(writer);
     let mut summary = ChipSummary::default();
 
     // Bounded ordered lookahead stream preserves deterministic patch order while overlapping fetches.
-    let mut st = stream::iter(ordered.into_iter().map(move |patch| {
-        let ctx_c = ctx.clone();
-        let zc = zarr_caches.clone();
-        let rec = recipe.clone();
-        let lbl = loaded_labels.clone();
-        async move { evaluate_patch(ctx_c, zc, &patch, &rec, lbl.as_ref(), min_valid).await }
-    }))
-    .buffered(prefetch);
+    let mut st = rt.eval_stream(ordered, prefetch);
 
-    while let Some(res) = st.next().await {
+    while let Some((_patch_id, res)) = st.next().await {
         summary.patches_processed += 1;
         match res? {
             Some(ep) => {

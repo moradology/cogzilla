@@ -449,7 +449,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     Some(prog) => BandSelection::Expr(prog.clone()),
                     None => BandSelection::Indices(vec![band_1based]),
                 };
-                let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
+                let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
                 let read_opts = ReadOpts {
                     bands,
                     resample: plan.resample,
@@ -483,6 +483,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                         mvt_buffer,
                         corner_lattice,
                         format: &plan.format,
+                        geojson_crs: None,
                     },
                 );
             }

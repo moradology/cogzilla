@@ -122,6 +122,17 @@ impl VectorExtractMode {
     }
 }
 
+impl From<crate::plan::VectorExtractMode> for VectorExtractMode {
+    #[inline]
+    fn from(mode: crate::plan::VectorExtractMode) -> Self {
+        match mode {
+            crate::plan::VectorExtractMode::Contours => Self::Contours,
+            crate::plan::VectorExtractMode::Isobands => Self::Isobands,
+            crate::plan::VectorExtractMode::Polygonize => Self::Polygonize,
+        }
+    }
+}
+
 impl std::fmt::Display for VectorExtractMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.layer_name())
@@ -132,14 +143,7 @@ impl std::str::FromStr for VectorExtractMode {
     type Err = cogzilla_raster::ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "contours" => Ok(Self::Contours),
-            "isobands" => Ok(Self::Isobands),
-            "polygonize" => Ok(Self::Polygonize),
-            _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown vector extract mode '{s}' (expected one of: contours, isobands, polygonize)"
-            ))),
-        }
+        s.parse::<crate::plan::VectorExtractMode>().map(Self::from)
     }
 }
 

@@ -1514,7 +1514,12 @@ mod tests {
         // and rejects rotated/sheared grids.
         for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
             for corner_lattice in [false, true] {
-                let sampled = crate::cog_reader::vector_sample_geobox(gb, corner_lattice).unwrap();
+                let sampled = crate::cog_reader::vector_sample_geobox(
+                    gb,
+                    crate::plan::VectorExtractMode::Contours,
+                    corner_lattice,
+                )
+                .unwrap();
                 assert!(
                     crate::plan::grid::ValidatedGrid::try_new(&sampled)
                         .unwrap()
@@ -1524,11 +1529,51 @@ mod tests {
             }
         }
         for corner_lattice in [false, true] {
-            let verr = crate::cog_reader::vector_sample_geobox(&rotated, corner_lattice).unwrap_err();
+            let verr = crate::cog_reader::vector_sample_geobox(
+                &rotated,
+                crate::plan::VectorExtractMode::Contours,
+                corner_lattice,
+            )
+            .unwrap_err();
             assert!(
                 matches!(verr, TilerError::NotImplemented(_)),
                 "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
             );
+        }
+
+        // A rectangular 8x4 grid over [0, 0, 4, 2] has 0.5-unit pixels on both axes. The corner
+        // lattice is (W + 1) x (H + 1), with sample centers on the exact pixel corners; Polygonize
+        // keeps pixel-center sampling even when corner_lattice is set.
+        use crate::plan::VectorExtractMode::{Contours, Polygonize};
+        let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 8, 4).unwrap();
+        let lattice = crate::cog_reader::vector_sample_geobox(&rect, Contours, true).unwrap();
+        assert_eq!((lattice.width, lattice.height), (9, 5));
+        assert_eq!(lattice.bounds(), [-0.25, -0.25, 4.25, 2.25]);
+        for corner_lattice in [false, true] {
+            let poly = crate::cog_reader::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
+            assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
+        }
+        // Polygonize accepts a single-row grid, which needs no 2x2 marching-squares cell.
+        let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::Geographic, 4, 1).unwrap();
+        for corner_lattice in [false, true] {
+            let out = crate::cog_reader::encode_vector_grid(
+                vec![1.0, 1.0, 2.0, 2.0],
+                &crate::cog_reader::EncodeVectorGridParams {
+                    target_geobox: &row,
+                    clip_bbox: row.bounds(),
+                    grid_w: 4,
+                    grid_h: 1,
+                    mode: Polygonize,
+                    spec: &crate::plan::ContourExtractSpec { increment: 1.0, minz: None, maxz: None, max_levels: 16 },
+                    mvt_buffer: 0,
+                    corner_lattice,
+                    format: &crate::plan::TilerOutputFormat::GeoJson,
+                    geojson_crs: None,
+                },
+            )
+            .unwrap();
+            let fc: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+            assert_eq!(fc["features"].as_array().unwrap().len(), 2, "corner_lattice={corner_lattice}");
         }
     }
 }

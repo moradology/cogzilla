@@ -53,6 +53,42 @@ pub enum TypedValues {
     ByteArray(Vec<Vec<u8>>),
 }
 
+fn charge_decoded_bytes(
+    decoded_bytes: &mut usize,
+    delta: usize,
+    max_column_bytes: usize,
+) -> Result<(), ParquetError> {
+    let next = decoded_bytes
+        .checked_add(delta)
+        .filter(|&n| n <= max_column_bytes)
+        .ok_or_else(|| {
+            ParquetError::Format(format!(
+                "Parquet decoded column bytes exceed cap {max_column_bytes}"
+            ))
+        })?;
+    *decoded_bytes = next;
+    Ok(())
+}
+
+#[inline]
+fn extend_dict_copy<T: Copy>(
+    dst: &mut Vec<T>,
+    d: &[T],
+    indices: &[u32],
+    decoded_bytes: &mut usize,
+    max_column_bytes: usize,
+) -> Result<(), ParquetError> {
+    charge_decoded_bytes(
+        decoded_bytes,
+        indices.len().saturating_mul(std::mem::size_of::<T>()),
+        max_column_bytes,
+    )?;
+    for &i in indices {
+        dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
+    }
+    Ok(())
+}
+
 impl TypedValues {
     fn new_empty(ptype: PhysicalType) -> Result<Self, ParquetError> {
         match ptype {
@@ -75,48 +111,21 @@ impl TypedValues {
         decoded_bytes: &mut usize,
         max_column_bytes: usize,
     ) -> Result<(), ParquetError> {
-        let charge = |decoded: &mut usize, delta: usize| -> Result<(), ParquetError> {
-            let next = decoded
-                .checked_add(delta)
-                .filter(|&n| n <= max_column_bytes)
-                .ok_or_else(|| {
-                    ParquetError::Format(format!(
-                        "Parquet decoded column bytes exceed cap {max_column_bytes}"
-                    ))
-                })?;
-            *decoded = next;
-            Ok(())
-        };
         match (self, dict) {
             (Self::Boolean(dst), Self::Boolean(d)) => {
-                charge(decoded_bytes, indices.len())?;
-                for &i in indices {
-                    dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
-                }
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Int32(dst), Self::Int32(d)) => {
-                charge(decoded_bytes, indices.len().saturating_mul(4))?;
-                for &i in indices {
-                    dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
-                }
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Int64(dst), Self::Int64(d)) => {
-                charge(decoded_bytes, indices.len().saturating_mul(8))?;
-                for &i in indices {
-                    dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
-                }
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Float(dst), Self::Float(d)) => {
-                charge(decoded_bytes, indices.len().saturating_mul(4))?;
-                for &i in indices {
-                    dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
-                }
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Double(dst), Self::Double(d)) => {
-                charge(decoded_bytes, indices.len().saturating_mul(8))?;
-                for &i in indices {
-                    dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
-                }
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::ByteArray(dst), Self::ByteArray(d)) => {
                 let mut page_bytes = 0usize;
@@ -130,9 +139,10 @@ impl TypedValues {
                                 "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
                             ))
                         })?;
-                    charge(
+                    charge_decoded_bytes(
                         decoded_bytes,
                         entry.len().saturating_add(std::mem::size_of::<Vec<u8>>()),
+                        max_column_bytes,
                     )?;
                     dst.push(entry.clone());
                 }
@@ -161,16 +171,7 @@ impl TypedValues {
         decoded_bytes: &mut usize,
         max_column_bytes: usize,
     ) -> Result<(), ParquetError> {
-        let delta = other.payload_bytes();
-        let next = decoded_bytes
-            .checked_add(delta)
-            .filter(|&n| n <= max_column_bytes)
-            .ok_or_else(|| {
-                ParquetError::Format(format!(
-                    "Parquet decoded column bytes exceed cap {max_column_bytes}"
-                ))
-            })?;
-        *decoded_bytes = next;
+        charge_decoded_bytes(decoded_bytes, other.payload_bytes(), max_column_bytes)?;
         match (self, other) {
             (Self::Boolean(a), Self::Boolean(mut b)) => a.append(&mut b),
             (Self::Int32(a), Self::Int32(mut b)) => a.append(&mut b),
@@ -218,24 +219,35 @@ impl DecodedColumn {
         Ok(())
     }
 
-    pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
-        self.ensure_scalar("into_flat_strings")?;
-        let TypedValues::ByteArray(raw) = self.values else {
-            return Err(ParquetError::Format("expected BYTE_ARRAY column for strings".into()));
-        };
-        let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut iter = raw.into_iter();
-        for d in self.def_levels {
-            if d == self.max_def_level {
-                let b = iter.next().ok_or_else(cursor_oob)?;
-                let s = String::from_utf8(b)
-                    .map_err(|e| ParquetError::Format(format!("invalid UTF-8 value: {e}")))?;
-                out.push(Some(s));
+    #[inline]
+    fn scatter_flat<T, U>(
+        def_levels: &[u16],
+        max_def_level: u16,
+        vals: impl IntoIterator<Item = T>,
+        mut map: impl FnMut(T) -> Result<U, ParquetError>,
+    ) -> Result<Vec<Option<U>>, ParquetError> {
+        let mut out = Vec::with_capacity(def_levels.len());
+        let mut iter = vals.into_iter();
+        for &d in def_levels {
+            if d == max_def_level {
+                let v = iter.next().ok_or_else(cursor_oob)?;
+                out.push(Some(map(v)?));
             } else {
                 out.push(None);
             }
         }
         Ok(out)
+    }
+
+    pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
+        self.ensure_scalar("into_flat_strings")?;
+        let TypedValues::ByteArray(raw) = self.values else {
+            return Err(ParquetError::Format("expected BYTE_ARRAY column for strings".into()));
+        };
+        Self::scatter_flat(&self.def_levels, self.max_def_level, raw, |b| {
+            String::from_utf8(b)
+                .map_err(|e| ParquetError::Format(format!("invalid UTF-8 value: {e}")))
+        })
     }
 
     /// Consume a `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` column chunk, moving each value buffer out
@@ -245,17 +257,7 @@ impl DecodedColumn {
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(ParquetError::Format("expected BYTE_ARRAY column".into()));
         };
-        let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut iter = raw.into_iter();
-        for d in self.def_levels {
-            if d == self.max_def_level {
-                let b = iter.next().ok_or_else(cursor_oob)?;
-                out.push(Some(b));
-            } else {
-                out.push(None);
-            }
-        }
-        Ok(out)
+        Self::scatter_flat(&self.def_levels, self.max_def_level, raw, Ok)
     }
 
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
@@ -264,77 +266,33 @@ impl DecodedColumn {
         let TypedValues::Boolean(vals) = self.values else {
             return Err(ParquetError::Format("expected BOOLEAN column".into()));
         };
-        let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut vi = 0usize;
-        for d in self.def_levels {
-            if d == self.max_def_level {
-                out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)?));
-                vi += 1;
-            } else {
-                out.push(None);
-            }
-        }
-        Ok(out)
+        Self::scatter_flat(&self.def_levels, self.max_def_level, vals, Ok)
     }
 
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
         self.ensure_scalar("into_flat_i64")?;
-        let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut vi = 0usize;
         match self.values {
             TypedValues::Int64(vals) => {
-                for d in self.def_levels {
-                    if d == self.max_def_level {
-                        out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)?));
-                        vi += 1;
-                    } else {
-                        out.push(None);
-                    }
-                }
+                Self::scatter_flat(&self.def_levels, self.max_def_level, vals, Ok)
             }
             TypedValues::Int32(vals) => {
-                for d in self.def_levels {
-                    if d == self.max_def_level {
-                        out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)? as i64));
-                        vi += 1;
-                    } else {
-                        out.push(None);
-                    }
-                }
+                Self::scatter_flat(&self.def_levels, self.max_def_level, vals, |v| Ok(v as i64))
             }
-            _ => return Err(ParquetError::Format("expected integer column".into())),
+            _ => Err(ParquetError::Format("expected integer column".into())),
         }
-        Ok(out)
     }
 
     pub fn into_flat_f64(self) -> Result<Vec<Option<f64>>, ParquetError> {
         self.ensure_scalar("into_flat_f64")?;
-        let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut vi = 0usize;
         match self.values {
             TypedValues::Double(vals) => {
-                for d in self.def_levels {
-                    if d == self.max_def_level {
-                        out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)?));
-                        vi += 1;
-                    } else {
-                        out.push(None);
-                    }
-                }
+                Self::scatter_flat(&self.def_levels, self.max_def_level, vals, Ok)
             }
             TypedValues::Float(vals) => {
-                for d in self.def_levels {
-                    if d == self.max_def_level {
-                        out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)? as f64));
-                        vi += 1;
-                    } else {
-                        out.push(None);
-                    }
-                }
+                Self::scatter_flat(&self.def_levels, self.max_def_level, vals, |v| Ok(v as f64))
             }
-            _ => return Err(ParquetError::Format("expected float/double column".into())),
+            _ => Err(ParquetError::Format("expected float/double column".into())),
         }
-        Ok(out)
     }
 
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
@@ -1078,6 +1036,28 @@ fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
     Ok(out)
 }
 
+#[inline]
+fn decode_plain_fixed<'a, T, const N: usize>(
+    src: &'a [u8],
+    count: usize,
+    label: &str,
+    from_le: impl Fn([u8; N]) -> T,
+) -> Result<(Vec<T>, &'a [u8]), ParquetError> {
+    let need = count
+        .checked_mul(N)
+        .ok_or_else(|| ParquetError::Format(format!("PLAIN {label} count overflow")))?;
+    if src.len() < need {
+        return Err(ParquetError::Format(format!("truncated PLAIN {label}")));
+    }
+    let out = src[..need]
+        .as_chunks::<N>()
+        .0
+        .iter()
+        .map(|&c| from_le(c))
+        .collect();
+    Ok((out, &src[need..]))
+}
+
 fn decode_plain_values(
     ptype: PhysicalType,
     type_length: Option<i32>,
@@ -1097,64 +1077,20 @@ fn decode_plain_values(
             Ok((TypedValues::Boolean(out), &src[need..]))
         }
         PhysicalType::Int32 => {
-            let need = count
-                .checked_mul(4)
-                .ok_or_else(|| ParquetError::Format("PLAIN INT32 count overflow".into()))?;
-            if src.len() < need {
-                return Err(ParquetError::Format("truncated PLAIN INT32".into()));
-            }
-            let out: Vec<i32> = src[..need]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| i32::from_le_bytes(c))
-                .collect();
-            Ok((TypedValues::Int32(out), &src[need..]))
+            let (out, rest) = decode_plain_fixed(src, count, "INT32", i32::from_le_bytes)?;
+            Ok((TypedValues::Int32(out), rest))
         }
         PhysicalType::Int64 => {
-            let need = count
-                .checked_mul(8)
-                .ok_or_else(|| ParquetError::Format("PLAIN INT64 count overflow".into()))?;
-            if src.len() < need {
-                return Err(ParquetError::Format("truncated PLAIN INT64".into()));
-            }
-            let out: Vec<i64> = src[..need]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&c| i64::from_le_bytes(c))
-                .collect();
-            Ok((TypedValues::Int64(out), &src[need..]))
+            let (out, rest) = decode_plain_fixed(src, count, "INT64", i64::from_le_bytes)?;
+            Ok((TypedValues::Int64(out), rest))
         }
         PhysicalType::Float => {
-            let need = count
-                .checked_mul(4)
-                .ok_or_else(|| ParquetError::Format("PLAIN FLOAT count overflow".into()))?;
-            if src.len() < need {
-                return Err(ParquetError::Format("truncated PLAIN FLOAT".into()));
-            }
-            let out: Vec<f32> = src[..need]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect();
-            Ok((TypedValues::Float(out), &src[need..]))
+            let (out, rest) = decode_plain_fixed(src, count, "FLOAT", f32::from_le_bytes)?;
+            Ok((TypedValues::Float(out), rest))
         }
         PhysicalType::Double => {
-            let need = count
-                .checked_mul(8)
-                .ok_or_else(|| ParquetError::Format("PLAIN DOUBLE count overflow".into()))?;
-            if src.len() < need {
-                return Err(ParquetError::Format("truncated PLAIN DOUBLE".into()));
-            }
-            let out: Vec<f64> = src[..need]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&c| f64::from_le_bytes(c))
-                .collect();
-            Ok((TypedValues::Double(out), &src[need..]))
+            let (out, rest) = decode_plain_fixed(src, count, "DOUBLE", f64::from_le_bytes)?;
+            Ok((TypedValues::Double(out), rest))
         }
         PhysicalType::ByteArray => {
             // Every PLAIN BYTE_ARRAY entry carries a 4-byte length prefix.

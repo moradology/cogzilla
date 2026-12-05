@@ -19,7 +19,7 @@ use cogzilla_zarr::{
 use cogzilla_kernel::ExprProgram;
 
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
-use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
+use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
 use cogzilla_io::{ByteBudget, StampedMapEvictTarget, SyncMap};
 
@@ -433,7 +433,7 @@ pub async fn resolve_zarr_rescale(
 ) -> Result<(f32, f32, String), ZarrError> {
     let zarr_alg_id = if let Some(alg_name) = algorithm {
         if let Some(def) = lookup_algorithm(alg_name) {
-            if def.kind == AlgorithmKind::Dem {
+            if def.rejects_percentile_rescale() {
                 return Err(ZarrError::InvalidSelection {
                     detail: format!(
                         "rescale=auto / percentile rescale is not supported with DEM algorithm '{}'",

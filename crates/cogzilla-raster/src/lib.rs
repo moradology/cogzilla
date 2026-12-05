@@ -75,6 +75,7 @@ pub mod telemetry;
 pub mod temporal;
 pub mod text;
 pub mod vocab;
+pub mod wkb;
 pub mod work;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use fs_identity::LocalFileIdentity;

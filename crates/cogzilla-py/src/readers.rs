@@ -260,14 +260,36 @@ impl AnyReader {
     }
 }
 
+macro_rules! dispatch_any_reader {
+    ($this:expr, $r:ident => $body:expr) => {
+        match $this {
+            Self::Cog($r) => $body,
+            Self::Zarr($r) => $body,
+            Self::Stac { reader: $r, .. } => $body,
+            Self::Mosaic($r) => $body,
+        }
+    };
+    (with_nodata $this:expr, $opts:ident, $r:ident => $body:expr) => {
+        match $this {
+            Self::Cog($r) => $body,
+            Self::Zarr($r) => $body,
+            Self::Stac {
+                reader: $r,
+                default_nodata,
+            } => {
+                if $opts.nodata_override.is_none() {
+                    $opts.nodata_override = default_nodata;
+                }
+                $body
+            }
+            Self::Mosaic($r) => $body,
+        }
+    };
+}
+
 impl DatasetReader for AnyReader {
     fn info(&self) -> DatasetInfo {
-        match self {
-            Self::Cog(r) => r.info(),
-            Self::Zarr(r) => r.info(),
-            Self::Stac { reader, .. } => reader.info(),
-            Self::Mosaic(r) => r.info(),
-        }
+        dispatch_any_reader!(self, r => r.info())
     }
 
     fn read(
@@ -275,25 +297,8 @@ impl DatasetReader for AnyReader {
         geobox: &GeoBox,
         opts: &ReadOpts,
     ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let gbox = geobox.clone();
-        let mut opts = opts.clone();
-        async move {
-            match this {
-                Self::Cog(r) => r.read(&gbox, &opts).await,
-                Self::Zarr(r) => r.read(&gbox, &opts).await,
-                Self::Stac {
-                    reader,
-                    default_nodata,
-                } => {
-                    if opts.nodata_override.is_none() {
-                        opts.nodata_override = default_nodata;
-                    }
-                    reader.read(&gbox, &opts).await
-                }
-                Self::Mosaic(r) => r.read(&gbox, &opts).await,
-            }
-        }
+        let (this, gbox, mut opts) = (self.clone(), geobox.clone(), opts.clone());
+        async move { dispatch_any_reader!(with_nodata this, opts, r => r.read(&gbox, &opts).await) }
     }
 
     fn render(
@@ -301,24 +306,9 @@ impl DatasetReader for AnyReader {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let gbox = geobox.clone();
-        let mut plan = plan.clone();
+        let (this, gbox, mut plan) = (self.clone(), geobox.clone(), plan.clone());
         async move {
-            match this {
-                Self::Cog(r) => r.render(&gbox, &plan).await,
-                Self::Zarr(r) => r.render(&gbox, &plan).await,
-                Self::Stac {
-                    reader,
-                    default_nodata,
-                } => {
-                    if plan.nodata_override.is_none() {
-                        plan.nodata_override = default_nodata;
-                    }
-                    reader.render(&gbox, &plan).await
-                }
-                Self::Mosaic(r) => r.render(&gbox, &plan).await,
-            }
+            dispatch_any_reader!(with_nodata this, plan, r => r.render(&gbox, &plan).await)
         }
     }
 
@@ -328,23 +318,9 @@ impl DatasetReader for AnyReader {
         lat: f64,
         opts: &PointOpts,
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let mut opts = opts.clone();
+        let (this, mut opts) = (self.clone(), opts.clone());
         async move {
-            match this {
-                Self::Cog(r) => r.point(lon, lat, &opts).await,
-                Self::Zarr(r) => r.point(lon, lat, &opts).await,
-                Self::Stac {
-                    reader,
-                    default_nodata,
-                } => {
-                    if opts.nodata_override.is_none() {
-                        opts.nodata_override = default_nodata;
-                    }
-                    reader.point(lon, lat, &opts).await
-                }
-                Self::Mosaic(r) => r.point(lon, lat, &opts).await,
-            }
+            dispatch_any_reader!(with_nodata this, opts, r => r.point(lon, lat, &opts).await)
         }
     }
 
@@ -352,24 +328,8 @@ impl DatasetReader for AnyReader {
         &self,
         opts: &DatasetStatsOpts,
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let mut opts = opts.clone();
-        async move {
-            match this {
-                Self::Cog(r) => r.statistics(&opts).await,
-                Self::Zarr(r) => r.statistics(&opts).await,
-                Self::Stac {
-                    reader,
-                    default_nodata,
-                } => {
-                    if opts.nodata_override.is_none() {
-                        opts.nodata_override = default_nodata;
-                    }
-                    reader.statistics(&opts).await
-                }
-                Self::Mosaic(r) => r.statistics(&opts).await,
-            }
-        }
+        let (this, mut opts) = (self.clone(), opts.clone());
+        async move { dispatch_any_reader!(with_nodata this, opts, r => r.statistics(&opts).await) }
     }
 }
 
@@ -1233,6 +1193,21 @@ impl PyMosaicReader {
 // Top-level open_* and read_batch functions
 // ---------------------------------------------------------------------------
 
+fn open_base_reader(
+    py: Python<'_>,
+    ctx: Option<&PyContext>,
+    source: ReaderSource,
+) -> PyResult<PyDatasetReader> {
+    let context = resolve_context(ctx)?;
+    let (ctx_clone, src_clone) = (context.clone(), source.clone());
+    let reader = context.run_gil_free(
+        py,
+        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
+        reopen_err,
+    )?;
+    Ok(PyDatasetReader::new_with_source(context, reader, source))
+}
+
 /// Open a Cloud Optimized GeoTIFF from a URL, local path, or Python buffer
 /// (`bytes` and full-span `memoryview(bytes)` are wrapped zero-copy; `bytearray` and sliced
 /// buffers are copied into owned `Bytes`).
@@ -1243,27 +1218,16 @@ pub fn open_cog(
     url_or_bytes: &Bound<'_, PyAny>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyCogReader>> {
-    let context = resolve_context(ctx)?;
     let source = if let Ok(uri) = url_or_bytes.extract::<String>() {
         ReaderSource::CogUri { uri }
     } else {
         // Python buffer -> MemoryByteStore (zero-copy for `bytes` and full-span `memoryview(bytes)`,
         // copied for `bytearray` and sliced buffers), honouring `ctx`'s cache capacity and GPU setting.
-        let bytes = py_buffer_to_bytes(url_or_bytes)?;
-        ReaderSource::CogMemory { bytes }
+        ReaderSource::CogMemory {
+            bytes: py_buffer_to_bytes(url_or_bytes)?,
+        }
     };
-    let ctx_clone = context.clone();
-    let src_clone = source.clone();
-    let reader = context.run_gil_free(
-        py,
-        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
-        reopen_err,
-    )?;
-    Py::new(
-        py,
-        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
-            .add_subclass(PyCogReader),
-    )
+    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyCogReader))
 }
 
 /// Open a Zarr v2/v3, Kerchunk, or Icechunk dataset.
@@ -1277,25 +1241,13 @@ pub fn open_zarr(
     sel: Option<Vec<String>>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyZarrReader>> {
-    let context = resolve_context(ctx)?;
     let source = ReaderSource::Zarr {
         url,
         variable,
         group,
         sel: sel.unwrap_or_default(),
     };
-    let ctx_clone = context.clone();
-    let src_clone = source.clone();
-    let reader = context.run_gil_free(
-        py,
-        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
-        reopen_err,
-    )?;
-    Py::new(
-        py,
-        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
-            .add_subclass(PyZarrReader),
-    )
+    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyZarrReader))
 }
 
 /// Open a STAC Item from a URL/path or Python `dict`.
@@ -1309,7 +1261,6 @@ pub fn open_stac(
     nodata: Option<f64>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyStacReader>> {
-    let context = resolve_context(ctx)?;
     let req_assets = assets.unwrap_or_default();
     let source = if let Ok(uri) = item_url_or_dict.extract::<String>() {
         ReaderSource::StacUri {
@@ -1320,26 +1271,14 @@ pub fn open_stac(
         }
     } else {
         let json_val = py_to_json(py, item_url_or_dict)?;
-        let item = Arc::new(stac_item_from_json(&json_val, "memory://stac_item.json"));
         ReaderSource::StacItem {
-            item,
+            item: Arc::new(stac_item_from_json(&json_val, "memory://stac_item.json")),
             assets: req_assets,
             expression,
             nodata,
         }
     };
-    let ctx_clone = context.clone();
-    let src_clone = source.clone();
-    let reader = context.run_gil_free(
-        py,
-        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
-        reopen_err,
-    )?;
-    Py::new(
-        py,
-        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
-            .add_subclass(PyStacReader),
-    )
+    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyStacReader))
 }
 
 /// Open a spatial scene catalog (STAC-GeoParquet, MosaicJSON, or JSON scene list).
