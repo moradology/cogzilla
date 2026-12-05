@@ -334,8 +334,8 @@ pub fn render_pmtiles_general_raster(
         grid_h,
     };
 
-    let sample_band = |b0: usize| -> Result<Vec<f32>, TilerError> {
-        let refs = super::dispatch::channel_refs(grid_tiles, n_channels, b0)?;
+    let sample_band = |band_1based: u16| -> Result<Vec<f32>, TilerError> {
+        let refs = super::dispatch::channel_refs_1based(grid_tiles, n_channels, band_1based)?;
         let src = grid_layout.band_source(&refs, opts.nodata);
         Ok(sample_general_plane(&src, layout, opts.resample, 0))
     };
@@ -351,9 +351,9 @@ pub fn render_pmtiles_general_raster(
             rescale_min,
             rescale_max,
         } => {
-            let p0 = sample_band(bands_1based[0].saturating_sub(1) as usize)?;
-            let p1 = sample_band(bands_1based[1].saturating_sub(1) as usize)?;
-            let p2 = sample_band(bands_1based[2].saturating_sub(1) as usize)?;
+            let p0 = sample_band(bands_1based[0])?;
+            let p1 = sample_band(bands_1based[1])?;
+            let p2 = sample_band(bands_1based[2])?;
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 return Ok(encode_f32_planes_raw_or_npy(
                     &[&p0, &p1, &p2],
@@ -383,7 +383,7 @@ pub fn render_pmtiles_general_raster(
             rescale,
             colormap,
         } => {
-            let p = sample_band(band_1based.saturating_sub(1) as usize)?;
+            let p = sample_band(*band_1based)?;
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 return Ok(encode_f32_planes_raw_or_npy(
                     &[&p],
@@ -406,7 +406,7 @@ pub fn render_pmtiles_general_raster(
         BandRequest::MultiBand { bands_1based } => {
             let planes: Vec<Vec<f32>> = bands_1based
                 .iter()
-                .map(|&b| sample_band(b.saturating_sub(1) as usize))
+                .map(|&b| sample_band(b))
                 .collect::<Result<_, _>>()?;
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
             Ok(encode_f32_planes_raw_or_npy(

@@ -86,6 +86,19 @@ pub(super) fn channel_refs(
         .collect())
 }
 
+pub(super) fn channel_refs_1based(
+    grid_tiles: &[Option<Arc<DecodedTile>>],
+    n_channels: usize,
+    b: u16,
+) -> Result<Vec<Option<&DecodedBand>>, TilerError> {
+    if b == 0 || (b as usize) > n_channels {
+        return Err(TilerError::BadRequest(format!(
+            "band {b} out of range (PMTiles tile has {n_channels} channels)"
+        )));
+    }
+    channel_refs(grid_tiles, n_channels, (b - 1) as usize)
+}
+
 pub(super) fn rescale_rgb_planes_to_rgba(
     planes: [&[f32]; 3],
     rescale_min: [f32; 3],
@@ -258,6 +271,66 @@ pub struct RasterDispatchParams<'a> {
     pub format: OutputFormat,
 }
 
+struct RasterSourcePrep<'a> {
+    params: &'a RasterDispatchParams<'a>,
+    cpu_render_sem: &'a tokio::sync::Semaphore,
+}
+
+impl<'a> RasterSourcePrep<'a> {
+    fn channel_refs_1based(&self, b: u16) -> Result<Vec<Option<&'a DecodedBand>>, TilerError> {
+        channel_refs_1based(self.params.grid_tiles, self.params.n_channels, b)
+    }
+
+    fn collect_refs_1based(
+        &self,
+        bands_1based: &[u16],
+    ) -> Result<Vec<Vec<Option<&'a DecodedBand>>>, TilerError> {
+        bands_1based
+            .iter()
+            .map(|&b| self.channel_refs_1based(b))
+            .collect()
+    }
+
+    fn band_sources<'b>(
+        &self,
+        ref_vecs: &'b [Vec<Option<&'b DecodedBand>>],
+    ) -> Vec<cogzilla_kernel::BandSource<'b>> {
+        ref_vecs
+            .iter()
+            .map(|r| self.params.layout.band_source(r, self.params.nodata_override))
+            .collect()
+    }
+
+    async fn run_array<const N: usize, const K: usize>(
+        &self,
+        bands_1based: [u16; K],
+        render: impl FnOnce(&[cogzilla_kernel::BandSource<'_>; K]) -> Bytes,
+    ) -> Result<Bytes, TilerError> {
+        let ref_vecs = self.collect_refs_1based(&bands_1based)?;
+        let srcs: [cogzilla_kernel::BandSource<'_>; K] = std::array::from_fn(|i| {
+            self.params
+                .layout
+                .band_source(&ref_vecs[i], self.params.nodata_override)
+        });
+        Ok(
+            run_cpu_render_with_semaphore(self.cpu_render_sem, N, self.params.resample, || {
+                render(&srcs)
+            })
+            .await,
+        )
+    }
+
+    async fn run_heavy(
+        &self,
+        bands_1based: &[u16],
+        render: impl FnOnce(&[cogzilla_kernel::BandSource<'_>]) -> Bytes,
+    ) -> Result<Bytes, TilerError> {
+        let ref_vecs = self.collect_refs_1based(bands_1based)?;
+        let srcs = self.band_sources(&ref_vecs);
+        Ok(run_heavy_cpu_render_with_semaphore(self.cpu_render_sem, || render(&srcs)).await)
+    }
+}
+
 pub async fn dispatch_raster_n<const N: usize>(
     cpu_render_sem: &tokio::sync::Semaphore,
     params: &RasterDispatchParams<'_>,
@@ -268,20 +341,12 @@ pub async fn dispatch_raster_n<const N: usize>(
         bands,
         layout,
         resample,
-        nodata_override,
         format,
+        ..
     } = *params;
     let PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h } = layout;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
-    let make_src = |b0: usize| channel_refs(grid_tiles, n_channels, b0);
-    let make_src_1based = |b: u16| -> Result<Vec<Option<&DecodedBand>>, TilerError> {
-        if b == 0 || (b as usize) > n_channels {
-            return Err(TilerError::BadRequest(format!(
-                "band {b} out of range (PMTiles tile has {n_channels} channels)"
-            )));
-        }
-        make_src((b - 1) as usize)
-    };
+    let prep = RasterSourcePrep { params, cpu_render_sem };
     let single_style = |rescale: (f32, f32), colormap| SingleBandStyle {
         rescale_min: rescale.0,
         rescale_max: rescale.1,
@@ -302,29 +367,22 @@ pub async fn dispatch_raster_n<const N: usize>(
             rescale,
             colormap,
         } => {
-            let refs = make_src(band_1based.saturating_sub(1) as usize)?;
-            let src = layout.band_source(&refs, nodata_override);
             let style = single_style(*rescale, *colormap);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_single_band::<N>(&plan, &src, &style)
+            prep.run_array::<N, 1>([*band_1based], |[src]| {
+                render_single_band::<N>(&plan, src, &style)
             })
-            .await)
+            .await
         }
         BandRequest::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            let ref_vecs: Vec<_> = bands_1based
-                .iter()
-                .map(|&b| make_src(b.saturating_sub(1) as usize))
-                .collect::<Result<_, _>>()?;
-            let srcs = std::array::from_fn(|i| layout.band_source(&ref_vecs[i], nodata_override));
             let style = rgb_style(*rescale_min, *rescale_max);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_rgb_bands::<N>(&plan, &srcs, &style)
+            prep.run_array::<N, 3>(*bands_1based, |srcs| {
+                render_rgb_bands::<N>(&plan, srcs, &style)
             })
-            .await)
+            .await
         }
         BandRequest::Spectral {
             expr,
@@ -333,62 +391,59 @@ pub async fn dispatch_raster_n<const N: usize>(
             colormap,
         } => {
             let style = single_style(*rescale, *colormap);
-            let req = expr.required_bands();
-            if !(1..=4).contains(&req) {
-                return Err(TilerError::BadRequest(format!(
+            match expr.required_bands() {
+                1 => {
+                    prep.run_array::<N, 1>([bands_1based[0]], |[src]| {
+                        render_bandmath1::<N>(&plan, src, *expr, &style)
+                    })
+                    .await
+                }
+                2 => {
+                    prep.run_array::<N, 2>([bands_1based[0], bands_1based[1]], |srcs| {
+                        render_bandmath2::<N>(&plan, srcs, *expr, &style)
+                    })
+                    .await
+                }
+                3 => {
+                    prep.run_array::<N, 3>(
+                        [bands_1based[0], bands_1based[1], bands_1based[2]],
+                        |srcs| render_bandmath3::<N>(&plan, srcs, *expr, &style),
+                    )
+                    .await
+                }
+                4 => {
+                    prep.run_array::<N, 4>(*bands_1based, |srcs| {
+                        render_bandmath4::<N>(&plan, srcs, *expr, &style)
+                    })
+                    .await
+                }
+                req => Err(TilerError::BadRequest(format!(
                     "unsupported spectral expression band count {req}"
-                )));
+                ))),
             }
-            let ref_vecs: Vec<_> = bands_1based[..req]
-                .iter()
-                .map(|&b| make_src_1based(b))
-                .collect::<Result<_, _>>()?;
-            let src = |i: usize| layout.band_source(&ref_vecs[i], nodata_override);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || match req {
-                1 => render_bandmath1::<N>(&plan, &src(0), *expr, &style),
-                2 => render_bandmath2::<N>(&plan, &[src(0), src(1)], *expr, &style),
-                3 => render_bandmath3::<N>(&plan, &[src(0), src(1), src(2)], *expr, &style),
-                4 => render_bandmath4::<N>(&plan, &[src(0), src(1), src(2), src(3)], *expr, &style),
-                _ => unreachable!(),
-            })
-            .await)
         }
         BandRequest::SarRgb {
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            let ref_vecs: Vec<_> = bands_1based
-                .iter()
-                .map(|&b| make_src(b.saturating_sub(1) as usize))
-                .collect::<Result<_, _>>()?;
-            let srcs = std::array::from_fn(|i| layout.band_source(&ref_vecs[i], nodata_override));
             let style = rgb_style(*rescale_min, *rescale_max);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_sar_rgb::<N>(&plan, &srcs, &style)
+            prep.run_array::<N, 2>(*bands_1based, |srcs| {
+                render_sar_rgb::<N>(&plan, srcs, &style)
             })
-            .await)
+            .await
         }
         BandRequest::CustomExpr {
             prog,
             rescale,
             colormap,
         } => {
-            let ref_vecs: Vec<_> = prog
-                .used_bands
-                .iter()
-                .map(|&b| make_src(b.saturating_sub(1) as usize))
-                .collect::<Result<_, _>>()?;
-            let srcs: Vec<_> = ref_vecs
-                .iter()
-                .map(|r| layout.band_source(r, nodata_override))
-                .collect();
             let style = single_style(*rescale, *colormap);
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
-                render_expr_vm::<N>(&plan, &srcs, prog, &style, ifd_dims)
+            prep.run_heavy(&prog.used_bands, |srcs| {
+                render_expr_vm::<N>(&plan, srcs, prog, &style, ifd_dims)
             })
-            .await)
+            .await
         }
         BandRequest::CustomExprRgb {
             progs,
@@ -400,21 +455,13 @@ pub async fn dispatch_raster_n<const N: usize>(
             for ch in 0..3 {
                 if progs[ch].used_bands.is_empty() {
                     if n_channels > 0 {
-                        ch_ref_vecs[ch].push(make_src(0)?);
+                        ch_ref_vecs[ch].push(channel_refs(grid_tiles, n_channels, 0)?);
                     }
                 } else {
-                    ch_ref_vecs[ch].reserve(progs[ch].used_bands.len());
-                    for &b in &progs[ch].used_bands {
-                        ch_ref_vecs[ch].push(make_src_1based(b)?);
-                    }
+                    ch_ref_vecs[ch] = prep.collect_refs_1based(&progs[ch].used_bands)?;
                 }
             }
-            let ch_srcs: [Vec<_>; 3] = std::array::from_fn(|ch| {
-                ch_ref_vecs[ch]
-                    .iter()
-                    .map(|r| layout.band_source(r, nodata_override))
-                    .collect()
-            });
+            let ch_srcs: [Vec<_>; 3] = std::array::from_fn(|ch| prep.band_sources(&ch_ref_vecs[ch]));
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
             Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 let planes: [Vec<f32>; 3] = std::array::from_fn(|ch| {
