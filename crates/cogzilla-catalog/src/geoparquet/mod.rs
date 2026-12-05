@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use cogzilla_io::{ByteStore, Bytes, CogStore};
 pub use cogzilla_parquet::is_geoparquet_path;
+pub use decode::decoded_column_to_row_values_with_dt;
 use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
 use cogzilla_proj::mercator_to_lonlat_deg;
 use crate::coverage::SampleGrid;

@@ -124,7 +124,8 @@ pub use coverage::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
-    GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,
+    GeoparquetCatalog, GeoparquetOptions, decoded_column_to_row_values_with_dt,
+    is_geoparquet_catalog_uri, is_geoparquet_path,
 };
 
 #[cfg(test)]

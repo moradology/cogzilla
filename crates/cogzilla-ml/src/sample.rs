@@ -5,17 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cogzilla_tiler::cql2::{
-    Cql2Filter, PruneDecision, RowValue, parse_rfc3339_to_utc_ns, scale_ts_to_ns,
-};
+use cogzilla_tiler::cql2::{Cql2Filter, PruneDecision, RowValue};
 use cogzilla_tiler::parquet::{
-    DecodedColumn, LeafColumn, SPECULATIVE_FOOTER_BYTES, TypedValues, decode_row_group_leaves,
-    find_bbox_cols, footer_tail_range, is_geoparquet_path, parse_footer_with_fetch,
-    parse_geo_metadata, plan_row_group_leaves,
+    DecodedColumn, SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, find_bbox_cols,
+    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
 };
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid, wkb_envelope,
+    GeoBox, PinnedTailReader, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid,
+    decoded_column_to_row_values_with_dt, wkb_envelope,
 };
 
 use crate::MlError;
@@ -371,16 +369,19 @@ async fn read_catalog_scenes<S: ByteStore>(
     query_bbox: Option<[f64; 4]>,
     cql2: Option<&Cql2Filter>,
 ) -> Result<Vec<SampleScene>, MlError> {
-    let total_size = store
-        .get_size(uri)
-        .await?
-        .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
-    let (tail_start, tail_len) = footer_tail_range(total_size, SPECULATIVE_FOOTER_BYTES);
-    let tail = store.get_range(uri, tail_start, tail_len).await?;
+    let mut tail_reader =
+        PinnedTailReader::open(store, uri, SPECULATIVE_FOOTER_BYTES, 0, None, None)
+            .await?
+            .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
+    let total_size = tail_reader.file_size;
+    let tail_clone = tail_reader.tail.clone();
     let meta = parse_footer_with_fetch(
-        &tail.bytes,
+        &tail_clone,
         total_size,
-        |offset, length| async move { Ok::<_, MlError>(store.get_range(uri, offset, length).await?.bytes) },
+        |offset, length| {
+            let reader = &mut tail_reader;
+            async move { reader.fetch_range(store, offset, length, None).await.map_err(MlError::from) }
+        },
         MlError::Parquet,
     )
     .await?;
@@ -559,7 +560,7 @@ async fn read_catalog_scenes<S: ByteStore>(
             let leaf = meta.leaves.get(*li).ok_or_else(|| {
                 MlError::InvalidArgument(format!("missing leaf metadata for column {li}"))
             })?;
-            let vals = decoded_column_to_row_values(dc, leaf)?;
+            let vals = decoded_column_to_row_values_with_dt(dc, leaf, dc.def_levels.len(), true)?;
             cql_cols.insert(prop.clone(), vals);
         }
 
@@ -721,123 +722,6 @@ async fn read_catalog_scenes<S: ByteStore>(
         }
     }
     Ok(scenes)
-}
-
-fn decoded_column_to_row_values(
-    dc: &DecodedColumn,
-    leaf: &LeafColumn,
-) -> Result<Vec<RowValue>, MlError> {
-    const NS_PER_DAY: i128 = 86_400_000_000_000;
-    let n_rows = dc.def_levels.len();
-    let mut out = Vec::new();
-    out.try_reserve_exact(n_rows).map_err(|_| {
-        MlError::InvalidArgument(format!(
-            "cannot allocate {n_rows} row values for column {:?}",
-            leaf.path.join(".")
-        ))
-    })?;
-    let mut vi = 0usize;
-    let next_val = |vi: &mut usize, len: usize| -> Result<usize, MlError> {
-        if *vi >= len {
-            return Err(MlError::InvalidArgument(format!(
-                "corrupt Parquet column {:?}: fewer non-null values than definition levels",
-                leaf.path.join(".")
-            )));
-        }
-        let idx = *vi;
-        *vi += 1;
-        Ok(idx)
-    };
-    match &dc.values {
-        TypedValues::Boolean(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    out.push(RowValue::Bool(vals[idx]));
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Int32(vals) => {
-            let is_date = leaf.is_date();
-            let is_unsigned = leaf.is_unsigned_int();
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    let raw = vals[idx];
-                    let v = if is_unsigned {
-                        i64::from(raw as u32)
-                    } else {
-                        i64::from(raw)
-                    };
-                    if is_date {
-                        out.push(RowValue::TimestampNs(i128::from(v) * NS_PER_DAY));
-                    } else {
-                        out.push(RowValue::Int(v));
-                    }
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Int64(vals) => {
-            let ts_unit = leaf.timestamp_unit();
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    let v = vals[idx];
-                    if let Some((unit, _)) = ts_unit {
-                        out.push(RowValue::TimestampNs(scale_ts_to_ns(v, unit)));
-                    } else {
-                        out.push(RowValue::Int(v));
-                    }
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Float(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    out.push(RowValue::Float(f64::from(vals[idx])));
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::Double(vals) => {
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    out.push(RowValue::Float(vals[idx]));
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-        TypedValues::ByteArray(vals) => {
-            let is_dt_col = leaf
-                .path
-                .last()
-                .is_some_and(|name| name == "datetime" || name == "timestamp");
-            for &d in &dc.def_levels {
-                if d == dc.max_def_level {
-                    let idx = next_val(&mut vi, vals.len())?;
-                    let s = String::from_utf8_lossy(&vals[idx]).into_owned();
-                    if is_dt_col && let Some((ns, _)) = parse_rfc3339_to_utc_ns(&s) {
-                        out.push(RowValue::TimestampNs(ns));
-                    } else {
-                        out.push(RowValue::Str(s));
-                    }
-                } else {
-                    out.push(RowValue::Null);
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn wgs84_bbox_to_crs(crs: &CrsModel, wgs: [f64; 4]) -> Result<[f64; 4], MlError> {

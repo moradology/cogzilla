@@ -906,19 +906,6 @@ fn format_uuid_bytes(b: &[u8]) -> String {
     )
 }
 
-fn is_unsigned_int_leaf(leaf: &LeafColumn) -> bool {
-    if matches!(
-        leaf.logical_type,
-        Some(LogicalType::Integer {
-            is_signed: false,
-            ..
-        })
-    ) {
-        return true;
-    }
-    matches!(leaf.converted_type, Some(11..=14))
-}
-
 fn decode_prop_values(
     leaf: &LeafColumn,
     dc: DecodedColumn,
@@ -953,7 +940,7 @@ fn decode_prop_values(
                 .collect())
         }
         PhysicalType::Int32 => {
-            let unsigned = is_unsigned_int_leaf(leaf);
+            let unsigned = leaf.is_unsigned_int();
             let vals = dc.into_flat_i64().map_err(map_err)?;
             Ok(vals
                 .into_iter()
@@ -965,7 +952,7 @@ fn decode_prop_values(
                 .collect())
         }
         PhysicalType::Int64 => {
-            let unsigned = is_unsigned_int_leaf(leaf);
+            let unsigned = leaf.is_unsigned_int();
             let vals = dc.into_flat_i64().map_err(map_err)?;
             Ok(vals
                 .into_iter()
