@@ -123,7 +123,7 @@ pub use self::coverage::{
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,
-    rasterize_exact_coverage,
+    rasterize_exact_coverage, rasterize_lines_and_points_into,
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_area_px,
     ring_lon_shifts, snap_near_int,
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,

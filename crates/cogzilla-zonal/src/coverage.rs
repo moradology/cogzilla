@@ -847,23 +847,6 @@ pub fn rasterize_exact_coverage(
             serial_scan(&mut cov);
         }
 
-        // LineString / MultiLineString: weight each touched cell by its segment length inside the cell (clamped to 1.0).
-        let lines_only = polygons_px.is_empty();
-        for_each_clipped_line_cell_segment(
-            lines_px,
-            c0_i,
-            r0_i,
-            win_w,
-            win_h,
-            &mut st.t_breaks,
-            |idx, _ax, _ay, _bx, _by, seg_len| {
-                if lines_only {
-                    cov[idx] += seg_len;
-                } else {
-                    cov[idx] = (cov[idx] + seg_len).min(1.0);
-                }
-            },
-        );
         // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
         // hundreds of MiB after a large 4096×4096 polygon request.
         const MAX_RETAINED_ELEMS: usize = 512 * 512;
@@ -873,10 +856,69 @@ pub fn rasterize_exact_coverage(
         if st.run_delta.capacity() > MAX_RETAINED_ELEMS {
             st.run_delta = Vec::new();
         }
-        if st.t_breaks.capacity() > 4096 {
-            st.t_breaks = Vec::new();
-        }
     });
+
+    rasterize_lines_and_points_into(
+        lines_px,
+        points_px,
+        !polygons_px.is_empty(),
+        c0,
+        r0,
+        win_w,
+        win_h,
+        &mut cov,
+    );
+
+    cov
+}
+
+/// Rasterize pixel-space polylines and points into an existing `cov` buffer over
+/// `[c0..c0+win_w) × [r0..r0+win_h)`.
+///
+/// `has_polygons` controls mixed-geometry accumulation semantics: pure lines accumulate
+/// unconstrained pixel-unit length and pure points accumulate counts, whereas when polygons are
+/// present line coverage is capped at `1.0` and points set their pixel to `1.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_lines_and_points_into(
+    lines_px: &[Vec<(f64, f64)>],
+    points_px: &[(f64, f64)],
+    has_polygons: bool,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    cov: &mut [f64],
+) {
+    if win_w == 0 || win_h == 0 || cov.len() < win_w * win_h {
+        return;
+    }
+    let c0_i = c0 as i64;
+    let r0_i = r0 as i64;
+
+    if !lines_px.is_empty() {
+        ZONAL_SCRATCH.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let lines_only = !has_polygons;
+            for_each_clipped_line_cell_segment(
+                lines_px,
+                c0_i,
+                r0_i,
+                win_w,
+                win_h,
+                &mut st.t_breaks,
+                |idx, _ax, _ay, _bx, _by, seg_len| {
+                    if lines_only {
+                        cov[idx] += seg_len;
+                    } else {
+                        cov[idx] = (cov[idx] + seg_len).min(1.0);
+                    }
+                },
+            );
+            if st.t_breaks.capacity() > 4096 {
+                st.t_breaks = Vec::new();
+            }
+        });
+    }
 
     // Point / MultiPoint: weight 1.0 per point at its containing pixel.
     // A point lying directly on the right (`px == c0 + win_w`) or bottom (`py == r0 + win_h`)
@@ -899,15 +941,13 @@ pub fn rasterize_exact_coverage(
             let c = (px.floor() as i64).clamp(c0_i, c0_i + win_w as i64 - 1);
             let r = (py.floor() as i64).clamp(r0_i, r0_i + win_h as i64 - 1);
             let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-            if polygons_px.is_empty() && lines_px.is_empty() {
+            if !has_polygons && lines_px.is_empty() {
                 cov[idx] += 1.0;
             } else {
                 cov[idx] = 1.0;
             }
         }
     }
-
-    cov
 }
 
 /// Split each polyline segment against integer grid lines inside `[c0..c0+win_w) × [r0..r0+win_h)`

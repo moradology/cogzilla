@@ -25,7 +25,8 @@ fn current_pid() -> u32 {
 }
 
 /// Process-owned `'static` singleton that replaces itself lazily after `fork()`.
-pub(crate) struct ForkSafeStatic<T> {
+#[allow(missing_debug_implementations)]
+pub struct ForkSafeStatic<T> {
     active: AtomicPtr<PidEntry<T>>,
     _marker: PhantomData<T>,
 }
@@ -38,7 +39,8 @@ unsafe impl<T: Send + Sync> Sync for ForkSafeStatic<T> {}
 unsafe impl<T: Send + Sync> Send for ForkSafeStatic<T> {}
 
 impl<T: Send + Sync> ForkSafeStatic<T> {
-    pub(crate) const fn new() -> Self {
+    #[allow(clippy::new_without_default)] // `const`, for statics.
+    pub const fn new() -> Self {
         Self {
             active: AtomicPtr::new(std::ptr::null_mut()),
             _marker: PhantomData,
@@ -47,7 +49,7 @@ impl<T: Send + Sync> ForkSafeStatic<T> {
 
     /// Return the current process's `&'static T`, initializing a fresh instance if uninitialized
     /// or if the owning PID changed across `fork()`.
-    pub(crate) fn get_or_init(&'static self, mut init: impl FnMut() -> T) -> &'static T {
+    pub fn get_or_init(&'static self, mut init: impl FnMut() -> T) -> &'static T {
         let pid = current_pid();
         loop {
             let ptr = self.active.load(Ordering::Acquire);

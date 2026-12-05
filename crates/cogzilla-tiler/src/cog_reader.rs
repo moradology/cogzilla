@@ -2761,7 +2761,7 @@ mod tests {
         }
         for (gpu, expected) in cases {
             let mut c = TilerContext::new(store.clone(), 1024 * 1024);
-            c.gpu = gpu.clone();
+            c.gpu = gpu.clone().into();
             let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
             // A declined render counts its policy decline once, even when the bulk path's
             // prepare step declined before the CPU fallback.

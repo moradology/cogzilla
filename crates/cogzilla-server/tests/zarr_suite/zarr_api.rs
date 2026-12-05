@@ -57,7 +57,7 @@ fn gpu_always_engine() -> Arc<TileEngine> {
 
 fn cpu_only_engine() -> Arc<TileEngine> {
     let mut eng = TileEngine::new(64 * 1024 * 1024);
-    eng.gpu = None;
+    eng.gpu = cogzilla_tiler::GpuSlot::none();
     Arc::new(eng)
 }
 

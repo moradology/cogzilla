@@ -240,6 +240,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let band0 = elev.band_1based.saturating_sub(1);
+        // Read the GPU slot once: it may fill mid-request, and the branches below must agree.
+        let gpu = self.gpu.get();
 
         let mut math_read = match elev.math {
             Some(prog) => Some(
@@ -251,7 +253,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         band_1based: elev.band_1based,
                         math: Some(prog),
                         unscale: req.unscale,
-                        defer_math: self.gpu.is_some(),
+                        defer_math: gpu.is_some(),
                     },
                 ))
                 .await?,
@@ -262,7 +264,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(prog) = elev.math
             && let Some(read) = math_read.as_mut()
         {
-            if let Some(gpu) = self.gpu.as_ref() {
+            if let Some(gpu) = gpu {
                 let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
                 let srcs: Vec<BandSource<'_>> = prog
                     .used_bands
@@ -334,7 +336,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             read.compute_math(cog, prog, req.unscale);
         }
 
-        let mut gpu_decision = if elev.math.is_some() && self.gpu.is_some() {
+        let mut gpu_decision = if elev.math.is_some() && gpu.is_some() {
             GpuDecision::Declined
         } else {
             GpuDecision::NotAttempted
@@ -370,7 +372,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
 
         if elev.math.is_none()
-            && let Some(gpu) = self.gpu.as_ref()
+            && let Some(gpu) = gpu
         {
             let source_id = Some(crate::gpu_types::CogBandSourceId {
                 cog_id: cog.id,

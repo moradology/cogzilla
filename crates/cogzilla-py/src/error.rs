@@ -86,7 +86,6 @@ fn is_out_of_bounds_message(msg: &str) -> bool {
 fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
     match kind {
         ErrorKind::OutOfBounds => OutOfBoundsError::new_err(msg),
-        ErrorKind::NotFound if is_out_of_bounds_message(&msg) => OutOfBoundsError::new_err(msg),
         ErrorKind::NotFound => NotFoundError::new_err(msg),
         ErrorKind::InvalidInput => BadRequestError::new_err(msg),
         ErrorKind::Unsupported => UnsupportedError::new_err(msg),
@@ -108,6 +107,9 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         }
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),
+        TilerError::NotFound(msg) if is_out_of_bounds_message(msg) => {
+            OutOfBoundsError::new_err(msg.clone())
+        }
         TilerError::NotFound(msg)
         | TilerError::BadRequest(msg)
         | TilerError::NotImplemented(msg)
@@ -120,6 +122,9 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
 
 fn zarr_err_ref(err: &ZarrError) -> PyErr {
     match err {
+        ZarrError::NotFound { key } if is_out_of_bounds_message(key) => {
+            OutOfBoundsError::new_err(err.to_string())
+        }
         ZarrError::NotAZarrStore { .. } | ZarrError::IrregularGrid { .. } => {
             CogzillaError::new_err(err.to_string())
         }
@@ -223,7 +228,7 @@ mod tests {
             // InvalidUri -> BadRequestError, Transport -> IoError (CogzillaError)
             let io_404 = io_err(EngineIoError::HttpStatus {
                 status: 404,
-                url: "https://example.com/a.tif".to_string(),
+                url: "https://example.com/outside/a.tif".to_string(),
             });
             assert!(io_404.is_instance_of::<NotFoundError>(py));
             assert!(io_404.is_instance_of::<CogzillaError>(py));
@@ -406,7 +411,7 @@ mod tests {
                     path: "/subgroup".to_string(),
                 },
                 ZarrError::VariableNotFound {
-                    requested: "sst".to_string(),
+                    requested: "outside_temperature".to_string(),
                     available: vec!["temp".to_string()],
                 },
                 ZarrError::MissingChunk {

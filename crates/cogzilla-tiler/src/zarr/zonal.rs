@@ -115,6 +115,21 @@ impl PreparedZarrZone {
         if mask.is_empty() {
             return Ok(None);
         }
+        if !mask.polygons.is_empty()
+            && let ZarrGrid::Curvilinear2D(curv) = &geo.grid
+        {
+            return crate::zarr::zonal_curvilinear::prepare_curvilinear_into_lease(
+                var_meta,
+                dims,
+                geo,
+                curv,
+                mask,
+                empty_if_outside,
+                working_mem,
+                work_lease,
+                base_retained_bytes,
+            );
+        }
         let ifd_w = var_meta.shape[dims.x_axis] as usize;
         let ifd_h = var_meta.shape[dims.y_axis] as usize;
 
@@ -772,7 +787,7 @@ fn collect_rectilinear_edge_breaks(
 /// On `Rectilinear1D` grids with unevenly spaced axes, splits each CRS segment directly at every
 /// rectilinear cell-edge crossing before mapping to pixel space so pixel-space chords never cut
 /// across the wrong cells.
-fn project_line_lonlat_to_pixel_for_zarr(
+pub(crate) fn project_line_lonlat_to_pixel_for_zarr(
     line: &[(f64, f64)],
     geo: &ZarrGeo,
     lon_shift_deg: f64,
@@ -1628,5 +1643,369 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         .unwrap();
         assert!((ok["b1"]["mean"].as_f64().unwrap() - 7.0).abs() < 1e-4);
         assert_eq!(budget_64m.snapshot().live_bytes, 0);
+    }
+
+    fn build_issue_1879_curvilinear_fixture() -> cogzilla_zarr::MemoryStore {
+        use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+
+        let mut lon_bytes = Vec::with_capacity(16 * 8);
+        let mut lat_bytes = Vec::with_capacity(16 * 8);
+        let mut elev_bytes = Vec::with_capacity(16 * 2);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let lon = -1.5 + x as f64 + 0.04 * y as f64;
+                let lat = 1.5 - y as f64 + 0.03 * x as f64;
+                let elev = (1 + 4 * y + x) as u16;
+                lon_bytes.extend_from_slice(&lon.to_le_bytes());
+                lat_bytes.extend_from_slice(&lat.to_le_bytes());
+                elev_bytes.extend_from_slice(&elev.to_le_bytes());
+            }
+        }
+        ZarrFixtureBuilder::v3()
+            .array_meta(
+                "lon",
+                &[4, 4],
+                &[4, 4],
+                "float64",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({ "standard_name": "longitude", "units": "degrees_east" }),
+            )
+            .chunk("lon", &[0, 0], lon_bytes)
+            .array_meta(
+                "lat",
+                &[4, 4],
+                &[4, 4],
+                "float64",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({ "standard_name": "latitude", "units": "degrees_north" }),
+            )
+            .chunk("lat", &[0, 0], lat_bytes)
+            .array_meta(
+                "elev",
+                &[4, 4],
+                &[4, 4],
+                "uint16",
+                &["y", "x"],
+                serde_json::json!(0),
+                serde_json::json!({ "coordinates": "lat lon" }),
+            )
+            .chunk("elev", &[0, 0], elev_bytes)
+            .build_memory()
+    }
+
+    #[tokio::test]
+    async fn curvilinear_zonal_enclosing_partial_and_disjoint_1879() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_zarr::{ZarrHierarchy, resolve_geo, select_variable};
+        use crate::context::TilerContext;
+
+        let store = build_issue_1879_curvilinear_fixture();
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+        let caps = ZarrCaps::from_env();
+        let sel_var = select_variable(&h, None, Some("elev")).unwrap();
+        let geo = resolve_geo(&store, &g, sel_var.meta).await.unwrap();
+        assert_eq!(geo.grid_type_label(), "curvilinear");
+
+        let ctx = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024);
+        let opts = StatsOptions::default();
+        let single = [("b1".to_string(), ZarrBandSelection::Single(Vec::new()))];
+
+        let run_stats = |gj: serde_json::Value, area_weighted: bool, empty_if_outside: bool| {
+            let ctx = &ctx;
+            let store = &store;
+            let sel_var = &sel_var;
+            let geo = &geo;
+            let opts = &opts;
+            let caps = &caps;
+            let single = &single;
+            async move {
+                let (mask, _) = PolygonMask::from_geojson_in_crs(&gj, None).unwrap();
+                let req = ZarrMaskStatsRequest {
+                    gpu_backend: None,
+                    stats: None,
+                    geo,
+                    mask: &mask,
+                    area_weighted,
+                    unscale: false,
+                    nodata: None,
+                    opts,
+                    empty_if_outside,
+                    temporal_gpu: None,
+                };
+                compute_zarr_mask_stats_bands_with_ctx(
+                    ZarrVarCtx::new(store, &ctx.zarr_caches, sel_var),
+                    &req,
+                    caps,
+                    single,
+                    None,
+                )
+                .await
+            }
+        };
+
+        // 1. Enclosing polygons (a = 2.5 deg, a = 8.0 deg, and wide [-66.75, 111.25] x [-4, 4]
+        // spanning lon=0 without sampling it) all yield valid_pixels=16, mean=8.5, sum=136.
+        for (label, poly) in [
+            (
+                "a=2.5",
+                serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5], [-2.5, -2.5]]]
+                }),
+            ),
+            (
+                "a=8.0",
+                serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[-8.0, -8.0], [8.0, -8.0], [8.0, 8.0], [-8.0, 8.0], [-8.0, -8.0]]]
+                }),
+            ),
+            (
+                "wide_lon_span",
+                serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[-66.75, -4.0], [111.25, -4.0], [111.25, 4.0], [-66.75, 4.0], [-66.75, -4.0]]]
+                }),
+            ),
+        ] {
+            let st = run_stats(poly.clone(), false, true).await.unwrap();
+            let b1 = &st["b1"];
+            assert!(
+                (b1["valid_pixels"].as_f64().unwrap() - 16.0).abs() < 1e-6,
+                "{label}: expected valid_pixels=16, got {}",
+                b1["valid_pixels"]
+            );
+            assert!(
+                (b1["count"].as_f64().unwrap() - 16.0).abs() < 1e-6,
+                "{label}: expected count=16, got {}",
+                b1["count"]
+            );
+            assert!(
+                (b1["sum"].as_f64().unwrap() - 136.0).abs() < 1e-6,
+                "{label}: expected sum=136, got {}",
+                b1["sum"]
+            );
+            assert!(
+                (b1["mean"].as_f64().unwrap() - 8.5).abs() < 1e-6,
+                "{label}: expected mean=8.5, got {}",
+                b1["mean"]
+            );
+            assert!(
+                (b1["valid_percent"].as_f64().unwrap() - 100.0).abs() < 1e-4,
+                "{label}: expected valid_percent=100, got {}",
+                b1["valid_percent"]
+            );
+
+            // area_weighted=true must preserve identical pixel count.
+            let st_aw = run_stats(poly, true, true).await.unwrap();
+            assert!((st_aw["b1"]["count"].as_f64().unwrap() - 16.0).abs() < 1e-6);
+        }
+
+        // 2. Partial overlap where ALL 4 query vertices are outside the swath's inversion domain:
+        // pixel-space rectangle [-3, 1.25] x [-3, 7] mapped through the fixture's analytic affine map.
+        let map_px = |c: f64, r: f64| -> [f64; 2] {
+            let u = c - 0.5;
+            let v = r - 0.5;
+            [-1.5 + u + 0.04 * v, 1.5 - v + 0.03 * u]
+        };
+        let partial_ring = vec![
+            map_px(-3.0, -3.0),
+            map_px(1.25, -3.0),
+            map_px(1.25, 7.0),
+            map_px(-3.0, 7.0),
+            map_px(-3.0, -3.0),
+        ];
+        // Confirm all 4 vertices fail Newton inversion (the exact failure mode from #1879).
+        for pt in &partial_ring[..4] {
+            assert!(
+                geo.lonlat_to_pixel(pt[0], pt[1]).is_none(),
+                "expected vertex {pt:?} outside curvilinear inversion domain"
+            );
+        }
+        let partial_gj = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [partial_ring]
+        });
+        let (partial_mask, _) = PolygonMask::from_geojson_in_crs(&partial_gj, None).unwrap();
+        let zone = PreparedZarrZone::prepare(sel_var.meta, &sel_var.dims, &geo, &partial_mask, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((zone.c0, zone.r0, zone.win_w, zone.win_h), (0, 0, 2, 4));
+        for row in 0..4 {
+            assert!(
+                (zone.cov[row * 2] - 1.0).abs() < 1e-9,
+                "row {row} col 0 expected 1.0, got {}",
+                zone.cov[row * 2]
+            );
+            assert!(
+                (zone.cov[row * 2 + 1] - 0.25).abs() < 1e-9,
+                "row {row} col 1 expected 0.25, got {}",
+                zone.cov[row * 2 + 1]
+            );
+        }
+        let st_partial = run_stats(partial_gj, false, true).await.unwrap();
+        assert!((st_partial["b1"]["count"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        assert!((st_partial["b1"]["sum"].as_f64().unwrap() - 36.0).abs() < 1e-6);
+        assert!((st_partial["b1"]["mean"].as_f64().unwrap() - 7.2).abs() < 1e-6);
+
+        // 3. Disjoint polygon yields 0 valid samples (empty_if_outside=true) and OutOfBounds (false).
+        let disjoint_gj = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[50.0, 50.0], [60.0, 50.0], [60.0, 60.0], [50.0, 60.0], [50.0, 50.0]]]
+        });
+        let st_disjoint = run_stats(disjoint_gj.clone(), false, true).await.unwrap();
+        assert_eq!(st_disjoint["b1"]["valid_pixels"].as_f64().unwrap(), 0.0);
+        assert!(st_disjoint["b1"]["mean"].is_null());
+        let err_disjoint = run_stats(disjoint_gj, false, false).await.unwrap_err();
+        assert!(matches!(err_disjoint, ZarrError::OutOfBounds { .. }));
+    }
+
+    #[test]
+    fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
+        use std::sync::Arc;
+        use cogzilla_zarr::CurvilinearGrid2D;
+
+        // 4x4 curvilinear grid in 0..360 domain straddling 359.5..362.5 (i.e. -0.5..2.5 deg)
+        let mut xs = Vec::with_capacity(16);
+        let mut ys = Vec::with_capacity(16);
+        for r in 0..4usize {
+            for c in 0..4usize {
+                xs.push(359.5 + c as f64);
+                ys.push(1.5 - r as f64);
+            }
+        }
+        let curv = Arc::new(CurvilinearGrid2D::new("x", "y", 4, 4, xs, ys, true).unwrap());
+        let geo = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Curvilinear2D(curv),
+            4,
+            4,
+            [359.0, -2.0, 363.0, 2.0],
+        );
+        let meta = ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2,
+                "shape": [4, 4],
+                "chunks": [4, 4],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }),
+            Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
+        )
+        .unwrap();
+        let dims = ArrangedDims {
+            rank: 2,
+            x_axis: 1,
+            y_axis: 0,
+            x_name: Some("x".to_string()),
+            y_name: Some("y".to_string()),
+            non_spatial: Vec::new(),
+        };
+
+        // 1. Hole enclosing the entire swath -> empty (Ok(None) / OutOfBounds).
+        let holed_all = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0]],
+                [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]]
+            ]
+        });
+        let (mask_holed, _) = PolygonMask::from_geojson_in_crs(&holed_all, None).unwrap();
+        assert!(PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_holed, true).unwrap().is_none());
+        assert!(matches!(
+            PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_holed, false),
+            Err(ZarrError::OutOfBounds { .. })
+        ));
+
+        // 2. Duplicate overlapping quarter-cell parts on cell (0,0) ([-1.0, 0.0] x [1.0, 2.0]):
+        // true union must be 0.25, not 0.5.
+        let q = [[-1.0, 1.5], [-0.5, 1.5], [-0.5, 2.0], [-1.0, 2.0], [-1.0, 1.5]];
+        let dup_mp = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [[q], [q]]
+        });
+        let (mask_dup, _) = PolygonMask::from_geojson_in_crs(&dup_mp, None).unwrap();
+        let z_dup = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_dup, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((z_dup.c0, z_dup.r0, z_dup.win_w, z_dup.win_h), (0, 0, 1, 1));
+        assert!((z_dup.cov[0] - 0.25).abs() < 1e-9, "expected union 0.25, got {}", z_dup.cov[0]);
+
+        // 3. Exterior covering cell (1,0) ([0, 1] x [1, 2]) with a 0.5x0.5 hole AND an island
+        // covering 0.25x0.25 inside that hole -> 1.0 - 0.25 + 0.0625 = 0.8125.
+        let island_mp = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [
+                    [[0.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0], [0.0, 1.0]],
+                    [[0.25, 1.25], [0.75, 1.25], [0.75, 1.75], [0.25, 1.75], [0.25, 1.25]]
+                ],
+                [
+                    [[0.375, 1.375], [0.625, 1.375], [0.625, 1.625], [0.375, 1.625], [0.375, 1.375]]
+                ]
+            ]
+        });
+        let (mask_island, _) = PolygonMask::from_geojson_in_crs(&island_mp, None).unwrap();
+        let z_island = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_island, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((z_island.c0, z_island.r0, z_island.win_w, z_island.win_h), (1, 0, 1, 1));
+        assert!(
+            (z_island.cov[0] - 0.8125).abs() < 1e-9,
+            "expected 0.8125, got {}",
+            z_island.cov[0]
+        );
+
+        // 4. Crossing sloped edges in x-slab union on cell (1,0) ([0, 1] x [1, 2]):
+        // two triangles of area 0.5 intersecting in a triangle of area 0.25 -> exact union 0.75.
+        let sloped_mp = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[0.0, 1.0], [1.0, 1.0], [0.0, 2.0], [0.0, 1.0]]],
+                [[[0.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 1.0]]]
+            ]
+        });
+        let (mask_sloped, _) = PolygonMask::from_geojson_in_crs(&sloped_mp, None).unwrap();
+        let z_sloped = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_sloped, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((z_sloped.c0, z_sloped.r0, z_sloped.win_w, z_sloped.win_h), (1, 0, 1, 1));
+        assert!(
+            (z_sloped.cov[0] - 0.75).abs() < 1e-9,
+            "expected sloped union 0.75, got {}",
+            z_sloped.cov[0]
+        );
+
+        // 5. Disjoint polygon + two repeated in-bounds points preserves pure-point count (2.0).
+        let mixed_gc = serde_json::json!({
+            "type": "GeometryCollection",
+            "geometries": [
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[50.0, 50.0], [55.0, 50.0], [55.0, 55.0], [50.0, 55.0], [50.0, 50.0]]]
+                },
+                {
+                    "type": "Point",
+                    "coordinates": [0.5, 1.5]
+                },
+                {
+                    "type": "Point",
+                    "coordinates": [0.5, 1.5]
+                }
+            ]
+        });
+        let (mask_mixed, _) = PolygonMask::from_geojson_in_crs(&mixed_gc, None).unwrap();
+        let z_mixed = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask_mixed, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((z_mixed.c0, z_mixed.r0, z_mixed.win_w, z_mixed.win_h), (1, 0, 1, 1));
+        assert!((z_mixed.cov[0] - 2.0).abs() < 1e-9);
+        assert!(matches!(z_mixed.geom, PreparedZonalGeom::Point));
     }
 }

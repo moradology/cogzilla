@@ -1633,12 +1633,16 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
 
     let gpu_store = MemoryByteStore::new();
     gpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
-    let gpu_ctx = TilerContext::new_with_gpu(gpu_store, 4 * 1024 * 1024, Some(Arc::clone(&gpu.gpu)));
+    let gpu_ctx = TilerContext::new_with_gpu(
+        gpu_store,
+        4 * 1024 * 1024,
+        crate::gpu::GpuSlot::ready(Arc::clone(&gpu.gpu)),
+    );
     let gpu_cog = gpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
 
     let cpu_store = MemoryByteStore::new();
     cpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes);
-    let cpu_ctx = TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, None);
+    let cpu_ctx = TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, crate::gpu::GpuSlot::none());
     let cpu_cog = cpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
 
     let ortho = OrthoOptions::default();

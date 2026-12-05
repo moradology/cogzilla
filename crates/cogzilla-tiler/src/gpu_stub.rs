@@ -69,10 +69,91 @@ pub struct GpuBackend {
     pub(crate) multi_slab_cache: StubSlabCache,
 }
 
+/// Longest a caller that needs a GPU answer now waits for initialization (unused without GPU).
+pub const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// CPU-only stub for the GPU backend slot: always empty, so GPU branches compile away.
+#[derive(Clone, Debug, Default)]
+pub struct GpuSlot;
+
+impl GpuSlot {
+    #[inline(always)]
+    pub fn none() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub fn ready(_backend: Arc<GpuBackend>) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<&Arc<GpuBackend>> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn as_deref(&self) -> Option<&GpuBackend> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn cloned(&self) -> Option<Arc<GpuBackend>> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn is_some(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn is_none(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    pub fn is_pending(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn wait(&self, _timeout: std::time::Duration) -> Option<&Arc<GpuBackend>> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn wait_unless_stalled(&self, _stall: std::time::Duration) -> Option<&Arc<GpuBackend>> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> Option<&mut Arc<GpuBackend>> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn take(&mut self) -> Option<Arc<GpuBackend>> {
+        None
+    }
+}
+
+impl From<Option<Arc<GpuBackend>>> for GpuSlot {
+    #[inline(always)]
+    fn from(_backend: Option<Arc<GpuBackend>>) -> Self {
+        Self
+    }
+}
+
 impl GpuBackend {
     #[inline(always)]
     pub fn try_init(_slab_cache_bytes: usize) -> Option<Arc<Self>> {
         None
+    }
+
+    #[inline(always)]
+    pub fn init_in_background(_slab_cache_bytes: usize) -> GpuSlot {
+        GpuSlot
     }
 
     #[inline(always)]

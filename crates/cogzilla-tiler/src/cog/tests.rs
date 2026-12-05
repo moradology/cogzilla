@@ -431,16 +431,11 @@ fn make_gpu_forced_ctx(
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     let ctx = {
         let mut ctx = ctx;
+        ctx.force_gpu_always();
         if ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
             panic!(
                 "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
             );
-        }
-        if let Some(gpu_arc) = ctx.gpu.take()
-            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
-        {
-            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-            ctx.gpu = Some(Arc::new(backend));
         }
         ctx
     };
@@ -455,7 +450,7 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
 
     let gpu_ctx = make_gpu_forced_ctx(store.clone(), 16 * 1024 * 1024);
     let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
-    cpu_ctx.gpu = None;
+    cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
     let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
     let cases = [
@@ -632,7 +627,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     store.insert("mem://miniswhite_u16.tif", tif_bytes);
     let cog = Arc::new(OpenedCog::from_index(127_416, "mem://miniswhite_u16.tif", index));
     let mut cpu_ctx = TilerContext::new(store.clone(), 8 * 1024 * 1024);
-    cpu_ctx.gpu = None;
+    cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
     let style = crate::plan::RenderStyle::SingleBand {
         band_1based: 1,
@@ -828,7 +823,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     store.insert("mem://miniswhite_u8.tif", tif_bytes);
     let cog = Arc::new(OpenedCog::from_index(127_408, "mem://miniswhite_u8.tif", index));
     let mut cpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
-    cpu_ctx.gpu = None;
+    cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
     let style = crate::plan::RenderStyle::SingleBand {
         band_1based: 1,
@@ -991,7 +986,7 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
         store.insert(&url, tif);
         let cog = Arc::new(OpenedCog::from_index(1185, &url, index));
         let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
-        ctx.gpu = None;
+        ctx.gpu = crate::gpu::GpuSlot::none();
 
         let npy = crate::bbox::render_crs_bbox_style_with_ortho(
             &ctx,
@@ -1032,7 +1027,7 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
     store.insert("mem://multipage_ovr.tif", tif_ovr);
     let cog = Arc::new(OpenedCog::from_index(1186, "mem://multipage_ovr.tif", index_ovr));
     let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
-    ctx.gpu = None;
+    ctx.gpu = crate::gpu::GpuSlot::none();
 
     let npy = crate::bbox::render_crs_bbox_style_with_ortho(
         &ctx,
@@ -1329,7 +1324,7 @@ async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
     let cog = Arc::new(OpenedCog::from_index(1546, "mem://expr_vm_gate.tif", index));
 
     let mut engine = TilerContext::new(store, 8 * 1024 * 1024).with_cpu_render_permits(1);
-    engine.gpu = None;
+    engine.gpu = crate::gpu::GpuSlot::none();
     let engine = Arc::new(engine);
 
     let held = Arc::clone(engine.cpu_render_semaphore())
