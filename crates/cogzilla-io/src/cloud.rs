@@ -419,9 +419,9 @@ pub async fn exchange_gcs_service_account_token(
 /// recover quickly without hammering metadata endpoints in a tight burst loop.
 const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
 
-enum CachedToken {
-    Token(String, Instant),
-    /// Negative-cache failed metadata/SA probes so non-cloud hosts don't serialize
+enum CachedExpiring<T> {
+    Value(T),
+    /// Negative-cache failed metadata/SA/IMDS probes so non-cloud hosts don't serialize
     /// every public range request behind a metadata timeout.
     Unavailable {
         retry_after: Instant,
@@ -434,75 +434,116 @@ enum TokenResolution {
     Anonymous(Option<CredentialError>),
 }
 
-#[derive(Default)]
-struct SingleflightTokenCache {
-    cached: Mutex<Option<CachedToken>>,
+/// Generic singleflight expiring credential/token cache with negative-cache backoff.
+pub(crate) struct SingleflightExpiringCache<T> {
+    cached: Mutex<Option<CachedExpiring<T>>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
-impl SingleflightTokenCache {
-    fn last_error(&self) -> Option<CredentialError> {
+impl<T> Default for SingleflightExpiringCache<T> {
+    fn default() -> Self {
+        Self {
+            cached: Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl<T: Clone> SingleflightExpiringCache<T> {
+    pub(crate) fn last_error(&self) -> Option<CredentialError> {
         let lock = self.cached.lock();
         match lock.as_ref() {
-            Some(CachedToken::Unavailable { last_error, .. }) => last_error.clone(),
+            Some(CachedExpiring::Unavailable { last_error, .. }) => last_error.clone(),
             _ => None,
         }
     }
 
-    fn check_cached(&self) -> Option<TokenResolution> {
+    #[cfg(test)]
+    pub(crate) fn set_unavailable(&self, retry_after: Instant, last_error: Option<CredentialError>) {
+        *self.cached.lock() = Some(CachedExpiring::Unavailable {
+            retry_after,
+            last_error,
+        });
+    }
+
+    fn check_cached(&self, is_fresh: &impl Fn(&T) -> bool) -> Option<Result<T, Option<CredentialError>>> {
         let lock = self.cached.lock();
         match lock.as_ref() {
-            Some(CachedToken::Token(tok, exp))
-                if Instant::now() + Duration::from_secs(60) < *exp =>
-            {
-                Some(TokenResolution::Token(tok.clone()))
-            }
-            Some(CachedToken::Unavailable {
+            Some(CachedExpiring::Value(val)) if is_fresh(val) => Some(Ok(val.clone())),
+            Some(CachedExpiring::Unavailable {
                 retry_after,
                 last_error,
-            }) if Instant::now() < *retry_after => {
-                Some(TokenResolution::Anonymous(last_error.clone()))
-            }
+            }) if Instant::now() < *retry_after => Some(Err(last_error.clone())),
             _ => None,
         }
     }
 
-    async fn get_or_refresh<F, Fut>(&self, provider_label: &str, fetch: F) -> TokenResolution
+    pub(crate) async fn get_or_refresh<F, Fut>(
+        &self,
+        provider_label: &str,
+        is_fresh: impl Fn(&T) -> bool,
+        fetch: F,
+    ) -> Result<T, Option<CredentialError>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>, CredentialError>>,
+    {
+        if let Some(hit) = self.check_cached(&is_fresh) {
+            return hit;
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.check_cached(&is_fresh) {
+            return hit;
+        }
+        match fetch().await {
+            Ok(Some(val)) => {
+                *self.cached.lock() = Some(CachedExpiring::Value(val.clone()));
+                Ok(val)
+            }
+            Ok(None) => {
+                *self.cached.lock() = Some(CachedExpiring::Unavailable {
+                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                    last_error: None,
+                });
+                Err(None)
+            }
+            Err(err) => {
+                eprintln!(
+                    "cogzilla-io: warning: {provider_label} lookup failed ({err}); backing off for {}s",
+                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+                );
+                *self.cached.lock() = Some(CachedExpiring::Unavailable {
+                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                    last_error: Some(err.clone()),
+                });
+                Err(Some(err))
+            }
+        }
+    }
+}
+
+type SingleflightTokenCache = SingleflightExpiringCache<(String, Instant)>;
+
+impl SingleflightTokenCache {
+    async fn get_or_refresh_ttl<F, Fut>(&self, provider_label: &str, fetch: F) -> TokenResolution
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<(String, u64)>, CredentialError>>,
     {
-        if let Some(hit) = self.check_cached() {
-            return hit;
-        }
-        let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(hit) = self.check_cached() {
-            return hit;
-        }
-        match fetch().await {
-            Ok(Some((tok, ttl))) => {
-                let exp = Instant::now() + Duration::from_secs(ttl);
-                *self.cached.lock() = Some(CachedToken::Token(tok.clone(), exp));
-                TokenResolution::Token(tok)
-            }
-            Ok(None) => {
-                *self.cached.lock() = Some(CachedToken::Unavailable {
-                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    last_error: None,
-                });
-                TokenResolution::Anonymous(None)
-            }
-            Err(err) => {
-                eprintln!(
-                    "cogzilla-io: warning: {provider_label} token lookup failed ({err}); backing off for {}s",
-                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-                );
-                *self.cached.lock() = Some(CachedToken::Unavailable {
-                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    last_error: Some(err.clone()),
-                });
-                TokenResolution::Anonymous(Some(err))
-            }
+        match self
+            .get_or_refresh(
+                provider_label,
+                |(_, exp)| Instant::now() + Duration::from_secs(60) < *exp,
+                || async {
+                    Ok(fetch()
+                        .await?
+                        .map(|(tok, ttl)| (tok, Instant::now() + Duration::from_secs(ttl))))
+                },
+            )
+            .await
+        {
+            Ok((tok, _)) => TokenResolution::Token(tok),
+            Err(err) => TokenResolution::Anonymous(err),
         }
     }
 }
@@ -566,7 +607,7 @@ impl GcsTokenCache {
             }
         }
         self.0
-            .get_or_refresh("GCS bearer", || async {
+            .get_or_refresh_ttl("GCS bearer token", || async {
                 let mut last_error: Option<CredentialError> = None;
 
                 // 1. GOOGLE_APPLICATION_CREDENTIALS service-account JSON key exchange
@@ -743,7 +784,7 @@ impl AzureTokenCache {
             return TokenResolution::Anonymous(None);
         }
         self.0
-            .get_or_refresh("Azure Managed Identity", || async {
+            .get_or_refresh_ttl("Azure Managed Identity token", || async {
                 let client_id = std::env::var("AZURE_CLIENT_ID").ok();
                 if let (Ok(ep), Ok(hdr)) = (
                     std::env::var("IDENTITY_ENDPOINT"),
@@ -1343,6 +1384,103 @@ pub(crate) async fn fetch_gcs_range_with_meta(
     fetch_gcs_inner_with_header(ctx, bucket, key, Some((start, end)), None, None, validator).await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_cloud_get<F>(
+    client: &reqwest::Client,
+    url: &str,
+    redacted_url: &str,
+    range: Option<(u64, u64)>,
+    range_hdr_override: Option<&str>,
+    max_bytes: Option<usize>,
+    validator: Option<&crate::error::RemoteValidator>,
+    max_retries: u32,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+    fallback_error: Option<CredentialError>,
+    sign: F,
+) -> Result<crate::error::RangeResponse, IoError>
+where
+    F: Fn(reqwest::RequestBuilder, Option<&str>, Option<&str>) -> Result<reqwest::RequestBuilder, IoError>,
+{
+    let range_hdr = range_hdr_override
+        .map(str::to_string)
+        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
+    let strong_etag = validator
+        .and_then(|v| v.etag.as_deref())
+        .filter(|e| !e.trim_start().starts_with("W/"));
+    let shape_override = range_hdr_override
+        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
+    crate::retry::execute_get_with_shape_and_retry(
+        || {
+            let mut req = client.get(url);
+            if let Some(rh) = &range_hdr {
+                req = req.header("Range", rh);
+            }
+            if let Some(etag) = strong_etag {
+                req = req.header("If-Match", etag);
+            }
+            let req = sign(req, range_hdr.as_deref(), strong_etag)?;
+            Ok((req, redacted_url.to_string()))
+        },
+        crate::retry::FetchSpec {
+            range,
+            max_bytes,
+            validator,
+            max_retries,
+        },
+        shape_override,
+        limiter,
+        metrics,
+    )
+    .await
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cloud_revalidate<F>(
+    client: &reqwest::Client,
+    url: &str,
+    redacted_url: &str,
+    validator: &crate::error::RemoteValidator,
+    max_retries: u32,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+    fallback_error: Option<CredentialError>,
+    sign: F,
+) -> Result<bool, IoError>
+where
+    F: Fn(reqwest::RequestBuilder, &str, &str) -> Result<reqwest::RequestBuilder, IoError>,
+{
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return Ok(false);
+    }
+    let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
+        (etag.as_str(), "")
+    } else if let Some(ref lm) = validator.last_modified {
+        ("", lm.as_str())
+    } else {
+        ("", "")
+    };
+    crate::retry::execute_revalidate_with_retry(
+        || {
+            let mut req = client.get(url).header("Range", "bytes=0-0");
+            if !if_none_match.is_empty() {
+                req = req.header("If-None-Match", if_none_match);
+            } else if !if_modified_since.is_empty() {
+                req = req.header("If-Modified-Since", if_modified_since);
+            }
+            let req = sign(req, if_none_match, if_modified_since)?;
+            Ok((req, redacted_url.to_string()))
+        },
+        validator,
+        max_retries,
+        limiter,
+        metrics,
+    )
+    .await
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
+}
+
 /// Revalidate a cached Google Cloud Storage object via a 1-byte `Range: bytes=0-0` conditional
 /// GET (`If-None-Match` or `If-Modified-Since`).
 pub(crate) async fn revalidate_gcs_object(
@@ -1351,51 +1489,35 @@ pub(crate) async fn revalidate_gcs_object(
     key: &str,
     validator: &crate::error::RemoteValidator,
 ) -> Result<bool, IoError> {
-    let GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
-    let url = format!("{}{}", cfg.endpoint, canonical_uri);
-    let ResolvedGcsAuth {
-        bearer,
-        hmac_pair,
-        fallback_error,
-    } = resolve_gcs_auth(client, cfg, token_cache).await;
+    let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
+    let auth = resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache).await;
     let redacted_url = crate::error::redact_http_url(&url);
-
-    crate::retry::execute_revalidate_with_retry(
-        || {
-            let mut req = client.get(&url).header("Range", "bytes=0-0");
-            if let Some(ref etag) = validator.etag {
-                req = req.header("If-None-Match", etag);
-            } else if let Some(ref lm) = validator.last_modified {
-                req = req.header("If-Modified-Since", lm);
-            }
-            let req = apply_gcs_auth_headers(
+    execute_cloud_revalidate(
+        ctx.client,
+        &url,
+        &redacted_url,
+        validator,
+        ctx.cfg.max_retries,
+        ctx.limiter,
+        ctx.metrics,
+        auth.fallback_error,
+        |req, _, _| {
+            Ok(apply_gcs_auth_headers(
                 req,
-                cfg,
+                ctx.cfg,
                 &canonical_uri,
                 "",
                 Some("bytes=0-0"),
-                bearer.as_deref(),
-                hmac_pair,
-            );
-            Ok((req, redacted_url.clone()))
+                auth.bearer.as_deref(),
+                auth.hmac_pair,
+            ))
         },
-        validator,
-        cfg.max_retries,
-        limiter,
-        metrics,
     )
     .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
@@ -1456,62 +1578,35 @@ async fn fetch_gcs_inner_with_header(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    let GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
-    let url = format!("{}{}", cfg.endpoint, canonical_uri);
-    let range_hdr = range_hdr_override
-        .map(str::to_string)
-        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let strong_etag = validator
-        .and_then(|v| v.etag.as_deref())
-        .filter(|e| !e.trim_start().starts_with("W/"));
-    let ResolvedGcsAuth {
-        bearer,
-        hmac_pair,
-        fallback_error,
-    } = resolve_gcs_auth(client, cfg, token_cache).await;
-
+    let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
+    let auth = resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache).await;
     let redacted_url = crate::error::redact_http_url(&url);
-    let shape_override = range_hdr_override
-        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
-    crate::retry::execute_get_with_shape_and_retry(
-        || {
-            let mut req = client.get(&url);
-            if let Some(rh) = &range_hdr {
-                req = req.header("Range", rh);
-            }
-            if let Some(etag) = strong_etag {
-                req = req.header("If-Match", etag);
-            }
-            let req = apply_gcs_auth_headers(
+    execute_cloud_get(
+        ctx.client,
+        &url,
+        &redacted_url,
+        range,
+        range_hdr_override,
+        max_bytes,
+        validator,
+        ctx.cfg.max_retries,
+        ctx.limiter,
+        ctx.metrics,
+        auth.fallback_error,
+        |req, range_hdr, _| {
+            Ok(apply_gcs_auth_headers(
                 req,
-                cfg,
+                ctx.cfg,
                 &canonical_uri,
                 "",
-                range_hdr.as_deref(),
-                bearer.as_deref(),
-                hmac_pair,
-            );
-            Ok((req, redacted_url.clone()))
+                range_hdr,
+                auth.bearer.as_deref(),
+                auth.hmac_pair,
+            ))
         },
-        crate::retry::FetchSpec {
-            range,
-            max_bytes,
-            validator,
-            max_retries: cfg.max_retries,
-        },
-        shape_override,
-        limiter,
-        metrics,
     )
     .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 pub(crate) async fn fetch_gcs_object_capped_with_meta(
@@ -1690,52 +1785,30 @@ pub(crate) async fn revalidate_azure_object(
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
-    let AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
-    let (clean_url, url) = build_azure_blob_urls(cfg, target);
+    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target);
     let (managed_bearer, fallback_error) =
-        resolve_azure_managed_bearer(client, cfg, token_cache).await;
-    let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
-        (etag.as_str(), "")
-    } else if let Some(ref lm) = validator.last_modified {
-        ("", lm.as_str())
-    } else {
-        ("", "")
-    };
-
-    crate::retry::execute_revalidate_with_retry(
-        || {
-            let mut req = client
-                .get(&url)
-                .header("x-ms-version", AZURE_API_VERSION)
-                .header("Range", "bytes=0-0");
-            if !if_none_match.is_empty() {
-                req = req.header("If-None-Match", if_none_match);
-            } else if !if_modified_since.is_empty() {
-                req = req.header("If-Modified-Since", if_modified_since);
-            }
-            let req = apply_azure_blob_auth_headers(
-                req,
-                cfg,
+        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
+    execute_cloud_revalidate(
+        ctx.client,
+        &url,
+        &clean_url,
+        validator,
+        ctx.cfg.max_retries,
+        ctx.limiter,
+        ctx.metrics,
+        fallback_error,
+        |req, if_none_match, if_modified_since| {
+            apply_azure_blob_auth_headers(
+                req.header("x-ms-version", AZURE_API_VERSION),
+                ctx.cfg,
                 target,
                 managed_bearer.as_deref(),
                 "bytes=0-0",
                 (if_modified_since, "", if_none_match),
-            )?;
-            Ok((req, clean_url.clone()))
+            )
         },
-        validator,
-        cfg.max_retries,
-        limiter,
-        metrics,
     )
     .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1922,56 +1995,33 @@ async fn fetch_azure_inner_with_header(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    let AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
-    let (clean_url, url) = build_azure_blob_urls(cfg, target);
-    let range_hdr = range_hdr_override
-        .map(str::to_string)
-        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let strong_etag = validator
-        .and_then(|v| v.etag.as_deref())
-        .filter(|e| !e.trim_start().starts_with("W/"));
+    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target);
     let (managed_bearer, fallback_error) =
-        resolve_azure_managed_bearer(client, cfg, token_cache).await;
-
-    let shape_override = range_hdr_override
-        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
-    crate::retry::execute_get_with_shape_and_retry(
-        || {
-            let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
-            if let Some(rh) = &range_hdr {
-                req = req.header("Range", rh);
-            }
-            if let Some(etag) = strong_etag {
-                req = req.header("If-Match", etag);
-            }
-            let req = apply_azure_blob_auth_headers(
-                req,
-                cfg,
+        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
+    execute_cloud_get(
+        ctx.client,
+        &url,
+        &clean_url,
+        range,
+        range_hdr_override,
+        max_bytes,
+        validator,
+        ctx.cfg.max_retries,
+        ctx.limiter,
+        ctx.metrics,
+        fallback_error,
+        |req, range_hdr, strong_etag| {
+            apply_azure_blob_auth_headers(
+                req.header("x-ms-version", AZURE_API_VERSION),
+                ctx.cfg,
                 target,
                 managed_bearer.as_deref(),
-                range_hdr.as_deref().unwrap_or(""),
+                range_hdr.unwrap_or(""),
                 ("", strong_etag.unwrap_or(""), ""),
-            )?;
-            Ok((req, clean_url.clone()))
+            )
         },
-        crate::retry::FetchSpec {
-            range,
-            max_bytes,
-            validator,
-            max_retries: cfg.max_retries,
-        },
-        shape_override,
-        limiter,
-        metrics,
     )
     .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 fn format_rfc1123_now() -> String {
@@ -2468,7 +2518,7 @@ mod tests {
 
         // 3. Subsequent anonymous GCS 403 surfaces cached CredentialError
         let gcs_cache = GcsTokenCache::default();
-        *gcs_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+        *gcs_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
             retry_after: Instant::now() + Duration::from_secs(60),
             last_error: Some(sa_err.clone()),
         });
@@ -2506,7 +2556,7 @@ mod tests {
 
         // 4. Subsequent anonymous Azure 401 surfaces cached CredentialError
         let az_cache = AzureTokenCache::default();
-        *az_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+        *az_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
             retry_after: Instant::now() + Duration::from_secs(60),
             last_error: Some(az_status_err.clone()),
         });
@@ -2587,7 +2637,7 @@ mod tests {
         let gcs_cache = std::sync::Arc::new(GcsTokenCache::default());
         let gcs_initial_err = CredentialError::new("gcs-sa", "jwt_sign", "attempt-1-key-error");
         let gcs_later_err = CredentialError::new("gcs-metadata", "status", "attempt-2-imds-error");
-        *gcs_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+        *gcs_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
             retry_after: Instant::now() + Duration::from_secs(60),
             last_error: Some(gcs_initial_err.clone()),
         });
@@ -2604,7 +2654,7 @@ mod tests {
         let gcs_later_bg = gcs_later_err.clone();
         let gcs_mutator = tokio::spawn(async move {
             gcs_in_flight.await.unwrap();
-            *gcs_cache_bg.0.cached.lock() = Some(CachedToken::Unavailable {
+            *gcs_cache_bg.0.cached.lock() = Some(CachedExpiring::Unavailable {
                 retry_after: Instant::now() + Duration::from_secs(60),
                 last_error: Some(gcs_later_bg),
             });
@@ -2654,7 +2704,7 @@ mod tests {
         let az_cache = std::sync::Arc::new(AzureTokenCache::default());
         let az_initial_err = CredentialError::new("azure-msi", "status", "attempt-1-msi-error");
         let az_later_err = CredentialError::new("azure-imds", "request", "attempt-2-imds-error");
-        *az_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+        *az_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
             retry_after: Instant::now() + Duration::from_secs(60),
             last_error: Some(az_initial_err.clone()),
         });
@@ -2675,7 +2725,7 @@ mod tests {
         let az_later_bg = az_later_err.clone();
         let az_mutator = tokio::spawn(async move {
             az_in_flight.await.unwrap();
-            *az_cache_bg.0.cached.lock() = Some(CachedToken::Unavailable {
+            *az_cache_bg.0.cached.lock() = Some(CachedExpiring::Unavailable {
                 retry_after: Instant::now() + Duration::from_secs(60),
                 last_error: Some(az_later_bg),
             });

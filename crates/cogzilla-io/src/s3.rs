@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
-use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
 use crate::env_parse::{env_falsy, env_truthy};
@@ -297,22 +296,10 @@ pub fn parse_aws_credentials_ini(text: &str, profile: &str) -> Option<AwsCredent
     })
 }
 
-enum CachedDynamicCreds {
-    Creds(AwsCredentials),
-    /// Negative-cache failed ECS/IMDSv2 probes so non-EC2 hosts reading public `s3://` buckets
-    /// don't serialize every range fetch behind a 500ms timeout.
-    Unavailable {
-        retry_after: Instant,
-        last_error: Option<CredentialError>,
-    },
-}
-
 /// Dynamic credential cache supporting ECS container metadata (`AWS_CONTAINER_CREDENTIALS_*`)
 /// and EC2 IMDSv2 (`169.254.169.254`), with singleflighted TTL refresh.
-pub struct DynamicCredsCache {
-    cached: RwLock<Option<CachedDynamicCreds>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
+#[derive(Default)]
+pub struct DynamicCredsCache(crate::cloud::SingleflightExpiringCache<AwsCredentials>);
 
 impl std::fmt::Debug for DynamicCredsCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -320,24 +307,11 @@ impl std::fmt::Debug for DynamicCredsCache {
     }
 }
 
-impl Default for DynamicCredsCache {
-    fn default() -> Self {
-        Self {
-            cached: RwLock::new(None),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-}
-
 impl DynamicCredsCache {
     /// Return the most recent dynamic credential fetch error recorded during negative caching,
     /// if any.
     pub fn last_error(&self) -> Option<CredentialError> {
-        let guard = self.cached.read();
-        match guard.as_ref() {
-            Some(CachedDynamicCreds::Unavailable { last_error, .. }) => last_error.clone(),
-            _ => None,
-        }
+        self.0.last_error()
     }
 
     /// Resolve active credentials: returns cached temporary creds if still fresh, otherwise
@@ -352,106 +326,55 @@ impl DynamicCredsCache {
         &self,
         client: &reqwest::Client,
     ) -> Result<AwsCredentials, Option<CredentialError>> {
-        {
-            let guard = self.cached.read();
-            match guard.as_ref() {
-                Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
-                    return Ok(c.clone());
-                }
-                Some(CachedDynamicCreds::Unavailable {
-                    retry_after,
-                    last_error,
-                }) if Instant::now() < *retry_after => {
-                    return Err(last_error.clone());
-                }
-                _ => {}
-            }
-        }
+        self.0
+            .get_or_refresh(
+                "AWS dynamic credential",
+                |c| !c.is_expired_soon(),
+                || async {
+                    let mut last_error: Option<CredentialError> = None;
 
-        // Singleflight metadata refresh so a burst of concurrent requests never hammers IMDSv2.
-        let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let guard = self.cached.read();
-            match guard.as_ref() {
-                Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
-                    return Ok(c.clone());
-                }
-                Some(CachedDynamicCreds::Unavailable {
-                    retry_after,
-                    last_error,
-                }) if Instant::now() < *retry_after => {
-                    return Err(last_error.clone());
-                }
-                _ => {}
-            }
-        }
-
-        let mut last_error: Option<CredentialError> = None;
-
-        // 1. ECS Task Role / EKS Pod Identity (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or FULL_URI)
-        let ecs_url = match std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
-            Ok(rel) if !rel.trim().is_empty() => Some(format!("http://169.254.170.2{}", rel.trim())),
-            _ => std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-        };
-
-        if let Some(url) = ecs_url {
-            match fetch_ecs_credentials(client, &url).await {
-                Ok(creds) => {
-                    *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                    return Ok(creds);
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
-
-        // 2. Web Identity Token / EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN)
-        match fetch_web_identity_credentials(client).await {
-            Ok(Some(creds)) => {
-                *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                return Ok(creds);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                last_error = Some(err);
-            }
-        }
-
-        // 3. EC2 IMDSv2 (only when not explicitly disabled via AWS_EC2_METADATA_DISABLED=true)
-        if !env_truthy("AWS_EC2_METADATA_DISABLED") {
-            match fetch_imds_v2_credentials(client).await {
-                Ok(creds) => {
-                    *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                    return Ok(creds);
-                }
-                Err(err) => {
-                    if last_error.is_none() {
-                        last_error = Some(err);
+                    // 1. ECS Task Role / EKS Pod Identity (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or FULL_URI)
+                    let ecs_url = match std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+                        Ok(rel) if !rel.trim().is_empty() => {
+                            Some(format!("http://169.254.170.2{}", rel.trim()))
+                        }
+                        _ => std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty()),
+                    };
+                    if let Some(url) = ecs_url {
+                        match fetch_ecs_credentials(client, &url).await {
+                            Ok(creds) => return Ok(Some(creds)),
+                            Err(err) => last_error = Some(err),
+                        }
                     }
-                }
-            }
-        }
 
-        const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
-        if let Some(ref err) = last_error {
-            eprintln!(
-                "cogzilla-io: warning: AWS dynamic credential lookup failed ({err}); backing off for {}s",
-                CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-            );
-        } else {
-            eprintln!(
-                "cogzilla-io: warning: AWS dynamic credential lookup unavailable (no dynamic provider configured); backing off for {}s",
-                CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-            );
-        }
-        *self.cached.write() = Some(CachedDynamicCreds::Unavailable {
-            retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-            last_error: last_error.clone(),
-        });
-        Err(last_error)
+                    // 2. Web Identity Token / EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN)
+                    match fetch_web_identity_credentials(client).await {
+                        Ok(Some(creds)) => return Ok(Some(creds)),
+                        Ok(None) => {}
+                        Err(err) => last_error = Some(err),
+                    }
+
+                    // 3. EC2 IMDSv2 (only when not explicitly disabled via AWS_EC2_METADATA_DISABLED=true)
+                    if !env_truthy("AWS_EC2_METADATA_DISABLED") {
+                        match fetch_imds_v2_credentials(client).await {
+                            Ok(creds) => return Ok(Some(creds)),
+                            Err(err) => {
+                                if last_error.is_none() {
+                                    last_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+
+                    match last_error {
+                        Some(err) => Err(err),
+                        None => Ok(None),
+                    }
+                },
+            )
+            .await
     }
 }
 
@@ -1338,6 +1261,153 @@ fn apply_s3_auth_headers(
     req
 }
 
+struct S3AttemptState {
+    region_key: String,
+    region: String,
+    region_redirected: bool,
+    fetch_deadline: Duration,
+    overall_deadline: tokio::time::Instant,
+    attempt: u32,
+}
+
+struct S3AttemptResponse<'a> {
+    resp: reqwest::Response,
+    permit: Option<crate::limiter::AimdPermit<'a>>,
+    redacted_url: String,
+    fallback_error: Option<CredentialError>,
+}
+
+impl S3AttemptState {
+    fn new(ctx: &S3RequestContext<'_>, bucket: &str) -> Self {
+        let region_key = bucket_region_cache_key(ctx.cfg, bucket);
+        let region = bucket_region_cache()
+            .get(&region_key)
+            .unwrap_or_else(|| ctx.cfg.region.clone());
+        let (fetch_deadline, overall_deadline) = s3_fetch_deadline(ctx.limiter);
+        Self {
+            region_key,
+            region,
+            region_redirected: false,
+            fetch_deadline,
+            overall_deadline,
+            attempt: 0,
+        }
+    }
+
+    fn record_region_if_redirected(&self) {
+        if self.region_redirected {
+            bucket_region_cache().insert(self.region_key.clone(), self.region.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_once<'a>(
+        &mut self,
+        ctx: &S3RequestContext<'a>,
+        bucket: &str,
+        key: &str,
+        canonical_query: &str,
+        range_header: Option<&str>,
+        sign_range: bool,
+        add_headers: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<S3AttemptResponse<'a>, IoError> {
+        loop {
+            let (resolved_dynamic, fallback_error) =
+                resolve_s3_dynamic_creds(ctx.cfg, ctx.dynamic_creds, ctx.client).await;
+            let permit = match ctx.limiter {
+                Some(l) => Some(l.acquire_until(self.overall_deadline).await?),
+                None => None,
+            };
+            if let Some(m) = ctx.metrics {
+                m.remote_range_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let (base_url, host, canonical_uri) = build_s3_endpoint(bucket, key, &self.region, ctx.cfg);
+            let url = if canonical_query.is_empty() {
+                base_url
+            } else {
+                format!("{base_url}?{canonical_query}")
+            };
+            let redacted_url = crate::error::redact_http_url(&url);
+            let req = add_headers(ctx.client.get(&url));
+            let req = apply_s3_auth_headers(
+                req,
+                ctx.cfg,
+                resolved_dynamic.as_ref(),
+                &self.region,
+                &host,
+                &canonical_uri,
+                canonical_query,
+                range_header,
+                sign_range,
+            );
+            let Some((resp, permit)) = crate::retry::send_with_deadline(
+                req,
+                permit,
+                self.attempt,
+                ctx.cfg.max_retries,
+                self.fetch_deadline,
+                self.overall_deadline,
+                &redacted_url,
+            )
+            .await?
+            else {
+                self.attempt += 1;
+                continue;
+            };
+            let status = resp.status().as_u16();
+            if let Some(discovered) =
+                discover_s3_region_redirect(status, resp.headers(), &self.region, self.region_redirected)
+            {
+                self.region = discovered;
+                self.region_redirected = true;
+                drop(permit);
+                continue;
+            }
+            return Ok(S3AttemptResponse {
+                resp,
+                permit,
+                redacted_url,
+                fallback_error,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_status_or_err(
+        &mut self,
+        resp: reqwest::Response,
+        status: u16,
+        permit: Option<crate::limiter::AimdPermit<'_>>,
+        redacted_url: String,
+        fallback_error: Option<CredentialError>,
+        max_retries: u32,
+        check_retryable: bool,
+    ) -> Result<(), IoError> {
+        if (!check_retryable || is_retryable_status(status))
+            && crate::retry::handle_retryable_status_response(
+                resp,
+                status,
+                permit,
+                self.attempt,
+                max_retries,
+                self.overall_deadline,
+            )
+            .await
+        {
+            self.attempt += 1;
+            return Ok(());
+        }
+        Err(attach_credential_diagnostic(
+            IoError::HttpStatus {
+                status,
+                url: redacted_url,
+            },
+            fallback_error,
+        ))
+    }
+}
+
 /// Revalidate a cached S3 object using a 1-byte `Range: bytes=0-0` conditional GET
 /// (`If-None-Match` or `If-Modified-Since`). Returns `Ok(true)` if unchanged (`304` or matching
 /// `ETag`/`Last-Modified`), `Ok(false)` if modified, or `Err` on HTTP/transport failure.
@@ -1350,86 +1420,38 @@ pub(crate) async fn revalidate_s3_object(
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
-    let S3RequestContext {
-        client,
-        cfg,
-        dynamic_creds,
-        limiter,
-        metrics,
-    } = *ctx;
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let region_key = bucket_region_cache_key(cfg, bucket);
-    let mut region = bucket_region_cache()
-        .get(&region_key)
-        .unwrap_or_else(|| cfg.region.clone());
-
-    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
-    let mut region_redirected = false;
-    let mut attempt = 0u32;
-
+    let mut state = S3AttemptState::new(ctx, bucket);
     loop {
-        let (resolved_dynamic, fallback_error) =
-            resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
-
-        let permit = match limiter {
-            Some(l) => Some(l.acquire_until(overall_deadline).await?),
-            None => None,
-        };
-        if let Some(m) = metrics {
-            m.remote_range_requests
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        let (url, host, canonical_uri) = build_s3_endpoint(bucket, key, &region, cfg);
-        let redacted_url = crate::error::redact_http_url(&url);
-        let mut req = client.get(&url).header("Range", "bytes=0-0");
-        if let Some(ref etag) = validator.etag {
-            req = req.header("If-None-Match", etag);
-        } else if let Some(ref lm) = validator.last_modified {
-            req = req.header("If-Modified-Since", lm);
-        }
-        req = apply_s3_auth_headers(
-            req,
-            cfg,
-            resolved_dynamic.as_ref(),
-            &region,
-            &host,
-            &canonical_uri,
-            "",
-            Some("bytes=0-0"),
-            true,
-        );
-
-        let Some((resp, permit)) = crate::retry::send_with_deadline(
-            req,
+        let S3AttemptResponse {
+            resp,
             permit,
-            attempt,
-            cfg.max_retries,
-            fetch_deadline,
-            overall_deadline,
-            &redacted_url,
-        )
-        .await?
-        else {
-            attempt += 1;
-            continue;
-        };
+            redacted_url,
+            fallback_error,
+        } = state
+            .send_once(ctx, bucket, key, "", Some("bytes=0-0"), true, |req| {
+                let req = req.header("Range", "bytes=0-0");
+                if let Some(ref etag) = validator.etag {
+                    req.header("If-None-Match", etag)
+                } else if let Some(ref lm) = validator.last_modified {
+                    req.header("If-Modified-Since", lm)
+                } else {
+                    req
+                }
+            })
+            .await?;
 
         let status = resp.status().as_u16();
         if status == 304 {
             if let Some(p) = permit {
                 p.on_success();
             }
-            if region_redirected {
-                bucket_region_cache().insert(region_key.clone(), region.clone());
-            }
+            state.record_region_if_redirected();
             return Ok(true);
         }
         if status == 200 || status == 206 {
             let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
-            if region_redirected {
-                bucket_region_cache().insert(region_key.clone(), region.clone());
-            }
+            state.record_region_if_redirected();
             let unchanged = crate::range_classify::matches_revalidation(
                 validator,
                 crate::range_classify::ValidatorHeaders {
@@ -1437,40 +1459,12 @@ pub(crate) async fn revalidate_s3_object(
                     last_modified: resp_lm.as_deref(),
                 },
             );
-            crate::retry::drain_revalidation_206(resp, status, overall_deadline, permit).await;
+            crate::retry::drain_revalidation_206(resp, status, state.overall_deadline, permit).await;
             return Ok(unchanged);
         }
-
-        if let Some(discovered) =
-            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
-        {
-            region = discovered;
-            region_redirected = true;
-            drop(permit);
-            continue;
-        }
-
-        if is_retryable_status(status)
-            && crate::retry::handle_retryable_status_response(
-                resp,
-                status,
-                permit,
-                attempt,
-                cfg.max_retries,
-                overall_deadline,
-            )
-            .await
-        {
-            attempt += 1;
-            continue;
-        }
-        return Err(attach_credential_diagnostic(
-            IoError::HttpStatus {
-                status,
-                url: redacted_url,
-            },
-            fallback_error,
-        ));
+        state
+            .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, true)
+            .await?;
     }
 }
 
@@ -1496,18 +1490,7 @@ async fn list_s3_page(
     continuation_token: Option<&str>,
     page_keys: usize,
 ) -> Result<crate::xml::ListingPage, IoError> {
-    let S3RequestContext {
-        client,
-        cfg,
-        dynamic_creds,
-        limiter,
-        metrics,
-    } = *ctx;
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let region_key = bucket_region_cache_key(cfg, bucket);
-    let mut region = bucket_region_cache()
-        .get(&region_key)
-        .unwrap_or_else(|| cfg.region.clone());
     // Parameters stay in SigV4 canonical (byte) order.
     let continuation = continuation_token
         .map(|token| format!("continuation-token={}&", percent_encode_component(token)))
@@ -1516,84 +1499,25 @@ async fn list_s3_page(
         "{continuation}encoding-type=url&list-type=2&max-keys={page_keys}&prefix={}",
         percent_encode_component(prefix)
     );
-
-    let (resolved_dynamic, fallback_error) =
-        resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
-    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
-
-    let mut attempt = 0u32;
-    let mut region_redirected = false;
+    let mut state = S3AttemptState::new(ctx, bucket);
     loop {
-        let permit = match limiter {
-            Some(l) => Some(l.acquire_until(overall_deadline).await?),
-            None => None,
-        };
-        if let Some(m) = metrics {
-            m.remote_range_requests
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let (base_url, host, canonical_uri) = build_s3_endpoint(bucket, "", &region, cfg);
-        let url = format!("{base_url}?{canonical_query}");
-        let redacted_url = crate::error::redact_http_url(&url);
-        let req = apply_s3_auth_headers(
-            client.get(&url),
-            cfg,
-            resolved_dynamic.as_ref(),
-            &region,
-            &host,
-            &canonical_uri,
-            &canonical_query,
-            None,
-            false,
-        );
-        let Some((resp, permit)) = crate::retry::send_with_deadline(
-            req,
+        let S3AttemptResponse {
+            resp,
             permit,
-            attempt,
-            cfg.max_retries,
-            fetch_deadline,
-            overall_deadline,
-            &redacted_url,
-        )
-        .await?
-        else {
-            attempt += 1;
-            continue;
-        };
+            redacted_url,
+            fallback_error,
+        } = state
+            .send_once(ctx, bucket, "", &canonical_query, None, false, |req| req)
+            .await?;
         let status = resp.status().as_u16();
-        if let Some(new_region) =
-            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
-        {
-            region = new_region;
-            region_redirected = true;
-            drop(permit);
-            continue;
-        }
         if !resp.status().is_success() {
-            if is_retryable_status(status)
-                && crate::retry::handle_retryable_status_response(
-                    resp,
-                    status,
-                    permit,
-                    attempt,
-                    cfg.max_retries,
-                    overall_deadline,
-                )
-                .await
-            {
-                attempt += 1;
-                continue;
-            }
-            return Err(attach_credential_diagnostic(
-                IoError::HttpStatus {
-                    status,
-                    url: redacted_url,
-                },
-                fallback_error,
-            ));
+            state
+                .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, true)
+                .await?;
+            continue;
         }
         let body = match tokio::time::timeout_at(
-            overall_deadline,
+            state.overall_deadline,
             crate::read_response_capped(resp, crate::xml::RESPONSE_CAP),
         )
         .await
@@ -1605,7 +1529,7 @@ async fn list_s3_page(
                     p.on_throttle();
                 }
                 return Err(crate::retry::deadline_exceeded_error(
-                    fetch_deadline,
+                    state.fetch_deadline,
                     &redacted_url,
                 ));
             }
@@ -1614,9 +1538,7 @@ async fn list_s3_page(
             p.on_success();
         }
         let page = crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix))?;
-        if region_redirected {
-            bucket_region_cache().insert(region_key.clone(), region.clone());
-        }
+        state.record_region_if_redirected();
         return Ok(page);
     }
 }
@@ -1629,92 +1551,30 @@ async fn fetch_s3_inner(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    let S3RequestContext {
-        client,
-        cfg,
-        dynamic_creds,
-        limiter,
-        metrics,
-    } = *ctx;
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let region_key = bucket_region_cache_key(cfg, bucket);
-    let mut region = bucket_region_cache()
-        .get(&region_key)
-        .unwrap_or_else(|| cfg.region.clone());
-
     let strong_etag = validator
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
-
-    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
-    let mut region_redirected = false;
-    let mut attempt = 0u32;
-
+    let mut state = S3AttemptState::new(ctx, bucket);
     loop {
-        // Resolve dynamic credentials BEFORE acquiring an AimdLimiter permit so IMDSv2/ECS
-        // metadata hops never consume upstream S3 concurrency slots.
-        let (resolved_dynamic, fallback_error) =
-            resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
-
-        let permit = match limiter {
-            Some(l) => Some(l.acquire_until(overall_deadline).await?),
-            None => None,
-        };
-        if let Some(m) = metrics {
-            m.remote_range_requests
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        let (url, host, canonical_uri) = build_s3_endpoint(bucket, key, &region, cfg);
-        let redacted_url = crate::error::redact_http_url(&url);
-        let mut req = client.get(&url);
-        if let Some(rng) = range_header {
-            req = req.header("Range", rng);
-        }
-        if let Some(etag) = strong_etag {
-            req = req.header("If-Match", etag);
-        }
-        // Sign request using static config or pre-resolved dynamic ECS/IMDSv2 creds
-        req = apply_s3_auth_headers(
-            req,
-            cfg,
-            resolved_dynamic.as_ref(),
-            &region,
-            &host,
-            &canonical_uri,
-            "",
-            range_header,
-            true,
-        );
-
-        let Some((resp, permit)) = crate::retry::send_with_deadline(
-            req,
+        let S3AttemptResponse {
+            resp,
             permit,
-            attempt,
-            cfg.max_retries,
-            fetch_deadline,
-            overall_deadline,
-            &redacted_url,
-        )
-        .await?
-        else {
-            attempt += 1;
-            continue;
-        };
+            redacted_url,
+            fallback_error,
+        } = state
+            .send_once(ctx, bucket, key, "", range_header, true, |mut req| {
+                if let Some(rng) = range_header {
+                    req = req.header("Range", rng);
+                }
+                if let Some(etag) = strong_etag {
+                    req = req.header("If-Match", etag);
+                }
+                req
+            })
+            .await?;
 
         let status = resp.status().as_u16();
-        // Automatic S3 bucket region discovery on 301 / 307 / 400 / 403 with `x-amz-bucket-region`.
-        // Strictly validate region syntax to prevent SSRF/credential exfiltration via spoofed headers.
-        // Must run BEFORE terminal classification so wrong-region responses redirect once.
-        if let Some(discovered) =
-            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
-        {
-            region = discovered;
-            region_redirected = true;
-            drop(permit);
-            continue;
-        }
-
         let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
         let shape = crate::range_classify::parse_range_header_shape(range_header);
         let read_spec = crate::range_classify::ReadSpec {
@@ -1734,26 +1594,10 @@ async fn fetch_s3_inner(
             crate::range_classify::ReadDecision::Partial { total } => (true, total),
             crate::range_classify::ReadDecision::Full => (false, None),
             crate::range_classify::ReadDecision::Retryable => {
-                if crate::retry::handle_retryable_status_response(
-                    resp,
-                    status,
-                    permit,
-                    attempt,
-                    cfg.max_retries,
-                    overall_deadline,
-                )
-                .await
-                {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(attach_credential_diagnostic(
-                    IoError::HttpStatus {
-                        status,
-                        url: redacted_url,
-                    },
-                    fallback_error,
-                ));
+                state
+                    .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, false)
+                    .await?;
+                continue;
             }
             crate::range_classify::ReadDecision::Unsatisfiable => {
                 return Err(attach_credential_diagnostic(
@@ -1766,8 +1610,6 @@ async fn fetch_s3_inner(
             }
         };
 
-        // The body can still fail after a good status line (connection reset mid-transfer)
-        // or trickle past the total fetch deadline.
         let body_future = async {
             if let Some(cap) = max_bytes {
                 crate::retry::read_response_capped(resp, cap).await
@@ -1775,15 +1617,13 @@ async fn fetch_s3_inner(
                 resp.bytes().await.map_err(IoError::Http)
             }
         };
-        match tokio::time::timeout_at(overall_deadline, body_future).await {
+        match tokio::time::timeout_at(state.overall_deadline, body_future).await {
             Ok(Ok(body)) => {
                 if let Some(p) = permit {
                     p.on_success();
                 }
-                if region_redirected {
-                    bucket_region_cache().insert(region_key.clone(), region.clone());
-                }
-                if let Some(m) = metrics {
+                state.record_region_if_redirected();
+                if let Some(m) = ctx.metrics {
                     m.remote_bytes_fetched
                         .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1808,12 +1648,12 @@ async fn fetch_s3_inner(
                 crate::retry::handle_transport_error(
                     e,
                     permit,
-                    attempt,
-                    cfg.max_retries,
-                    overall_deadline,
+                    state.attempt,
+                    ctx.cfg.max_retries,
+                    state.overall_deadline,
                 )
                 .await?;
-                attempt += 1;
+                state.attempt += 1;
                 continue;
             }
             Ok(Err(e)) => return Err(e),
@@ -1822,7 +1662,7 @@ async fn fetch_s3_inner(
                     p.on_throttle();
                 }
                 return Err(crate::retry::deadline_exceeded_error(
-                    fetch_deadline,
+                    state.fetch_deadline,
                     &redacted_url,
                 ));
             }
@@ -2130,10 +1970,9 @@ mod uri_tests {
         });
 
         let cache = Arc::new(DynamicCredsCache::default());
-        *cache.cached.write() = Some(CachedDynamicCreds::Unavailable {
-            retry_after: Instant::now() + Duration::from_secs(60),
-            last_error: Some(err_status.clone()),
-        });
+        cache
+            .0
+            .set_unavailable(Instant::now() + Duration::from_secs(60), Some(err_status.clone()));
         assert_eq!(cache.last_error(), Some(err_status));
 
         let cfg = S3Config {
@@ -2240,19 +2079,17 @@ mod uri_tests {
         let cache = std::sync::Arc::new(DynamicCredsCache::default());
         let initial_err = CredentialError::new("aws-ecs", "status", "attempt-1-ecs-error");
         let later_err = CredentialError::new("aws-imds", "request", "attempt-2-imds-error");
-        *cache.cached.write() = Some(CachedDynamicCreds::Unavailable {
-            retry_after: Instant::now() + Duration::from_secs(60),
-            last_error: Some(initial_err),
-        });
+        cache
+            .0
+            .set_unavailable(Instant::now() + Duration::from_secs(60), Some(initial_err));
 
         let cache_bg = std::sync::Arc::clone(&cache);
         let later_bg = later_err.clone();
         let mutator = tokio::spawn(async move {
             in_flight_rx.await.unwrap();
-            *cache_bg.cached.write() = Some(CachedDynamicCreds::Unavailable {
-                retry_after: Instant::now() + Duration::from_secs(60),
-                last_error: Some(later_bg),
-            });
+            cache_bg
+                .0
+                .set_unavailable(Instant::now() + Duration::from_secs(60), Some(later_bg));
             let _ = release_tx.send(());
         });
 
