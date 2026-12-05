@@ -250,46 +250,13 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         reqs: &[TileByteReq],
         max_concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let store = self.clone();
-        let uri_owned = uri.to_string();
-        let indexed: Vec<TileByteReq> = reqs
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| TileByteReq {
-                slot: idx,
-                offset: r.offset,
-                len: r.len,
-            })
-            .collect();
-        let count = indexed.len();
-        let concurrency = max_concurrency.max(1);
-        async move {
-            if count == 0 {
-                return Ok(Vec::new());
-            }
-            let spans = coalesce_ranges(
-                indexed,
-                DEFAULT_RANGE_GAP_BYTES,
-                DEFAULT_RANGE_MAX_SPAN_BYTES,
-            );
-            let mut results: Vec<Bytes> = vec![Bytes::new(); count];
-            let mut fetches = stream::iter(spans.into_iter().map(|span| {
-                let s = store.clone();
-                let u = uri_owned.clone();
-                async move {
-                    let len = span.end.saturating_sub(span.start);
-                    let resp = s.get_range(&u, span.start, len).await?;
-                    Ok::<_, IoError>((span, resp))
-                }
-            }))
-            .buffer_unordered(concurrency);
-
-            while let Some(res) = fetches.next().await {
-                let (span, resp) = res?;
-                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
-            }
-            Ok(results)
-        }
+        fetch_coalesced_ranges(
+            self.clone(),
+            uri.to_string(),
+            index_tile_reqs(reqs),
+            max_concurrency.max(1),
+            None,
+        )
     }
 
     /// Validator-aware coalesced multi-range fetch (`TileByteReq` batch -> `Vec<Bytes>` in input order).
@@ -308,49 +275,16 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        let indexed: Vec<TileByteReq> = reqs
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| TileByteReq {
-                slot: idx,
-                offset: r.offset,
-                len: r.len,
-            })
-            .collect();
-        let count = indexed.len();
+        let indexed = index_tile_reqs(reqs);
         let concurrency = max_concurrency.max(1);
         async move {
-            if count == 0 {
+            if indexed.is_empty() {
                 return Ok(Vec::new());
             }
             if val_owned.as_ref().is_none_or(|v| !v.is_present()) {
                 return store.get_ranges(&uri_owned, &indexed, concurrency).await;
             }
-            let spans = coalesce_ranges(
-                indexed,
-                DEFAULT_RANGE_GAP_BYTES,
-                DEFAULT_RANGE_MAX_SPAN_BYTES,
-            );
-            let mut results: Vec<Bytes> = vec![Bytes::new(); count];
-            let mut fetches = stream::iter(spans.into_iter().map(|span| {
-                let s = store.clone();
-                let u = uri_owned.clone();
-                let v = val_owned.clone();
-                async move {
-                    let len = span.end.saturating_sub(span.start);
-                    let resp = s
-                        .get_range_validated(&u, span.start, len, v.as_ref())
-                        .await?;
-                    Ok::<_, IoError>((span, resp))
-                }
-            }))
-            .buffer_unordered(concurrency);
-
-            while let Some(res) = fetches.next().await {
-                let (span, resp) = res?;
-                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
-            }
-            Ok(results)
+            fetch_coalesced_ranges(store, uri_owned, indexed, concurrency, val_owned).await
         }
     }
 
@@ -384,6 +318,56 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     fn store_id(&self) -> u64 {
         0
     }
+}
+
+fn index_tile_reqs(reqs: &[TileByteReq]) -> Vec<TileByteReq> {
+    reqs.iter()
+        .enumerate()
+        .map(|(idx, r)| TileByteReq {
+            slot: idx,
+            offset: r.offset,
+            len: r.len,
+        })
+        .collect()
+}
+
+async fn fetch_coalesced_ranges<S: ByteStore>(
+    store: S,
+    uri_owned: String,
+    indexed: Vec<TileByteReq>,
+    concurrency: usize,
+    validator: Option<RemoteValidator>,
+) -> Result<Vec<Bytes>, IoError> {
+    let count = indexed.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let spans = coalesce_ranges(
+        indexed,
+        DEFAULT_RANGE_GAP_BYTES,
+        DEFAULT_RANGE_MAX_SPAN_BYTES,
+    );
+    let mut results: Vec<Bytes> = vec![Bytes::new(); count];
+    let mut fetches = stream::iter(spans.into_iter().map(|span| {
+        let s = store.clone();
+        let u = uri_owned.clone();
+        let v = validator.clone();
+        async move {
+            let len = span.end.saturating_sub(span.start);
+            let resp = match v.as_ref() {
+                Some(val) => s.get_range_validated(&u, span.start, len, Some(val)).await?,
+                None => s.get_range(&u, span.start, len).await?,
+            };
+            Ok::<_, IoError>((span, resp))
+        }
+    }))
+    .buffer_unordered(concurrency);
+
+    while let Some(res) = fetches.next().await {
+        let (span, resp) = res?;
+        slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
+    }
+    Ok(results)
 }
 
 impl<T: ByteStore> ByteStore for Arc<T> {
@@ -477,15 +461,7 @@ struct MemoryObject {
 #[derive(Clone)]
 pub struct MemoryByteStore {
     store_id: u64,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    objects: Arc<dashmap::DashMap<String, MemoryObject, ahash::RandomState>>,
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    objects: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, MemoryObject>>>,
-    #[cfg(all(
-        not(all(feature = "native-io", not(target_arch = "wasm32"))),
-        not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-    ))]
-    objects: Arc<std::sync::RwLock<rustc_hash::FxHashMap<String, MemoryObject>>>,
+    objects: Arc<crate::sync_map::SyncMap<String, MemoryObject>>,
     next_version: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
     bytes_read: Arc<AtomicU64>,
@@ -499,18 +475,9 @@ impl Default for MemoryByteStore {
 
 impl std::fmt::Debug for MemoryByteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let objects = self.objects.len();
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        let objects = self.objects.try_borrow().map(|g| g.len()).unwrap_or(0);
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        let objects = self.objects.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("MemoryByteStore")
             .field("store_id", &self.store_id)
-            .field("objects", &objects)
+            .field("objects", &self.objects.len())
             .field("requests", &self.requests.load(Ordering::Relaxed))
             .field("bytes_read", &self.bytes_read.load(Ordering::Relaxed))
             .finish_non_exhaustive()
@@ -521,15 +488,7 @@ impl MemoryByteStore {
     pub fn new() -> Self {
         Self {
             store_id: NEXT_MEM_STORE_ID.fetch_add(1, Ordering::Relaxed),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            objects: Arc::new(dashmap::DashMap::with_hasher(ahash::RandomState::new())),
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            objects: std::rc::Rc::new(std::cell::RefCell::new(rustc_hash::FxHashMap::default())),
-            #[cfg(all(
-                not(all(feature = "native-io", not(target_arch = "wasm32"))),
-                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-            ))]
-            objects: Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default())),
+            objects: Arc::new(crate::sync_map::SyncMap::new()),
             next_version: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
             bytes_read: Arc::new(AtomicU64::new(0)),
@@ -546,68 +505,22 @@ impl MemoryByteStore {
             bytes: bytes.into(),
             etag: format!("\"mem-{ver}\""),
         };
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.objects.insert(uri.into(), obj);
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.objects.borrow_mut().insert(uri.into(), obj);
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.objects
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(uri.into(), obj);
-        }
+        self.objects.insert(uri.into(), obj);
     }
 
     pub fn remove(&self, uri: &str) -> Option<Bytes> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.objects.remove(uri).map(|(_, v)| v.bytes)
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.objects.borrow_mut().remove(uri).map(|v| v.bytes)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.objects
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(uri)
-                .map(|v| v.bytes)
-        }
+        self.objects.remove(uri).map(|(_, v)| v.bytes)
     }
 
     fn lookup(&self, uri: &str) -> Option<MemoryObject> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.objects.get(uri).map(|v| v.value().clone())
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.objects.borrow().get(uri).cloned()
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.objects
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(uri)
-                .cloned()
-        }
+        self.objects.get_cloned(uri)
+    }
+
+    fn lookup_or_404(&self, uri: &str) -> Result<MemoryObject, IoError> {
+        self.lookup(uri).ok_or_else(|| IoError::HttpStatus {
+            status: 404,
+            url: uri.to_string(),
+        })
     }
 
     pub fn requests(&self) -> u64 {
@@ -635,12 +548,7 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(obj) = store.lookup(&uri_owned) else {
-                return Err(IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
+            let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
             let total = data.len() as u64;
             let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
@@ -669,27 +577,19 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(obj) = store.lookup(&uri_owned) else {
-                return Err(IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
+            let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
             let total = data.len() as u64;
-            if suffix_len == 0 {
-                return Ok(Some(RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: Some(obj.etag),
-                    last_modified: None,
-                    total_size: Some(total),
-                }));
-            }
-            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(data.len());
-            let slice = data.slice(data.len() - n..);
-            store
-                .bytes_read
-                .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            let slice = if suffix_len == 0 {
+                Bytes::new()
+            } else {
+                let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(data.len());
+                let slice = data.slice(data.len() - n..);
+                store
+                    .bytes_read
+                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                slice
+            };
             Ok(Some(RangeResponse {
                 bytes: slice,
                 etag: Some(obj.etag),
@@ -720,12 +620,7 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(obj) = store.lookup(&uri_owned) else {
-                return Err(IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
+            let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
             if data.len() > max_bytes {
                 return Err(IoError::ResponseTooLarge {
@@ -749,45 +644,14 @@ impl ByteStore for MemoryByteStore {
         let prefix = uri_prefix.to_string();
         async move {
             let mut out: Vec<String> = Vec::new();
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            {
-                for item in store.objects.iter() {
-                    if let Some(rest) = item.key().strip_prefix(&prefix) {
-                        let rel = rest.trim_start_matches('/');
-                        if !rel.is_empty() {
-                            out.push(rel.to_string());
-                        }
+            store.objects.for_each(|k, _| {
+                if let Some(rest) = k.strip_prefix(&prefix) {
+                    let rel = rest.trim_start_matches('/');
+                    if !rel.is_empty() {
+                        out.push(rel.to_string());
                     }
                 }
-            }
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            {
-                let g = store.objects.borrow();
-                for k in g.keys() {
-                    if let Some(rest) = k.strip_prefix(&prefix) {
-                        let rel = rest.trim_start_matches('/');
-                        if !rel.is_empty() {
-                            out.push(rel.to_string());
-                        }
-                    }
-                }
-            }
-            #[cfg(all(
-                not(all(feature = "native-io", not(target_arch = "wasm32"))),
-                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-            ))]
-            {
-                if let Ok(g) = store.objects.read() {
-                    for k in g.keys() {
-                        if let Some(rest) = k.strip_prefix(&prefix) {
-                            let rel = rest.trim_start_matches('/');
-                            if !rel.is_empty() {
-                                out.push(rel.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+            });
             out.sort();
             if out.len() > max_keys {
                 out.truncate(max_keys);
@@ -1516,31 +1380,17 @@ impl FetchByteStore {
                         store.invalidate_known_size(&uri_owned);
                     }
                     Ok(crate::range_classify::ReadDecision::Full) => {
-                        let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
-                            Ok(b) => b,
-                            Err((transferred, _cl)) => {
-                                store.telemetry.borrow_mut().bytes_read += transferred;
-                                return Err(IoError::RangeNotSupported { url: redacted_url });
-                            }
-                        };
-                        let total_size = bytes.len() as u64;
-                        store.record_known_size_at(
-                            &uri_owned,
-                            req_epoch,
-                            total_size,
-                            hdrs.etag.as_deref(),
-                            hdrs.last_modified.as_deref(),
-                        );
-                        store.telemetry.borrow_mut().bytes_read += total_size;
-                        let n = usize::try_from(suffix_len)
-                            .unwrap_or(usize::MAX)
-                            .min(bytes.len());
-                        return Ok(Some(RangeResponse {
-                            bytes: bytes.slice(bytes.len() - n..),
-                            etag: hdrs.etag,
-                            last_modified: hdrs.last_modified,
-                            total_size: Some(total_size),
-                        }));
+                        return store
+                            .finish_full_suffix_response(
+                                &uri_owned,
+                                req_epoch,
+                                suffix_len,
+                                cap,
+                                redacted_url,
+                                &resp,
+                                hdrs,
+                            )
+                            .await;
                     }
                     Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
                         store.invalidate_known_size(&uri_owned);
@@ -1608,32 +1458,17 @@ impl FetchByteStore {
             }
             Ok(crate::range_classify::ReadDecision::Full) => {
                 // 200 OK full object returned: bound buffered bytes and cancel stream if oversized (#1383).
-                let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
-                    Ok(b) => b,
-                    Err((transferred, _cl)) => {
-                        store.telemetry.borrow_mut().bytes_read += transferred;
-                        return Err(IoError::RangeNotSupported { url: redacted_url });
-                    }
-                };
-                let total_size = bytes.len() as u64;
-                store.record_known_size_at(
-                    &uri_owned,
-                    req_epoch,
-                    total_size,
-                    hdrs.etag.as_deref(),
-                    hdrs.last_modified.as_deref(),
-                );
-                store.telemetry.borrow_mut().bytes_read += total_size;
-                let n = usize::try_from(suffix_len)
-                    .unwrap_or(usize::MAX)
-                    .min(bytes.len());
-                let slice = bytes.slice(bytes.len() - n..);
-                Ok(Some(RangeResponse {
-                    bytes: slice,
-                    etag: hdrs.etag,
-                    last_modified: hdrs.last_modified,
-                    total_size: Some(total_size),
-                }))
+                store
+                    .finish_full_suffix_response(
+                        &uri_owned,
+                        req_epoch,
+                        suffix_len,
+                        cap,
+                        redacted_url,
+                        &resp,
+                        hdrs,
+                    )
+                    .await
             }
             Ok(crate::range_classify::ReadDecision::Retryable) => {
                 Self::cancel_response_body(&resp);
@@ -1654,6 +1489,43 @@ impl FetchByteStore {
                 Err(err)
             }
         }
+    }
+
+    async fn finish_full_suffix_response(
+        &self,
+        uri: &str,
+        req_epoch: u64,
+        suffix_len: u64,
+        cap: usize,
+        redacted_url: String,
+        resp: &web_sys::Response,
+        hdrs: BrowserResponseHeaders,
+    ) -> Result<Option<RangeResponse>, IoError> {
+        let bytes = match Self::read_response_bytes_bounded(resp, cap).await? {
+            Ok(b) => b,
+            Err((transferred, _cl)) => {
+                self.telemetry.borrow_mut().bytes_read += transferred;
+                return Err(IoError::RangeNotSupported { url: redacted_url });
+            }
+        };
+        let total_size = bytes.len() as u64;
+        self.record_known_size_at(
+            uri,
+            req_epoch,
+            total_size,
+            hdrs.etag.as_deref(),
+            hdrs.last_modified.as_deref(),
+        );
+        self.telemetry.borrow_mut().bytes_read += total_size;
+        let n = usize::try_from(suffix_len)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        Ok(Some(RangeResponse {
+            bytes: bytes.slice(bytes.len() - n..),
+            etag: hdrs.etag,
+            last_modified: hdrs.last_modified,
+            total_size: Some(total_size),
+        }))
     }
 
     /// `HEAD` size probe with an optional JS `AbortSignal`.
