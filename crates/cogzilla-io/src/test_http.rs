@@ -129,11 +129,20 @@ impl MockHttpServer {
     where
         F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
     {
+        Self::spawn_with_addr(|_| handler).await
+    }
+
+    /// Spawn a mock HTTP/1.1 server whose handler is constructed from the bound loopback address.
+    pub async fn spawn_with_addr<B, F>(make_handler: B) -> Self
+    where
+        B: FnOnce(SocketAddr) -> F,
+        F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
-        let handler = Arc::new(handler);
+        let handler = Arc::new(make_handler(addr));
 
         let handle = tokio::spawn(async move {
             loop {
@@ -183,6 +192,7 @@ impl MockHttpServer {
                     }
                     hits_c.fetch_add(1, Ordering::SeqCst);
                     let req = parse_request(&buf);
+                    let is_head = req.method == "HEAD";
                     let resp = handler_c(req);
                     let mut out = format!(
                         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -198,7 +208,7 @@ impl MockHttpServer {
                     }
                     out.push_str("\r\n");
                     let _ = sock.write_all(out.as_bytes()).await;
-                    if !resp.body.is_empty() {
+                    if !is_head && !resp.body.is_empty() {
                         let _ = sock.write_all(&resp.body).await;
                     }
                     let _ = sock.flush().await;
@@ -243,6 +253,11 @@ impl MockHttpServer {
     /// Reset the request counter to zero.
     pub fn reset_hits(&self) {
         self.hits.store(0, Ordering::SeqCst);
+    }
+
+    /// Abort the background listener task explicitly (also aborted automatically on drop).
+    pub fn abort(&self) {
+        self.handle.abort();
     }
 }
 

@@ -1115,8 +1115,6 @@ mod tests {
 
         use cogzilla_io::CogStore;
         use cogzilla_zarr::{ShardIndexCache, ShardingConfig};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
         let build_shard = |c0: &[u8], c1: &[u8], swapped: bool| -> Vec<u8> {
             let mut buf = Vec::with_capacity(48);
@@ -1173,114 +1171,38 @@ mod tests {
         let swapped_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let precondition_failed_count = Arc::new(AtomicUsize::new(0));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
         let zj = zarr_json.clone();
         let ss = Arc::clone(&shard_state);
         let sv2 = Arc::clone(&shard_v2_arc);
         let sw = Arc::clone(&swapped_once);
         let pf = Arc::clone(&precondition_failed_count);
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let zj = zj.clone();
-                let ss = Arc::clone(&ss);
-                let sv2 = Arc::clone(&sv2);
-                let sw = Arc::clone(&sw);
-                let pf = Arc::clone(&pf);
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = match sock.read(&mut buf).await {
-                        Ok(n) if n > 0 => n,
-                        _ => return,
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let mut parts = first_line.split_whitespace();
-                    let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-                    let mut range_hdr: Option<String> = None;
-                    let mut if_match: Option<String> = None;
-                    for line in req.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("range") {
-                                range_hdr = Some(v.trim().to_string());
-                            } else if k.eq_ignore_ascii_case("if-match") {
-                                if_match = Some(v.trim().to_string());
-                            }
-                        }
-                    }
-
-                    if path == "/store/zarr.json" {
-                        let body = if method == "HEAD" { Vec::new() } else { zj };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"root-fixed\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(&body).await;
-                        return;
-                    }
-
-                    if path == "/store/c/0/0" {
-                        // Gate shard replacement between index suffix read (`bytes=-N`) and
-                        // inner-chunk payload range read (`bytes=start-end`).
-                        let is_suffix = range_hdr
-                            .as_deref()
-                            .is_some_and(|r| r.starts_with("bytes=-"));
-                        if !is_suffix && !sw.swap(true, Ordering::SeqCst) {
-                            *ss.lock().unwrap() = ("\"shard-v2\"".to_string(), (*sv2).clone());
-                        }
-                        let (etag, data) = ss.lock().unwrap().clone();
-                        if let Some(ref cond) = if_match
-                            && cond != &etag
-                        {
-                            pf.fetch_add(1, Ordering::SeqCst);
-                            let resp = format!(
-                                "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            );
-                            let _ = sock.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        if let Some(ref rh) = range_hdr
-                            && let Some(spec) = rh.strip_prefix("bytes=")
-                        {
-                            let total = data.len();
-                            let (s, e_incl) = if let Some(suf) = spec.strip_prefix('-') {
-                                let n: usize = suf.parse().unwrap_or(0);
-                                let start = total.saturating_sub(n);
-                                (start, total - 1)
-                            } else {
-                                let (a, b) = spec.split_once('-').unwrap();
-                                (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
-                            };
-                            let slice = &data[s..=e_incl];
-                            let resp = format!(
-                                "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e_incl}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                slice.len()
-                            );
-                            let _ = sock.write_all(resp.as_bytes()).await;
-                            let _ = sock.write_all(slice).await;
-                            return;
-                        }
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            data.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(&data).await;
-                        return;
-                    }
-
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                });
+        let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
+            use cogzilla_io::test_http::MockResponse;
+            if req.path == "/store/zarr.json" {
+                return MockResponse::ok(zj.clone()).header("ETag", "\"root-fixed\"");
             }
-        });
+            if req.path == "/store/c/0/0" {
+                // Gate shard replacement between index suffix read (`bytes=-N`) and
+                // inner-chunk payload range read (`bytes=start-end`).
+                let is_suffix = req.header("range").is_some_and(|r| r.starts_with("bytes=-"));
+                if !is_suffix && !sw.swap(true, Ordering::SeqCst) {
+                    *ss.lock().unwrap() = ("\"shard-v2\"".to_string(), (*sv2).clone());
+                }
+                let (etag, data) = ss.lock().unwrap().clone();
+                if req.header("if-match").is_some_and(|cond| cond != etag) {
+                    pf.fetch_add(1, Ordering::SeqCst);
+                    return MockResponse::status(412, "").header("ETag", &etag);
+                }
+                if let Some((s, e_incl)) = req.range_span(data.len()) {
+                    return MockResponse::partial(&data[s..=e_incl], s, e_incl, data.len())
+                        .header("ETag", &etag);
+                }
+                return MockResponse::ok(data).header("ETag", &etag);
+            }
+            MockResponse::status(404, "")
+        })
+        .await;
+        let addr = srv.addr();
 
         let mut cog_store = CogStore::new(1024 * 1024);
         cog_store.remote_cache_ttl = Duration::ZERO;
@@ -1343,8 +1265,6 @@ mod tests {
     #[tokio::test]
     async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewal_1703() {
         use std::sync::Mutex;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
         let zmeta = serde_json::json!({
             "zarr_consolidated_format": 1,
@@ -1373,50 +1293,20 @@ mod tests {
         let lat_v2: Vec<u8> = [50.0f64, 60.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let lat_state = Arc::new(Mutex::new(lat_v1));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let lat_srv = Arc::clone(&lat_state);
         let zmeta_srv = zmeta_bytes.clone();
         let lon_srv = lon_bytes.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let lat_c = Arc::clone(&lat_srv);
-                let zmeta_c = zmeta_srv.clone();
-                let lon_c = lon_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first = req.lines().next().unwrap_or("");
-                    let mut parts = first.split_whitespace();
-                    let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-
-                    let reply: Option<(Vec<u8>, &str)> = match path {
-                        "/store/.zmetadata" => Some((zmeta_c, "\"fixed-zmeta\"")),
-                        "/store/lat/0" => Some((lat_c.lock().unwrap().clone(), "\"lat-tag\"")),
-                        "/store/lon/0" => Some((lon_c, "\"lon-tag\"")),
-                        _ => None,
-                    };
-                    if let Some((body, etag)) = reply {
-                        let send_body = if method == "HEAD" { &[][..] } else { &body[..] };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(send_body).await;
-                        return;
-                    }
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                });
+        let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
+            use cogzilla_io::test_http::MockResponse;
+            match req.path.as_str() {
+                "/store/.zmetadata" => MockResponse::ok(zmeta_srv.clone()).header("ETag", "\"fixed-zmeta\""),
+                "/store/lat/0" => MockResponse::ok(lat_srv.lock().unwrap().clone()).header("ETag", "\"lat-tag\""),
+                "/store/lon/0" => MockResponse::ok(lon_srv.clone()).header("ETag", "\"lon-tag\""),
+                _ => MockResponse::status(404, ""),
             }
-        });
+        })
+        .await;
+        let addr = srv.addr();
 
         let mut cog_store = cogzilla_io::CogStore::new(1024 * 1024);
         cog_store.remote_cache_ttl = Duration::ZERO;

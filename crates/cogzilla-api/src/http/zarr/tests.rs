@@ -51,63 +51,41 @@ pub(super) async fn spawn_mock_http_server(
     build_routes: impl FnOnce(std::net::SocketAddr) -> HashMap<String, Vec<u8>>,
     etag: Option<&'static str>,
     on_req: impl Fn(&str, &str, Option<(usize, usize)>) + Send + Sync + 'static,
-) -> (std::net::SocketAddr, Arc<HashMap<String, Vec<u8>>>, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let routes = Arc::new(build_routes(addr));
-    let routes_srv = Arc::clone(&routes);
-    let on_req = Arc::new(on_req);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
-            let routes_h = Arc::clone(&routes_srv);
-            let on_req_h = Arc::clone(&on_req);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 { break; }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let mut parts = lines.next().unwrap_or("").split_whitespace();
-                    let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-                    let range_hdr = lines.find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
-                    });
-                    let etag_line = etag.map(|e| format!("ETag: \"{e}\"\r\n")).unwrap_or_default();
-                    let (hdr, body) = if let Some(blob) = routes_h.get(path) {
-                        if method == "HEAD" {
-                            on_req_h(method, path, None);
-                            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len()), Vec::new())
-                        } else if let Some(r) = range_hdr {
-                            let spec = r.strip_prefix("bytes=").unwrap();
-                            let (s, e) = if let Some(suf) = spec.strip_prefix('-') {
-                                (blob.len().saturating_sub(suf.parse::<usize>().unwrap()), blob.len() - 1)
-                            } else {
-                                let (ss, ee) = spec.split_once('-').unwrap();
-                                (ss.parse::<usize>().unwrap(), ee.parse::<usize>().unwrap().min(blob.len() - 1))
-                            };
-                            on_req_h(method, path, Some((s, e)));
-                            (
-                                format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len(), e - s + 1),
-                                blob[s..=e].to_vec(),
-                            )
-                        } else {
-                            on_req_h(method, path, None);
-                            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len()), blob.clone())
-                        }
-                    } else {
-                        ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(), Vec::new())
-                    };
-                    if sock.write_all(hdr.as_bytes()).await.is_err() || (!body.is_empty() && sock.write_all(&body).await.is_err()) {
-                        break;
-                    }
-                }
-            });
+) -> (
+    std::net::SocketAddr,
+    Arc<HashMap<String, Vec<u8>>>,
+    cogzilla_tiler::deps::io::test_http::MockHttpServer,
+) {
+    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    let routes_out = Arc::new(std::sync::Mutex::new(None));
+    let routes_out_c = Arc::clone(&routes_out);
+    let srv = MockHttpServer::spawn_with_addr(move |addr| {
+        let routes = Arc::new(build_routes(addr));
+        *routes_out_c.lock().unwrap() = Some(Arc::clone(&routes));
+        move |req| {
+            let Some(blob) = routes.get(&req.path) else {
+                return MockResponse::status(404, "");
+            };
+            let resp = if req.method == "HEAD" {
+                on_req(&req.method, &req.path, None);
+                MockResponse::ok(blob.clone())
+            } else if let Some((s, e)) = req.range_span(blob.len()) {
+                on_req(&req.method, &req.path, Some((s, e)));
+                MockResponse::partial(&blob[s..=e], s, e, blob.len())
+            } else {
+                on_req(&req.method, &req.path, None);
+                MockResponse::ok(blob.clone())
+            };
+            if let Some(e) = etag {
+                resp.header("ETag", format!("\"{e}\""))
+            } else {
+                resp
+            }
         }
-    });
+    })
+    .await;
+    let addr = srv.addr();
+    let routes = routes_out.lock().unwrap().take().unwrap();
     (addr, routes, srv)
 }
 

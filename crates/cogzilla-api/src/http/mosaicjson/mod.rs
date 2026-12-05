@@ -568,7 +568,6 @@ mod tests {
     #[tokio::test]
     async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_tile_cache_keys_1631() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let make_tif = |val: f64| -> Vec<u8> {
             cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
@@ -588,40 +587,21 @@ mod tests {
         let tif_a = Arc::new(make_tif(20.0));
         let tif_b = Arc::new(make_tif(220.0));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let uri = format!("http://{addr}/shared-mosaic.json");
-        let body_a = format!(
-            r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_a.tif"]}}}}"#
-        );
-        let body_b = format!(
-            r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_b.tif"]}}}}"#
-        );
         let mosaic_hits = Arc::new(AtomicUsize::new(0));
-
         let server = {
             let mosaic_hits = Arc::clone(&mosaic_hits);
             let tif_a = Arc::clone(&tif_a);
             let tif_b = Arc::clone(&tif_b);
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let first = lines.next().unwrap_or("");
-                    let mut parts = first.split_whitespace();
-                    let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-                    let range_hdr = lines
-                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                        .and_then(|l| l.split_once(':'))
-                        .map(|(_, v)| v.trim().to_string());
-
-                    let (ct, payload): (&str, Vec<u8>) = match path {
+            cogzilla_tiler::deps::io::test_http::MockHttpServer::spawn_with_addr(move |addr| {
+                let body_a = format!(
+                    r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_a.tif"]}}}}"#
+                );
+                let body_b = format!(
+                    r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_b.tif"]}}}}"#
+                );
+                move |req| {
+                    use cogzilla_tiler::deps::io::test_http::MockResponse;
+                    let (ct, payload): (&str, Vec<u8>) = match req.path.as_str() {
                         "/shared-mosaic.json" => {
                             let hit = mosaic_hits.fetch_add(1, Ordering::AcqRel);
                             let body = if hit == 0 { &body_a } else { &body_b };
@@ -629,45 +609,20 @@ mod tests {
                         }
                         "/rev_a.tif" => ("image/tiff", tif_a.as_ref().clone()),
                         "/rev_b.tif" => ("image/tiff", tif_b.as_ref().clone()),
-                        _ => {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = stream.shutdown().await;
-                            continue;
-                        }
+                        _ => return MockResponse::status(404, ""),
                     };
-
-                    let total = payload.len();
-                    let (status, extra_hdr, slice): (&str, String, &[u8]) = if let Some(range) =
-                        range_hdr.as_deref().and_then(|r| r.strip_prefix("bytes="))
-                    {
-                        let (s, e) = range.split_once('-').unwrap_or(("0", ""));
-                        let start: usize = s.parse().unwrap_or(0);
-                        let end: usize = e
-                            .parse::<usize>()
-                            .unwrap_or(total.saturating_sub(1))
-                            .min(total.saturating_sub(1));
-                        (
-                            "206 Partial Content",
-                            format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
-                            &payload[start..=end],
-                        )
+                    let resp = if let Some((s, e)) = req.range_span(payload.len()) {
+                        MockResponse::partial(&payload[s..=e], s, e, payload.len())
                     } else {
-                        ("200 OK", String::new(), payload.as_slice())
+                        MockResponse::ok(payload)
                     };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    if method != "HEAD" {
-                        let _ = stream.write_all(slice).await;
-                    }
-                    let _ = stream.shutdown().await;
+                    resp.header("Content-Type", ct)
+                        .header("Accept-Ranges", "bytes")
                 }
             })
+            .await
         };
+        let uri = format!("{}/shared-mosaic.json", server.url());
 
         let engine_a = Arc::new(TileEngine::with_store_and_tile_cache(
             Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
