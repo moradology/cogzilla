@@ -1737,13 +1737,24 @@ pub fn copy_band_data_rect_to_f64(
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                // Inline, not `apply_f64_transform`: with the helper this loop ran 2.8x slower
+                // in a generic x86-64 fat-LTO build (zonal f64 path).
                 for (d, &v32) in dst[d0..d0 + copy_w].iter_mut().zip(&sdata[s0..s0 + copy_w]) {
-                    *d = apply_f64_transform(
-                        f64::from(v32),
-                        nd_ovr,
-                        scale_offset,
-                        reject_non_finite,
-                    );
+                    let v = f64::from(v32);
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
                 }
             }
         }
