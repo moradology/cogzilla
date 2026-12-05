@@ -23,6 +23,24 @@ pub use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_pic
 #[allow(unused_imports)]
 pub(crate) use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
 
+/// Pack a slice of `f64` values as little-endian bytes.
+pub(crate) fn f64_slice_to_le_bytes(values: &[f64]) -> Bytes {
+    let mut out = BytesMut::with_capacity(values.len() * 8);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.freeze()
+}
+
+/// Pack a slice of `f32` values as little-endian bytes.
+pub(crate) fn f32_slice_to_le_bytes(values: &[f32]) -> Bytes {
+    let mut out = BytesMut::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.freeze()
+}
+
 /// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
 pub fn encode_raw_f32_or_npy(
     values: &[f32],
@@ -32,11 +50,7 @@ pub fn encode_raw_f32_or_npy(
     is_npy: bool,
     return_mask: bool,
 ) -> Bytes {
-    let mut out = BytesMut::with_capacity(values.len() * 4);
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    let raw = out.freeze();
+    let raw = f32_slice_to_le_bytes(values);
     if is_npy {
         cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, h, w, return_mask)
     } else {
