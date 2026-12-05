@@ -25,10 +25,10 @@ use crate::zarr::cache::ZarrCaches;
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsRenderParams, ZarrRenderOpts, ZarrRenderSpec,
-    ZarrWindowReadParams, configure_band_source, encode_zarr_npy, encode_zarr_raw_tif,
-    make_zarr_slab_key, read_zarr_window,
-    resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
+    configure_band_source, encode_zarr_npy, encode_zarr_raw_tif,
+    make_zarr_slab_key, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
+use crate::zarr::selection::read_zarr_window_rect;
 
 /// Parameters for [`render_zarr_tile_raster_bytes_with_path`].
 pub struct ZarrTileRenderParams<'a, Z: ZarrStore> {
@@ -64,36 +64,6 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrTileRenderParams<'_, Z> {
     }
 }
 
-/// Parameters for `render_zarr_tile_fast_256_with_path`.
-pub struct ZarrTileFast256Params<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub caches: &'a ZarrCaches,
-    pub store_url: &'a str,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub tms_id: &'a str,
-    pub tms_epsg: u16,
-    pub coord: TileCoord,
-    pub dst_crs: &'a CrsModel,
-    pub tile_bounds: [f64; 4],
-    pub opts: &'a ZarrRenderOpts,
-    pub fmt: OutputFormat,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrTileFast256Params<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrTileFast256Params")
-            .field("store_url", &self.store_url)
-            .field("tms_id", &self.tms_id)
-            .field("coord", &self.coord)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
 /// and falling back to general rendering otherwise, returning both encoded bytes and [`RenderPath`].
 pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
@@ -108,26 +78,8 @@ pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStor
     caps: &ZarrCaps,
 ) -> Result<(Bytes, RenderPath), ZarrError> {
     let ZarrTileRenderParams {
-        gpu,
-        stats,
-        caches,
-        store_url,
-        validator,
-        store,
-        sel_var,
-        geo,
-        selection,
-        tms_id,
-        tms_epsg,
-        coord,
-        dst_crs,
-        tile_bounds,
-        tile_size,
-        out_dim,
-        buffer,
-        opts,
-        spec,
-        fmt,
+        gpu, stats, caches, store_url, validator, store, sel_var, geo, selection,
+        tms_epsg, dst_crs, tile_bounds, tile_size, out_dim, buffer, opts, spec, fmt, ..
     } = *params;
     let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
@@ -144,28 +96,7 @@ pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStor
         || !opts.return_mask;
 
     if !use_wide_f64 && tile_size == 256 && out_dim == 256 && !needs_general && !styled_array {
-        render_zarr_tile_fast_256_with_path(
-            &ZarrTileFast256Params {
-                gpu,
-                stats,
-                caches,
-                store_url,
-                validator,
-                store,
-                sel_var,
-                geo,
-                selection,
-                tms_id,
-                tms_epsg,
-                coord,
-                dst_crs,
-                tile_bounds,
-                opts,
-                fmt,
-            },
-            caps,
-        )
-        .await
+        render_zarr_tile_fast_256_with_path(params, caps).await
     } else {
         crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
             &ZarrCoordsRenderParams {
@@ -195,26 +126,12 @@ pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStor
 }
 
 async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
-    params: &ZarrTileFast256Params<'_, Z>,
+    params: &ZarrTileRenderParams<'_, Z>,
     caps: &ZarrCaps,
 ) -> Result<(Bytes, RenderPath), ZarrError> {
-    let ZarrTileFast256Params {
-        gpu,
-        stats,
-        caches,
-        store_url,
-        validator,
-        store,
-        sel_var,
-        geo,
-        selection,
-        tms_id,
-        tms_epsg,
-        coord,
-        dst_crs,
-        tile_bounds,
-        opts,
-        fmt,
+    let ZarrTileRenderParams {
+        gpu, stats, caches, store_url, validator, store, sel_var, geo, selection,
+        tms_id, tms_epsg, coord, dst_crs, tile_bounds, opts, fmt, ..
     } = *params;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
@@ -245,21 +162,9 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
     let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: wx0,
-        y0: wy0,
-        x1: wx1,
-        y1: wy1,
-        max_concurrency: 16,
-        caps,
-        nodata: opts.nodata,
-        unscale: opts.unscale,
-        gpu: temporal_gpu,
-    })
+    let wb = read_zarr_window_rect(
+        store, caches, sel_var, selection, (wx0, wy0, wx1, wy1), 16, caps, opts.nodata, opts.unscale, temporal_gpu,
+    )
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -472,21 +377,11 @@ pub async fn query_zarr_point_bands_result<Z: ZarrStore>(
     let mut values = Vec::with_capacity(bands.len());
     let mut band_names = Vec::with_capacity(bands.len());
     for (label, selection) in bands {
-        let wb = read_zarr_window(&ZarrWindowReadParams {
-            store,
-            caches,
-            sel_var,
-            selection,
-            x0: col as u32,
-            y0: row as u32,
-            x1: (col as u32) + 1,
-            y1: (row as u32) + 1,
-            max_concurrency: 1,
-            caps: &caps,
-            nodata,
-            unscale,
-            gpu: None,
-        })
+        let wb = read_zarr_window_rect(
+            store, caches, sel_var, selection,
+            (col as u32, row as u32, (col as u32) + 1, (row as u32) + 1),
+            1, &caps, nodata, unscale, None,
+        )
         .await?;
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
@@ -698,21 +593,10 @@ pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
     if let Some(exprs) = compiled_exprs {
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
-            let wb = read_zarr_window(&ZarrWindowReadParams {
-                store,
-                caches,
-                sel_var,
-                selection,
-                x0: 0,
-                y0: 0,
-                x1: ifd_w,
-                y1: ifd_h,
-                max_concurrency: 16,
-                caps: &caps,
-                nodata,
-                unscale,
-                gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
-            })
+            let wb = read_zarr_window_rect(
+                store, caches, sel_var, selection, (0, 0, ifd_w, ifd_h), 16, &caps, nodata, unscale,
+                gpu.and_then(|g| g.temporal_cube_gpu()),
+            )
             .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
@@ -741,23 +625,10 @@ pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
             && !sel_var.meta.dtype.is_complex()
             && sel_var.meta.scale_offset_f64().is_some());
     for (label, selection) in bands {
-        let wb = read_zarr_window(&ZarrWindowReadParams {
-            store,
-            caches,
-            sel_var,
-            selection,
-            x0: 0,
-            y0: 0,
-            x1: ifd_w,
-            y1: ifd_h,
-            max_concurrency: 16,
-            caps: &caps,
-            nodata,
-            unscale,
-            gpu: (!is_wide_f64)
-                .then(|| gpu.and_then(|g| g.temporal_cube_gpu()))
-                .flatten(),
-        })
+        let wb = read_zarr_window_rect(
+            store, caches, sel_var, selection, (0, 0, ifd_w, ifd_h), 16, &caps, nodata, unscale,
+            (!is_wide_f64).then(|| gpu.and_then(|g| g.temporal_cube_gpu())).flatten(),
+        )
         .await?;
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);

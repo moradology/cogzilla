@@ -32,6 +32,7 @@ pub use super::render_encode::{
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
     resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
+pub(crate) use super::selection::read_zarr_window_rect;
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
     ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, coord_range_hint,
@@ -655,21 +656,9 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
         });
     };
 
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: built.wx0,
-        y0: built.wy0,
-        x1: built.wx1,
-        y1: built.wy1,
-        max_concurrency: 16,
-        caps,
-        nodata: opts.nodata,
-        unscale: opts.unscale,
-        gpu,
-    })
+    let wb = read_zarr_window_rect(
+        store, caches, sel_var, selection, (built.wx0, built.wy0, built.wx1, built.wy1), 16, caps, opts.nodata, opts.unscale, gpu,
+    )
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -830,21 +819,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
     }
 
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: built.wx0,
-        y0: built.wy0,
-        x1: built.wx1,
-        y1: built.wy1,
-        max_concurrency: 16,
-        caps,
-        nodata: opts.nodata,
-        unscale: opts.unscale,
-        gpu: temporal_gpu,
-    })
+    let wb = read_zarr_window_rect(
+        store, caches, sel_var, selection, (built.wx0, built.wy0, built.wx1, built.wy1), 16, caps, opts.nodata, opts.unscale, temporal_gpu,
+    )
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -934,21 +911,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         {
             halo_built.sample_plane_cpu(&src, mode, effective_cm)
         } else {
-            let wb_h = read_zarr_window(&ZarrWindowReadParams {
-                store,
-                caches,
-                sel_var,
-                selection,
-                x0: halo_built.wx0,
-                y0: halo_built.wy0,
-                x1: halo_built.wx1,
-                y1: halo_built.wy1,
-                max_concurrency: 16,
-                caps,
-                nodata: opts.nodata,
-                unscale: opts.unscale,
-                gpu: temporal_gpu,
-            })
+            let wb_h = read_zarr_window_rect(
+                store, caches, sel_var, selection, (halo_built.wx0, halo_built.wy0, halo_built.wx1, halo_built.wy1), 16, caps, opts.nodata, opts.unscale, temporal_gpu,
+            )
             .await?;
             let refs_h = wb_h.block_refs();
             let src_h = configure_band_source(

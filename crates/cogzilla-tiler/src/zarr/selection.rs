@@ -945,6 +945,25 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrWindowReadParams<'_, Z> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_zarr_window_rect<Z: ZarrStore>(
+    store: &Z,
+    caches: &ZarrCaches,
+    sel_var: &SelectedVariable<'_>,
+    selection: &ZarrBandSelection,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata: Option<f64>,
+    unscale: bool,
+    gpu: Option<&dyn TemporalCubeGpu>,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    read_zarr_window(&ZarrWindowReadParams {
+        store, caches, sel_var, selection, x0, y0, x1, y1, max_concurrency, caps, nodata, unscale, gpu,
+    })
+    .await
+}
+
 pub async fn read_zarr_window<Z: ZarrStore>(
     params: &ZarrWindowReadParams<'_, Z>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {

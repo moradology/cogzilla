@@ -39,9 +39,9 @@ use super::metadata::{
 use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
-    ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, configure_band_source,
-    read_zarr_window, resolve_zarr_selection,
+    ZarrRenderSpec, ZarrSelectionParams, configure_band_source, resolve_zarr_selection,
 };
+use super::selection::read_zarr_window_rect;
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
@@ -467,21 +467,11 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let wb = read_zarr_window(&ZarrWindowReadParams {
-            store: &self.asset.store,
-            caches: &self.asset.caches,
-            sel_var: &sel_var,
-            selection: &self.selection,
-            x0: built.wx0,
-            y0: built.wy0,
-            x1: built.wx1,
-            y1: built.wy1,
-            max_concurrency: 16,
-            caps: &self.asset.caps,
-            nodata: opts.nodata_override,
-            unscale: opts.unscale,
-            gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-        })
+        let wb = read_zarr_window_rect(
+            &self.asset.store, &self.asset.caches, &sel_var, &self.selection,
+            (built.wx0, built.wy0, built.wx1, built.wy1), 16, &self.asset.caps,
+            opts.nodata_override, opts.unscale, self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+        )
         .await
         .map_err(zarr_err_to_tiler_err)?;
         let refs = wb.block_refs();
