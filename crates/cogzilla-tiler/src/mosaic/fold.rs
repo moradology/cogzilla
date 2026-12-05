@@ -57,7 +57,6 @@ pub(crate) const fn initial_mosaic_ahead(
 }
 
 /// Exponentially ramp the read-ahead window after an incomplete scene, capped at `max_ahead`.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 #[inline]
 pub(crate) const fn ramp_mosaic_ahead(current: usize, max_ahead: usize) -> usize {
     let doubled = current.saturating_mul(2);
