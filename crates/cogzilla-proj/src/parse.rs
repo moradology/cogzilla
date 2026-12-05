@@ -1,7 +1,7 @@
 //! Canonical user CRS-string parsing and WKT EPSG extraction.
 
 use crate::crs::{CrsModel, ProjError};
-use crate::ellipsoid::{Ellipsoid, Geostationary, Mollweide, SweepAxis};
+use crate::ellipsoid::{Ellipsoid, SweepAxis};
 
 impl CrsModel {
     /// Parse a user CRS string (`EPSG:32610`, `EPSG:900913`, `CRS84`, `http://.../EPSG/0/32610`,
@@ -728,15 +728,9 @@ fn parse_proj4(
             let lon0_deg = lon_0.unwrap_or(0.0);
             let fe_m = x_0.unwrap_or(0.0);
             let fn_m = y_0.unwrap_or(0.0);
-            let mut m = Mollweide::new(ellip, lon0_deg, fe_m / unit_m, fn_m / unit_m);
-            m.unit = unit_m;
-            let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
-                && lon0_deg.abs() <= 1e-9
-                && fe_m.abs() <= 1e-6
-                && fn_m.abs() <= 1e-6
-                && (unit_m - 1.0).abs() <= 1e-9;
-            let code = if is_world_mollweide { 54009 } else { 0 };
-            Ok((CrsModel::Mollweide(m), code))
+            Ok(crate::crs::build_mollweide_from_metres(
+                ellip, lon0_deg, fe_m, fn_m, unit_m,
+            ))
         }
         Some("geos") => {
             check_common_proj_unsupported("+proj=geos", true)?;
@@ -752,10 +746,9 @@ fn parse_proj4(
             let fe_m = x_0.unwrap_or(0.0);
             let fn_m = y_0.unwrap_or(0.0);
             let sweep_axis = sweep.unwrap_or(SweepAxis::Y);
-            let mut g =
-                Geostationary::new(ellip, h_m, lon0_deg, sweep_axis, fe_m / unit_m, fn_m / unit_m);
-            g.unit = unit_m;
-            Ok((CrsModel::Geostationary(g), 0))
+            Ok(crate::crs::build_geostationary_from_metres(
+                ellip, h_m, lon0_deg, sweep_axis, fe_m, fn_m, unit_m,
+            ))
         }
         _ => Err(invalid(format!(
             "unsupported PROJ projection '{}'",

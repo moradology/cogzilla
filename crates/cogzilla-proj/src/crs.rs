@@ -698,24 +698,23 @@ impl CrsModel {
                 "false northing",
             )?;
             let default_k0 = || require_scale(gk.scale_at_nat_origin.unwrap_or(1.0));
+            let build = |method: crate::epsg_extended::ExtMethod, p: [f64; 7]| {
+                Ok(build_projected_model_in_crs_units(method, ellip, unit, &p))
+            };
+            use crate::epsg_extended::ExtMethod as M;
             return match ct {
                 // CT_TransverseMercator
                 1 => {
                     let lon0 = req_finite(lon0, "central meridian")?;
                     let lat0 = require_lat(lat0.unwrap_or(0.0), false, "latitude of origin")?;
-                    let mut tm = TransverseMercator::new(ellip, lon0, lat0, default_k0()?, fe, fn_m);
-                    tm.unit = unit;
-                    Ok(Self::TransverseMercator(tm))
+                    build(M::Tm, [lat0, lon0, default_k0()?, fe, fn_m, 0.0, 0.0])
                 }
                 // CT_LambertConfConic_2SP
                 8 => {
                     let (p1, p2) = req_parallels(true, "LCC")?;
                     let lat0 = req_lat(lat0, true, "latitude of origin")?;
                     let lon0 = req_finite(lon0, "central meridian")?;
-                    let mut lcc =
-                        LambertConformalConic::new_2sp(ellip, p1, p2, lat0, lon0, fe, fn_m);
-                    lcc.unit = unit;
-                    Ok(Self::LambertConformalConic(lcc))
+                    build(M::Lcc2sp, [p1, p2, lat0, lon0, fe, fn_m, 0.0])
                 }
                 // CT_LambertConfConic_1SP (CT_LambertConfConic_Helmert)
                 9 => {
@@ -724,19 +723,14 @@ impl CrsModel {
                         return Err(unsupported("LCC 1SP latitude of origin cannot be zero"));
                     }
                     let lon0 = req_finite(lon0, "central meridian")?;
-                    let mut lcc =
-                        LambertConformalConic::new_1sp(ellip, lat0, lon0, default_k0()?, fe, fn_m);
-                    lcc.unit = unit;
-                    Ok(Self::LambertConformalConic(lcc))
+                    build(M::Lcc1sp, [lat0, lon0, default_k0()?, fe, fn_m, 0.0, 0.0])
                 }
                 // CT_AlbersEqualArea
                 11 => {
                     let (p1, p2) = req_parallels(false, "Albers")?;
                     let lat0 = req_lat(lat0, false, "latitude of origin")?;
                     let lon0 = req_finite(lon0, "central meridian")?;
-                    let mut alb = AlbersEqualArea::new(ellip, p1, p2, lat0, lon0, fe, fn_m);
-                    alb.unit = unit;
-                    Ok(Self::Albers(alb))
+                    build(M::Albers, [p1, p2, lat0, lon0, fe, fn_m, 0.0])
                 }
                 // CT_PolarStereographic. GDAL writes the latitude of true scale as
                 // the natural origin latitude and the central meridian as the
@@ -754,17 +748,15 @@ impl CrsModel {
                         "central meridian",
                     )?;
                     let k0 = default_k0()?;
-                    let mut ps = if lat_ts.abs() > 90.0 - 1e-9 {
-                        PolarStereographic::new_pole_scale(ellip, lat_ts < 0.0, k0, lon0, fe, fn_m)
+                    if lat_ts.abs() > 90.0 - 1e-9 {
+                        build(M::PolarK, [lat_ts, k0, lon0, fe, fn_m, 0.0, 0.0])
                     } else if (k0 - 1.0).abs() > 1e-12 {
-                        return Err(unsupported(
+                        Err(unsupported(
                             "polar stereographic with both a latitude of true scale and a scale factor",
-                        ));
+                        ))
                     } else {
-                        PolarStereographic::new(ellip, lat_ts, lon0, fe, fn_m)
-                    };
-                    ps.unit = unit;
-                    Ok(Self::PolarStereographic(ps))
+                        build(M::PolarTs, [lat_ts, lon0, fe, fn_m, 0.0, 0.0, 0.0])
+                    }
                 }
                 // CT_LambertAzimEqualArea
                 10 => {
@@ -777,9 +769,7 @@ impl CrsModel {
                         gk.center_long.or(gk.nat_origin_long),
                         "central meridian",
                     )?;
-                    let mut p = LambertAzimuthalEqualArea::new(ellip, lat0, lon0, fe, fn_m);
-                    p.unit = unit;
-                    Ok(Self::Laea(p))
+                    build(M::Laea, [lat0, lon0, fe, fn_m, 0.0, 0.0, 0.0])
                 }
                 // CT_Sinusoidal
                 24 => {
@@ -787,9 +777,7 @@ impl CrsModel {
                         gk.center_long.or(gk.nat_origin_long),
                         "central meridian",
                     )?;
-                    let mut p = Sinusoidal::new(ellip, lon0, fe, fn_m);
-                    p.unit = unit;
-                    Ok(Self::Sinusoidal(p))
+                    build(M::Sinusoidal, [lon0, fe, fn_m, 0.0, 0.0, 0.0, 0.0])
                 }
                 // CT_CylindricalEqualArea
                 28 => {
@@ -802,9 +790,7 @@ impl CrsModel {
                         gk.nat_origin_long.or(gk.center_long).unwrap_or(0.0),
                         "central meridian",
                     )?;
-                    let mut p = CylindricalEqualArea::new(ellip, lat_ts, lon0, fe, fn_m);
-                    p.unit = unit;
-                    Ok(Self::CylindricalEqualArea(p))
+                    build(M::Cea, [lat_ts, lon0, fe, fn_m, 0.0, 0.0, 0.0])
                 }
                 // CT_Mercator (1SP / 2SP)
                 7 => {
@@ -812,22 +798,18 @@ impl CrsModel {
                     let lat_ts_opt = gk.std_parallel_1.or_else(|| {
                         gk.nat_origin_lat.filter(|v| v.abs() > 1e-9)
                     });
-                    let mut p = if let Some(lat_ts_raw) = lat_ts_opt {
+                    if let Some(lat_ts_raw) = lat_ts_opt {
                         let lat_ts = require_lat(lat_ts_raw, true, "standard parallel")?;
-                        Mercator::new_2sp(ellip, lat_ts, lon0, fe, fn_m)
+                        build(M::Merc2sp, [lat_ts, lon0, fe, fn_m, 0.0, 0.0, 0.0])
                     } else {
-                        Mercator::new_1sp(ellip, lon0, default_k0()?, fe, fn_m)
-                    };
-                    p.unit = unit;
-                    Ok(Self::Mercator(p))
+                        build(M::Merc1sp, [lon0, default_k0()?, fe, fn_m, 0.0, 0.0, 0.0])
+                    }
                 }
                 // CT_ObliqueStereographic
                 16 => {
                     let lat0 = req_lat(lat0, true, "latitude of origin")?;
                     let lon0 = req_finite(lon0, "central meridian")?;
-                    let mut p = ObliqueStereographic::new(ellip, lat0, lon0, default_k0()?, fe, fn_m);
-                    p.unit = unit;
-                    Ok(Self::ObliqueStereographic(p))
+                    build(M::ObliqueStere, [lat0, lon0, default_k0()?, fe, fn_m, 0.0, 0.0])
                 }
                 // CT_Equirectangular
                 17 => {
@@ -838,9 +820,7 @@ impl CrsModel {
                     )?;
                     let lat0 = require_lat(lat0.unwrap_or(0.0), false, "latitude of origin")?;
                     let lon0 = require_finite(lon0.unwrap_or(0.0), "central meridian")?;
-                    let mut p = Equirectangular::new(ellip, lat_ts, lat0, lon0, fe, fn_m);
-                    p.unit = unit;
-                    Ok(Self::Equirectangular(p))
+                    build(M::Eqc, [lat_ts, lat0, lon0, fe, fn_m, 0.0, 0.0])
                 }
                 // CT_ObliqueMercator (3 / 9812 Variant A, 9815 Variant B)
                 3 | 9812 | 9815 => {
@@ -868,19 +848,8 @@ impl CrsModel {
                         9815 => false,
                         _ => gk.center_easting.is_none() && gk.center_northing.is_none(),
                     };
-                    let mut p = HotineObliqueMercator::new(HotineObliqueMercatorParams {
-                        ellip,
-                        lat0_deg: lat0,
-                        lonc_deg: lonc,
-                        alpha_deg: alpha,
-                        gamma_deg: gamma,
-                        k0,
-                        false_easting: fe,
-                        false_northing: fn_m,
-                        no_uoff,
-                    });
-                    p.unit = unit;
-                    Ok(Self::HotineObliqueMercator(p))
+                    let method = if no_uoff { M::OmercA } else { M::OmercB };
+                    build(method, [lat0, lonc, alpha, gamma, k0, fe, fn_m])
                 }
                 _ => Err(unsupported("projection method is not implemented")),
             };
@@ -2061,80 +2030,177 @@ enum ZoomTms {
     WorldCrs84,
 }
 
+/// Construct a projected [`CrsModel`] from a canonical [`crate::epsg_extended::ExtMethod`] tag,
+/// ellipsoid, linear unit (`metres per CRS unit`), and 7-slot parameter vector whose false
+/// easting/northing offsets are already expressed in CRS units.
+pub(crate) fn build_projected_model_in_crs_units(
+    method: crate::epsg_extended::ExtMethod,
+    ellip: Ellipsoid,
+    unit: f64,
+    p: &[f64; 7],
+) -> CrsModel {
+    use crate::epsg_extended::ExtMethod as M;
+    match method {
+        M::Tm => {
+            let mut m = TransverseMercator::new(ellip, p[1], p[0], p[2], p[3], p[4]);
+            m.unit = unit;
+            CrsModel::TransverseMercator(m)
+        }
+        M::Lcc2sp => {
+            let mut m = LambertConformalConic::new_2sp(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
+            m.unit = unit;
+            CrsModel::LambertConformalConic(m)
+        }
+        M::Lcc1sp => {
+            let mut m = LambertConformalConic::new_1sp(ellip, p[0], p[1], p[2], p[3], p[4]);
+            m.unit = unit;
+            CrsModel::LambertConformalConic(m)
+        }
+        M::Albers => {
+            let mut m = AlbersEqualArea::new(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
+            m.unit = unit;
+            CrsModel::Albers(m)
+        }
+        M::PolarTs => {
+            let mut m = PolarStereographic::new(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::PolarStereographic(m)
+        }
+        M::PolarK => {
+            let mut m =
+                PolarStereographic::new_pole_scale(ellip, p[0] < 0.0, p[1], p[2], p[3], p[4]);
+            m.unit = unit;
+            CrsModel::PolarStereographic(m)
+        }
+        M::Laea => {
+            let mut m = LambertAzimuthalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::Laea(m)
+        }
+        M::Sinusoidal => {
+            let mut m = Sinusoidal::new(ellip, p[0], p[1], p[2]);
+            m.unit = unit;
+            CrsModel::Sinusoidal(m)
+        }
+        M::Cea => {
+            let mut m = CylindricalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::CylindricalEqualArea(m)
+        }
+        M::EqualEarth => {
+            let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
+            m.unit = unit;
+            CrsModel::EqualEarth(m)
+        }
+        M::OmercA | M::OmercB => {
+            let mut m = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+                ellip,
+                lat0_deg: p[0],
+                lonc_deg: p[1],
+                alpha_deg: p[2],
+                gamma_deg: p[3],
+                k0: p[4],
+                false_easting: p[5],
+                false_northing: p[6],
+                no_uoff: matches!(method, M::OmercA),
+            });
+            m.unit = unit;
+            CrsModel::HotineObliqueMercator(m)
+        }
+        M::Merc1sp => {
+            let mut m = Mercator::new_1sp(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::Mercator(m)
+        }
+        M::Merc2sp => {
+            let mut m = Mercator::new_2sp(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::Mercator(m)
+        }
+        M::Eqc => {
+            let mut m = Equirectangular::new(ellip, p[0], p[1], p[2], p[3], p[4]);
+            m.unit = unit;
+            CrsModel::Equirectangular(m)
+        }
+        M::ObliqueStere => {
+            let mut m = ObliqueStereographic::new(ellip, p[0], p[1], p[2], p[3], p[4]);
+            m.unit = unit;
+            CrsModel::ObliqueStereographic(m)
+        }
+        M::Somerc => {
+            let mut m = SwissObliqueMercator::new(ellip, p[0], p[1], p[2], p[3]);
+            m.unit = unit;
+            CrsModel::SwissObliqueMercator(m)
+        }
+    }
+}
+
+/// Construct a [`CrsModel::Mollweide`] from metre-denominated false easting/northing offsets,
+/// returning `(model, 54009)` for World Mollweide and `(model, 0)` otherwise.
+pub(crate) fn build_mollweide_from_metres(
+    ellip: Ellipsoid,
+    lon0_deg: f64,
+    fe_m: f64,
+    fn_m: f64,
+    unit_m: f64,
+) -> (CrsModel, u16) {
+    let mut m = crate::ellipsoid::Mollweide::new(ellip, lon0_deg, fe_m / unit_m, fn_m / unit_m);
+    m.unit = unit_m;
+    let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
+        && lon0_deg.abs() <= 1e-9
+        && fe_m.abs() <= 1e-6
+        && fn_m.abs() <= 1e-6
+        && (unit_m - 1.0).abs() <= 1e-9;
+    let code = if is_world_mollweide { 54009 } else { 0 };
+    (CrsModel::Mollweide(m), code)
+}
+
+/// Construct a [`CrsModel::Geostationary`] from metre-denominated height and false
+/// easting/northing offsets.
+pub(crate) fn build_geostationary_from_metres(
+    ellip: Ellipsoid,
+    h_m: f64,
+    lon0_deg: f64,
+    sweep: crate::ellipsoid::SweepAxis,
+    fe_m: f64,
+    fn_m: f64,
+    unit_m: f64,
+) -> (CrsModel, u16) {
+    let mut g = crate::ellipsoid::Geostationary::new(
+        ellip,
+        h_m,
+        lon0_deg,
+        sweep,
+        fe_m / unit_m,
+        fn_m / unit_m,
+    );
+    g.unit = unit_m;
+    (CrsModel::Geostationary(g), 0)
+}
+
 impl EpsgDef {
     pub fn to_model(&self) -> CrsModel {
-        let ellip = Ellipsoid::new(self.a, self.rf);
-        let unit = unit_metres(self.unit);
-        let p = &self.p;
-        match self.method {
-            Method::Tm => {
-                let mut m = TransverseMercator::new(ellip, p[1], p[0], p[2], p[3], p[4]);
-                m.unit = unit;
-                CrsModel::TransverseMercator(m)
-            }
-            Method::Lcc2sp => {
-                let mut m = LambertConformalConic::new_2sp(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-                m.unit = unit;
-                CrsModel::LambertConformalConic(m)
-            }
-            Method::Lcc1sp => {
-                let mut m = LambertConformalConic::new_1sp(ellip, p[0], p[1], p[2], p[3], p[4]);
-                m.unit = unit;
-                CrsModel::LambertConformalConic(m)
-            }
-            Method::Albers => {
-                let mut m = AlbersEqualArea::new(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
-                m.unit = unit;
-                CrsModel::Albers(m)
-            }
-            Method::PolarTs => {
-                let mut m = PolarStereographic::new(ellip, p[0], p[1], p[2], p[3]);
-                m.unit = unit;
-                CrsModel::PolarStereographic(m)
-            }
-            Method::PolarK => {
-                let mut m =
-                    PolarStereographic::new_pole_scale(ellip, p[0] < 0.0, p[1], p[2], p[3], p[4]);
-                m.unit = unit;
-                CrsModel::PolarStereographic(m)
-            }
-            Method::Laea => {
-                let mut m = LambertAzimuthalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-                m.unit = unit;
-                CrsModel::Laea(m)
-            }
-            Method::Sinusoidal => {
-                let mut m = Sinusoidal::new(ellip, p[0], p[1], p[2]);
-                m.unit = unit;
-                CrsModel::Sinusoidal(m)
-            }
-            Method::Cea => {
-                let mut m = CylindricalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
-                m.unit = unit;
-                CrsModel::CylindricalEqualArea(m)
-            }
-            Method::EqualEarth => {
-                let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
-                m.unit = unit;
-                CrsModel::EqualEarth(m)
-            }
-            Method::OmercA | Method::OmercB => {
-                let no_uoff = matches!(self.method, Method::OmercA);
-                let mut m = HotineObliqueMercator::new(HotineObliqueMercatorParams {
-                    ellip,
-                    lat0_deg: p[0],
-                    lonc_deg: p[1],
-                    alpha_deg: p[2],
-                    gamma_deg: p[3],
-                    k0: p[4],
-                    false_easting: p[5],
-                    false_northing: p[6],
-                    no_uoff,
-                });
-                m.unit = unit;
-                CrsModel::HotineObliqueMercator(m)
-            }
-        }
+        use crate::epsg_extended::ExtMethod as M;
+        let method = match self.method {
+            Method::Tm => M::Tm,
+            Method::Lcc2sp => M::Lcc2sp,
+            Method::Lcc1sp => M::Lcc1sp,
+            Method::Albers => M::Albers,
+            Method::PolarTs => M::PolarTs,
+            Method::PolarK => M::PolarK,
+            Method::Laea => M::Laea,
+            Method::Sinusoidal => M::Sinusoidal,
+            Method::Cea => M::Cea,
+            Method::EqualEarth => M::EqualEarth,
+            Method::OmercA => M::OmercA,
+            Method::OmercB => M::OmercB,
+        };
+        build_projected_model_in_crs_units(
+            method,
+            Ellipsoid::new(self.a, self.rf),
+            unit_metres(self.unit),
+            &self.p,
+        )
     }
 }
 

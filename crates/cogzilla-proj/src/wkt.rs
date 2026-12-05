@@ -6,7 +6,7 @@
 //! definition in `cogzilla-proj` rather than silently trusting the code alone.
 
 use crate::crs::CrsModel;
-use crate::ellipsoid::{Ellipsoid, Geostationary, HelmertTransform, Mollweide, SweepAxis};
+use crate::ellipsoid::{Ellipsoid, HelmertTransform, SweepAxis};
 use crate::epsg_def::{Method, unit_metres};
 
 /// Explicit CRS parameters extracted from a WKT1, WKT2, or PROJJSON definition
@@ -1422,15 +1422,9 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
                 return Err("non-finite Mollweide projection parameter".to_string());
             }
 
-            let mut m = Mollweide::new(ellip, lon0, fe_m / unit, fn_m / unit);
-            m.unit = unit;
-            let is_world_mollweide = (m.a - Ellipsoid::WGS84.a).abs() <= 1.0
-                && lon0.abs() <= 1e-9
-                && fe_m.abs() <= 1e-6
-                && fn_m.abs() <= 1e-6
-                && (unit - 1.0).abs() <= 1e-9;
-            let code = if is_world_mollweide { 54009 } else { 0 };
-            Ok(Some((CrsModel::Mollweide(m), code)))
+            Ok(Some(crate::crs::build_mollweide_from_metres(
+                ellip, lon0, fe_m, fn_m, unit,
+            )))
         }
         Some(ExpectedMethod::Geostationary) => {
             let ellip = validate_wgs84_compatible_wkt_params(&params, "Geostationary")?;
@@ -1514,9 +1508,9 @@ pub(crate) fn model_from_wkt_node(root: &WktNode<'_>) -> Result<Option<(CrsModel
                 return Err("non-finite Geostationary projection parameter".to_string());
             }
 
-            let mut g = Geostationary::new(ellip, h, lon0, sweep, fe_m / unit, fn_m / unit);
-            g.unit = unit;
-            Ok(Some((CrsModel::Geostationary(g), 0)))
+            Ok(Some(crate::crs::build_geostationary_from_metres(
+                ellip, h, lon0, sweep, fe_m, fn_m, unit,
+            )))
         }
         _ => Ok(None),
     }
