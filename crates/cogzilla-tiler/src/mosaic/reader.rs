@@ -573,7 +573,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             integer,
                         )
                     } else if let Some(r) = round {
-                        open.push_scene(flat_slice.iter().map(|&v| r.apply_to(v)), scene_rule, integer)
+                        open.push_scene(flat_slice.iter().map(move |&v| r.apply_to(v)), scene_rule, integer)
                     } else {
                         open.push_scene(flat_slice.iter().copied(), scene_rule, integer)
                     };

@@ -296,7 +296,7 @@ fn push_raw_scene_to_fold<'a, T>(
     p: &RawSceneFoldParams<'a, T>,
 ) -> Result<bool, TilerError>
 where
-    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel,
+    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel + crate::array_type::RoundSample,
 {
     let RawSceneFoldParams {
         raw,
@@ -357,11 +357,11 @@ where
     .map_err(catalog_err_to_tiler)?;
     let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
     let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
-        Some(r) => read(sr).map(|v| r.apply_to(v)).collect(),
+        Some(r) => read(sr).map(move |v| r.apply_to(v)).collect(),
         None => read(sr).collect(),
     });
     match round {
-        Some(r) => add_scene(f, read(raw).map(|v| r.apply_to(v)), score_vals.as_deref(), integer),
+        Some(r) => add_scene(f, read(raw).map(move |v| r.apply_to(v)), score_vals.as_deref(), integer),
         None => add_scene(f, read(raw), score_vals.as_deref(), integer),
     }
     Ok(true)

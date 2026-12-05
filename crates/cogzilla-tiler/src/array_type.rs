@@ -543,13 +543,13 @@ impl SceneRounding {
     /// Round one value to the nearest and hold it to the type's range (NaN stays NaN).
     #[inline(always)]
     pub fn apply(self, v: f64) -> f64 {
-        v.round().clamp(self.lo, self.hi)
+        v.round_within(self.lo, self.hi)
     }
 
-    /// [`Self::apply`] for an `f32` or `f64` sample.
+    /// [`Self::apply`] for an `f32` or `f64` sample, in its own precision.
     #[inline(always)]
-    pub fn apply_to<T: cogzilla_kernel::pixel_selection::Sample>(self, v: T) -> T {
-        T::from_f64(self.apply(v.to_f64()))
+    pub fn apply_to<T: RoundSample>(self, v: T) -> T {
+        v.round_within(self.lo, self.hi)
     }
 
     /// [`Self::apply`] over one scene's values in place.
@@ -557,6 +557,31 @@ impl SceneRounding {
         for v in values {
             *v = self.apply(*v);
         }
+    }
+}
+
+/// A sample [`SceneRounding`] rounds without leaving its own precision: an `f32` rounds to
+/// the same whole number as through `f64`, and the bounds of the 32-bit types land on the
+/// same `f32` either way.
+pub trait RoundSample: Copy {
+    fn round_within(self, lo: f64, hi: f64) -> Self;
+}
+
+// Compares rather than `clamp`, whose bounds check stays in a per-pixel loop and keeps it
+// from holding its state in registers; a NaN fails both and stays NaN.
+impl RoundSample for f32 {
+    #[inline(always)]
+    fn round_within(self, lo: f64, hi: f64) -> f32 {
+        let (lo, hi, v) = (lo as f32, hi as f32, self.round());
+        if v < lo { lo } else if v > hi { hi } else { v }
+    }
+}
+
+impl RoundSample for f64 {
+    #[inline(always)]
+    fn round_within(self, lo: f64, hi: f64) -> f64 {
+        let v = self.round();
+        if v < lo { lo } else if v > hi { hi } else { v }
     }
 }
 
