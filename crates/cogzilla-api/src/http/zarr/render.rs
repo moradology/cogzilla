@@ -35,28 +35,21 @@ use super::query::{
 use crate::http::responses::{cached_binary_response, json_full_ok as json_ok};
 use super::ServerZarrReader;
 
-fn http_class_to_zarr_err(
-    class: crate::http::HttpErrorClass,
-    msg: String,
-    upstream_refused: Option<(String, u16)>,
-) -> ZarrError {
+fn http_class_to_zarr_err(class: crate::http::HttpErrorClass, msg: String) -> ZarrError {
+    use crate::http::HttpErrorClass;
     match class {
-        crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
-        crate::http::HttpErrorClass::Forbidden => match upstream_refused {
-            Some((key, status)) => ZarrError::UpstreamRefused { key, status },
-            None => ZarrError::Forbidden(msg),
+        HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
+        HttpErrorClass::Forbidden => ZarrError::Forbidden(msg),
+        HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
+            key: String::new(),
+            detail: msg,
         },
-        crate::http::HttpErrorClass::UpstreamTimeout => {
-            ZarrError::UpstreamTimeout { key: String::new(), detail: msg }
-        }
-        crate::http::HttpErrorClass::NotImplemented => {
-            ZarrError::UnsupportedOperation { detail: msg }
-        }
-        crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
-            ZarrError::UpstreamError { key: String::new(), detail: msg }
-        }
-        crate::http::HttpErrorClass::ClientFault
-        | crate::http::HttpErrorClass::PayloadTooLarge => {
+        HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation { detail: msg },
+        HttpErrorClass::UpstreamFault | HttpErrorClass::Internal => ZarrError::UpstreamError {
+            key: String::new(),
+            detail: msg,
+        },
+        HttpErrorClass::ClientFault | HttpErrorClass::PayloadTooLarge => {
             ZarrError::InvalidSelection { detail: msg }
         }
     }
@@ -64,54 +57,42 @@ fn http_class_to_zarr_err(
 
 fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
     let msg = io_e.to_string();
-    let refused = match io_e.root() {
-        cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => Some((msg.clone(), *status)),
-        _ => None,
-    };
-    http_class_to_zarr_err(crate::http::responses::classify_io_error(io_e), msg, refused)
+    if let cogzilla_tiler::deps::io::IoError::HttpStatus { status: status @ (401 | 403), .. } =
+        io_e.root()
+    {
+        return ZarrError::UpstreamRefused { key: msg, status: *status };
+    }
+    http_class_to_zarr_err(crate::http::responses::classify_io_error(io_e), msg)
 }
 
 fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
     match err {
         TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
+        TilerError::Zarr(ZarrError::UpstreamRefused { key, status }) => ZarrError::UpstreamRefused {
+            key: key.clone(),
+            status: *status,
+        },
         TilerError::Zarr(z) => {
-            let refused = match z {
-                ZarrError::UpstreamRefused { key, status } => Some((key.clone(), *status)),
-                _ => None,
-            };
-            http_class_to_zarr_err(crate::http::zarr::classify_zarr_error(z), z.to_string(), refused)
+            http_class_to_zarr_err(crate::http::zarr::classify_zarr_error(z), z.to_string())
         }
-        TilerError::NotFound(key) => ZarrError::NotFound { key: key.clone() },
-        TilerError::NotImplemented(detail) => ZarrError::UnsupportedOperation {
-            detail: detail.clone(),
-        },
-        TilerError::BadGateway(detail) => ZarrError::UpstreamError {
-            key: String::new(),
-            detail: detail.clone(),
-        },
-        TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
-            key: String::new(),
-            detail: detail.clone(),
-        },
+        TilerError::NotFound(msg)
+        | TilerError::NotImplemented(msg)
+        | TilerError::BadGateway(msg)
+        | TilerError::RequestTimeout(msg)
+        | TilerError::BadRequest(msg)
+        | TilerError::PayloadTooLarge(msg) => {
+            http_class_to_zarr_err(crate::http::HttpErrorClass::from_kind(err.kind()), msg.clone())
+        }
         TilerError::Io(io_e) => io_err_to_zarr_err(io_e),
-        TilerError::BadRequest(detail) | TilerError::PayloadTooLarge(detail) => {
-            ZarrError::InvalidSelection {
-                detail: detail.clone(),
-            }
-        }
         TilerError::Proj(e) => ZarrError::UnsupportedCrs {
             crs: String::new(),
             detail: e.to_string(),
         },
-        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => ZarrError::NotFound {
-            key: e.to_string(),
-        },
-        TilerError::Tms(e) => ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        },
-        other => ZarrError::InvalidSelection {
-            detail: other.to_string(),
-        },
+        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
+            ZarrError::NotFound { key: e.to_string() }
+        }
+        TilerError::Tms(e) => ZarrError::InvalidSelection { detail: e.to_string() },
+        other => ZarrError::InvalidSelection { detail: other.to_string() },
     }
 }
 
@@ -832,12 +813,45 @@ mod tests {
             ZarrError::NotFound { .. }
         ));
         assert!(matches!(
+            tiler_err_to_zarr_err(TilerError::Tms(TmsError::InvalidGeoBox("bad".into()))),
+            ZarrError::InvalidSelection { ref detail }
+                if detail == &TmsError::InvalidGeoBox("bad".into()).to_string()
+        ));
+        assert!(matches!(
             tiler_err_to_zarr_err(TilerError::Io(IoError::HttpStatus {
                 url: "https://example.invalid/missing".into(),
                 status: 404,
             })),
             ZarrError::NotFound { .. }
         ));
+
+        // WorkError::Busy ownership contrast: owned preserves 503 + Retry-After,
+        // multiply-owned Shared collapses through Internal -> 502 without Retry-After.
+        let busy = || cogzilla_tiler::deps::raster::WorkError::Busy {
+            needed: 128,
+            available: 64,
+            limit: 256,
+        };
+        let owned_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
+            TilerError::Zarr(ZarrError::Work(busy())),
+        ));
+        assert_eq!(owned_resp.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(owned_resp.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
+
+        let shared_busy = Arc::new(TilerError::Zarr(ZarrError::Work(busy())));
+        let _keep_alive = Arc::clone(&shared_busy);
+        let shared_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
+            TilerError::Shared(shared_busy),
+        ));
+        assert_eq!(shared_resp.status(), hyper::StatusCode::BAD_GATEWAY);
+        assert!(shared_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
+
+        let direct_work_resp =
+            crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(TilerError::Work(
+                busy(),
+            )));
+        assert_eq!(direct_work_resp.status(), hyper::StatusCode::BAD_REQUEST);
+        assert!(direct_work_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
     }
 
     #[test]

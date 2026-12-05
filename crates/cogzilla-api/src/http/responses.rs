@@ -248,7 +248,6 @@ pub(super) fn to_http_response(
                 .then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
             binary_or_plain_response(bytes, content_type, etag, if_none_match)
         }
-        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
     }
 }
@@ -269,7 +268,6 @@ pub(super) fn to_http_response_cached(
             crate::tile_cache::attach_cached_headers(&mut resp, &tile.extra_headers, has_failed);
             resp
         }
-        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
     }
 }
@@ -317,6 +315,20 @@ pub(crate) enum HttpErrorClass {
 }
 
 impl HttpErrorClass {
+    pub(crate) fn from_kind(kind: cogzilla_tiler::ErrorKind) -> Self {
+        use cogzilla_tiler::ErrorKind;
+        match kind {
+            ErrorKind::InvalidInput | ErrorKind::Corrupt => Self::ClientFault,
+            ErrorKind::NotFound | ErrorKind::OutOfBounds => Self::NotFound,
+            ErrorKind::Forbidden => Self::Forbidden,
+            ErrorKind::Unsupported => Self::NotImplemented,
+            ErrorKind::LimitExceeded => Self::PayloadTooLarge,
+            ErrorKind::Upstream => Self::UpstreamFault,
+            ErrorKind::Timeout => Self::UpstreamTimeout,
+            ErrorKind::Io | ErrorKind::Internal | _ => Self::Internal,
+        }
+    }
+
     pub(crate) const fn status(self) -> StatusCode {
         match self {
             Self::ClientFault => StatusCode::BAD_REQUEST,
@@ -338,55 +350,19 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -
         | TiffError::UnsupportedPredictor(_)
         | TiffError::UnsupportedSampleFormat { .. }
         | TiffError::UnsupportedGcpGeoreferencing(_) => HttpErrorClass::NotImplemented,
-        TiffError::UnsupportedPhotometric { .. }
-        | TiffError::UnsupportedPredictorForSampleType { .. } => HttpErrorClass::ClientFault,
         _ => HttpErrorClass::ClientFault,
     }
 }
 
-fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a cogzilla_tiler::deps::io::IoError> {
-    let mut src = err.source();
-    while let Some(s) = src {
-        if let Some(io_e @ cogzilla_tiler::deps::io::IoError::Forbidden(_)) = s.downcast_ref::<cogzilla_tiler::deps::io::IoError>() {
-            return Some(io_e);
-        }
-        src = s.source();
-    }
-    None
-}
-
 pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> HttpErrorClass {
+    use cogzilla_tiler::deps::codec::CodecError;
     use cogzilla_tiler::deps::io::IoError;
     match io_e.root() {
-        IoError::InvalidUri(_) | IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
-        IoError::LimitExceeded { .. } => HttpErrorClass::PayloadTooLarge,
-        IoError::Unsupported(_) | IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported(_)) => {
-            HttpErrorClass::NotImplemented
-        }
         IoError::Tiff(e) => classify_tiff_error(e),
-        IoError::Forbidden(_) | IoError::HttpStatus { status: 401 | 403, .. } => HttpErrorClass::Forbidden,
-        IoError::HttpStatus { status: 404, .. } => HttpErrorClass::NotFound,
-        IoError::UpstreamTimeout(_) | IoError::HttpStatus { status: 408 | 504, .. } => {
-            HttpErrorClass::UpstreamTimeout
-        }
-        IoError::Codec(_)
-        | IoError::Transport(_)
-        | IoError::HttpStatus { .. }
-        | IoError::RangeNotSupported { .. }
-        | IoError::SourceChanged { .. }
-        | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
-        IoError::Http(req_err) => {
-            if find_forbidden_source(req_err).is_some() {
-                HttpErrorClass::Forbidden
-            } else if req_err.is_timeout() {
-                HttpErrorClass::UpstreamTimeout
-            } else {
-                HttpErrorClass::UpstreamFault
-            }
-        }
-        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => HttpErrorClass::NotFound,
-        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => HttpErrorClass::UpstreamTimeout,
-        _ => HttpErrorClass::Internal,
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => HttpErrorClass::Internal,
+        IoError::RangeNotSupported { .. } | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
+        IoError::Codec(e) if !matches!(e, CodecError::Unsupported(_)) => HttpErrorClass::UpstreamFault,
+        other => HttpErrorClass::from_kind(other.kind()),
     }
 }
 
@@ -403,11 +379,13 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
             RespBody::Full(f) => f,
             RespBody::Stream(_) => Full::new(Bytes::new()),
         }),
-        EngineError::NotFound(msg) => json_error_full_resp(HttpErrorClass::NotFound.status(), msg),
-        EngineError::NotImplemented(msg) => json_error_full_resp(HttpErrorClass::NotImplemented.status(), msg),
-        EngineError::BadGateway(msg) => json_error_full_resp(HttpErrorClass::UpstreamFault.status(), msg),
-        EngineError::BadRequest(msg) => json_error_full_resp(HttpErrorClass::ClientFault.status(), msg),
-        EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        EngineError::NotFound(msg)
+        | EngineError::NotImplemented(msg)
+        | EngineError::BadGateway(msg)
+        | EngineError::BadRequest(msg)
+        | EngineError::PayloadTooLarge(msg) => {
+            json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), msg)
+        }
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         EngineError::Work(work_err) => match work_err {
             cogzilla_tiler::deps::raster::WorkError::TooLarge { .. } => {
@@ -442,7 +420,7 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
                     r
                 }
                 e @ cogzilla_tiler::deps::io::IoError::Http(req_err) => {
-                    if let Some(forb) = find_forbidden_source(req_err) {
+                    if let Some(forb) = cogzilla_tiler::deps::io::find_forbidden_source(req_err) {
                         json_error_full_resp(status, &forb.to_string())
                     } else if req_err.is_timeout() {
                         json_error_full_resp(status, &format!("upstream timeout: {e}"))

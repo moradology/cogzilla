@@ -1222,8 +1222,7 @@ impl WasmEngine {
             let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
                 Vec::new()
             } else {
-                parse_sel_params(&parsed_sel.explicit_sel)
-                    .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?
+                parse_sel_params(&parsed_sel.explicit_sel)?
             };
             let selectable: Vec<&str> = reader
                 .asset
@@ -1313,8 +1312,7 @@ impl WasmEngine {
                     } else {
                         None
                     };
-                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())
-                        .map_err(|e| WasmError::new(WasmError::classify_zarr(&e), e.to_string()))?;
+                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
                     if idxs.len() != 1 {
                         return Err(WasmError::bad_request(format!(
                             "dimension {:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
@@ -2111,6 +2109,13 @@ mod tests {
             limit: 256,
         }));
         assert_eq!(busy.code, WasmError::BAD_REQUEST);
+
+        let cap = WasmError::from(ZarrError::CapExceeded {
+            kind: "chunks",
+            computed: 1000,
+            cap: 256,
+        });
+        assert_eq!(cap.code, WasmError::BAD_REQUEST);
     }
 
     #[test]
