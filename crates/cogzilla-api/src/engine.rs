@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+use cogzilla_tiler::deps::io::env_parse::env_truthy;
 use cogzilla_tiler::deps::io::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::TilerContext;
@@ -64,15 +65,6 @@ const ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV: &str = "COGZILLA_ALLOW_OVERWRITE_STAR
 const MAX_REGISTERED_MOSAIC_BYTES_ENV: &str = "COGZILLA_MAX_REGISTERED_MOSAIC_BYTES";
 const ALLOW_PUBLIC_SEARCH_REGISTER_ENV: &str = "COGZILLA_ALLOW_PUBLIC_SEARCH_REGISTER";
 const MAX_SEARCH_REGISTER_BYTES_ENV: &str = "COGZILLA_MAX_SEARCH_REGISTER_BYTES";
-
-fn env_flag_enabled(var: &str) -> bool {
-    std::env::var(var).ok().is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
 
 fn env_u64_positive(var: &str, default: u64) -> u64 {
     std::env::var(var)
@@ -572,8 +564,8 @@ impl TileEngine {
                 DEFAULT_MAX_REGISTERED_MOSAIC_BYTES,
             ),
             catalog_registry_lock: std::sync::Mutex::new(()),
-            allow_overwrite_startup_mosaics: env_flag_enabled(ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV),
-            allow_public_search_register: env_flag_enabled(ALLOW_PUBLIC_SEARCH_REGISTER_ENV),
+            allow_overwrite_startup_mosaics: env_truthy(ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV),
+            allow_public_search_register: env_truthy(ALLOW_PUBLIC_SEARCH_REGISTER_ENV),
             max_search_register_bytes: usize::try_from(env_u64_positive(
                 MAX_SEARCH_REGISTER_BYTES_ENV,
                 DEFAULT_MAX_SEARCH_REGISTER_BYTES as u64,

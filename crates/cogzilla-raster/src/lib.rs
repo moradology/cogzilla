@@ -62,6 +62,7 @@
 //! # Ok::<(), cogzilla_raster::ParseEnumError>(())
 //! ```
 
+pub mod coord_scale;
 pub mod datetime;
 pub mod dem;
 pub mod flatbuffers;

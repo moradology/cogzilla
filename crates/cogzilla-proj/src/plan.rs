@@ -549,8 +549,7 @@ where
     bounds
 }
 
-/// Control grid dimension: `17x17` points = `16x16` bilinear cells across any tile.
-pub const GRID_DIM: usize = 17;
+pub use cogzilla_raster::coord_scale::GRID_DIM;
 
 /// True when at least one output pixel of an `N x N` tile interpolated from the `17x17` control
 /// grid has its centre inside the raster sample extent `[-0.5, max_u_in] x [-0.5, max_v_in]`.
