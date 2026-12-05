@@ -881,9 +881,8 @@ mod tests {
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
     use cogzilla_zonal::StatsOptions;
 
     use crate::cog::TilerContext;
@@ -898,24 +897,13 @@ mod tests {
         vals: &[f32],
         nodata: Option<&str>,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .nodata(nodata.and_then(|s| s.parse().ok()))
+            .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            });
         let store = MemoryByteStore::new();
         store.insert(uri, bytes);
         let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -930,20 +918,11 @@ mod tests {
         vals: &[u8],
         nodata: Option<&str>,
     ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(vals)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .nodata(nodata.and_then(|s| s.parse().ok()))
+            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                buf.extend_from_slice(vals);
+            });
         let store = MemoryByteStore::new();
         store.insert(uri, bytes);
         let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -1285,7 +1264,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
         use super::estimate_all_touched_burn_bytes;
-        use cogzilla_raster::{SampleType, WorkError, WorkingMemoryBudget};
+        use cogzilla_raster::{WorkError, WorkingMemoryBudget};
         use cogzilla_zonal::{PolygonMask, zones::ZoneGeometry};
 
         // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
@@ -1293,26 +1272,9 @@ mod tests {
         let est = estimate_all_touched_burn_bytes(1024, 1024, true).unwrap();
         assert_eq!(est, 25 * 1024 * 1024 + 8 * 1024);
 
-        let raw: Vec<u8> = vec![42.0f32; 16 * 16]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let tif = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+        let tif = GeoTiffBuilder::new(16, 16)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_const(&[42.0]);
         let poly = ZoneGeometry::Polygon(vec![vec![
             [-9.8, 40.2],
             [-9.2, 40.2],

@@ -584,9 +584,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
 mod tests {
     use super::*;
     use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
 
     #[tokio::test]
     async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
@@ -597,25 +595,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cog_path = dir.join("rgb.tif");
-        let mut raw = Vec::with_capacity(3 * 16 * 16 * 4);
-        for _ in 0..(3 * 16 * 16) {
-            raw.extend_from_slice(&10.0f32.to_le_bytes());
-        }
-        let bytes = write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Uint8,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [0.0, 0.0, 1.0, 1.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        );
+        let bytes = GeoTiffBuilder::new(16, 16)
+            .bounds([0.0, 0.0, 1.0, 1.0])
+            .build_typed_f64_fn(SampleType::Uint8, 3, |_, _, _| 10.0);
         std::fs::write(&cog_path, bytes).unwrap();
 
         let store = cogzilla_io::CogStore::new(1024 * 1024);
@@ -687,28 +669,11 @@ mod tests {
     #[tokio::test]
     async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
         use cogzilla_io::MemoryByteStore;
-        use cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options;
 
         let make_cog = |bands: usize, kind: SampleType, vals: &[f64]| -> Vec<u8> {
-            let mut data = Vec::with_capacity(bands * 16);
-            for &v in vals {
-                data.extend(std::iter::repeat_n(v, 16));
-            }
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &data,
-                bands,
-                kind,
-                None,
-                GeoTiffGridSpec {
-                    width: 4,
-                    height: 4,
-                    bbox: [0.0, 0.0, 1.0, 1.0],
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            GeoTiffBuilder::new(4, 4)
+                .bounds([0.0, 0.0, 1.0, 1.0])
+                .build_typed_f64_fn(kind, bands, |b, _, _| vals[b])
         };
 
         let store = MemoryByteStore::new();

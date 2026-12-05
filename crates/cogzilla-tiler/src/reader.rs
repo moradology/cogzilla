@@ -1058,8 +1058,7 @@ mod tests {
     use cogzilla_kernel::{ColormapName, ResampleMode};
     use cogzilla_proj::CrsModel;
 
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use crate::buffer::{BandMeta, RasterMask, RasterPlanes, RasterStorage};
     use crate::cog::TilerContext;
     use crate::cog_reader::CogReader;
@@ -1067,31 +1066,9 @@ mod tests {
     use crate::plan::TilerOutputFormat;
 
     fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
-        let w = 32u32;
-        let h = 32u32;
-        let mut raw = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v = (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox: [-123.0, 37.0, -122.0, 38.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(32, 32)
+            .bounds([-123.0, 37.0, -122.0, 38.0])
+            .build_f32_fn(1, |_, x, y| (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0)
     }
 
     fn geotiff_single_band_plan() -> RenderPlan {
@@ -1456,10 +1433,6 @@ mod tests {
     async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encode_raster_buffer() {
         use std::sync::Arc;
         use cogzilla_io::MemoryByteStore;
-        use cogzilla_raster::SampleType;
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
         use crate::cog::TilerContext;
         use crate::cog_reader::CogReader;
 
@@ -1467,21 +1440,7 @@ mod tests {
         assert_ne!(f64::from(precise as f32).to_bits(), precise.to_bits());
 
         let vals = vec![precise, precise + 1.0, precise + 2.0, precise + 3.0];
-        let cog_bytes = write_geotiff_typed_f64_with_nodata_and_options(
-            &vals,
-            1,
-            SampleType::Float64,
-            None,
-            GeoTiffGridSpec {
-                width: 2,
-                height: 2,
-                bbox: [0.0, 0.0, 2.0, 2.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+        let cog_bytes = GeoTiffBuilder::new(2, 2).build_f64_planes(std::slice::from_ref(&vals));
 
         let store = MemoryByteStore::new();
         store.insert("mem://precise_f64.tif", cog_bytes);

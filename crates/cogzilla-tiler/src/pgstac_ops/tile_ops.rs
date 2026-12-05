@@ -474,9 +474,7 @@ mod tests {
     use super::*;
 
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
 
     use crate::pgstac_ops::encoding::GEOTIFF_CONTENT_TYPE;
 
@@ -491,29 +489,11 @@ mod tests {
         nodata: Option<f64>,
         pixel_fn: impl Fn(usize, u32, u32) -> f64,
     ) -> Vec<u8> {
-        let mut values = Vec::with_capacity(bands * (w as usize) * (h as usize));
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    values.push(pixel_fn(b, x, y));
-                }
-            }
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            bands,
-            kind,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .nodata(nodata)
+            .build_typed_f64_fn(kind, bands, pixel_fn)
     }
 
     fn base_params<'a>(

@@ -5,8 +5,8 @@ use cogzilla_raster::SampleType;
 
 use crate::geotiff::{
     GeoTiffGridSpec, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    GeoTiffWriteOptions, write_geotiff, write_geotiff_typed_f32_chw_with_options,
-    write_geotiff_typed_f64_with_nodata_and_options,
+    GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+    write_geotiff_typed_f64_with_nodata_and_options, write_geotiff_with_options,
 };
 
 /// Fluent builder for synthetic GeoTIFF/COG byte buffers in unit and integration tests.
@@ -164,7 +164,26 @@ impl GeoTiffBuilder {
         .to_vec()
     }
 
-    /// Build a GeoTIFF via [`write_geotiff`] with explicit band count, sample format, layout, and pixel writer.
+    /// Build a typed GeoTIFF from a `(band, x, y) -> f64` pixel generator.
+    #[must_use]
+    pub fn build_typed_f64_fn(
+        self,
+        sample_type: SampleType,
+        bands: usize,
+        pixel_fn: impl Fn(usize, u32, u32) -> f64,
+    ) -> Vec<u8> {
+        let mut values = Vec::with_capacity(bands * (self.width * self.height) as usize);
+        for b in 0..bands {
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    values.push(pixel_fn(b, x, y));
+                }
+            }
+        }
+        self.build_typed_f64(sample_type, bands, &values)
+    }
+
+    /// Build a GeoTIFF via [`write_geotiff_with_options`] with explicit band count, sample format, layout, and pixel writer.
     #[must_use]
     pub fn build_raw(
         self,
@@ -192,6 +211,6 @@ impl GeoTiffBuilder {
             bbox: self.bbox,
             epsg: self.epsg,
         };
-        write_geotiff(&spec, write_pixels).to_vec()
+        write_geotiff_with_options(&spec, self.options, write_pixels).to_vec()
     }
 }

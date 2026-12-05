@@ -702,10 +702,8 @@ mod tests {
     use super::*;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_tiff::RpcCoeffs;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_with_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 
     /// Build a well-conditioned linear RPC00B model mapping lon in [10.0, 12.0], lat in [44.0, 46.0]
     /// onto a 100x100 image (samp in [0, 100], line in [0, 100]) with height_off = 250.0m.
@@ -742,56 +740,37 @@ mod tests {
     }
 
     fn make_f32_dem_tif(width: u32, height: u32, bbox: [f64; 4], vals: &[f32]) -> bytes::Bytes {
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: Some("nan"),
-            bbox,
-            epsg: 4326,
-        };
-        let opts = GeoTiffWriteOptions {
-            tile_size: Some(16),
-            ..GeoTiffWriteOptions::default()
-        };
-        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(&raw))
+        GeoTiffBuilder::new(width, height)
+            .bounds(bbox)
+            .nodata(Some(f64::NAN))
+            .options(GeoTiffWriteOptions {
+                tile_size: Some(16),
+                ..GeoTiffWriteOptions::default()
+            })
+            .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            })
+            .into()
     }
 
     fn make_u8_scene_tif(width: u32, height: u32, overviews: bool) -> bytes::Bytes {
-        let mut pixels = Vec::with_capacity((width * height) as usize);
-        for r in 0..height {
-            for c in 0..width {
-                pixels.push(((r * 13 + c) % 251) as u8);
-            }
-        }
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [10.0, 44.0, 12.0, 46.0],
-            epsg: 4326,
-        };
-        let opts = GeoTiffWriteOptions {
-            tile_size: Some(16),
-            overviews,
-            ..GeoTiffWriteOptions::default()
-        };
-        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(&pixels))
+        GeoTiffBuilder::new(width, height)
+            .bounds([10.0, 44.0, 12.0, 46.0])
+            .options(GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews,
+                ..GeoTiffWriteOptions::default()
+            })
+            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                for r in 0..height {
+                    for c in 0..width {
+                        buf.extend_from_slice(&[((r * 13 + c) % 251) as u8]);
+                    }
+                }
+            })
+            .into()
     }
 
     #[test]
