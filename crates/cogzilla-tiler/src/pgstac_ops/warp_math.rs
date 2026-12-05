@@ -371,11 +371,19 @@ pub fn warped_grid(crs: &CrsModel, cog: &OpenedCog, mercator: bool) -> Option<Wg
 
 impl Wgs84Grid {
     /// rio-tiler's `align_bounds_with_dataset`: the box grown outwards to whole pixels.
+    ///
+    /// Pixel indices within a small relative tolerance of an integer are snapped before
+    /// `floor`/`ceil` so 1-ULP resolution drift (e.g. from platform `hypot`) does not add a
+    /// spurious row or column.
     pub fn align(&self, [w, s, e, n]: [f64; 4]) -> [f64; 4] {
-        let col0 = ((w - self.west) / self.res).floor();
-        let col1 = ((e - self.west) / self.res).ceil();
-        let row0 = ((self.north - n) / self.res).floor();
-        let row1 = ((self.north - s) / self.res).ceil();
+        let snap = |v: f64| {
+            let r = v.round();
+            if (v - r).abs() <= 1e-11 * r.abs().max(1.0) { r } else { v }
+        };
+        let col0 = snap((w - self.west) / self.res).floor();
+        let col1 = snap((e - self.west) / self.res).ceil();
+        let row0 = snap((self.north - n) / self.res).floor();
+        let row1 = snap((self.north - s) / self.res).ceil();
         [
             self.west + col0 * self.res,
             self.north - row1 * self.res,
@@ -646,5 +654,57 @@ mod tests {
 
         let picked = AssetBands::Pick(vec![0]).planes_f64(std::slice::from_ref(&u32_plane));
         assert_eq!(picked[0], u32_plane);
+    }
+
+    #[test]
+    fn wgs84_grid_align_snaps_glibc_hypot_rounding_2034() {
+        let grid = Wgs84Grid { west: 0.0, north: 6.4, res: 0.099_999_999_999_999_99 };
+        let aligned = grid.align([0.0, 0.0, 9.6, 6.4]);
+        let own = PartSize::Query { max_size: None, width: None, height: None };
+        assert_eq!(part_dims(own, aligned, grid.res), (96, 64));
+        assert!(aligned[0].abs() < 1e-12, "west drifted: {}", aligned[0]);
+        assert!(aligned[1].abs() < 1e-12, "south drifted to extra row: {}", aligned[1]);
+        assert!((aligned[2] - 9.6).abs() < 1e-12, "east drifted: {}", aligned[2]);
+        assert!((aligned[3] - 6.4).abs() < 1e-12, "north drifted: {}", aligned[3]);
+    }
+
+    #[test]
+    fn wgs84_grid_align_snaps_near_integer_floor_and_ceil_drift() {
+        let grid = Wgs84Grid { west: -120.0, north: 40.0, res: 0.1 };
+        let eps = 1e-14;
+        // West and north nudged outward by a few ULPs (floor boundary); east and south nudged
+        // outward by a few ULPs (ceil boundary). None should add a spurious pixel.
+        let aligned = grid.align([
+            -119.5 - eps,
+            39.0 - eps,
+            -118.0 + eps,
+            39.8 + eps,
+        ]);
+        assert!((aligned[0] - -119.5).abs() < 1e-12, "west: {}", aligned[0]);
+        assert!((aligned[1] - 39.0).abs() < 1e-12, "south: {}", aligned[1]);
+        assert!((aligned[2] - -118.0).abs() < 1e-12, "east: {}", aligned[2]);
+        assert!((aligned[3] - 39.8).abs() < 1e-12, "north: {}", aligned[3]);
+
+        // Large pixel indices (~1e6) with 1-ULP drift still snap cleanly.
+        let big = Wgs84Grid { west: 0.0, north: 1_000_000.0, res: 1.0 - f64::EPSILON };
+        let big_aligned = big.align([0.0, 0.0, 1_000_000.0, 1_000_000.0]);
+        let own = PartSize::Query { max_size: None, width: None, height: None };
+        assert_eq!(part_dims(own, big_aligned, big.res), (1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn wgs84_grid_align_grows_genuinely_fractional_bounds_outward() {
+        let grid = Wgs84Grid { west: 0.0, north: 10.0, res: 0.5 };
+        // 0.01 px (= 0.005 deg) past every edge must still expand outward by one whole pixel.
+        let delta = 0.01 * grid.res;
+        let aligned = grid.align([1.0 - delta, 8.0 - delta, 2.0 + delta, 9.0 + delta]);
+        assert_eq!(aligned, [0.5, 7.5, 2.5, 9.5]);
+
+        // Non-finite inputs do not panic or turn into spurious finite values.
+        let nan_aligned = grid.align([f64::NAN, 8.0, f64::INFINITY, f64::NEG_INFINITY]);
+        assert!(nan_aligned[0].is_nan());
+        assert_eq!(nan_aligned[1], 8.0);
+        assert!(nan_aligned[2].is_infinite());
+        assert!(nan_aligned[3].is_infinite());
     }
 }
