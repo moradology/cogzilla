@@ -452,6 +452,16 @@ impl RenderStyle {
         }
     }
 
+    /// 1-based source band indices for direct band-passthrough styles (`SingleBand`, `Rgb`, `MultiBand`).
+    pub(crate) fn direct_band_indices(&self) -> Option<&[u16]> {
+        match self {
+            Self::SingleBand { band_1based, .. } => Some(std::slice::from_ref(band_1based)),
+            Self::Rgb { bands_1based, .. } => Some(bands_1based.as_slice()),
+            Self::MultiBand { bands_1based } => Some(bands_1based.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Human-readable variant name for diagnostics and unsupported-style error messages.
     pub fn variant_name(&self) -> &'static str {
         match self {
