@@ -16,6 +16,8 @@ pub struct MockRequest {
     pub method: String,
     /// Request target path (without query string).
     pub path: String,
+    /// Query string (without leading `?`), or empty if none.
+    pub query: String,
     /// Raw request line + headers + body decoded as UTF-8 (lossy).
     pub raw: String,
     /// Parsed header `(name, value)` pairs.
@@ -274,7 +276,10 @@ fn parse_request(bytes: &[u8]) -> MockRequest {
     let mut parts = lines.next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/");
-    let path = target.split('?').next().unwrap_or(target).to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
     let headers = lines
         .filter_map(|line| {
             let (k, v) = line.split_once(':')?;
@@ -284,6 +289,7 @@ fn parse_request(bytes: &[u8]) -> MockRequest {
     MockRequest {
         method,
         path,
+        query,
         raw,
         headers,
     }

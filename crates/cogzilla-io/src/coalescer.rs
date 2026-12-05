@@ -548,54 +548,22 @@ fn stash_gap_blocks(gs: &GapStashTarget, span: &crate::backend::CoalescedSpan, d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::test_http::{MockHttpServer, MockResponse};
 
     #[tokio::test]
     async fn coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot() {
         let payload: Vec<u8> = (0..65_536u32).map(|i| (i & 0xff) as u8).collect();
         let gets = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
         let payload_srv = Arc::new(payload.clone());
         let gets_srv = gets.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let p = payload_srv.clone();
-                let g = gets_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut start = 0usize;
-                    let mut end = p.len() - 1;
-                    for line in req.lines() {
-                        if let Some(r) = line.strip_prefix("range: bytes=").or_else(|| line.strip_prefix("Range: bytes=")) {
-                            let (s, e) = r.trim().split_once('-').unwrap();
-                            start = s.parse().unwrap();
-                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
-                        }
-                    }
-                    g.fetch_add(1, Ordering::SeqCst);
-                    let body = &p[start..=end];
-                    let mut hdr = Vec::new();
-                    write!(
-                        hdr,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        p.len(),
-                        body.len()
-                    )
-                    .unwrap();
-                    let _ = sock.write_all(&hdr).await;
-                    let _ = sock.write_all(body).await;
-                });
-            }
-        });
+        let srv = MockHttpServer::spawn(move |req| {
+            let (start, end) = req.range_span(payload_srv.len()).unwrap_or((0, payload_srv.len() - 1));
+            gets_srv.fetch_add(1, Ordering::SeqCst);
+            MockResponse::partial(&payload_srv[start..=end], start, end, payload_srv.len())
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = Arc::new(crate::backend::IoMetrics::default());
@@ -648,58 +616,23 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_callers_are_pruned_before_dispatch_1393() {
-        use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
         let payload: Arc<Vec<u8>> = Arc::new((0..8192u32).map(|i| (i & 0xFF) as u8).collect());
         let gets = Arc::new(AtomicUsize::new(0));
         let last_range: Arc<std::sync::Mutex<Option<(usize, usize)>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
         let p_srv = payload.clone();
         let g_srv = gets.clone();
         let r_srv = last_range.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let p = p_srv.clone();
-                let g = g_srv.clone();
-                let r = r_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut start = 0usize;
-                    let mut end = p.len() - 1;
-                    for line in req.lines() {
-                        if let Some(rng) = line
-                            .strip_prefix("range: bytes=")
-                            .or_else(|| line.strip_prefix("Range: bytes="))
-                        {
-                            let (s, e) = rng.trim().split_once('-').unwrap();
-                            start = s.parse().unwrap();
-                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
-                        }
-                    }
-                    g.fetch_add(1, Ordering::SeqCst);
-                    *r.lock().unwrap() = Some((start, end));
-                    let body = &p[start..=end];
-                    let mut hdr = Vec::new();
-                    write!(
-                        hdr,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        p.len(),
-                        body.len()
-                    )
-                    .unwrap();
-                    let _ = sock.write_all(&hdr).await;
-                    let _ = sock.write_all(body).await;
-                });
-            }
-        });
+        let srv = MockHttpServer::spawn(move |req| {
+            let (start, end) = req.range_span(p_srv.len()).unwrap_or((0, p_srv.len() - 1));
+            g_srv.fetch_add(1, Ordering::SeqCst);
+            *r_srv.lock().unwrap() = Some((start, end));
+            MockResponse::partial(&p_srv[start..=end], start, end, p_srv.len())
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = Arc::new(crate::backend::IoMetrics::default());
@@ -815,53 +748,16 @@ mod tests {
     #[tokio::test]
     async fn empty_ranges_multi_span_order_and_error_fanout() {
         let payload: Arc<Vec<u8>> = Arc::new((0..4096u32).map(|i| (i & 0xff) as u8).collect());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let p_srv = Arc::clone(&payload);
-        let srv = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let p = Arc::clone(&p_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    if path == "/missing.tif" {
-                        let _ = sock
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
-                        return;
-                    }
-                    let mut start = 0usize;
-                    let mut end = p.len() - 1;
-                    for line in req.lines() {
-                        if let Some(r) = line
-                            .strip_prefix("range: bytes=")
-                            .or_else(|| line.strip_prefix("Range: bytes="))
-                        {
-                            let (s, e) = r.trim().split_once('-').unwrap();
-                            start = s.parse().unwrap();
-                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
-                        }
-                    }
-                    let body = &p[start..=end];
-                    let mut hdr = Vec::new();
-                    write!(
-                        hdr,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        p.len(),
-                        body.len()
-                    )
-                    .unwrap();
-                    let _ = sock.write_all(&hdr).await;
-                    let _ = sock.write_all(body).await;
-                });
+        let srv = MockHttpServer::spawn(move |req| {
+            if req.path == "/missing.tif" {
+                return MockResponse::status(404, "");
             }
-        });
+            let (start, end) = req.range_span(p_srv.len()).unwrap_or((0, p_srv.len() - 1));
+            MockResponse::partial(&p_srv[start..=end], start, end, p_srv.len())
+        })
+        .await;
+        let addr = srv.addr();
 
         let client = reqwest::Client::new();
         let metrics = Arc::new(crate::backend::IoMetrics::default());
