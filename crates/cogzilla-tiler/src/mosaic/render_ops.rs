@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 
-use crate::array_type::{DtypeRule, wider_type};
+use crate::array_type::{DtypeRule, SceneRounding, wider_type};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
@@ -276,6 +276,7 @@ fn push_raw_scene_to_fold<T>(
     taken: &mut usize,
     nb: usize,
     p: &RawSceneFoldParams<'_, T>,
+    round: Option<SceneRounding>,
 ) -> Result<bool, TilerError>
 where
     T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel,
@@ -335,9 +336,10 @@ where
         limit_hint,
     )
     .map_err(catalog_err_to_tiler)?;
-    let vals = (0..raw.len() / T::BYTES).map(|i| T::read_le(raw, i));
+    let prepare = |v: T| round.map_or(v, |r| T::from_f64(r.apply(v.to_f64())));
+    let vals = (0..raw.len() / T::BYTES).map(|i| prepare(T::read_le(raw, i)));
     if let Some((sr, _)) = score_pair {
-        let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| T::read_le(sr, i)).collect();
+        let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| prepare(T::read_le(sr, i))).collect();
         f.add_with_score_planes(vals, &score_vals, integer);
     } else {
         f.add(vals, integer);
@@ -360,24 +362,26 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     if nb == 0 {
         return Ok(false);
     }
-    push_raw_scene_to_fold(fold, taken, nb, p)
+    // The `f32` renderers already put a resampled integer read in whole numbers.
+    push_raw_scene_to_fold(fold, taken, nb, p, None)
 }
 
 /// Validate, lazily initialize, check memory budgets, and fold one raw `f64` CHW scene
-/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
-/// did not match.
+/// into `fold`, its values put through `round` first. Returns `Ok(true)` if the scene was
+/// added or `Ok(false)` if its shape did not match.
 pub(crate) fn push_raw_f64_scene_to_fold(
     fold: &mut Option<Fold<f64>>,
     taken: &mut usize,
     expected_nb: usize,
     p: &RawSceneFoldParams<'_, f64>,
+    round: Option<SceneRounding>,
 ) -> Result<bool, TilerError> {
     if p.n_px == 0 {
         return Ok(false);
     }
     let nb = expected_nb.max(1);
     crate::buffer::ChwShape::new(nb, 1, p.n_px).validate_byte_len(8, p.raw.len())?;
-    push_raw_scene_to_fold(fold, taken, nb, p)
+    push_raw_scene_to_fold(fold, taken, nb, p, round)
 }
 
 /// Parameters for [`render_scene_crs_bbox`].
@@ -562,6 +566,7 @@ where
         score_raw: Option<Bytes>,
         dtype_rule: DtypeRule,
         integer: bool,
+        round: Option<SceneRounding>,
         absent: f64,
     }
     struct ScenePipelineOutcome {
@@ -677,6 +682,7 @@ where
             };
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
                 && scene_dtype_rule.is_all_integer();
+            let round = SceneRounding::of(integer, sample_type, resample);
             let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = opts
                 .nodata
@@ -692,6 +698,7 @@ where
                     score_raw,
                     dtype_rule: scene_dtype_rule,
                     integer,
+                    round,
                     absent,
                 })),
             })
@@ -727,6 +734,7 @@ where
             score_raw,
             dtype_rule: scene_dtype_rule,
             integer,
+            round,
             absent,
         } = *opened;
         dtype_rule = dtype_rule.merge(scene_dtype_rule);
@@ -750,6 +758,7 @@ where
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
                     },
+                    round,
                 )?;
             } else {
                 push_raw_f32_scene_to_fold(
@@ -1234,7 +1243,10 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     continue;
                 };
                 let expected_nb = scene_bands.output_bands().max(1);
-                acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize)?;
+                let round = scene_rule.resolve().and_then(|kind| {
+                    SceneRounding::of(reads_whole_numbers(opts.unscale, &scene_bands, kind), kind, resample)
+                });
+                acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize, round)?;
                 if acc.is_complete() {
                     break;
                 }
@@ -2053,6 +2065,7 @@ mod tests {
                         quality_expr: None,
                         limit_hint: "test",
                     },
+                    None,
                 )
                 .unwrap()
             );

@@ -15,7 +15,7 @@ use cogzilla_zonal::{
 };
 use serde_json::{Map, Value};
 
-use crate::array_type::{DtypeRule, wider_type};
+use crate::array_type::{DtypeRule, SceneRounding, wider_type};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -310,7 +310,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             };
             tracker.used_assets.extend(scene.iter().cloned());
             let expected_nb = bands.output_bands().max(1);
-            acc.push_f64_bytes_exact(&raw, expected_nb, out_h as usize, out_w as usize)?;
+            let round = SceneRounding::of(reads_whole_numbers(opts.unscale, &bands, sample_type), sample_type, resample);
+            acc.push_f64_bytes_exact(&raw, expected_nb, out_h as usize, out_w as usize, round)?;
             if acc.is_complete() {
                 break;
             }
@@ -378,6 +379,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     quality_expr: opts.quality_expr,
                     limit_hint: "width, height, or band count",
                 },
+                SceneRounding::of(integer, sample_type, resample),
             )? {
                 continue;
             }
@@ -1036,6 +1038,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                     quality_expr: opts.quality_expr,
                     limit_hint: "max_size, width, height, or band count",
                 },
+                SceneRounding::of(integer, sample_type, opts.resample),
             )? {
                 continue;
             }

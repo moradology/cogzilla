@@ -516,6 +516,44 @@ pub fn round_into(kind: SampleType) -> fn(f64) -> f64 {
     }
 }
 
+/// [`round_into`] for the values of one scene, applied before they are stacked or enter a
+/// mosaic's pixel selection. TiTiler reads each asset into its own type, so GDAL rounds a
+/// resampled value into an integer type per scene; the selection then works on those whole
+/// numbers and its result is cast back with truncation. Rounding at encode time instead would
+/// make a `mean` of 19.5 into 20 where TiTiler gives 19.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneRounding {
+    lo: f64,
+    hi: f64,
+}
+
+impl SceneRounding {
+    /// The rounding for a scene read in `kind`, or `None` when its values stay as they are:
+    /// `whole` is false (unscaled, band math, or not the bands as read; see
+    /// [`crate::plan::dims::reads_whole_numbers`]), the read is nearest (whole already), or
+    /// `kind` is not an integer type.
+    pub fn of(whole: bool, kind: SampleType, resample: cogzilla_kernel::ResampleMode) -> Option<Self> {
+        if !whole || resample == cogzilla_kernel::ResampleMode::Nearest {
+            return None;
+        }
+        let (lo, hi) = kind.storable_range()?;
+        Some(Self { lo, hi })
+    }
+
+    /// Round one value to the nearest and hold it to the type's range (NaN stays NaN).
+    #[inline(always)]
+    pub fn apply(self, v: f64) -> f64 {
+        v.round().clamp(self.lo, self.hi)
+    }
+
+    /// [`Self::apply`] over one scene's values in place.
+    pub fn apply_all(self, values: &mut [f64]) {
+        for v in values {
+            *v = self.apply(*v);
+        }
+    }
+}
+
 /// Request-query abstraction consumed by [`ArrayRule::of`].
 pub trait ArrayRuleQuery {
     fn algorithm(&self) -> Option<&str>;

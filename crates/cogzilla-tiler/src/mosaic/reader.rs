@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
-use crate::array_type::DtypeRule;
+use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
@@ -1084,12 +1084,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         .nodata_f64
                         .or_else(|| cogs[0].index.nodata.map(f64::from));
                 }
+                let mut scene_round = None;
                 if is_f64_out {
                     let scene_rule: DtypeRule = cogs
                         .iter()
                         .map(|c| c.index.full_res().sample_type)
                         .collect();
                     acc.merge_dtype(scene_rule);
+                    scene_round = scene_rule.resolve().and_then(|kind| {
+                        let whole = crate::plan::dims::reads_whole_numbers(plan.unscale, &scene_style, kind);
+                        SceneRounding::of(whole, kind, plan.resample)
+                    });
                 }
                 let folded_scene = (plan.unscale && !scene_style.needs_source_unscale(scene_fmt))
                     .then(|| {
@@ -1169,7 +1174,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
                 if is_f64_out {
                     let expected_nb = scene_style.output_bands().max(1);
-                    acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w)?;
+                    acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?;
                 } else if is_f32_out {
                     acc.push_f32_bytes(&scene_bytes, true);
                 } else {
@@ -3992,6 +3997,81 @@ mod tests {
             buf.validate().expect("band_meta count must match output planes");
             assert_eq!(buf.band_meta.len(), 1);
             assert_eq!(buf.band_meta[0].name, expected_name);
+        }
+    }
+
+    /// #2059: TiTiler reads each scene into its own integer type (GDAL rounds a resampled value
+    /// to the nearest) before the pixel selection, so a bilinear read that lands a hair below a
+    /// whole number must not truncate to the one below it.
+    #[tokio::test]
+    async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let (min_x, min_y, max_x, max_y) =
+            cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 4, x: 8, y: 5 });
+        let bbox_3857 = [min_x, min_y, max_x, max_y];
+        let cog = write_geotiff(
+            &GeoTiffSpec {
+                width: 256,
+                height: 256,
+                bands: 1,
+                sample: GeoTiffSample::U8,
+                sample_format_tag: false,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bbox_3857,
+                epsg: 3857,
+            },
+            |buf| {
+                for y in 0u32..256 {
+                    for x in 0u32..256 {
+                        buf.extend_from_slice(&[((x * 7 + y * 3) % 251) as u8]);
+                    }
+                }
+            },
+        )
+        .to_vec();
+        let store = MemoryByteStore::new();
+        store.insert("mem://r2059/u8.tif", cog);
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let geobox = GeoBox::from_bbox(bbox_3857, CrsModel::Epsg3857, 256, 256).unwrap();
+        let cog_reader = CogReader::open(Arc::clone(&ctx), "mem://r2059/u8.tif").await.unwrap();
+        let catalog = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://r2059/u8.tif".into(), bbox_3857, priority: 2 },
+            SceneEntry { uri: "mem://r2059/u8.tif".into(), bbox_3857, priority: 1 },
+        ]));
+        // The first band plane of an `.npy`, whatever its dtype.
+        let band = |npy: &[u8]| -> Vec<f64> {
+            let body = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+            let header = std::str::from_utf8(&npy[10..body]).unwrap();
+            let body = &npy[body..];
+            if header.contains("'|u1'") {
+                body[..256 * 256].iter().map(|&v| f64::from(v)).collect()
+            } else {
+                assert!(header.contains("'<f8'"), "{header}");
+                body.as_chunks::<8>().0[..256 * 256].iter().map(|&c| f64::from_le_bytes(c)).collect()
+            }
+        };
+        for selection in [Selection::First, Selection::Mean] {
+            let mosaic = MosaicReader::new(
+                Arc::clone(&ctx),
+                Arc::clone(&catalog),
+                MosaicQuery { pixel_selection: selection, ..Default::default() },
+            );
+            for return_mask in [false, true] {
+                let mut plan = RenderPlan::new(
+                    RenderStyle::default(),
+                    TilerOutputFormat::Raster(OutputFormat::NpyF64),
+                );
+                plan.return_mask = return_mask;
+                let want = band(&cog_reader.render(&geobox, &plan).await.unwrap().bytes);
+                let got = band(&mosaic.render(&geobox, &plan).await.unwrap().bytes);
+                let off = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                assert_eq!(off, 0, "{selection:?} return_mask={return_mask}: samples off CogReader");
+            }
         }
     }
 }

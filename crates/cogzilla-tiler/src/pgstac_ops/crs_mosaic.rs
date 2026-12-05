@@ -11,7 +11,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
-use crate::array_type::DtypeRule;
+use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_crs_bbox_with_ortho;
 use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
@@ -317,6 +317,13 @@ where
                     },
                 )
                 .await?;
+                let round = scene_dtype_rule
+                    .resolve()
+                    .and_then(|kind| SceneRounding::of(reads_whole, kind, resample));
+                let prepare = |c: &[u8; 8]| {
+                    let v = f64::from_le_bytes(*c);
+                    round.map_or(v, |r| r.apply(v))
+                };
                 if needs_raw_score {
                     if score_count != fold.score_bands() {
                         continue;
@@ -353,7 +360,7 @@ where
                                     .as_chunks::<8>()
                                     .0
                                     .iter()
-                                    .map(|&c| f64::from_le_bytes(c))
+                                    .map(prepare)
                                     .collect(),
                             )
                         } else if score_bytes.len() == fold.score_bands() * width * height * 4 {
@@ -371,7 +378,7 @@ where
                     if let Some(score_vals) = score_vals {
                         if values.len() == *expected_count * width * height * 8 {
                             fold.add_with_score_planes(
-                                values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
+                                values.as_chunks::<8>().0.iter().map(prepare),
                                 &score_vals,
                                 reads_whole,
                             );
@@ -397,7 +404,7 @@ where
                 }
                 if values.len() == *expected_count * width * height * 8 {
                     fold.add(
-                        values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
+                        values.as_chunks::<8>().0.iter().map(prepare),
                         reads_whole,
                     );
                     if fold.is_done() {

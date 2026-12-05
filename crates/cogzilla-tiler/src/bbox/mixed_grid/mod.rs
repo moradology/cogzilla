@@ -742,8 +742,14 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         .await?;
         crate::buffer::ChwShape::new(1, h_us, w_us)
             .validate_byte_len(8, plane_bytes.len())?;
+        let start = vals.len();
         for &chunk in plane_bytes.as_chunks::<8>().0 {
             vals.push(f64::from_le_bytes(chunk));
+        }
+        // Each asset is read into its own type, as TiTiler stacks them.
+        let npy = req.format == OutputFormat::NpyF64;
+        if let Some(round) = crate::array_type::SceneRounding::of(npy, st, req.resample) {
+            round.apply_all(&mut vals[start..]);
         }
     }
 
