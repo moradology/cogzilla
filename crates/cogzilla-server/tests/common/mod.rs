@@ -244,25 +244,155 @@ pub fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
     (width as u32, height as u32, rgba)
 }
 
-/// Decode a float32 NumPy `.npy` (v1 or v2) payload into a flat `Vec<f32>`.
-pub fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
+/// Parsed NumPy `.npy` (v1 or v2) payload.
+pub struct ParsedNpy<'a> {
+    pub header: &'a str,
+    pub descr: String,
+    pub shape: Vec<usize>,
+    pub body: &'a [u8],
+}
+
+impl ParsedNpy<'_> {
+    pub fn as_f32(&self) -> Vec<f32> {
+        assert!(
+            self.descr == "<f4" || self.descr == "float32",
+            "expected float32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    pub fn as_f64(&self) -> Vec<f64> {
+        assert!(
+            self.descr == "<f8" || self.descr == "float64",
+            "expected float64 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    pub fn as_i32(&self) -> Vec<i32> {
+        assert_eq!(
+            self.descr, "<i4",
+            "expected int32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    pub fn as_u32(&self) -> Vec<u32> {
+        assert_eq!(
+            self.descr, "<u4",
+            "expected uint32 NPY header, got {}",
+            self.header
+        );
+        self.body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+}
+
+/// Parse a NumPy `.npy` (v1 or v2) payload into its header, dtype descriptor, shape, and raw body.
+pub fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
+    assert!(
+        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
+        "response must start with \\x93NUMPY header (len={}, first16={:?})",
+        bytes.len(),
+        &bytes[..bytes.len().min(16)]
+    );
     let (hdr_len, start) = if bytes[6] == 1 {
-        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let n = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         (n, 10 + n)
     } else {
         let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         (n, 12 + n)
     };
-    let hdr = std::str::from_utf8(&bytes[start - hdr_len..start]).unwrap();
-    assert!(
-        hdr.contains("'<f4'") || hdr.contains("'float32'"),
-        "expected float32 NPY header, got {hdr}"
+    let header = std::str::from_utf8(&bytes[start - hdr_len..start]).expect("utf8 npy header");
+
+    let descr_key = "'descr': '";
+    let d_start = header.find(descr_key).expect("descr in npy header") + descr_key.len();
+    let d_end = d_start + header[d_start..].find('\'').expect("closing quote for descr");
+    let descr = header[d_start..d_end].to_string();
+
+    let shape_key = "'shape': (";
+    let s_start = header.find(shape_key).expect("shape in npy header") + shape_key.len();
+    let s_end = s_start + header[s_start..].find(')').expect("closing paren for shape");
+    let shape: Vec<usize> = header[s_start..s_end]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().expect("shape dim"))
+        .collect();
+
+    ParsedNpy {
+        header,
+        descr,
+        shape,
+        body: &bytes[start..],
+    }
+}
+
+/// Decode a float32 NumPy `.npy` (v1 or v2) payload into a flat `Vec<f32>`.
+pub fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
+    parse_npy(bytes).as_f32()
+}
+
+/// Decode a `(2, H, W)` `<f4` `.npy` payload into `(band0, mask)`.
+pub fn decode_npy_f32_2band(bytes: &[u8], expected_h: usize, expected_w: usize) -> (Vec<f32>, Vec<f32>) {
+    let npy = parse_npy(bytes);
+    assert_eq!(
+        npy.shape,
+        [2, expected_h, expected_w],
+        "unexpected NPY shape in header: {}",
+        npy.header
     );
-    bytes[start..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    let plane_len = expected_h * expected_w;
+    let vals = npy.as_f32();
+    assert_eq!(vals.len(), 2 * plane_len);
+    (vals[..plane_len].to_vec(), vals[plane_len..].to_vec())
+}
+
+/// Decode band 0 of a 2-plane `|u1` `.npy` payload (`shape = (2, H, W)`).
+pub fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
+    let parsed = parse_npy(npy);
+    assert_eq!(
+        parsed.descr, "|u1",
+        "expected |u1 .npy response, got header: {}",
+        parsed.header
+    );
+    assert_eq!(parsed.body.len() % 2, 0, "expected (2, H, W) band+mask body");
+    parsed.body[..parsed.body.len() / 2].to_vec()
+}
+
+/// Element byte width for common `.npy` dtype descriptors.
+pub fn npy_elem_bytes(descr: &str) -> usize {
+    match descr {
+        "<i4" | "<u4" | "<f4" => 4,
+        "<i8" | "<u8" | "<f8" => 8,
+        other => panic!("unexpected npy descr: {other}"),
+    }
+}
+
+/// Decode a single little-endian `.npy` element as `f64`.
+pub fn read_npy_elem_as_f64(descr: &str, chunk: &[u8]) -> f64 {
+    match descr {
+        "<i4" => f64::from(i32::from_le_bytes(chunk.try_into().unwrap())),
+        "<u4" => f64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
+        "<f8" => f64::from_le_bytes(chunk.try_into().unwrap()),
+        "<i8" => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+        "<u8" => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+        other => panic!("unexpected npy descr: {other}"),
+    }
 }
 
 /// Write a Zarr v3 group `zarr.json`.

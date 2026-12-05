@@ -9,7 +9,7 @@ use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff};
-use common::{TempDir, decode_png_rgba, get, post_json, test_engine};
+use common::{TempDir, decode_png_rgba, get, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -44,32 +44,33 @@ fn single_scene_mosaicjson_doc(tile: TileCoord, cog_path: &Path) -> Value {
 /// Parse an `.npy` v1.0 array and count valid pixels (mask > 0) in the last plane (mask band).
 /// Supports `|u1`, `<i2`, and `<f4` dtypes.
 fn count_npy_mask_valid_pixels(npy: &[u8], expected_dim: usize) -> usize {
-    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY", "invalid .npy magic");
-    let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let hdr_str = std::str::from_utf8(&npy[10..10 + hdr_len]).expect("utf8 npy header");
-    let body = &npy[10 + hdr_len..];
+    let parsed = parse_npy(npy);
+    let (hdr_str, body) = (parsed.header, parsed.body);
     let n_px = expected_dim * expected_dim;
 
-    if hdr_str.contains("'|u1'") {
-        assert_eq!(body.len(), 4 * n_px, "expected (4, H, W) |u1 npy body, header={hdr_str}");
-        body[3 * n_px..4 * n_px].iter().filter(|&&m| m > 0).count()
-    } else if hdr_str.contains("'<i2'") {
-        assert_eq!(body.len(), 4 * n_px * 2, "expected (4, H, W) <i2 npy body, header={hdr_str}");
-        body[3 * n_px * 2..4 * n_px * 2]
-            .chunks_exact(2)
-            .filter(|c| i16::from_le_bytes([c[0], c[1]]) > 0)
-            .count()
-    } else if hdr_str.contains("'<f4'") {
-        assert_eq!(body.len(), 4 * n_px * 4, "expected (4, H, W) <f4 npy body, header={hdr_str}");
-        body[3 * n_px * 4..4 * n_px * 4]
-            .chunks_exact(4)
-            .filter(|c| {
-                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                v.is_finite() && v > 0.0
-            })
-            .count()
-    } else {
-        panic!("unexpected npy dtype in header: {hdr_str}");
+    match parsed.descr.as_str() {
+        "|u1" => {
+            assert_eq!(body.len(), 4 * n_px, "expected (4, H, W) |u1 npy body, header={hdr_str}");
+            body[3 * n_px..4 * n_px].iter().filter(|&&m| m > 0).count()
+        }
+        "<i2" => {
+            assert_eq!(body.len(), 4 * n_px * 2, "expected (4, H, W) <i2 npy body, header={hdr_str}");
+            body[3 * n_px * 2..4 * n_px * 2]
+                .chunks_exact(2)
+                .filter(|c| i16::from_le_bytes([c[0], c[1]]) > 0)
+                .count()
+        }
+        "<f4" => {
+            assert_eq!(body.len(), 4 * n_px * 4, "expected (4, H, W) <f4 npy body, header={hdr_str}");
+            body[3 * n_px * 4..4 * n_px * 4]
+                .chunks_exact(4)
+                .filter(|c| {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    v.is_finite() && v > 0.0
+                })
+                .count()
+        }
+        _ => panic!("unexpected npy dtype in header: {hdr_str}"),
     }
 }
 

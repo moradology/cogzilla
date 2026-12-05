@@ -27,8 +27,8 @@ use cogzilla_tiler::pgstac_ops::{
     compute_feature_stats_planes, nodata_fits, sample_mosaic_points,
 };
 use common::{
-    TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json, write_zarr_v3_coord_f64,
-    write_zarr_v3_group,
+    TempDir, get, get_ok_json, parse_npy, post_json, test_engine, write_stac_item_json,
+    write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -130,31 +130,9 @@ fn parse_point_value(resp: &Value, is_mosaic: bool) -> Option<f64> {
 }
 
 fn parse_npy_u32(bytes: &[u8]) -> (Vec<usize>, Vec<u32>) {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must be valid .npy"
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-    assert!(
-        hdr_str.contains("'descr': '<u4'"),
-        "expected <u4 descr in npy header, got: {hdr_str}"
-    );
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("shape end");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().unwrap())
-        .collect();
-    let body = &bytes[10 + hdr_len..];
-    let vals: Vec<u32> = body
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (shape, vals)
+    let npy = parse_npy(bytes);
+    let vals = npy.as_u32();
+    (npy.shape, vals)
 }
 
 #[tokio::test]

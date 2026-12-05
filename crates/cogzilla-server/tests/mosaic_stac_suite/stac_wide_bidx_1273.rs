@@ -12,66 +12,12 @@ use std::path::Path;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
 };
-use common::{TempDir, get, test_engine};
+use common::{
+    TempDir, get, npy_elem_bytes as sample_elem_bytes, parse_npy,
+    read_npy_elem_as_f64 as read_elem_as_f64, test_engine,
+};
 use hyper::StatusCode;
 use serde_json::json;
-
-struct ParsedNpy<'a> {
-    descr: String,
-    shape: Vec<usize>,
-    body: &'a [u8],
-}
-
-fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must start with \\x93NUMPY header (len={}, first16={:?})",
-        bytes.len(),
-        &bytes[..bytes.len().min(16)]
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-
-    let descr_key = "'descr': '";
-    let d_start = hdr_str.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start + hdr_str[d_start..].find('\'').expect("closing quote for descr");
-    let descr = hdr_str[d_start..d_end].to_string();
-
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("closing paren for shape");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("shape dim"))
-        .collect();
-
-    ParsedNpy {
-        descr,
-        shape,
-        body: &bytes[10 + hdr_len..],
-    }
-}
-
-fn sample_elem_bytes(descr: &str) -> usize {
-    match descr {
-        "<i4" | "<u4" | "<f4" => 4,
-        "<i8" | "<u8" | "<f8" => 8,
-        other => panic!("unexpected npy descr: {other}"),
-    }
-}
-
-fn read_elem_as_f64(descr: &str, chunk: &[u8]) -> f64 {
-    match descr {
-        "<i4" => f64::from(i32::from_le_bytes(chunk.try_into().unwrap())),
-        "<u4" => f64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
-        "<f8" => f64::from_le_bytes(chunk.try_into().unwrap()),
-        "<i8" => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        "<u8" => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        other => panic!("unexpected npy descr: {other}"),
-    }
-}
 
 fn is_valid_mask_sample(descr: &str, chunk: &[u8]) -> bool {
     match descr {

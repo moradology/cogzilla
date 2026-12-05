@@ -12,7 +12,7 @@ use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
 };
-use common::{TempDir, get, post_json, test_engine};
+use common::{TempDir, get, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -42,44 +42,6 @@ fn two_scene_mosaicjson_doc(tile: TileCoord, s1: &Path, s2: &Path) -> Value {
         "bounds": [-180.0, -85.0511287798066, 180.0, 85.0511287798066],
         "tiles": { qk: [s1.to_string_lossy(), s2.to_string_lossy()] }
     })
-}
-
-struct ParsedNpy<'a> {
-    descr: String,
-    shape: Vec<usize>,
-    body: &'a [u8],
-}
-
-fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
-    assert!(
-        bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY",
-        "response must start with \\x93NUMPY header (len={}, first16={:?})",
-        bytes.len(),
-        &bytes[..bytes.len().min(16)]
-    );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-
-    let descr_key = "'descr': '";
-    let d_start = hdr_str.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start + hdr_str[d_start..].find('\'').expect("closing quote for descr");
-    let descr = hdr_str[d_start..d_end].to_string();
-
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start + hdr_str[s_start..].find(')').expect("closing paren for shape");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("shape dim"))
-        .collect();
-
-    ParsedNpy {
-        descr,
-        shape,
-        body: &bytes[10 + hdr_len..],
-    }
 }
 
 fn write_single_band_cog(

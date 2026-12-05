@@ -6,7 +6,7 @@
 //! non-source values for `mode`/`min`/`max` on integer class variables.
 
 use crate::common;
-use common::{TempDir, get, test_engine, write_zarr_v3_coord_f64, write_zarr_v3_group};
+use common::{TempDir, get, parse_npy, test_engine, write_zarr_v3_coord_f64, write_zarr_v3_group};
 use hyper::StatusCode;
 use serde_json::json;
 use std::collections::HashSet;
@@ -99,58 +99,19 @@ fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
     }
 }
 
-fn parse_npy(bytes: &[u8]) -> (String, &[u8]) {
-    assert!(bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
-    let (hdr_len, start) = if bytes[6] == 1 {
-        let n = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        (n, 10 + n)
-    } else {
-        let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        (n, 12 + n)
-    };
-    let hdr = std::str::from_utf8(&bytes[start - hdr_len..start])
-        .unwrap()
-        .to_string();
-    (hdr, &bytes[start..])
-}
-
 fn decode_npy_f32(bytes: &[u8]) -> (String, Vec<f32>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<f4'"),
-        "expected float32 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_f32())
 }
 
 fn decode_npy_i32(bytes: &[u8]) -> (String, Vec<i32>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<i4'"),
-        "expected int32 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_i32())
 }
 
 fn decode_npy_f64(bytes: &[u8]) -> (String, Vec<f64>) {
-    let (hdr, body) = parse_npy(bytes);
-    assert!(
-        hdr.contains("'<f8'"),
-        "expected float64 NPY header, got {hdr}"
-    );
-    let vals = body
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    (hdr, vals)
+    let npy = parse_npy(bytes);
+    (npy.header.to_string(), npy.as_f64())
 }
 
 async fn get_ok_bytes(
