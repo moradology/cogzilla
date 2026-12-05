@@ -285,8 +285,6 @@ async fn cog_bbox_int16_tiled_overviews_with_return_mask_emits_overview_mask_ifd
 #[tokio::test]
 #[allow(clippy::manual_is_multiple_of)]
 async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
-    use cogzilla_tiff::tags::*;
-
     let (w, h) = (65u32, 49u32);
     let (dtw, dth) = (32u32, 32u32);
     let (mtw, mth) = (16u32, 16u32);
@@ -353,130 +351,20 @@ async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
 
     // Standard little-endian GeoTIFF (EPSG:4326, [0, 0, 65, 49] at 1 deg/px):
     // IFD0 = 65x49 UInt16 with 32x32 tiles; IFD1 = 65x49 1-bit internal mask with 16x16 tiles.
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-
-    let pixel_scale: [f64; 3] = [1.0, 1.0, 0.0];
-    let tiepoint: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 49.0, 0.0];
-    let geo_keys: [u16; 12] = [
-        1, 1, 0, 2, // version 1.1.0, 2 keys
-        1024, 0, 1, 2, // GTModelTypeGeoKey = ModelTypeGeographic
-        2048, 0, 1, 4326, // GeographicTypeGeoKey = EPSG:4326
-    ];
-
-    let ifd0_entries = 14u16;
-    let ifd0_end = 8 + 2 + (ifd0_entries as usize) * 12 + 4;
-    let scale_pos = ifd0_end;
-    let tie_pos = scale_pos + pixel_scale.len() * 8;
-    let gkd_pos = tie_pos + tiepoint.len() * 8;
-    let data_offs_pos = gkd_pos + geo_keys.len() * 2;
-    let data_counts_pos = data_offs_pos + data_tiles.len() * 4;
-    let mut cursor = data_counts_pos + data_tiles.len() * 4;
-    let mut data_offsets = Vec::with_capacity(data_tiles.len());
-    let mut data_counts = Vec::with_capacity(data_tiles.len());
-    for t in &data_tiles {
-        data_offsets.push(cursor as u32);
-        data_counts.push(t.len() as u32);
-        cursor += t.len();
-    }
-    let ifd1_off = cursor as u32;
-
-    let mut e0: Vec<(u16, u16, u32, u32)> = vec![
-        (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
-        (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
-        (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16),
-        (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-        (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-        (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-        (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-        (TAG_TILE_WIDTH, TYPE_LONG, 1, dtw),
-        (TAG_TILE_LENGTH, TYPE_LONG, 1, dth),
-        (TAG_TILE_OFFSETS, TYPE_LONG, data_tiles.len() as u32, data_offs_pos as u32),
-        (TAG_TILE_BYTE_COUNTS, TYPE_LONG, data_tiles.len() as u32, data_counts_pos as u32),
-        (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_pos as u32),
-        (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_pos as u32),
-        (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, geo_keys.len() as u32, gkd_pos as u32),
-    ];
-    e0.sort_by_key(|e| e.0);
-    buf.extend_from_slice(&(e0.len() as u16).to_le_bytes());
-    for (tag, typ, cnt, val) in e0 {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&cnt.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&ifd1_off.to_le_bytes());
-    for v in pixel_scale {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in tiepoint {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in geo_keys {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for off in &data_offsets {
-        buf.extend_from_slice(&off.to_le_bytes());
-    }
-    for cnt in &data_counts {
-        buf.extend_from_slice(&cnt.to_le_bytes());
-    }
-    for t in &data_tiles {
-        buf.extend_from_slice(t);
-    }
-    assert_eq!(buf.len(), ifd1_off as usize);
-
-    let ifd1_entries = 12u16;
-    let ifd1_end = buf.len() + 2 + (ifd1_entries as usize) * 12 + 4;
-    let mask_offs_pos = ifd1_end;
-    let mask_counts_pos = mask_offs_pos + mask_tiles.len() * 4;
-    let mut mcursor = mask_counts_pos + mask_tiles.len() * 4;
-    let mut mask_offsets = Vec::with_capacity(mask_tiles.len());
-    let mut mask_counts = Vec::with_capacity(mask_tiles.len());
-    for mt in &mask_tiles {
-        if let Some(bytes) = mt {
-            mask_offsets.push(mcursor as u32);
-            mask_counts.push(bytes.len() as u32);
-            mcursor += bytes.len();
-        } else {
-            mask_offsets.push(0);
-            mask_counts.push(0);
-        }
-    }
-    let mut e1: Vec<(u16, u16, u32, u32)> = vec![
-        (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4),
-        (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
-        (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
-        (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 1),
-        (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-        (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4),
-        (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-        (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-        (TAG_TILE_WIDTH, TYPE_LONG, 1, mtw),
-        (TAG_TILE_LENGTH, TYPE_LONG, 1, mth),
-        (TAG_TILE_OFFSETS, TYPE_LONG, mask_tiles.len() as u32, mask_offs_pos as u32),
-        (TAG_TILE_BYTE_COUNTS, TYPE_LONG, mask_tiles.len() as u32, mask_counts_pos as u32),
-    ];
-    e1.sort_by_key(|e| e.0);
-    buf.extend_from_slice(&(e1.len() as u16).to_le_bytes());
-    for (tag, typ, cnt, val) in e1 {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&cnt.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    for off in &mask_offsets {
-        buf.extend_from_slice(&off.to_le_bytes());
-    }
-    for cnt in &mask_counts {
-        buf.extend_from_slice(&cnt.to_le_bytes());
-    }
-    for bytes in mask_tiles.iter().flatten() {
-        buf.extend_from_slice(bytes);
-    }
+    let buf = common::GeoTiffBuilder::new(w, h)
+        .bps(16)
+        .tiled(dtw, dth)
+        .geo_4326_bbox([0.0, 0.0, 65.0, 49.0])
+        .tiles_bytes(data_tiles)
+        .overview(
+            common::GeoTiffBuilder::new(w, h)
+                .new_subfile_type(4)
+                .bps(1)
+                .photometric(4)
+                .tiled(mtw, mth)
+                .tiles_bytes(mask_tiles.into_iter().map(Option::unwrap_or_default).collect()),
+        )
+        .build();
 
     let dir = TempDir::new("mismatched_mask_grid_65x49");
     let path = dir.path().join("mismatched_65x49.tif");

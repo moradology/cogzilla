@@ -1636,89 +1636,12 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
     // PhotometricInterpretation and optional GDAL_NODATA ASCII tag.
     let build_geotiff = |photometric: u16, gdal_nodata: Option<&str>, pixels: &[u8]| -> Vec<u8> {
         let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) { 3 } else { 1 };
-        let w = 4u32;
-        let h = 4u32;
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-
-        let n_entries: u16 = 15 + u16::from(gdal_nodata.is_some());
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-
-        let bps_val = if spp == 1 {
-            8u32
-        } else {
-            let off = (ifd_end + extra.len()) as u32;
-            for _ in 0..spp {
-                extra.extend_from_slice(&8u16.to_le_bytes());
-            }
-            off
-        };
-        let scale_off = (ifd_end + extra.len()) as u32;
-        for v in [1.0f64, 1.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
+        let mut b = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(4, 4)
+            .raw_photometric(photometric);
+        if let Some(nd) = gdal_nodata {
+            b = b.nodata_str(nd);
         }
-        let tie_off = (ifd_end + extra.len()) as u32;
-        for v in [0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let gkd_off = (ifd_end + extra.len()) as u32;
-        for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let tile_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(pixels);
-
-        let nodata_entry = gdal_nodata.map(|s| {
-            let mut bytes = s.as_bytes().to_vec();
-            bytes.push(0);
-            let count = bytes.len() as u32;
-            let val = if count <= 4 {
-                let mut inline = [0u8; 4];
-                inline[..bytes.len()].copy_from_slice(&bytes);
-                u32::from_le_bytes(inline)
-            } else {
-                let off = (ifd_end + extra.len()) as u32;
-                extra.extend_from_slice(&bytes);
-                off
-            };
-            (42113u16, 2u16, count, val)
-        });
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (256, 4, 1, w),
-            (257, 4, 1, h),
-            (258, 3, spp as u32, bps_val),
-            (259, 3, 1, 1),
-            (262, 3, 1, photometric as u32),
-            (277, 3, 1, spp as u32),
-            (284, 3, 1, 1),
-            (322, 4, 1, w),
-            (323, 4, 1, h),
-            (324, 4, 1, tile_off),
-            (325, 4, 1, pixels.len() as u32),
-            (339, 3, 1, 1),
-            (33550, 12, 3, scale_off),
-            (33922, 12, 6, tie_off),
-            (34735, 3, 16, gkd_off),
-        ];
-        if let Some(ne) = nodata_entry {
-            entries.push(ne);
-        }
-        entries.sort_by_key(|e| e.0);
-
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&ty.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&extra);
-        tiff
+        b.build_raw_ifd(spp, 8, 1, pixels)
     };
 
     let pid = std::process::id();

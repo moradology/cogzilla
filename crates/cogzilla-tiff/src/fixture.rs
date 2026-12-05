@@ -23,6 +23,7 @@ pub struct GeoTiffBuilder {
     nodata: Option<f64>,
     nodata_str: Option<String>,
     photometric: Option<GeoTiffPhotometric>,
+    raw_photometric: Option<u16>,
     extra_samples: Vec<u16>,
     gdal_metadata: Option<String>,
     options: GeoTiffWriteOptions,
@@ -40,6 +41,7 @@ impl GeoTiffBuilder {
             nodata: None,
             nodata_str: None,
             photometric: None,
+            raw_photometric: None,
             extra_samples: Vec::new(),
             gdal_metadata: None,
             options: GeoTiffWriteOptions::default(),
@@ -78,6 +80,13 @@ impl GeoTiffBuilder {
     #[must_use]
     pub fn photometric(mut self, photometric: GeoTiffPhotometric) -> Self {
         self.photometric = Some(photometric);
+        self
+    }
+
+    /// Override raw `PhotometricInterpretation` tag code (used by [`Self::build_raw_ifd`]).
+    #[must_use]
+    pub fn raw_photometric(mut self, photometric: u16) -> Self {
+        self.raw_photometric = Some(photometric);
         self
     }
 
@@ -328,10 +337,12 @@ impl GeoTiffBuilder {
             extra.extend_from_slice(&v.to_le_bytes());
         }
 
-        let photometric: u32 = match self.photometric.unwrap_or(GeoTiffPhotometric::MinIsBlack) {
-            GeoTiffPhotometric::MinIsBlack => 1,
-            GeoTiffPhotometric::Rgb => 2,
-        };
+        let photometric: u32 = self.raw_photometric.map(u32::from).unwrap_or_else(|| {
+            match self.photometric.unwrap_or(GeoTiffPhotometric::MinIsBlack) {
+                GeoTiffPhotometric::MinIsBlack => 1,
+                GeoTiffPhotometric::Rgb => 2,
+            }
+        });
         let mut entries: Vec<(u16, u16, u32, u32)> = vec![
             (TAG_IMAGE_WIDTH, TYPE_LONG, 1, self.width),
             (TAG_IMAGE_LENGTH, TYPE_LONG, 1, self.height),
