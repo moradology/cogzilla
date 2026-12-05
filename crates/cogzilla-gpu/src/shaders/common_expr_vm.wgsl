@@ -1,4 +1,7 @@
 const INV_LN10: f32 = 0.4342944819032518;
+const EXPR_VM_MAX_BANDS: u32 = 8u;
+const EXPR_VM_STACK_DEPTH: u32 = 32u;
+const EXPR_VM_DIV_EPSILON: f32 = 1e-12;
 
 struct GpuInstr {
     opcode: u32,
@@ -71,11 +74,11 @@ fn fmod_f32(x: f32, y: f32) -> f32 {
 }
 
 fn eval_expr_vm_range(
-    bvals: ptr<function, array<f32, 8>>,
+    bvals: ptr<function, array<f32, EXPR_VM_MAX_BANDS>>,
     pc_start: u32,
     pc_end: u32,
 ) -> f32 {
-    var stack: array<f32, 32>;
+    var stack: array<f32, EXPR_VM_STACK_DEPTH>;
     var sp: u32 = 0u;
 
     for (var pc: u32 = pc_start; pc < pc_end; pc = pc + 1u) {
@@ -86,7 +89,11 @@ fn eval_expr_vm_range(
                 sp += 1u;
             }
             case 1u: { // LoadBand
-                stack[sp] = (*bvals)[ins.imm_u32 & 7u];
+                if (ins.imm_u32 < EXPR_VM_MAX_BANDS) {
+                    stack[sp] = (*bvals)[ins.imm_u32];
+                } else {
+                    stack[sp] = nan_f32();
+                }
                 sp += 1u;
             }
             case 2u: { // Add
@@ -101,10 +108,10 @@ fn eval_expr_vm_range(
                 sp -= 1u;
                 stack[sp - 1u] = stack[sp - 1u] * stack[sp];
             }
-            case 5u: { // Div (tile-rendering policy: |denom| < 1e-12 -> NaN/transparent, matching CPU expr_vm)
+            case 5u: { // Div (tile-rendering policy: |denom| < EXPR_VM_DIV_EPSILON -> NaN/transparent, matching CPU expr_vm)
                 sp -= 1u;
                 let denom = stack[sp];
-                if (abs(denom) < 1e-12 || is_nan_f32(denom)) {
+                if (abs(denom) < EXPR_VM_DIV_EPSILON || is_nan_f32(denom)) {
                     stack[sp - 1u] = nan_f32();
                 } else {
                     // One FMA refinement step corrects Metal fast-math reciprocal division
@@ -285,7 +292,7 @@ fn eval_expr_vm_range(
                 sp -= 1u;
                 let a = stack[sp - 1u];
                 let b = stack[sp];
-                if (is_nan_f32(a) || is_nan_f32(b) || abs(b) < 1e-12) {
+                if (is_nan_f32(a) || is_nan_f32(b) || abs(b) < EXPR_VM_DIV_EPSILON) {
                     stack[sp - 1u] = nan_f32();
                 } else {
                     let r = fmod_f32(a, b);
@@ -299,7 +306,14 @@ fn eval_expr_vm_range(
             case 32u: { // ModPow2 (floored remainder by constant power of two in imm_f32)
                 let a = stack[sp - 1u];
                 let c = ins.imm_f32;
-                stack[sp - 1u] = a - c * floor(a / c);
+                let q = a / c;
+                if (is_finite_f32(a) && !is_finite_f32(q)) {
+                    stack[sp - 1u] = 0.0;
+                } else if (a < 0.0 && q == 0.0) {
+                    stack[sp - 1u] = a + c;
+                } else {
+                    stack[sp - 1u] = a - c * floor(q);
+                }
             }
             case 33u: { // BitAnd
                 sp -= 1u;
@@ -337,6 +351,8 @@ fn eval_expr_vm_range(
                 let x = stack[sp - 1u];
                 if (is_nan_f32(x) || x <= -1.0) {
                     stack[sp - 1u] = nan_f32();
+                } else if (!is_finite_f32(x)) {
+                    stack[sp - 1u] = x;
                 } else {
                     let u = 1.0 + x;
                     stack[sp - 1u] = select(log(u) * (x / (u - 1.0)), x, u == 1.0);

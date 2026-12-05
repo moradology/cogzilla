@@ -52,6 +52,14 @@ impl ExprDialect {
         }
     }
 
+    /// Whether this dialect accepts the bare `nan` identifier literal.
+    pub const fn allows_nan_literal(self) -> bool {
+        match self {
+            Self::PointF64 => false,
+            Self::TileF32 => true,
+        }
+    }
+
     /// Resolve a function call `name` (ASCII case-insensitively) and `arity` for this dialect.
     pub fn resolve_call(self, name: &str, arity: usize) -> Result<ResolvedCall, String> {
         let lower = name.to_ascii_lowercase();
@@ -1136,5 +1144,19 @@ mod tests {
             let (vm_q, _) = eval_both("b1 / b2", &[1.0, d]);
             assert!(vm_q.is_nan(), "expected NaN for d={d}, got {vm_q}");
         }
+
+        // 6. Mixed boolean/numeric `where` under `~` lowers to integer NOT in both dialects,
+        //    and out-of-range `bit(x, 32)` returns NaN in tile (0.0 via nan_to_num in point).
+        let (vm_mix, pt_mix) = eval_both("~where(b1 > 50, isfinite(b2), b2)", &[77.0, 81.0]);
+        assert_eq!(vm_mix, -2.0);
+        assert_eq!(pt_mix, -2.0);
+
+        let (vm_bit32, pt_bit32) = eval_both("bit(b1, 32)", &[77.0]);
+        assert!(vm_bit32.is_nan());
+        assert_eq!(pt_bit32, 0.0);
+
+        // 7. PointF64 result policy on infinite band input (non-NaN triggers nan_to_num).
+        let pt_inf = PointProgram::parse("b1 + 1", 1).unwrap();
+        assert_eq!(pt_inf.eval(0, &[f64::INFINITY]), f64::MAX);
     }
 }
