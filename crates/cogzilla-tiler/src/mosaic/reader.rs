@@ -737,11 +737,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     }
 
     /// Shared WebMercator XYZ fast-path eligibility check for [`Self::try_render_fast_scenes`]
-    /// and [`DatasetReader::render`].
+    /// and [`DatasetReader::render`]. `npy` admits `Npy`, which has the same samples as `RawF32`;
+    /// the HTTP tile route leaves it to the bbox renderer.
     fn xyz_fast_path_tile(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
+        npy: bool,
     ) -> Option<(cogzilla_proj::TileCoord, OutputFormat)> {
         if self.query.pixel_selection != Selection::First
             || self.query.quality_expr.is_some()
@@ -758,7 +760,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         };
         let fast_check = crate::plan::XyzFastPathCheck {
             style: &plan.style,
-            format: fmt,
+            format: if npy && fmt == OutputFormat::Npy { OutputFormat::RawF32 } else { fmt },
             resample: plan.resample,
             unscale: plan.unscale,
             tile_size: geobox.width,
@@ -786,23 +788,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         with_report: bool,
     ) -> Result<MosaicRenderReport, TilerError> {
         if scenes.is_empty() {
-            let jpeg_fmt = OutputFormat::Jpeg { quality: 85 };
-            let (bytes, eff_fmt) = if matches!(plan.format, TilerOutputFormat::Auto)
-                && (!plan.return_mask || plan.style.terrain_nodata_fill().is_some())
-            {
-                let jpeg = crate::encode::empty_tile_for_style(tile_size, jpeg_fmt, &plan.style);
-                if !jpeg.is_empty() {
-                    (jpeg, jpeg_fmt)
-                } else {
-                    (crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style), fmt)
-                }
-            } else {
-                (crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style), fmt)
-            };
             return Ok(MosaicRenderReport {
                 output: EncodedOutput {
-                    bytes,
-                    content_type: raster_content_type(eff_fmt),
+                    bytes: crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style),
+                    content_type: raster_content_type(fmt),
                     path: RenderPath::FusedCpu,
                 },
                 failed_assets: Vec::new(),
@@ -813,10 +802,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             fmt,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
         );
-        let needs_rgba_post = !is_float
-            && (matches!(plan.format, TilerOutputFormat::Auto)
-                || plan.color_formula.is_some()
-                || !plan.return_mask);
+        let needs_rgba_post = !is_float && (plan.color_formula.is_some() || !plan.return_mask);
         let dispatch = TileDispatch {
             tile,
             tile_size,
@@ -857,15 +843,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
                 None => &raw[..],
             };
-            let (bytes, content_type) = if matches!(plan.format, TilerOutputFormat::Auto) {
-                crate::encode::encode_auto_image(dim, dim, rgba, 85, plan.return_mask)
-            } else {
-                (
-                    crate::encode::encode_rgba_output(dim, dim, rgba, fmt, plan.return_mask),
-                    raster_content_type(fmt),
-                )
-            };
-            EncodedOutput { bytes, content_type, path }
+            let bytes = crate::encode::encode_rgba_output(dim, dim, rgba, fmt, plan.return_mask);
+            EncodedOutput { bytes, content_type: raster_content_type(fmt), path }
         };
         Ok(MosaicRenderReport { output, failed_assets })
     }
@@ -883,7 +862,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         {
             return Ok(None);
         }
-        let Some((tile, fmt)) = self.xyz_fast_path_tile(geobox, plan) else {
+        let Some((tile, fmt)) = self.xyz_fast_path_tile(geobox, plan, false) else {
             return Ok(None);
         };
         Ok(Some(
@@ -1465,25 +1444,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
             // composites scenes directly in styled RGBA/f32/f64 and preserves 1-scene zero-decode
             // JPEG/WebP passthrough and GPU/SIMD per-scene tile rendering.
-            if let Some((tile, fmt)) = self.xyz_fast_path_tile(&target_geobox, &plan) {
+            if plan.color_formula.is_none()
+                && let Some((tile, fmt)) = self.xyz_fast_path_tile(&target_geobox, &plan, true)
+            {
                 // Query unpruned candidates here: `render_mosaic_scenes_style_with_path`
                 // streams scenes lazily (`ahead = 1`) and stops as soon as all pixels are
                 // filled, so opaque front scenes still never open rear TIFFs while front
                 // scenes with nodata holes can fall through to rear scenes.
                 let (scene_hrefs, _) = self.catalog_scene_hrefs(&target_geobox, false).await?;
-                if !(plan.color_formula.is_some() && scene_hrefs.iter().any(|s| s.len() > 1)) {
-                    return Ok(self
-                        .render_fast_xyz_scenes(
-                            &scene_hrefs,
-                            tile,
-                            target_geobox.width,
-                            fmt,
-                            &plan,
-                            false,
-                        )
-                        .await?
-                        .output);
-                }
+                return Ok(self
+                    .render_fast_xyz_scenes(
+                        &scene_hrefs,
+                        tile,
+                        target_geobox.width,
+                        fmt,
+                        &plan,
+                        false,
+                    )
+                    .await?
+                    .output);
             }
 
             // Full `Selection::First` bbox renderer supporting every `RenderStyle`,

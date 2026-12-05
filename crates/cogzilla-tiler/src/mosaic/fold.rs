@@ -15,7 +15,7 @@ use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_raster::SampleType;
 
 use crate::array_type::DtypeRule;
-use crate::error::TilerError;
+use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{
     composite_float_first, composite_rgba_first, is_skippable_scene_error,
 };
@@ -399,6 +399,10 @@ impl SceneErrorTracker {
         tolerate_failure: bool,
         redact_urls: bool,
     ) -> Result<(), TilerError> {
+        let err = match (err, scene.first()) {
+            (TilerError::Io(io), Some(uri)) => asset_fetch_error(uri, io),
+            (other, _) => other,
+        };
         if tolerate_failure && is_skippable_scene_error(&err) {
             if redact_urls {
                 self.failed_assets.extend(scene.iter().map(|u| cogzilla_io::redact_http_url(u)));
@@ -550,21 +554,21 @@ mod tests {
         let (_, ct) = crate::encode::encode_auto_image(2, 2, &canvas, 85, true);
         assert_eq!(ct, "image/png");
 
-        // Auto effective-alpha table (terrain nodata fill + partial alpha / opaque / !return_mask).
+        // Auto never picks a lossy format for terrain-encoded output, whatever its alpha.
         let terrain = crate::plan::RenderStyle::Terrain {
             band_1based: 1,
             algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: Some(0.0) },
             math: None,
         };
-        for (rgba, mask, want) in [
-            ([0, 0, 0, 0, 40, 50, 60, 128], true, "image/png"),
-            ([0, 0, 0, 0, 40, 50, 60, 255], true, "image/jpeg"),
-            ([0, 0, 0, 0, 40, 50, 60, 128], false, "image/jpeg"),
+        for (rgba, mask) in [
+            ([0, 0, 0, 0, 40, 50, 60, 128], true),
+            ([0, 0, 0, 0, 40, 50, 60, 255], true),
+            ([0, 0, 0, 0, 40, 50, 60, 128], false),
         ] {
             let (_, ct) = crate::encode::encode_mosaic_rgba_format(
                 &terrain, 2, 1, &rgba, &crate::plan::TilerOutputFormat::Auto, mask,
             );
-            assert_eq!(ct, want);
+            assert_eq!(ct, "image/png");
         }
 
         // Open-time NotFound is a failure (!any_ok); render-time NotFound is OutOfBounds (any_ok).

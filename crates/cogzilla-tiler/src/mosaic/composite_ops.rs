@@ -483,10 +483,15 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             break;
         }
     }
+    if !tracker.rendered_any
+        && let Some(err) = tracker.last_err.take()
+    {
+        return Err(err);
+    }
     if !tracker.any_ok() {
-        return Err(tracker.last_err.take().unwrap_or_else(|| {
-            TilerError::NotFound("no readable mosaic scenes intersect requested bounds".into())
-        }));
+        return Err(TilerError::NotFound(
+            "no readable mosaic scenes intersect requested bounds".into(),
+        ));
     }
     let (used_assets, failed_assets) = (tracker.used_assets, tracker.failed_assets);
     let final_fmt = eff_fmt.unwrap_or(fmt);
@@ -1736,6 +1741,18 @@ mod tests {
             .await
             .unwrap();
             assert!(!out.is_empty() && used.is_empty() && failed.is_empty());
+
+            // A fetch failure is not hidden by another scene missing the bbox.
+            let with_missing = vec![vec![oob_uri.to_string()], vec!["mem://gone.tif".to_string()]];
+            let err = render_mosaic_scenes_bbox_composite(
+                &tiler_oob, &with_missing, [50.0, 50.0, 52.0, 52.0], &CrsModel::Geographic,
+                2, 2, None, &default_bbox_opts(sel), fmt, "application/octet-stream",
+                |_, _| Ok(single_band_style()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
+                |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, TilerError::BadGateway(_)), "{err:?}");
         }
     }
 

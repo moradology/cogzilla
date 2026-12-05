@@ -177,7 +177,10 @@ pub(crate) fn encode_mosaic_rgba_format(
         None => &rgba[..n],
     };
     match format {
-        crate::plan::TilerOutputFormat::Auto => encode_auto_image(w, h, eff, 85, return_mask),
+        // Terrain encodings pack elevation into the colour bytes, so `Auto` keeps them lossless.
+        crate::plan::TilerOutputFormat::Auto if !matches!(style, RenderStyle::Terrain { .. }) => {
+            encode_auto_image(w, h, eff, 85, return_mask)
+        }
         crate::plan::TilerOutputFormat::Raster(f) => {
             (encode_rgba_output(w, h, eff, *f, return_mask), raster_content_type(*f))
         }

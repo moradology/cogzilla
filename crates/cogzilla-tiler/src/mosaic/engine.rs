@@ -622,11 +622,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     continue;
                 }
                 Err(failure) if skip_unopened => {
-                    let err = match failure.into_error() {
-                        TilerError::Io(io) => asset_fetch_error(&scene_urls[0], io),
-                        other => other,
-                    };
-                    tracker.record_open_error(scene_urls, err, true, true)?;
+                    tracker.record_open_error(scene_urls, failure.into_error(), true, true)?;
                     continue;
                 }
                 Err(failure) => return Err(failure.into_error()),
