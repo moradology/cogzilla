@@ -16,9 +16,7 @@ use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_wi
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::{Affine2D, SampleType};
-use cogzilla_tiff::{
-    ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
-};
+use cogzilla_tiff::Compression;
 use cogzilla_tiler::{
     AssetSpec, CogReader, DatasetReader, MosaicDiffReader, MosaicQuery, MosaicReader,
     MosaicWindowSpec, MultiCogReader, RenderPath, RenderPlan, RenderStyle, StacMultiEpochReader,
@@ -29,88 +27,24 @@ use cogzilla_tms::{GeoBox, lookup_tms};
 fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryByteStore, Arc<OpenedCog>) {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
     let tile_px = 256u32;
-    let tiles_across = 2u32;
-    let tiles_down = 2u32;
     let res_x = (max_x - min_x) / f64::from(tile_px);
     let res_y = (max_y - min_y) / f64::from(tile_px);
-    let origin_x = min_x - (max_x - min_x);
-    let origin_y = max_y + (max_y - min_y);
-    let pixel_to_crs = Affine2D {
-        a: res_x,
-        b: 0.0,
-        c: origin_x,
-        d: 0.0,
-        e: -res_y,
-        f: origin_y,
-    };
-    let crs_to_pixel = pixel_to_crs.invert().unwrap();
-    let ifd = IfdMeta {
-        width: tiles_across * tile_px,
-        height: tiles_down * tile_px,
-        tile_width: tile_px,
-        tile_height: tile_px,
-        tiles_across,
-        tiles_down,
-        samples_per_pixel: 3,
-        sample_type: SampleType::Uint8,
-        compression: Compression::Jpeg,
-        predictor: Predictor::None,
-        planar_config: PlanarConfig::Chunky,
-        photometric: 6, // YCbCr JPEG
-        is_stripped: false,
-        layout: cogzilla_tiff::BlockLayout {
-            tile_width: tile_px,
-            tile_height: tile_px,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Jpeg,
-            predictor: Predictor::None,
-            byte_order: ByteOrder::Little,
-            photometric: 6,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: None,
-        },
-        extra_samples: Vec::new(),
-        pixel_to_crs,
-        crs_to_pixel,
-        gcp_poly: None,
-        tile_offsets: vec![0, 0, 0, 0].into_boxed_slice(),
-        tile_byte_counts: vec![0, 0, 0, payload.len() as u32].into_boxed_slice(),
-        jpeg_tables: None,
-        mask_ifd: None,
-    };
-    let index = CogIndex {
-        byte_order: ByteOrder::Little,
-        is_bigtiff: false,
-        is_georeferenced: true,
-        has_geo_transform: true,
-        has_rpc: false,
-        rpc: None,
-        main_ifd_offset: 8,
-        ifd_offsets: vec![8],
-        gcp_residual_px: None,
-        geo_keys: GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(3857),
-            ..GeoKeys::default()
-        },
-        nodata: None,
-        nodata_f64: None,
-        nodata_i64: None,
-        nodata_u64: None,
-        nodata_raw: None,
-        scales: vec![1.0; 3],
-        offsets: vec![0.0; 3],
-        scales_f64: vec![1.0; 3],
-        offsets_f64: vec![0.0; 3],
-        band_metadata: vec![Vec::new(); 3],
-        band_descriptions: vec![String::new(); 3],
-        color_map: None,
-        ifds: vec![ifd].into(),
-    };
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(2 * tile_px, 2 * tile_px)
+        .tile_size(tile_px, tile_px)
+        .bands(3)
+        .compression(Compression::Jpeg)
+        .photometric(6)
+        .pixel_to_crs(Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: min_x - (max_x - min_x),
+            d: 0.0,
+            e: -res_y,
+            f: max_y + (max_y - min_y),
+        })
+        .offsets_and_counts(vec![0, 0, 0, 0], vec![0, 0, 0, payload.len() as u32])
+        .build();
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = MemoryByteStore::new();
     store.insert(uri, payload.to_vec());
     let cog = Arc::new(OpenedCog::from_index(424242, uri, index));

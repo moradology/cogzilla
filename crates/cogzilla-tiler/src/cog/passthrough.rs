@@ -242,7 +242,7 @@ mod tests {
     use cogzilla_kernel::{ColormapName, ResampleMode};
     use cogzilla_proj::TileCoord;
     use cogzilla_raster::Affine2D;
-    use cogzilla_tiff::{BlockLayout, ByteOrder, CogIndex, GeoKeys, Predictor};
+    use cogzilla_tiff::CogIndex;
 
     fn make_aligned_ifd(
         tile: TileCoord,
@@ -258,86 +258,24 @@ mod tests {
         // Anchor COG origin 1 tile west and 1 tile north so `tile` lands at `(tx=1, ty=1)`.
         let origin_x = min_x - (max_x - min_x);
         let origin_y = max_y + (max_y - min_y);
-        let pixel_to_crs = Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: origin_x,
-            d: 0.0,
-            e: -res_y,
-            f: origin_y,
-        };
-        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
-        let n_tiles = (tiles_across * tiles_down) as usize;
-        IfdMeta {
-            width: tile_size * tiles_across,
-            height: tile_size * tiles_down,
-            tile_width: tile_size,
-            tile_height: tile_size,
-            tiles_across,
-            tiles_down,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression,
-            predictor: Predictor::None,
-            photometric,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: tile_size,
-                tile_height: tile_size,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: 3,
-                planar_config: PlanarConfig::Chunky,
-                compression,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: vec![0u64; n_tiles].into_boxed_slice(),
-            tile_byte_counts: vec![128u32; n_tiles].into_boxed_slice(),
-        }
+        cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * tiles_across, tile_size * tiles_down)
+            .tile_size(tile_size, tile_size)
+            .bands(3)
+            .compression(compression)
+            .photometric(photometric)
+            .pixel_to_crs(Affine2D {
+                a: res_x,
+                b: 0.0,
+                c: origin_x,
+                d: 0.0,
+                e: -res_y,
+                f: origin_y,
+            })
+            .build()
     }
 
     fn make_3857_cog_with(uri: &str, ifd: IfdMeta, mutate: impl FnOnce(&mut CogIndex)) -> OpenedCog {
-        let mut index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(3857),
-                ..GeoKeys::default()
-            },
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; 3],
-            offsets: vec![0.0; 3],
-            scales_f64: vec![1.0; 3],
-            offsets_f64: vec![0.0; 3],
-            band_metadata: vec![Vec::new(); 3],
-            band_descriptions: vec![String::new(); 3],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        let mut index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
         mutate(&mut index);
         OpenedCog::from_index(42, uri, index)
     }

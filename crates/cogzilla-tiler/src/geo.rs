@@ -823,10 +823,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cogzilla_io::{MemoryByteStore, OpenedCog};
-    use cogzilla_raster::{Affine2D, SampleType};
-    use cogzilla_tiff::{
-        ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
-    };
+    use cogzilla_raster::Affine2D;
 
     use super::*;
 
@@ -839,74 +836,14 @@ mod tests {
             e: -10.0,
             f: 4_500_000.0,
         };
-        let crs_to_pixel = pixel_to_crs.invert().unwrap();
-        let ifd = IfdMeta {
-            width: 256,
-            height: 256,
-            tile_width: 256,
-            tile_height: 256,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 2,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: cogzilla_tiff::BlockLayout {
-                tile_width: 256,
-                tile_height: 256,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: 3,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 2,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: vec![0u64].into_boxed_slice(),
-            tile_byte_counts: vec![256 * 256 * 3].into_boxed_slice(),
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; 3],
-            offsets: vec![0.0; 3],
-            scales_f64: vec![1.0; 3],
-            offsets_f64: vec![0.0; 3],
-            band_metadata: Vec::new(),
-            band_descriptions: Vec::new(),
-            color_map: None,
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(32618),
-                ..GeoKeys::default()
-            },
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+            .bands(3)
+            .pixel_to_crs(pixel_to_crs)
+            .offsets_and_counts(vec![0u64], vec![256 * 256 * 3])
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(32618)
+            .build();
         OpenedCog::from_index(id, "mem://utm.tif", index)
     }
 

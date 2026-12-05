@@ -339,9 +339,7 @@ mod tests {
     use cogzilla_kernel::{ColormapName, ExprProgram, SpectralExpr};
     use cogzilla_proj::CrsModel;
     use cogzilla_raster::{Affine2D, SampleType};
-    use cogzilla_tiff::{
-        BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
-    };
+    use cogzilla_tiff::GeoKeys;
 
     #[derive(Clone)]
     struct MockAsset {
@@ -379,72 +377,15 @@ mod tests {
         pixel_to_crs: Affine2D,
         geo_keys: GeoKeys,
     ) -> OpenedCog {
-        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
-        let ifd = IfdMeta {
-            width,
-            height,
-            tile_width: 256,
-            tile_height: 256,
-            tiles_across: width.div_ceil(256),
-            tiles_down: height.div_ceil(256),
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: 3,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 2,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width: 256,
-                tile_height: 256,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: 3,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: 2,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: vec![0u64; (width.div_ceil(256) * height.div_ceil(256)) as usize]
-                .into_boxed_slice(),
-            tile_byte_counts: vec![0u32; (width.div_ceil(256) * height.div_ceil(256)) as usize]
-                .into_boxed_slice(),
-        };
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; 3],
-            offsets: vec![0.0; 3],
-            scales_f64: vec![1.0; 3],
-            offsets_f64: vec![0.0; 3],
-            band_metadata: vec![Vec::new(); 3],
-            band_descriptions: vec![String::new(); 3],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+            .tile_size(256, 256)
+            .bands(3)
+            .pixel_to_crs(pixel_to_crs)
+            .default_tile_byte_count(0)
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .geo_keys(geo_keys)
+            .build();
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         OpenedCog::from_index(
             NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
