@@ -6,8 +6,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, TerrainEncoding};
 use cogzilla_kernel::{
-    ColorFormula, CustomColormap, OutputFormat, ResampleMode, apply_continuous_alpha_to_rgba,
-    has_intermediate_alpha,
+    ColorFormula, CustomColormap, OutputFormat, ResampleMode, has_intermediate_alpha,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
@@ -29,7 +28,6 @@ use super::{
 };
 use crate::cog::BandRequest;
 use crate::engine_stats::EngineStats;
-use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 
@@ -480,7 +478,7 @@ where
         };
         if needs_post_rgba {
             let mut rgba = rendered.to_vec();
-            if continuous_alpha
+            let alpha_f32 = if continuous_alpha
                 && let Some(ref a_src) = alpha_src
             {
                 let a_plane = if out_dim == 256 {
@@ -488,19 +486,23 @@ where
                 } else {
                     render_alpha_plane_n::<512>(a_src, layout, params.resample)
                 };
-                let alpha_f32: Vec<f32> = a_plane
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                apply_continuous_alpha_to_rgba(&mut rgba, &alpha_f32);
-            }
-            if let Some(cf) = params.color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
-            }
-            encode_rgba_output(
+                Some(
+                    a_plane
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes)
+                        .collect::<Vec<f32>>(),
+                )
+            } else {
+                None
+            };
+            super::general::finalize_pmtiles_rgba(
+                &mut rgba,
+                alpha_f32.as_deref(),
+                params.color_formula,
                 out_dim as usize,
-                out_dim as usize,
-                &rgba,
                 eff_fmt,
                 params.return_mask,
             )
@@ -547,6 +549,8 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    use crate::encode::encode_rgba_output;
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, ExprProgram};
