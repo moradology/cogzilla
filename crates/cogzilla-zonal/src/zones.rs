@@ -2717,176 +2717,16 @@ mod geojson_tests {
 #[cfg(test)]
 mod zones_unit_tests {
     use super::*;
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
     use serde_json::json;
 
-    // ------------------------------------------------------------------------
-    // Independent minimal FlatBuffers encoder for unit-testing FbTable,
-    // parse_geometry, parse_header_bytes, and parse_feature_bytes.
-    // ------------------------------------------------------------------------
-
     fn make_single_table_fb(slots: &[(usize, &[u8])]) -> Vec<u8> {
-        use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
         let num_slots = slots.iter().map(|(s, _)| *s + 1).max().unwrap_or(0);
         let fields: Vec<(usize, FbField<'_>)> =
             slots.iter().map(|&(s, b)| (s, FbField::Inline(b))).collect();
         let mut fb = FbBuilder::new();
         let root = fb.push_table(num_slots, &fields);
         fb.finish(root)
-    }
-
-    /// Forward-layout FlatBuffers builder for multi-table / vector payloads.
-    struct FwdFb {
-        buf: Vec<u8>,
-    }
-
-    enum FwdField {
-        U8(u8),
-        U16(u16),
-        I32(i32),
-        U64(u64),
-    }
-
-    impl FwdFb {
-        fn new() -> Self {
-            Self {
-                buf: vec![0, 0, 0, 0], // placeholder root uoffset
-            }
-        }
-
-        fn align(&mut self, a: usize) {
-            while !self.buf.len().is_multiple_of(a) {
-                self.buf.push(0);
-            }
-        }
-
-        fn add_str_raw(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.buf.extend_from_slice(bytes);
-            self.buf.push(0);
-            pos
-        }
-
-        fn add_bytes_vec(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.buf.extend_from_slice(bytes);
-            pos
-        }
-
-        fn add_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-            for v in vals {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            pos
-        }
-
-        fn add_f64_vec(&mut self, vals: &[f64]) -> usize {
-            self.align(8);
-            let pos = self.buf.len();
-            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-            for v in vals {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            pos
-        }
-
-        fn add_table_vec_with<F>(&mut self, count: usize, f: F) -> usize
-        where
-            F: FnOnce(&mut Self) -> Vec<usize>,
-        {
-            self.align(4);
-            let vec_pos = self.buf.len();
-            self.buf.extend_from_slice(&(count as u32).to_le_bytes());
-            let elems_start = self.buf.len();
-            self.buf.resize(elems_start + count * 4, 0);
-            let targets = f(self);
-            assert_eq!(targets.len(), count);
-            for (i, target) in targets.into_iter().enumerate() {
-                let elem_pos = elems_start + i * 4;
-                let rel = (target - elem_pos) as u32;
-                self.buf[elem_pos..elem_pos + 4].copy_from_slice(&rel.to_le_bytes());
-            }
-            vec_pos
-        }
-
-        /// Reserve a table with `num_slots`, emit scalar fields and 4-byte placeholders for
-        /// `ref_slots`, then invoke `build_children` to allocate targets after the table and
-        /// patch their uoffsets.
-        fn add_table_with_refs(
-            &mut self,
-            num_slots: usize,
-            scalars: &[(usize, FwdField)],
-            ref_slots: &[usize],
-            build_children: impl FnOnce(&mut Self) -> Vec<usize>,
-        ) -> usize {
-            self.align(4);
-            let vtable_pos = self.buf.len();
-            let vtable_len = 4 + num_slots * 2;
-            let mut voffs = vec![0u16; num_slots];
-            let mut body = Vec::new();
-            let mut cur_rel = 4usize;
-
-            for &(slot, ref val) in scalars {
-                voffs[slot] = cur_rel as u16;
-                match val {
-                    FwdField::U8(v) => {
-                        body.push(*v);
-                        cur_rel += 1;
-                    }
-                    FwdField::U16(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 2;
-                    }
-                    FwdField::I32(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 4;
-                    }
-                    FwdField::U64(v) => {
-                        body.extend_from_slice(&v.to_le_bytes());
-                        cur_rel += 8;
-                    }
-                }
-            }
-
-            let mut ref_field_rels = Vec::with_capacity(ref_slots.len());
-            for &slot in ref_slots {
-                voffs[slot] = cur_rel as u16;
-                ref_field_rels.push(cur_rel);
-                body.extend_from_slice(&0u32.to_le_bytes());
-                cur_rel += 4;
-            }
-
-            let table_len = cur_rel;
-            self.buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
-            self.buf.extend_from_slice(&(table_len as u16).to_le_bytes());
-            for v in voffs {
-                self.buf.extend_from_slice(&v.to_le_bytes());
-            }
-            let table_pos = self.buf.len();
-            assert_eq!(table_pos - vtable_pos, vtable_len);
-            self.buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
-            self.buf.extend_from_slice(&body);
-
-            let targets = build_children(self);
-            assert_eq!(targets.len(), ref_field_rels.len());
-            for (rel, target) in ref_field_rels.into_iter().zip(targets) {
-                let field_pos = table_pos + rel;
-                let uoff = (target - field_pos) as u32;
-                self.buf[field_pos..field_pos + 4].copy_from_slice(&uoff.to_le_bytes());
-            }
-            table_pos
-        }
-
-        fn finish(mut self, root_pos: usize) -> Vec<u8> {
-            self.buf[0..4].copy_from_slice(&(root_pos as u32).to_le_bytes());
-            self.buf
-        }
     }
 
     // ------------------------------------------------------------------------
@@ -3266,10 +3106,9 @@ mod zones_unit_tests {
 
     #[test]
     fn fb_table_get_str_rejects_invalid_utf8() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(1, &[], &[0], |f| {
-            vec![f.add_str_raw(&[0xff, 0xfe])]
-        });
+        let mut fb = FbBuilder::new();
+        let bad = fb.push_str_raw(&[0xff, 0xfe]);
+        let root = fb.push_table(1, &[(0, FbField::Offset(bad))]);
         let bytes = fb.finish(root);
         let tbl = FbTable::root(&bytes).unwrap();
         assert!(tbl.get_str(0).is_err());
@@ -3518,29 +3357,18 @@ mod zones_unit_tests {
     }
 
     fn build_geom_fb(gtype: u8, xy: &[f64], ends: &[u32]) -> Vec<u8> {
-        let mut fb = FwdFb::new();
-        let mut ref_slots = Vec::new();
+        let mut fb = FbBuilder::new();
+        let mut fields = Vec::new();
         if !ends.is_empty() {
-            ref_slots.push(0);
+            fields.push((0, FbField::Offset(fb.push_u32_vec(ends))));
         }
         if !xy.is_empty() {
-            ref_slots.push(1);
+            fields.push((1, FbField::Offset(fb.push_f64_vec(xy))));
         }
-        let scalars = if gtype != 0 {
-            vec![(6, FwdField::U8(gtype))]
-        } else {
-            vec![]
-        };
-        let root = fb.add_table_with_refs(8, &scalars, &ref_slots, |f| {
-            let mut targets = Vec::new();
-            if !ends.is_empty() {
-                targets.push(f.add_u32_vec(ends));
-            }
-            if !xy.is_empty() {
-                targets.push(f.add_f64_vec(xy));
-            }
-            targets
-        });
+        if gtype != 0 {
+            fields.push((6, FbField::U8(gtype)));
+        }
+        let root = fb.push_table(8, &fields);
         fb.finish(root)
     }
 
@@ -3589,29 +3417,24 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_geometry_decodes_multipolygon_from_parts() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let xy0 = fb.push_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        let p0 = fb.push_table(
             8,
-            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
-            &[7],
-            |f| {
-                let parts_vec = f.add_table_vec_with(2, |f2| {
-                    let p0 = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0])],
-                    );
-                    let p1 = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0])],
-                    );
-                    vec![p0, p1]
-                });
-                vec![parts_vec]
-            },
+            &[(1, FbField::Offset(xy0)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        );
+        let xy1 = fb.push_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0]);
+        let p1 = fb.push_table(
+            8,
+            &[(1, FbField::Offset(xy1)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        );
+        let parts_vec = fb.push_offset_vec(&[p0, p1]);
+        let root = fb.push_table(
+            8,
+            &[
+                (6, FbField::U8(GeometryType::MultiPolygon as u8)),
+                (7, FbField::Offset(parts_vec)),
+            ],
         );
         let bytes = fb.finish(root);
         let geom = parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0).unwrap();
@@ -3627,23 +3450,19 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_geometry_rejects_non_polygon_part_inside_multipolygon() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let xy = fb.push_f64_vec(&[1.0, 2.0]);
+        let pt = fb.push_table(
             8,
-            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
-            &[7],
-            |f| {
-                let parts_vec = f.add_table_vec_with(1, |f2| {
-                    let pt = f2.add_table_with_refs(
-                        8,
-                        &[(6, FwdField::U8(GeometryType::Point as u8))],
-                        &[1],
-                        |f3| vec![f3.add_f64_vec(&[1.0, 2.0])],
-                    );
-                    vec![pt]
-                });
-                vec![parts_vec]
-            },
+            &[(1, FbField::Offset(xy)), (6, FbField::U8(GeometryType::Point as u8))],
+        );
+        let parts_vec = fb.push_offset_vec(&[pt]);
+        let root = fb.push_table(
+            8,
+            &[
+                (6, FbField::U8(GeometryType::MultiPolygon as u8)),
+                (7, FbField::Offset(parts_vec)),
+            ],
         );
         let bytes = fb.finish(root);
         assert!(matches!(
@@ -3719,33 +3538,33 @@ mod zones_unit_tests {
 
     #[test]
     fn parse_header_bytes_extracts_crs_metadata_and_envelope() {
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(
+        let mut fb = FbBuilder::new();
+        let org = fb.push_str("EPSG");
+        let crs_name = fb.push_str("WGS 84 / UTM zone 10N");
+        let wkt = fb.push_str("PROJCS[\"UTM10N\"]");
+        let code_str = fb.push_str("EPSG:32610");
+        let crs = fb.push_table(
+            6,
+            &[
+                (0, FbField::Offset(org)),
+                (1, FbField::I32(32610)),
+                (2, FbField::Offset(crs_name)),
+                (4, FbField::Offset(wkt)),
+                (5, FbField::Offset(code_str)),
+            ],
+        );
+        let name = fb.push_str("parcels");
+        let env = fb.push_f64_vec(&[-10.0, 20.0, 30.0, 40.0]);
+        let root = fb.push_table(
             11,
             &[
-                (2, FwdField::U8(GeometryType::Polygon as u8)),
-                (8, FwdField::U64(4)),
-                (9, FwdField::U16(16)),
+                (0, FbField::Offset(name)),
+                (1, FbField::Offset(env)),
+                (2, FbField::U8(GeometryType::Polygon as u8)),
+                (8, FbField::U64(4)),
+                (9, FbField::U16(16)),
+                (10, FbField::Offset(crs)),
             ],
-            &[0, 1, 10],
-            |f| {
-                let name = f.add_str_raw(b"parcels");
-                let env = f.add_f64_vec(&[-10.0, 20.0, 30.0, 40.0]);
-                let crs = f.add_table_with_refs(
-                    6,
-                    &[(1, FwdField::I32(32610))],
-                    &[0, 2, 4, 5],
-                    |f2| {
-                        vec![
-                            f2.add_str_raw(b"EPSG"),
-                            f2.add_str_raw(b"WGS 84 / UTM zone 10N"),
-                            f2.add_str_raw(b"PROJCS[\"UTM10N\"]"),
-                            f2.add_str_raw(b"EPSG:32610"),
-                        ]
-                    },
-                );
-                vec![name, env, crs]
-            },
         );
         let hdr_bytes = fb.finish(root);
         let hdr = parse_header_bytes(&hdr_bytes, 100, Some(500)).unwrap();
@@ -3792,20 +3611,18 @@ mod zones_unit_tests {
         raw_props.extend_from_slice(&0u16.to_le_bytes());
         raw_props.extend_from_slice(&99i32.to_le_bytes());
 
-        let mut fb = FwdFb::new();
-        let root = fb.add_table_with_refs(3, &[], &[1, 2], |f| {
-            let props_vec = f.add_bytes_vec(&raw_props);
-            let cols_vec = f.add_table_vec_with(1, |f2| {
-                let c0 = f2.add_table_with_refs(
-                    2,
-                    &[(1, FwdField::U8(ColumnType::Int as u8))],
-                    &[0],
-                    |f3| vec![f3.add_str_raw(b"local_id")],
-                );
-                vec![c0]
-            });
-            vec![props_vec, cols_vec]
-        });
+        let mut fb = FbBuilder::new();
+        let props_vec = fb.push_bytes(&raw_props);
+        let col_name = fb.push_str("local_id");
+        let c0 = fb.push_table(
+            2,
+            &[(0, FbField::Offset(col_name)), (1, FbField::U8(ColumnType::Int as u8))],
+        );
+        let cols_vec = fb.push_offset_vec(&[c0]);
+        let root = fb.push_table(
+            3,
+            &[(1, FbField::Offset(props_vec)), (2, FbField::Offset(cols_vec))],
+        );
         let feat_bytes = fb.finish(root);
 
         let header = ZoneHeader {
