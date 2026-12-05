@@ -5,7 +5,8 @@ use cogzilla_proj::CrsModel;
 
 use crate::band_stats::{
     BandHistogram, BandStats, StatCount, StatScalar, StatsOptions, compute_f32_band_stats,
-    f32_to_sortable_u32, format_category_key, radix_sort_by_u32, sortable_u32_to_f32,
+    f32_to_sortable_u32, f64_to_sortable_u64, format_category_key, radix_sort_by_u32,
+    sortable_u32_to_f32,
 };
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
@@ -49,25 +50,6 @@ impl Ord for OrderedF64 {
 }
 
 
-fn radix_sort_u32(data: &mut [u32]) {
-    radix_sort_by_u32(data, |&k| k);
-}
-
-fn radix_sort_u32_f64(data: &mut [(u32, f64)]) {
-    radix_sort_by_u32(data, |&(k, _)| k);
-}
-
-fn radix_sort_u32_f64_f64(data: &mut [(u32, f64, f64)]) {
-    radix_sort_by_u32(data, |&(k, _, _)| k);
-}
-
-#[inline(always)]
-fn f64_to_sortable_u64(v: f64) -> u64 {
-    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
-    let mask = ((bits as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
-    bits ^ mask
-}
-
 #[inline(always)]
 fn sortable_u64_to_f64(k: u64) -> f64 {
     let mask = (((k ^ 0x8000_0000_0000_0000) as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
@@ -100,15 +82,15 @@ impl ZonalSample for f32 {
     }
     #[inline]
     fn sort_keys(keys: &mut [u32]) {
-        radix_sort_u32(keys);
+        radix_sort_by_u32(keys, |&k| k);
     }
     #[inline]
     fn sort_cov_vals(items: &mut [(u32, f64)]) {
-        radix_sort_u32_f64(items);
+        radix_sort_by_u32(items, |&(k, _)| k);
     }
     #[inline]
     fn sort_weighted_vals(items: &mut [(u32, f64, f64)]) {
-        radix_sort_u32_f64_f64(items);
+        radix_sort_by_u32(items, |&(k, _, _)| k);
     }
 }
 
