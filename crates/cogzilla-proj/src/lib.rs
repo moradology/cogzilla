@@ -71,7 +71,8 @@ pub use geodesic::{
 };
 pub use plan::{
     AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, RpcPlanSpec,
-    fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,
+    checked_src_bounds, fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,
+    grid2d_uv_minmax, src_window_all_in_bounds,
 };
 pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
