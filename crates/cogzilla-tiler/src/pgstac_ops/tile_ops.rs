@@ -13,6 +13,7 @@ use cogzilla_raster::SampleType;
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::error::TilerError;
 use crate::array_type::{SceneRounding, wider_type};
+use crate::mosaic::fold::{add_f32_le_bytes_to_fold, rgba_is_grey};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{
@@ -100,6 +101,38 @@ impl<
         f.debug_struct("WebMercatorTileCallbacks")
             .finish_non_exhaustive()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_npy(
+    mut values: Vec<f32>,
+    bands: usize,
+    dim: usize,
+    kind: SampleType,
+    return_mask: bool,
+    has_rescale: bool,
+    req_bands: &BandRequest,
+    first_numeric_rescale: impl FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
+) -> Result<Bytes, TilerError> {
+    if has_rescale {
+        let fallback = first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+        let range = |band: usize| match req_bands {
+            BandRequest::Rgb { rescale_min, rescale_max, .. } => {
+                (rescale_min[band.min(2)], rescale_max[band.min(2)])
+            }
+            BandRequest::Single { rescale, .. } => *rescale,
+            _ => fallback,
+        };
+        let n_px = dim * dim;
+        for (i, v) in values.iter_mut().enumerate() {
+            if !v.is_nan() {
+                let (min, max) = range(i / n_px);
+                *v = f32::from(rescale_byte(*v, min, max));
+            }
+        }
+        return Ok(npy_array(&values, bands, dim, dim, SampleType::Uint8, return_mask, None));
+    }
+    Ok(npy_array(&values, bands, dim, dim, kind, return_mask, None))
 }
 
 /// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).
@@ -292,28 +325,22 @@ where
                 let kind = (cb.resolve_array_kind)(&reads, is_band_math).unwrap_or(full.sample_type);
                 let whole = !is_band_math
                     && !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
-                let read = raw
+                let values: Vec<f32> = raw
                     .chunks_exact(4)
                     .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                    .map(|v| if whole { v.round() } else { v });
-                if p.has_rescale {
-                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
-                    let range = |band: usize| match &treq.bands {
-                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
-                        BandRequest::Single { rescale, .. } => *rescale,
-                        _ => fallback,
-                    };
-                    let values: Vec<f32> = read
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let (min, max) = range(i / (dim * dim));
-                            if v.is_nan() { v } else { f32::from(rescale_byte(v, min, max)) }
-                        })
-                        .collect();
-                    return Ok((npy_array(&values, bands, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
-                }
-                let values: Vec<f32> = read.collect();
-                return Ok((npy_array(&values, bands, dim, dim, kind, p.return_mask, None), content_type));
+                    .map(|v| if whole { v.round() } else { v })
+                    .collect();
+                let npy = encode_tile_npy(
+                    values,
+                    bands,
+                    dim,
+                    kind,
+                    p.return_mask,
+                    p.has_rescale,
+                    &treq.bands,
+                    cb.first_numeric_rescale,
+                )?;
+                return Ok((npy, content_type));
             }
             treq.format = OutputFormat::Npy;
         }
@@ -359,14 +386,9 @@ where
                     // Each scene rounds into its own type, as GDAL reads it for TiTiler.
                     let kind = kind.unwrap_or(full.sample_type);
                     let integer = (cb.reads_whole_numbers)(&treq.bands, kind);
-                    match SceneRounding::of(integer, kind, treq.resample) {
-                        Some(r) if scene.len() == pixels => {
-                            rounded.clear();
-                            rounded.extend(scene.as_chunks::<4>().0.iter().map(move |&c| r.apply_to(f32::from_le_bytes(c))));
-                            fold.add(rounded.iter().copied(), integer);
-                        }
-                        Some(_) => {}
-                        None => fold.add_le_bytes(scene, integer),
+                    let round = SceneRounding::of(integer, kind, treq.resample);
+                    if round.is_none() || scene.len() == pixels {
+                        add_f32_le_bytes_to_fold(&mut fold, scene, round, None, integer, &mut rounded);
                     }
                 })
                 .await?;
@@ -392,24 +414,17 @@ where
                     None => vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
                 };
                 let shown = values.len() / (dim * dim);
-                if p.has_rescale {
-                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
-                    let range = |band: usize| match &treq.bands {
-                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
-                        BandRequest::Single { rescale, .. } => *rescale,
-                        _ => fallback,
-                    };
-                    let bytes: Vec<f32> = values
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let (min, max) = range(i / (dim * dim));
-                            if v.is_nan() { *v } else { f32::from(rescale_byte(*v, min, max)) }
-                        })
-                        .collect();
-                    return Ok((npy_array(&bytes, shown, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
-                }
-                return Ok((npy_array(&values, shown, dim, dim, kind, p.return_mask, None), content_type));
+                let npy = encode_tile_npy(
+                    values,
+                    shown,
+                    dim,
+                    kind,
+                    p.return_mask,
+                    p.has_rescale,
+                    &treq.bands,
+                    cb.first_numeric_rescale,
+                )?;
+                return Ok((npy, content_type));
             }
             match selected {
                 Some(selected) => (cb.paint_selected)(&treq.bands, &selected, dim * dim).unwrap_or_else(|| vec![0u8; dim * dim * 4]),
@@ -427,7 +442,7 @@ where
         let asked = (!p.auto_format).then_some((asked, content_type));
         let one_grey = one_grey_band(&treq.bands)
             && !(cb.has_embedded_palette)(&first, &treq.bands)
-            && rgba.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+            && rgba_is_grey(&rgba);
         let grey = (one_grey || p.selection.is_some_and(|method| method == Selection::Count || value_bands(&treq.bands) == 1))
             && !p.colormap_explicit;
         let formula = match &map_after {
