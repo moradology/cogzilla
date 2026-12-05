@@ -135,11 +135,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             }
             if req.format == OutputFormat::RawF64 {
-                let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
-                for v in vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                return Ok((out.freeze(), RenderPath::FusedCpu));
+                return Ok((crate::encode::f64_slice_to_le_bytes(&vals), RenderPath::FusedCpu));
             }
             let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
             return Ok((

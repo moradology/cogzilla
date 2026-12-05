@@ -1264,12 +1264,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     path: RenderPath::FusedCpu,
                 }),
                 _ => {
-                    let mut raw = Vec::with_capacity(vals.len() * 8);
-                    for &v in &vals {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
                     Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(raw),
+                        bytes: crate::encode::f64_slice_to_le_bytes(&vals),
                         content_type: raster_content_type(OutputFormat::RawF64),
                         path: RenderPath::FusedCpu,
                     })
@@ -1287,10 +1283,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 #[cfg(not(target_arch = "wasm32"))]
                 TilerOutputFormat::GeoTiff(gt_opts) => {
                     let epsg = geobox_geotiff_epsg(target_geobox)?;
-                    let mut raw = Vec::with_capacity(vals.len() * 4);
-                    for &v in &vals {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
+                    let raw = crate::encode::f32_slice_to_le_bytes(&vals);
                     let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                         &raw,
                         SampleType::Float32,

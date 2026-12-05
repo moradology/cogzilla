@@ -23,9 +23,10 @@ use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::mosaic::fold::{
     FirstAccumulator, MosaicFoldState, SceneErrorTracker, any_later_scene_needs_f64,
-    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, f32_slice_to_le_bytes,
-    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
+    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    resolve_f64_npy_sample_type, scene_absent_f64,
 };
+use crate::encode::f32_slice_to_le_bytes;
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams, default_raw_band_count,
     reads_whole_numbers, render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
