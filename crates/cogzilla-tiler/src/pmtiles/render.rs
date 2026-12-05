@@ -18,8 +18,8 @@ use super::dispatch::{
     dispatch_terrain_n, render_alpha_plane_n,
 };
 use super::general::{
-    PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
-    render_pmtiles_general_raster, render_pmtiles_general_terrain,
+    PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid, render_pmtiles_general_raster,
+    render_pmtiles_general_terrain,
 };
 use super::io::{fetch_and_decode_elevation, fetch_and_decode_raster};
 use super::{
@@ -284,20 +284,16 @@ where
         } else {
             grid_bands.iter().map(|opt| opt.as_deref()).collect()
         };
-        let mut src = cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
+        let layout = PmTilesGridLayout {
             tile_px,
-            tile_px,
-            0,
-            0,
+            tile_size,
+            buffer: params.buffer,
+            ox: gx_center * tile_px,
+            oy: gy_center * tile_px,
             grid_w,
             grid_h,
-            &block_refs,
-        );
-        if let Some(nd) = params.nodata {
-            src = src.with_nodata_override(Some(nd));
-        }
+        };
+        let src = layout.band_source(&block_refs, params.nodata);
 
         let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z, x, y });
         let raw_pixel_size_m = (bx1 - bx0) / (tile_size as f64);
@@ -322,15 +318,7 @@ where
             let terrain_params = TerrainDispatchParams {
                 src: &src,
                 bands: &bands,
-                layout: PmTilesGridLayout {
-                    tile_px,
-                    tile_size,
-                    buffer: params.buffer,
-                    ox: gx_center * tile_px,
-                    oy: gy_center * tile_px,
-                    grid_w,
-                    grid_h,
-                },
+                layout,
                 pixel_size_m,
                 resample: params.resample,
                 format: eff_fmt,
@@ -344,14 +332,7 @@ where
             render_pmtiles_general_terrain(
                 &src,
                 &bands,
-                PmTilesGeneralLayout {
-                    tile_px,
-                    tile_size,
-                    out_dim,
-                    buffer: params.buffer,
-                    ox: gx_center * tile_px,
-                    oy: gy_center * tile_px,
-                },
+                layout.general_layout(out_dim),
                 pixel_size_m,
                 PmTilesGeneralOutput {
                     opts: general_opts,
@@ -412,6 +393,15 @@ where
     let (bands, eff_fmt) = resolve_plan(data_bands, SampleType::Uint8)?;
     let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, params.buffer, tile_size);
 
+    let layout = PmTilesGridLayout {
+        tile_px,
+        tile_size,
+        buffer: params.buffer,
+        ox: gx_center * tile_px,
+        oy: gy_center * tile_px,
+        grid_w,
+        grid_h,
+    };
     let has_alpha_band = n_channels == 4 && params.return_mask;
     let alpha_refs: Vec<Option<&DecodedBand>> = if has_alpha_band {
         grid_tiles
@@ -421,19 +411,7 @@ where
     } else {
         Vec::new()
     };
-    let alpha_src = has_alpha_band.then(|| {
-        cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
-            tile_px,
-            tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            &alpha_refs,
-        )
-    });
+    let alpha_src = has_alpha_band.then(|| layout.band_source(&alpha_refs, None));
     let continuous_alpha = alpha_src
         .as_ref()
         .is_some_and(|a| has_intermediate_alpha(a, 255.0));
@@ -452,15 +430,6 @@ where
             OutputFormat::RawRgba
         } else {
             eff_fmt
-        };
-        let layout = PmTilesGridLayout {
-            tile_px,
-            tile_size,
-            buffer: params.buffer,
-            ox: gx_center * tile_px,
-            oy: gy_center * tile_px,
-            grid_w,
-            grid_h,
         };
         let raster_params = RasterDispatchParams {
             grid_tiles: &grid_tiles,
@@ -520,14 +489,7 @@ where
                 continuous_alpha,
             },
             &bands,
-            PmTilesGeneralLayout {
-                tile_px,
-                tile_size,
-                out_dim,
-                buffer: params.buffer,
-                ox: gx_center * tile_px,
-                oy: gy_center * tile_px,
-            },
+            layout.general_layout(out_dim),
             PmTilesGeneralOutput {
                 opts: general_opts,
                 format: eff_fmt,

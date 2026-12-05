@@ -37,6 +37,85 @@ pub struct PmTilesGridLayout {
     pub grid_h: u32,
 }
 
+impl PmTilesGridLayout {
+    pub(super) fn band_source<'a>(
+        &self,
+        refs: &'a [Option<&'a DecodedBand>],
+        nodata_override: Option<f64>,
+    ) -> cogzilla_kernel::BandSource<'a> {
+        cogzilla_kernel::BandSource::new(
+            self.grid_w * self.tile_px,
+            self.grid_h * self.tile_px,
+            self.tile_px,
+            self.tile_px,
+            0,
+            0,
+            self.grid_w,
+            self.grid_h,
+            refs,
+        )
+        .with_nodata_override(nodata_override)
+    }
+
+    pub(super) fn general_layout(&self, out_dim: u32) -> super::general::PmTilesGeneralLayout {
+        super::general::PmTilesGeneralLayout {
+            tile_px: self.tile_px,
+            tile_size: self.tile_size,
+            out_dim,
+            buffer: self.buffer,
+            ox: self.ox,
+            oy: self.oy,
+        }
+    }
+}
+
+pub(super) fn channel_refs(
+    grid_tiles: &[Option<Arc<DecodedTile>>],
+    n_channels: usize,
+    b0: usize,
+) -> Result<Vec<Option<&DecodedBand>>, TilerError> {
+    if b0 >= n_channels {
+        return Err(TilerError::BadRequest(format!(
+            "band {} out of range (PMTiles tile has {n_channels} channels)",
+            b0 + 1
+        )));
+    }
+    Ok(grid_tiles
+        .iter()
+        .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0)))
+        .collect())
+}
+
+pub(super) fn rescale_rgb_planes_to_rgba(
+    planes: [&[f32]; 3],
+    rescale_min: [f32; 3],
+    rescale_max: [f32; 3],
+    require_finite: bool,
+) -> Vec<u8> {
+    let n_px = planes[0].len();
+    let mut rgba = vec![0u8; n_px * 4];
+    let denoms = std::array::from_fn::<_, 3, _>(|ch| {
+        cogzilla_kernel::safe_rescale_denom(rescale_min[ch], rescale_max[ch])
+    });
+    for i in 0..n_px {
+        let vals = [planes[0][i], planes[1][i], planes[2][i]];
+        let valid = if require_finite {
+            vals.iter().all(|v| v.is_finite())
+        } else {
+            vals.iter().all(|v| !v.is_nan())
+        };
+        if valid {
+            for ch in 0..3 {
+                rgba[i * 4 + ch] = (((vals[ch] - rescale_min[ch]) / denoms[ch]) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            rgba[i * 4 + 3] = 255;
+        }
+    }
+    rgba
+}
+
 /// Parameters for [`dispatch_terrain_n`].
 #[derive(Debug, Clone, Copy)]
 pub struct TerrainDispatchParams<'a> {
@@ -68,6 +147,13 @@ pub async fn dispatch_terrain_n<const N: usize>(
         resample,
         format,
     } = *params;
+    let make_style = |rescale: (f32, f32), colormap| SingleBandStyle {
+        rescale_min: rescale.0,
+        rescale_max: rescale.1,
+        colormap,
+        resample,
+        format,
+    };
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     match bands {
         BandRequest::Dem {
@@ -76,13 +162,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
             colormap,
             ..
         } => {
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
+            let style = make_style(*rescale, *colormap);
             if let Some(gpu) = gpu
                 && let Some(bytes) = gpu
                     .try_render_dem::<N>(
@@ -128,14 +208,11 @@ pub async fn dispatch_terrain_n<const N: usize>(
         BandRequest::Single {
             rescale, colormap, ..
         } => {
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_single_band::<N>(&plan, src, &style)).await)
+            let style = make_style(*rescale, *colormap);
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                render_single_band::<N>(&plan, src, &style)
+            })
+            .await)
         }
         BandRequest::CustomExpr {
             prog,
@@ -149,13 +226,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                     )));
                 }
             }
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
+            let style = make_style(*rescale, *colormap);
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
             Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 render_expr_vm::<N>(&plan, std::slice::from_ref(src), prog, &style, ifd_dims)
@@ -195,24 +266,14 @@ pub async fn dispatch_raster_n<const N: usize>(
         grid_tiles,
         n_channels,
         bands,
-        layout: PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h },
+        layout,
         resample,
         nodata_override,
         format,
     } = *params;
+    let PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h } = layout;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
-    let make_src = |b0: usize| -> Result<Vec<Option<&DecodedBand>>, TilerError> {
-        if b0 >= n_channels {
-            return Err(TilerError::BadRequest(format!(
-                "band {} out of range (PMTiles tile has {n_channels} channels)",
-                b0 + 1
-            )));
-        }
-        Ok(grid_tiles
-            .iter()
-            .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0)))
-            .collect())
-    };
+    let make_src = |b0: usize| channel_refs(grid_tiles, n_channels, b0);
     let make_src_1based = |b: u16| -> Result<Vec<Option<&DecodedBand>>, TilerError> {
         if b == 0 || (b as usize) > n_channels {
             return Err(TilerError::BadRequest(format!(
@@ -221,31 +282,19 @@ pub async fn dispatch_raster_n<const N: usize>(
         }
         make_src((b - 1) as usize)
     };
-    fn wrap_src<'a>(
-        refs: &'a [Option<&'a DecodedBand>],
-        grid_w: u32,
-        grid_h: u32,
-        tile_px: u32,
-        nodata_override: Option<f64>,
-    ) -> cogzilla_kernel::BandSource<'a> {
-        cogzilla_kernel::BandSource::new(
-            grid_w * tile_px,
-            grid_h * tile_px,
-            tile_px,
-            tile_px,
-            0,
-            0,
-            grid_w,
-            grid_h,
-            refs,
-        )
-        .with_nodata_override(nodata_override)
-    }
-    macro_rules! band_src {
-        ($refs:expr) => {
-            wrap_src($refs, grid_w, grid_h, tile_px, nodata_override)
-        };
-    }
+    let single_style = |rescale: (f32, f32), colormap| SingleBandStyle {
+        rescale_min: rescale.0,
+        rescale_max: rescale.1,
+        colormap,
+        resample,
+        format,
+    };
+    let rgb_style = |rescale_min, rescale_max| RgbStyle {
+        rescale_min,
+        rescale_max,
+        resample,
+        format,
+    };
 
     match bands {
         BandRequest::Single {
@@ -254,32 +303,28 @@ pub async fn dispatch_raster_n<const N: usize>(
             colormap,
         } => {
             let refs = make_src(band_1based.saturating_sub(1) as usize)?;
-            let src = band_src!(&refs);
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_single_band::<N>(&plan, &src, &style)).await)
+            let src = layout.band_source(&refs, nodata_override);
+            let style = single_style(*rescale, *colormap);
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                render_single_band::<N>(&plan, &src, &style)
+            })
+            .await)
         }
         BandRequest::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            let r_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
-            let g_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
-            let b_refs = make_src(bands_1based[2].saturating_sub(1) as usize)?;
-            let srcs = [band_src!(&r_refs), band_src!(&g_refs), band_src!(&b_refs)];
-            let style = RgbStyle {
-                rescale_min: *rescale_min,
-                rescale_max: *rescale_max,
-                resample,
-                format,
-            };
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_rgb_bands::<N>(&plan, &srcs, &style)).await)
+            let ref_vecs: Vec<_> = bands_1based
+                .iter()
+                .map(|&b| make_src(b.saturating_sub(1) as usize))
+                .collect::<Result<_, _>>()?;
+            let srcs = std::array::from_fn(|i| layout.band_source(&ref_vecs[i], nodata_override));
+            let style = rgb_style(*rescale_min, *rescale_max);
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                render_rgb_bands::<N>(&plan, &srcs, &style)
+            })
+            .await)
         }
         BandRequest::Spectral {
             expr,
@@ -287,95 +332,58 @@ pub async fn dispatch_raster_n<const N: usize>(
             rescale,
             colormap,
         } => {
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
-            match expr.required_bands() {
-                1 => {
-                    let refs = make_src_1based(bands_1based[0])?;
-                    let src = band_src!(&refs);
-                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                        render_bandmath1::<N>(&plan, &src, *expr, &style)
-                    })
-                    .await)
-                }
-                2 => {
-                    let a_refs = make_src_1based(bands_1based[0])?;
-                    let b_refs = make_src_1based(bands_1based[1])?;
-                    let srcs = [band_src!(&a_refs), band_src!(&b_refs)];
-                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                        render_bandmath2::<N>(&plan, &srcs, *expr, &style)
-                    })
-                    .await)
-                }
-                3 => {
-                    let a_refs = make_src_1based(bands_1based[0])?;
-                    let b_refs = make_src_1based(bands_1based[1])?;
-                    let c_refs = make_src_1based(bands_1based[2])?;
-                    let srcs = [band_src!(&a_refs), band_src!(&b_refs), band_src!(&c_refs)];
-                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                        render_bandmath3::<N>(&plan, &srcs, *expr, &style)
-                    })
-                    .await)
-                }
-                4 => {
-                    let a_refs = make_src_1based(bands_1based[0])?;
-                    let b_refs = make_src_1based(bands_1based[1])?;
-                    let c_refs = make_src_1based(bands_1based[2])?;
-                    let d_refs = make_src_1based(bands_1based[3])?;
-                    let srcs = [
-                        band_src!(&a_refs),
-                        band_src!(&b_refs),
-                        band_src!(&c_refs),
-                        band_src!(&d_refs),
-                    ];
-                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                        render_bandmath4::<N>(&plan, &srcs, *expr, &style)
-                    })
-                    .await)
-                }
-                n => Err(TilerError::BadRequest(format!(
-                    "unsupported spectral expression band count {n}"
-                ))),
+            let style = single_style(*rescale, *colormap);
+            let req = expr.required_bands();
+            if !(1..=4).contains(&req) {
+                return Err(TilerError::BadRequest(format!(
+                    "unsupported spectral expression band count {req}"
+                )));
             }
+            let ref_vecs: Vec<_> = bands_1based[..req]
+                .iter()
+                .map(|&b| make_src_1based(b))
+                .collect::<Result<_, _>>()?;
+            let src = |i: usize| layout.band_source(&ref_vecs[i], nodata_override);
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || match req {
+                1 => render_bandmath1::<N>(&plan, &src(0), *expr, &style),
+                2 => render_bandmath2::<N>(&plan, &[src(0), src(1)], *expr, &style),
+                3 => render_bandmath3::<N>(&plan, &[src(0), src(1), src(2)], *expr, &style),
+                4 => render_bandmath4::<N>(&plan, &[src(0), src(1), src(2), src(3)], *expr, &style),
+                _ => unreachable!(),
+            })
+            .await)
         }
         BandRequest::SarRgb {
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            let a_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
-            let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
-            let srcs = [band_src!(&a_refs), band_src!(&b_refs)];
-            let style = RgbStyle {
-                rescale_min: *rescale_min,
-                rescale_max: *rescale_max,
-                resample,
-                format,
-            };
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_sar_rgb::<N>(&plan, &srcs, &style)).await)
+            let ref_vecs: Vec<_> = bands_1based
+                .iter()
+                .map(|&b| make_src(b.saturating_sub(1) as usize))
+                .collect::<Result<_, _>>()?;
+            let srcs = std::array::from_fn(|i| layout.band_source(&ref_vecs[i], nodata_override));
+            let style = rgb_style(*rescale_min, *rescale_max);
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                render_sar_rgb::<N>(&plan, &srcs, &style)
+            })
+            .await)
         }
         BandRequest::CustomExpr {
             prog,
             rescale,
             colormap,
         } => {
-            let mut ref_vecs = Vec::with_capacity(prog.used_bands.len());
-            for &b in &prog.used_bands {
-                ref_vecs.push(make_src(b.saturating_sub(1) as usize)?);
-            }
-            let srcs: Vec<_> = ref_vecs.iter().map(|r| band_src!(r)).collect();
-            let style = SingleBandStyle {
-                rescale_min: rescale.0,
-                rescale_max: rescale.1,
-                colormap: *colormap,
-                resample,
-                format,
-            };
+            let ref_vecs: Vec<_> = prog
+                .used_bands
+                .iter()
+                .map(|&b| make_src(b.saturating_sub(1) as usize))
+                .collect::<Result<_, _>>()?;
+            let srcs: Vec<_> = ref_vecs
+                .iter()
+                .map(|r| layout.band_source(r, nodata_override))
+                .collect();
+            let style = single_style(*rescale, *colormap);
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
             Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 render_expr_vm::<N>(&plan, &srcs, prog, &style, ifd_dims)
@@ -402,12 +410,14 @@ pub async fn dispatch_raster_n<const N: usize>(
                 }
             }
             let ch_srcs: [Vec<_>; 3] = std::array::from_fn(|ch| {
-                ch_ref_vecs[ch].iter().map(|r| band_src!(r)).collect()
+                ch_ref_vecs[ch]
+                    .iter()
+                    .map(|r| layout.band_source(r, nodata_override))
+                    .collect()
             });
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
             Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
-                let mut raw = Vec::with_capacity(N * N * 12);
-                for ch in 0..3 {
+                let planes: [Vec<f32>; 3] = std::array::from_fn(|ch| {
                     let st = SingleBandStyle {
                         rescale_min: rescale_min[ch],
                         rescale_max: rescale_max[ch],
@@ -417,27 +427,20 @@ pub async fn dispatch_raster_n<const N: usize>(
                     };
                     let b_bytes =
                         render_expr_vm::<N>(&plan, &ch_srcs[ch], &progs[ch], &st, ifd_dims);
-                    raw.extend_from_slice(&b_bytes);
-                }
-                let mut rgba = vec![0u8; N * N * 4];
-                let n_px = N * N;
-                let raw_chunks = raw.as_chunks::<4>().0;
-                for i in 0..n_px {
-                    let mut valid = true;
-                    for ch in 0..3 {
-                        let v = f32::from_le_bytes(raw_chunks[ch * n_px + i]);
-                        if v.is_nan() {
-                            valid = false;
-                            break;
-                        }
-                        let denom =
-                            cogzilla_kernel::safe_rescale_denom(rescale_min[ch], rescale_max[ch]);
-                        rgba[i * 4 + ch] = (((v - rescale_min[ch]) / denom) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                    }
-                    rgba[i * 4 + 3] = if valid { 255 } else { 0 };
-                }
+                    b_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes)
+                        .collect()
+                });
+                let rgba = rescale_rgb_planes_to_rgba(
+                    [&planes[0], &planes[1], &planes[2]],
+                    *rescale_min,
+                    *rescale_max,
+                    false,
+                );
                 encode_rgba_output(N, N, &rgba, format, true)
             })
             .await)
