@@ -626,7 +626,7 @@ macro_rules! pilot_point_binary_arm {
 macro_rules! define_pilot_point_lowering {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         fn lower_pilot_call(
             resolved: ResolvedCall,
