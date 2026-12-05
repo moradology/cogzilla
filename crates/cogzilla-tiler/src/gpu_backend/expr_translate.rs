@@ -5,7 +5,7 @@ use bytes::Bytes;
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, MultiBandSlabKey, pack_rgb_lut,
 };
-use cogzilla_kernel::expr_vm::Op;
+use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
 use cogzilla_kernel::{BandSource, ExprProgram, ResampleMode, SpectralExpr};
 
 use super::*;
@@ -19,10 +19,10 @@ impl GpuBackend {
         if ops.is_empty() {
             return Err(GpuExprFallback::EmptyProgram);
         }
-        if ops.len() > 256 {
+        if ops.len() > GPU_MAX_OPS {
             return Err(GpuExprFallback::TooManyOps {
                 count: ops.len(),
-                max: 256,
+                max: GPU_MAX_OPS,
             });
         }
         let mut out = Vec::with_capacity(ops.len());
@@ -103,10 +103,10 @@ impl GpuBackend {
     pub(crate) fn compile_expr_to_gpu(
         prog: &ExprProgram,
     ) -> Result<Vec<GpuInstr>, GpuExprFallback> {
-        let res = if prog.used_bands.len() > 8 {
+        let res = if prog.used_bands.len() > GPU_MAX_BANDS {
             Err(GpuExprFallback::TooManyBands {
                 count: prog.used_bands.len(),
-                max: 8,
+                max: GPU_MAX_BANDS,
             })
         } else {
             let halo = prog.halo_pixels();
@@ -315,22 +315,21 @@ impl GpuBackend {
         GpuEligibility::bands(unique_bands.len()).ok()?;
         let mut packed = Vec::new();
         let mut lens = [0u8; 3];
+        let load_band_opcode = Op::LoadBand(0).wire_opcode()?;
         for (c, prog) in progs.iter().enumerate() {
             let mut instrs = GpuEligibility::expr(prog).ok()?;
-            if instrs.len() > 255 {
-                return None;
-            }
+            let len_u8 = u8::try_from(instrs.len()).ok()?;
             for ins in &mut instrs {
-                if ins.opcode == 1 {
+                if ins.opcode == load_band_opcode {
                     let b_1based = *prog.used_bands.get(ins.imm_u32 as usize)?;
                     let unified_slot = unique_bands.iter().position(|&b| b == b_1based)?;
                     ins.imm_u32 = unified_slot as u32;
                 }
             }
-            lens[c] = instrs.len() as u8;
+            lens[c] = len_u8;
             packed.extend_from_slice(&instrs);
         }
-        if packed.is_empty() || packed.len() > 256 {
+        if packed.is_empty() || packed.len() > GPU_MAX_OPS {
             return None;
         }
         Some((packed, lens))

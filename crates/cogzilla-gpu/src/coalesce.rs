@@ -1480,7 +1480,7 @@ impl JobSlot {
             });
             let instr_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cogzilla-coal-instrs"),
-                size: (256 * std::mem::size_of::<GpuInstr>()) as u64,
+                size: (crate::expr::GPU_MAX_OPS * std::mem::size_of::<GpuInstr>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2772,15 +2772,17 @@ impl WorkerGpu {
                 slab.height,
                 slab.width,
                 slab.num_bands > 0
-                    && slab.num_bands <= 8
+                    && (slab.num_bands as usize) <= crate::expr::GPU_MAX_BANDS
                     && !instrs.is_empty()
-                    && instrs.len() <= 256,
+                    && instrs.len() <= crate::expr::GPU_MAX_OPS,
             ),
         };
         if !valid_expr {
-            return Err(GpuError::InvalidDimensions(
-                "terrain_from_expr requires 1..=8 bands and 1..=256 instrs".into(),
-            ));
+            return Err(GpuError::InvalidDimensions(format!(
+                "terrain_from_expr requires 1..={} bands and 1..={} instrs",
+                crate::expr::GPU_MAX_BANDS,
+                crate::expr::GPU_MAX_OPS,
+            )));
         }
 
         let is_pointwise = alg.is_pointwise_terrain();
@@ -3005,10 +3007,11 @@ impl WorkerGpu {
             unreachable!()
         };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
-        if instrs.is_empty() || instrs.len() > 256 {
-            return Err(GpuError::InvalidDimensions(
-                "expr job requires non-zero dims and 1..=256 instrs".into(),
-            ));
+        if instrs.is_empty() || instrs.len() > crate::expr::GPU_MAX_OPS {
+            return Err(GpuError::InvalidDimensions(format!(
+                "expr job requires non-zero dims and 1..={} instrs",
+                crate::expr::GPU_MAX_OPS,
+            )));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 1);
@@ -3194,10 +3197,14 @@ impl WorkerGpu {
         };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
-        if total_len == 0 || total_len > 256 || total_len != instrs.len() {
-            return Err(GpuError::InvalidDimensions(
-                "expr_rgb job requires non-zero dims and valid 1..=256 packed instrs".into(),
-            ));
+        if total_len == 0
+            || total_len > crate::expr::GPU_MAX_OPS
+            || total_len != instrs.len()
+        {
+            return Err(GpuError::InvalidDimensions(format!(
+                "expr_rgb job requires non-zero dims and valid 1..={} packed instrs",
+                crate::expr::GPU_MAX_OPS,
+            )));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::Rgba8 { dst_w, dst_h };
@@ -3287,10 +3294,14 @@ impl WorkerGpu {
         };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
-        if total_len == 0 || total_len > 256 || total_len != instrs.len() {
-            return Err(GpuError::InvalidDimensions(
-                "expr_rgb_f32 job requires non-zero dims and valid 1..=256 packed instrs".into(),
-            ));
+        if total_len == 0
+            || total_len > crate::expr::GPU_MAX_OPS
+            || total_len != instrs.len()
+        {
+            return Err(GpuError::InvalidDimensions(format!(
+                "expr_rgb_f32 job requires non-zero dims and valid 1..={} packed instrs",
+                crate::expr::GPU_MAX_OPS,
+            )));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::RawF32 { dst_w, dst_h, planes: 3 };
@@ -3344,14 +3355,17 @@ impl WorkerGpu {
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let nb = slab.num_bands as usize;
         let expr_valid = match &post {
-            GpuSpecklePost::Expr(instrs) => !instrs.is_empty() && instrs.len() <= 256,
+            GpuSpecklePost::Expr(instrs) => {
+                !instrs.is_empty() && instrs.len() <= crate::expr::GPU_MAX_OPS
+            }
             GpuSpecklePost::SarRgb => nb >= 2,
             GpuSpecklePost::None => true,
         };
-        if nb == 0 || nb > 8 || !expr_valid {
-            return Err(GpuError::InvalidDimensions(
-                "speckle job requires non-zero dims, 1..=8 bands, and valid post-op".into(),
-            ));
+        if nb == 0 || nb > crate::expr::GPU_MAX_BANDS || !expr_valid {
+            return Err(GpuError::InvalidDimensions(format!(
+                "speckle job requires non-zero dims, 1..={} bands, and valid post-op",
+                crate::expr::GPU_MAX_BANDS,
+            )));
         }
         let needs_post_pass =
             !matches!(post, GpuSpecklePost::None) || (nb >= 3 && output != CoalescedOutput::RawF32);

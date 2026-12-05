@@ -2,6 +2,14 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::GpuError;
 
+/// Maximum distinct band slots supported by the GPU WGSL expression VM.
+/// Pinned against `cogzilla_kernel::expr_vm::GPU_MAX_BANDS` and `common_expr_vm.wgsl` by unit tests.
+pub const GPU_MAX_BANDS: usize = 8;
+
+/// Hard instruction budget supported by the GPU WGSL expression VM (single or packed RGB).
+/// Pinned against `cogzilla_kernel::expr_vm::GPU_MAX_OPS` by unit tests.
+pub const GPU_MAX_OPS: usize = 256;
+
 /// GPU-resident stacked multi-band `f32` slab (`num_bands` contiguous `height * stride` planes).
 pub struct GpuMultiBandSlab {
     pub(crate) buffer: wgpu::Buffer,
@@ -39,7 +47,7 @@ impl GpuMultiBandSlab {
     where
         F: FnOnce(&mut [f32]) -> Result<(), GpuError>,
     {
-        if num_bands == 0 || num_bands > 8 || width == 0 || height == 0 || stride < width {
+        if num_bands == 0 || num_bands > GPU_MAX_BANDS || width == 0 || height == 0 || stride < width {
             return Err(GpuError::InvalidDimensions(format!(
                 "invalid multi-band slab: bands={num_bands}, {width}x{height} stride={stride}"
             )));
@@ -174,18 +182,52 @@ impl GpuColorFormula {
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use cogzilla_kernel::expr_vm::Op;
+    use cogzilla_kernel::expr_vm::{
+        DIV_EPSILON, ExprArithmetic, ExprCapabilities, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS,
+        GPU_MAX_OPS as KERNEL_GPU_MAX_OPS, MAX_VM_STACK, Op, OpBudget,
+    };
 
-    use super::{GpuColorFormula, GpuInstr};
+    use super::{GPU_MAX_BANDS, GPU_MAX_OPS, GpuColorFormula, GpuInstr};
 
     /// Pin that every `case <N>u:` in `common_expr_vm.wgsl` is in exact 1-to-1 bijection
-    /// with `Op::GPU_WIRE_OPCODES` (the single source of truth in `cogzilla-kernel`).
+    /// with `Op::GPU_WIRE_OPCODES` and that WGSL VM constants match `ExprCapabilities::GPU_WGSL`.
     #[test]
     fn wgsl_switch_matches_kernel_wire_opcodes() {
         assert_eq!(GpuInstr::push_const(0.0).opcode, Op::PushConst(0.0).wire_opcode().unwrap());
         assert_eq!(GpuInstr::load_band(0).opcode, Op::LoadBand(0).wire_opcode().unwrap());
 
         let wgsl = include_str!("shaders/common_expr_vm.wgsl");
+
+        // Verify WGSL VM constants match `ExprCapabilities::GPU_WGSL` and kernel limits.
+        let parse_wgsl_const = |name: &str| -> String {
+            wgsl.lines()
+                .find_map(|line| {
+                    let rest = line.trim().strip_prefix(&format!("const {name}:"))?;
+                    let (_, val) = rest.split_once('=')?;
+                    Some(val.trim().trim_end_matches(';').to_string())
+                })
+                .unwrap_or_else(|| panic!("missing WGSL constant `const {name}:`"))
+        };
+        let wgsl_max_bands: usize = parse_wgsl_const("EXPR_VM_MAX_BANDS")
+            .trim_end_matches('u')
+            .parse()
+            .unwrap();
+        let wgsl_stack_depth: usize = parse_wgsl_const("EXPR_VM_STACK_DEPTH")
+            .trim_end_matches('u')
+            .parse()
+            .unwrap();
+        let wgsl_div_eps: f32 = parse_wgsl_const("EXPR_VM_DIV_EPSILON").parse().unwrap();
+        assert_eq!(GPU_MAX_BANDS, KERNEL_GPU_MAX_BANDS);
+        assert_eq!(GPU_MAX_OPS, KERNEL_GPU_MAX_OPS);
+        assert_eq!(wgsl_max_bands, GPU_MAX_BANDS);
+        assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(wgsl_max_bands));
+        assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
+        assert_eq!(wgsl_stack_depth, MAX_VM_STACK);
+        assert_eq!(
+            ExprCapabilities::GPU_WGSL.arithmetic,
+            ExprArithmetic::Tile { div_epsilon: wgsl_div_eps }
+        );
+        assert_eq!(wgsl_div_eps, DIV_EPSILON);
         let mut wgsl_cases: Vec<(String, u32)> = Vec::new();
         for line in wgsl.lines() {
             let trimmed = line.trim();

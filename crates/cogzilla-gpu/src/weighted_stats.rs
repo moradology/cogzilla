@@ -753,12 +753,13 @@ impl GpuWeightedStatsReducer {
             || win_w == 0
             || row_areas.len() < len.div_ceil(win_w)
             || raw_bands.is_empty()
-            || raw_bands.len() > 8
+            || raw_bands.len() > crate::expr::GPU_MAX_BANDS
             || exprs.is_empty()
         {
-            return Err(GpuError::InvalidDimensions(
-                "weighted expr stats requires 1..=8 raw bands, non-empty exprs, covs, win_w, and valid row_areas".into(),
-            ));
+            return Err(GpuError::InvalidDimensions(format!(
+                "weighted expr stats requires 1..={} raw bands, non-empty exprs, covs, win_w, and valid row_areas",
+                crate::expr::GPU_MAX_BANDS,
+            )));
         }
         let max_elems = (self.max_storage_bytes / 4) as usize;
         for b in raw_bands {

@@ -133,10 +133,14 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
 }
 
 fn eval_expr_vm(u: f32, v: f32) -> f32 {
-    var bvals: array<f32, 8>;
-    let nb = min(params.num_bands, 8u);
-    for (var b: u32 = 0u; b < nb; b = b + 1u) {
-        bvals[b] = sample_band_expr(b, u, v);
+    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
+    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
+    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
+        if (b < nb) {
+            bvals[b] = sample_band_expr(b, u, v);
+        } else {
+            bvals[b] = nan_f32();
+        }
     }
     return eval_expr_vm_range(&bvals, 0u, params.num_instrs);
 }
@@ -384,10 +388,14 @@ fn expr_rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_words[out_idx] = 0u;
         return;
     }
-    var bvals: array<f32, 8>;
-    let nb = min(params.num_bands, 8u);
-    for (var b: u32 = 0u; b < nb; b = b + 1u) {
-        bvals[b] = sample_band(b, uv.x, uv.y);
+    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
+    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
+    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
+        if (b < nb) {
+            bvals[b] = sample_band(b, uv.x, uv.y);
+        } else {
+            bvals[b] = nan_f32();
+        }
     }
 
     let len0 = params.num_instrs & 0xffu;
@@ -445,10 +453,14 @@ fn expr_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_words[2u * plane_pix + pix] = nan_bits;
         return;
     }
-    var bvals: array<f32, 8>;
-    let nb = min(params.num_bands, 8u);
-    for (var b: u32 = 0u; b < nb; b = b + 1u) {
-        bvals[b] = sample_band(b, uv.x, uv.y);
+    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
+    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
+    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
+        if (b < nb) {
+            bvals[b] = sample_band(b, uv.x, uv.y);
+        } else {
+            bvals[b] = nan_f32();
+        }
     }
     let len0 = params.num_instrs & 0xffu;
     let len1 = (params.num_instrs >> 8u) & 0xffu;
@@ -513,15 +525,19 @@ fn expr_eval_slab_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= params.src_w || py >= params.src_h) {
         return;
     }
-    var bvals: array<f32, 8>;
-    let nb = min(params.num_bands, 8u);
+    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
+    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
     var missing = false;
-    for (var b: u32 = 0u; b < nb; b = b + 1u) {
-        let v = bands_slab[b * params.band_stride + py * params.src_stride + px];
-        if (is_nan_f32(v)) {
-            missing = true;
+    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
+        if (b < nb) {
+            let v = bands_slab[b * params.band_stride + py * params.src_stride + px];
+            if (is_nan_f32(v)) {
+                missing = true;
+            }
+            bvals[b] = v;
+        } else {
+            bvals[b] = nan_f32();
         }
-        bvals[b] = v;
     }
     var out_val: f32;
     if (missing) {

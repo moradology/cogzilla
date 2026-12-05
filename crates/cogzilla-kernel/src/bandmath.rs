@@ -234,6 +234,16 @@ mod tests {
                 );
             }
         }
+        // Positive subnormals must also stay within tolerance (no implicit-1 bit-extraction bias).
+        for p in [f32::from_bits(1), f32::MIN_POSITIVE * 0.5, f32::MIN_POSITIVE * 0.25] {
+            let exact = 10.0 * f64::from(p).log10();
+            let approx = f64::from(fast_db_from_power(p));
+            assert!(
+                (exact - approx).abs() < 0.015,
+                "subnormal p={p:e}: exact={exact}, approx={approx}, err={}",
+                (exact - approx).abs()
+            );
+        }
         assert!(fast_db_from_power(0.0).is_nan());
         assert!(fast_db_from_power(-0.5).is_nan());
         assert!(fast_db_from_power(f32::NAN).is_nan());
@@ -333,7 +343,7 @@ mod tests {
 
     #[test]
     fn spectral_expr_signed_boundary_and_nan_mask_parity() {
-        use crate::expr_vm::ExprProgram;
+        use crate::expr_vm::{DIV_EPSILON, ExprProgram};
 
         let check_parity = |expr: SpectralExpr, bands: &[f32], expect_nan: bool| {
             let ops = expr.to_ops().expect("single-output spectral expr has ops");
@@ -345,19 +355,40 @@ mod tests {
             );
             let scalar = expr.eval_slice(bands);
             let vm = prog.eval(bands);
+            let rows: Vec<[f32; 1]> = bands.iter().map(|&v| [v]).collect();
+            let mut row_out = [0.0f32; 1];
+            prog.eval_row::<1>(&rows, &mut row_out);
+            let row = row_out[0];
             if expect_nan {
                 assert!(scalar.is_nan(), "{expr:?}({bands:?}): scalar expected NaN, got {scalar}");
                 assert!(vm.is_nan(), "{expr:?}({bands:?}): vm expected NaN, got {vm}");
+                assert!(row.is_nan(), "{expr:?}({bands:?}): row expected NaN, got {row}");
             } else {
                 assert!(scalar.is_finite(), "{expr:?}({bands:?}): scalar expected finite, got {scalar}");
                 assert!(vm.is_finite(), "{expr:?}({bands:?}): vm expected finite, got {vm}");
+                assert!(row.is_finite(), "{expr:?}({bands:?}): row expected finite, got {row}");
                 let rel = (scalar - vm).abs() / scalar.abs().max(1.0);
                 assert!(
                     rel < 1e-5,
                     "{expr:?}({bands:?}): scalar={scalar} vs vm={vm} (rel={rel})"
                 );
+                let rel_row = (scalar - row).abs() / scalar.abs().max(1.0);
+                assert!(
+                    rel_row < 1e-5,
+                    "{expr:?}({bands:?}): scalar={scalar} vs row={row} (rel={rel_row})"
+                );
             }
         };
+
+        // Exact f32 ULP boundary around `DIV_EPSILON`: strictly `< DIV_EPSILON` -> NaN, `>= DIV_EPSILON` -> finite.
+        let eps_below = f32::from_bits(DIV_EPSILON.to_bits() - 1);
+        let eps_above = f32::from_bits(DIV_EPSILON.to_bits() + 1);
+        for d in [eps_below, -eps_below] {
+            check_parity(SpectralExpr::Ratio, &[1.0, d], true);
+        }
+        for d in [DIV_EPSILON, -DIV_EPSILON, eps_above, -eps_above] {
+            check_parity(SpectralExpr::Ratio, &[1.0, d], false);
+        }
 
         // Signed denominator in `1e-12 <= |d| < 1e-6`: must be finite and agree with `expr_vm`.
         // (Previously `bandmath.rs` used `1e-6`, returning NaN here while `expr_vm`/WGSL returned finite.)

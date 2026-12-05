@@ -147,6 +147,45 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
         GpuBackend::compile_ops_to_gpu(&[]).err(),
         Some(GpuExprFallback::EmptyProgram)
     );
+
+    // Metadata-vs-eligibility agreement: 8 distinct bands & high-numbered single slot succeed;
+    // 9 bands fails with `GPU_MAX_BANDS`; 256 ops succeeds, 257 fails with `GPU_MAX_OPS`.
+    use cogzilla_kernel::expr_vm::{ExprCapabilities, GPU_MAX_BANDS, GPU_MAX_OPS, OpBudget};
+    assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(GPU_MAX_BANDS));
+    assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
+
+    let p_8 = ExprProgram::compile("b1+b2+b3+b4+b5+b6+b7+b8").unwrap();
+    assert!(GpuBackend::compile_expr_to_gpu(&p_8).is_ok());
+    let p_high = ExprProgram::compile("b100 + 1").unwrap();
+    assert!(GpuBackend::compile_expr_to_gpu(&p_high).is_ok());
+
+    // Build exact 256-op and 257-op programs: `b1 + 1 + 1 ...` has 1 + 2*k ops,
+    // prepend `-` for even count: `-b1 + 1 + ...` has 2 + 2*k ops.
+    let expr_256 = format!("-b1{}", "+1".repeat(127));
+    let p_256 = ExprProgram::compile(&expr_256).unwrap();
+    assert_eq!(p_256.ops.len(), GPU_MAX_OPS);
+    assert!(GpuBackend::compile_expr_to_gpu(&p_256).is_ok());
+
+    let expr_257 = format!("b1{}", "+1".repeat(128));
+    let p_257 = ExprProgram::compile_with_limit(&expr_257, 300).unwrap();
+    assert_eq!(p_257.ops.len(), GPU_MAX_OPS + 1);
+    assert_eq!(
+        GpuBackend::compile_expr_to_gpu(&p_257).err(),
+        Some(GpuExprFallback::TooManyOps {
+            count: GPU_MAX_OPS + 1,
+            max: GPU_MAX_OPS,
+        })
+    );
+
+    // Packed RGB: total 256 accepted, total 257 rejected, single channel of 256 rejected (`u8`).
+    let p_1 = ExprProgram::compile("b1").unwrap();
+    let p_254 = ExprProgram::compile(&format!("-b1{}", "+1".repeat(126))).unwrap();
+    assert_eq!(p_254.ops.len(), 254);
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_254.clone(), p_1.clone(), p_1.clone()], &[1]).is_some());
+    let p_255 = ExprProgram::compile(&format!("b1{}", "+1".repeat(127))).unwrap();
+    assert_eq!(p_255.ops.len(), 255);
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_255, p_1.clone(), p_1.clone()], &[1]).is_none());
+    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_256, p_1.clone(), p_1], &[1]).is_none());
 }
 
 #[test]

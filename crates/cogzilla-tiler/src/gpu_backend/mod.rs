@@ -669,7 +669,7 @@ fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
 const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
 
 /// Maximum stacked multi-band count supported by GPU slabs and expression/speckle shaders.
-pub(super) const MAX_GPU_BANDS: usize = 8;
+pub(super) const MAX_GPU_BANDS: usize = cogzilla_kernel::expr_vm::GPU_MAX_BANDS;
 /// Minimum and maximum aligned scene counts supported by `mosaic.wgsl`.
 pub(super) const MIN_GPU_MOSAIC_SCENES: usize = 2;
 pub(super) const MAX_GPU_MOSAIC_SCENES: usize = 32;
