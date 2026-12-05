@@ -177,74 +177,23 @@ async fn issue_1168_v3_fixed_length_utf32_coord_keeps_store_open_and_serves_good
 async fn issue_1168_v2_datetime64_and_structured_dtype_keep_store_open() {
     let dir = TempDir::new("zarr_1168_v2_dtypes");
     let store_path = dir.path().join("v2.zarr");
-    for sub in ["x", "y", "good", "dt64", "structured"] {
-        std::fs::create_dir_all(store_path.join(sub)).unwrap();
-    }
-    std::fs::write(store_path.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
-    std::fs::write(store_path.join(".zattrs"), "{}").unwrap();
-
-    std::fs::write(
-        store_path.join("x/.zarray"),
-        json!({
-            "zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8",
-            "compressor": null, "fill_value": null, "order": "C", "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(store_path.join("x/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["x"]}"#).unwrap();
-    std::fs::write(store_path.join("x/0"), f64_le(&[0.5, 1.5])).unwrap();
-
-    std::fs::write(
-        store_path.join("y/.zarray"),
-        json!({
-            "zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8",
-            "compressor": null, "fill_value": null, "order": "C", "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(store_path.join("y/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y"]}"#).unwrap();
-    std::fs::write(store_path.join("y/0"), f64_le(&[1.5, 0.5])).unwrap();
-
-    std::fs::write(
-        store_path.join("good/.zarray"),
-        json!({
-            "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2], "dtype": "<f4",
-            "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(store_path.join("good/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#).unwrap();
-    std::fs::write(store_path.join("good/0.0"), f32_le(&[10.0, 20.0, 30.0, 40.0])).unwrap();
-
-    std::fs::write(
-        store_path.join("dt64/.zarray"),
-        json!({
-            "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2], "dtype": "<M8[ns]",
-            "compressor": null, "fill_value": null, "order": "C", "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(store_path.join("dt64/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#).unwrap();
-
-    std::fs::write(
-        store_path.join("structured/.zarray"),
-        json!({
-            "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
-            "dtype": [["a", "<i4"], ["b", "<f4"]],
-            "compressor": null, "fill_value": null, "order": "C", "filters": null
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        store_path.join("structured/.zattrs"),
-        r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#,
-    )
-    .unwrap();
+    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .coord_f64("x", &[0.5, 1.5], json!({}))
+        .coord_f64("y", &[1.5, 0.5], json!({}))
+        .array_meta("good", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .chunk("good", &[0, 0], f32_le(&[10.0, 20.0, 30.0, 40.0]))
+        .array_meta("dt64", &[2, 2], &[2, 2], "<M8[ns]", &["y", "x"], Value::Null, json!({}))
+        .raw_file(
+            "structured/.zarray",
+            json!({
+                "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
+                "dtype": [["a", "<i4"], ["b", "<f4"]],
+                "compressor": null, "fill_value": null, "order": "C", "filters": null
+            })
+            .to_string(),
+        )
+        .raw_file("structured/.zattrs", r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#)
+        .write_to_dir(&store_path);
 
     let eng = test_engine();
     let url = format!("file://{}", store_path.display());
