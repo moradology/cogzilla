@@ -97,122 +97,121 @@ pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeff
     rpc_is_valid(&rpc).then_some(rpc)
 }
 
+#[derive(Default)]
+struct RpcBuilder {
+    err_bias: f64,
+    err_rand: f64,
+    line_off: Option<f64>,
+    samp_off: Option<f64>,
+    lat_off: Option<f64>,
+    long_off: Option<f64>,
+    height_off: Option<f64>,
+    line_scale: Option<f64>,
+    samp_scale: Option<f64>,
+    lat_scale: Option<f64>,
+    long_scale: Option<f64>,
+    height_scale: Option<f64>,
+    line_num_coeff: Option<[f64; 20]>,
+    line_den_coeff: Option<[f64; 20]>,
+    samp_num_coeff: Option<[f64; 20]>,
+    samp_den_coeff: Option<[f64; 20]>,
+}
+
+impl RpcBuilder {
+    fn apply(
+        &mut self,
+        key: &str,
+        raw_val: &str,
+        parse_scalar: fn(&str) -> Option<f64>,
+        parse_list: fn(&str) -> Option<[f64; 20]>,
+    ) {
+        match key.to_ascii_uppercase().as_str() {
+            "ERR_BIAS" | "ERRBIAS" => {
+                if let Some(v) = parse_scalar(raw_val) {
+                    self.err_bias = v;
+                }
+            }
+            "ERR_RAND" | "ERRRAND" => {
+                if let Some(v) = parse_scalar(raw_val) {
+                    self.err_rand = v;
+                }
+            }
+            "LINE_OFF" | "LINEOFFSET" => self.line_off = parse_scalar(raw_val),
+            "SAMP_OFF" | "SAMPLE_OFF" | "SAMPOFFSET" => self.samp_off = parse_scalar(raw_val),
+            "LAT_OFF" | "LATOFFSET" => self.lat_off = parse_scalar(raw_val),
+            "LONG_OFF" | "LON_OFF" | "LONGOFFSET" => self.long_off = parse_scalar(raw_val),
+            "HEIGHT_OFF" | "HEIGHTOFFSET" => self.height_off = parse_scalar(raw_val),
+            "LINE_SCALE" | "LINESCALE" => self.line_scale = parse_scalar(raw_val),
+            "SAMP_SCALE" | "SAMPLE_SCALE" | "SAMPSCALE" => self.samp_scale = parse_scalar(raw_val),
+            "LAT_SCALE" | "LATSCALE" => self.lat_scale = parse_scalar(raw_val),
+            "LONG_SCALE" | "LON_SCALE" | "LONGSCALE" => self.long_scale = parse_scalar(raw_val),
+            "HEIGHT_SCALE" | "HEIGHTSCALE" => self.height_scale = parse_scalar(raw_val),
+            "LINE_NUM_COEFF" | "LINENUMCOEF" => self.line_num_coeff = parse_list(raw_val),
+            "LINE_DEN_COEFF" | "LINEDENCOEF" => self.line_den_coeff = parse_list(raw_val),
+            "SAMP_NUM_COEFF" | "SAMPLE_NUM_COEFF" | "SAMPNUMCOEF" => {
+                self.samp_num_coeff = parse_list(raw_val);
+            }
+            "SAMP_DEN_COEFF" | "SAMPLE_DEN_COEFF" | "SAMPDENCOEF" => {
+                self.samp_den_coeff = parse_list(raw_val);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, pixel_is_area: bool, is_rpc00a: bool) -> Option<RpcCoeffs> {
+        let mut ln = self.line_num_coeff?;
+        let mut ld = self.line_den_coeff?;
+        let mut sn = self.samp_num_coeff?;
+        let mut sd = self.samp_den_coeff?;
+        if is_rpc00a {
+            for coeffs in [&mut ln, &mut ld, &mut sn, &mut sd] {
+                permute_rpc00a_to_b(coeffs);
+            }
+        }
+        let rpc = RpcCoeffs {
+            err_bias: self.err_bias,
+            err_rand: self.err_rand,
+            line_off: self.line_off?,
+            samp_off: self.samp_off?,
+            lat_off: self.lat_off?,
+            long_off: self.long_off?,
+            height_off: self.height_off?,
+            line_scale: self.line_scale?,
+            samp_scale: self.samp_scale?,
+            lat_scale: self.lat_scale?,
+            long_scale: self.long_scale?,
+            height_scale: self.height_scale?,
+            line_num_coeff: ln,
+            line_den_coeff: ld,
+            samp_num_coeff: sn,
+            samp_den_coeff: sd,
+            pixel_is_area,
+        };
+        rpc_is_valid(&rpc).then_some(rpc)
+    }
+}
+
 /// Parse `GDAL_METADATA` (Tag 42112) `domain="RPC"` `(name, value)` items.
 pub fn parse_rpc_gdal_metadata_items(
     items: &[(&str, &str)],
     mut pixel_is_area: bool,
 ) -> Option<RpcCoeffs> {
-    let mut err_bias = 0.0f64;
-    let mut err_rand = 0.0f64;
-    let mut line_off: Option<f64> = None;
-    let mut samp_off: Option<f64> = None;
-    let mut lat_off: Option<f64> = None;
-    let mut long_off: Option<f64> = None;
-    let mut height_off: Option<f64> = None;
-    let mut line_scale: Option<f64> = None;
-    let mut samp_scale: Option<f64> = None;
-    let mut lat_scale: Option<f64> = None;
-    let mut long_scale: Option<f64> = None;
-    let mut height_scale: Option<f64> = None;
-    let mut line_num_coeff: Option<[f64; 20]> = None;
-    let mut line_den_coeff: Option<[f64; 20]> = None;
-    let mut samp_num_coeff: Option<[f64; 20]> = None;
-    let mut samp_den_coeff: Option<[f64; 20]> = None;
-
+    let mut b = RpcBuilder::default();
     for &(name, val) in items {
         let v_trim = val.trim();
-        if name.eq_ignore_ascii_case("ERR_BIAS") {
-            if let Ok(v) = v_trim.parse::<f64>() {
-                err_bias = v;
-            }
-        } else if name.eq_ignore_ascii_case("ERR_RAND") {
-            if let Ok(v) = v_trim.parse::<f64>() {
-                err_rand = v;
-            }
-        } else if name.eq_ignore_ascii_case("LINE_OFF") {
-            line_off = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("SAMP_OFF")
-            || name.eq_ignore_ascii_case("SAMPLE_OFF")
-        {
-            samp_off = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LAT_OFF") {
-            lat_off = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LONG_OFF") || name.eq_ignore_ascii_case("LON_OFF") {
-            long_off = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("HEIGHT_OFF") {
-            height_off = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LINE_SCALE") {
-            line_scale = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("SAMP_SCALE")
-            || name.eq_ignore_ascii_case("SAMPLE_SCALE")
-        {
-            samp_scale = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LAT_SCALE") {
-            lat_scale = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LONG_SCALE")
-            || name.eq_ignore_ascii_case("LON_SCALE")
-        {
-            long_scale = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("HEIGHT_SCALE") {
-            height_scale = v_trim.parse::<f64>().ok();
-        } else if name.eq_ignore_ascii_case("LINE_NUM_COEFF") {
-            line_num_coeff = parse_coeff_20(v_trim);
-        } else if name.eq_ignore_ascii_case("LINE_DEN_COEFF") {
-            line_den_coeff = parse_coeff_20(v_trim);
-        } else if name.eq_ignore_ascii_case("SAMP_NUM_COEFF")
-            || name.eq_ignore_ascii_case("SAMPLE_NUM_COEFF")
-        {
-            samp_num_coeff = parse_coeff_20(v_trim);
-        } else if name.eq_ignore_ascii_case("SAMP_DEN_COEFF")
-            || name.eq_ignore_ascii_case("SAMPLE_DEN_COEFF")
-        {
-            samp_den_coeff = parse_coeff_20(v_trim);
-        } else if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA") {
+        if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA") {
             pixel_is_area = parse_bool_flag(v_trim);
+        } else {
+            b.apply(name, v_trim, |s| s.parse::<f64>().ok(), parse_coeff_20);
         }
     }
-
-    let rpc = RpcCoeffs {
-        err_bias,
-        err_rand,
-        line_off: line_off?,
-        samp_off: samp_off?,
-        lat_off: lat_off?,
-        long_off: long_off?,
-        height_off: height_off?,
-        line_scale: line_scale?,
-        samp_scale: samp_scale?,
-        lat_scale: lat_scale?,
-        long_scale: long_scale?,
-        height_scale: height_scale?,
-        line_num_coeff: line_num_coeff?,
-        line_den_coeff: line_den_coeff?,
-        samp_num_coeff: samp_num_coeff?,
-        samp_den_coeff: samp_den_coeff?,
-        pixel_is_area,
-    };
-    rpc_is_valid(&rpc).then_some(rpc)
+    b.finish(pixel_is_area, false)
 }
 
 /// Parse a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or `RPC00A`).
 pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
     let mut is_rpc00a = false;
-    let mut err_bias = 0.0f64;
-    let mut err_rand = 0.0f64;
-    let mut line_off: Option<f64> = None;
-    let mut samp_off: Option<f64> = None;
-    let mut lat_off: Option<f64> = None;
-    let mut long_off: Option<f64> = None;
-    let mut height_off: Option<f64> = None;
-    let mut line_scale: Option<f64> = None;
-    let mut samp_scale: Option<f64> = None;
-    let mut lat_scale: Option<f64> = None;
-    let mut long_scale: Option<f64> = None;
-    let mut height_scale: Option<f64> = None;
-    let mut line_num_coeff: Option<[f64; 20]> = None;
-    let mut line_den_coeff: Option<[f64; 20]> = None;
-    let mut samp_num_coeff: Option<[f64; 20]> = None;
-    let mut samp_den_coeff: Option<[f64; 20]> = None;
+    let mut b = RpcBuilder::default();
 
     // Join logical `key = value;` statements across lines (supporting multi-line `(...)` lists
     // and header lines like `BEGIN_GROUP = IMAGE` that omit a trailing `;`).
@@ -237,105 +236,28 @@ pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
         };
         rest = next_rest;
 
-        let clean_scalar = |s: &str| -> Option<f64> {
-            s.trim()
-                .trim_matches(|c| c == '"' || c == '\'' || c == ';')
-                .trim()
-                .parse::<f64>()
-                .ok()
-        };
-        let clean_list = |s: &str| -> Option<[f64; 20]> {
-            let inner = s.trim().trim_start_matches('(').trim_end_matches(')');
-            parse_coeff_20(inner)
-        };
-
         if key.eq_ignore_ascii_case("SpecId") || key.eq_ignore_ascii_case("spec_id") {
             let spec = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
             if spec.eq_ignore_ascii_case("RPC00A") {
                 is_rpc00a = true;
             }
-        } else if key.eq_ignore_ascii_case("errBias") || key.eq_ignore_ascii_case("ERR_BIAS") {
-            if let Some(v) = clean_scalar(raw_val) {
-                err_bias = v;
-            }
-        } else if key.eq_ignore_ascii_case("errRand") || key.eq_ignore_ascii_case("ERR_RAND") {
-            if let Some(v) = clean_scalar(raw_val) {
-                err_rand = v;
-            }
-        } else if key.eq_ignore_ascii_case("lineOffset") || key.eq_ignore_ascii_case("LINE_OFF") {
-            line_off = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("sampOffset") || key.eq_ignore_ascii_case("SAMP_OFF") {
-            samp_off = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("latOffset") || key.eq_ignore_ascii_case("LAT_OFF") {
-            lat_off = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("longOffset") || key.eq_ignore_ascii_case("LONG_OFF") {
-            long_off = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("heightOffset")
-            || key.eq_ignore_ascii_case("HEIGHT_OFF")
-        {
-            height_off = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("lineScale") || key.eq_ignore_ascii_case("LINE_SCALE") {
-            line_scale = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("sampScale") || key.eq_ignore_ascii_case("SAMP_SCALE") {
-            samp_scale = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("latScale") || key.eq_ignore_ascii_case("LAT_SCALE") {
-            lat_scale = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("longScale") || key.eq_ignore_ascii_case("LONG_SCALE") {
-            long_scale = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("heightScale")
-            || key.eq_ignore_ascii_case("HEIGHT_SCALE")
-        {
-            height_scale = clean_scalar(raw_val);
-        } else if key.eq_ignore_ascii_case("lineNumCoef")
-            || key.eq_ignore_ascii_case("LINE_NUM_COEFF")
-        {
-            line_num_coeff = clean_list(raw_val);
-        } else if key.eq_ignore_ascii_case("lineDenCoef")
-            || key.eq_ignore_ascii_case("LINE_DEN_COEFF")
-        {
-            line_den_coeff = clean_list(raw_val);
-        } else if key.eq_ignore_ascii_case("sampNumCoef")
-            || key.eq_ignore_ascii_case("SAMP_NUM_COEFF")
-        {
-            samp_num_coeff = clean_list(raw_val);
-        } else if key.eq_ignore_ascii_case("sampDenCoef")
-            || key.eq_ignore_ascii_case("SAMP_DEN_COEFF")
-        {
-            samp_den_coeff = clean_list(raw_val);
+        } else {
+            b.apply(
+                key,
+                raw_val,
+                |s| {
+                    s.trim()
+                        .trim_matches(|c| c == '"' || c == '\'' || c == ';')
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                },
+                |s| parse_coeff_20(s.trim().trim_start_matches('(').trim_end_matches(')')),
+            );
         }
     }
 
-    let mut ln = line_num_coeff?;
-    let mut ld = line_den_coeff?;
-    let mut sn = samp_num_coeff?;
-    let mut sd = samp_den_coeff?;
-    if is_rpc00a {
-        permute_rpc00a_to_b(&mut ln);
-        permute_rpc00a_to_b(&mut ld);
-        permute_rpc00a_to_b(&mut sn);
-        permute_rpc00a_to_b(&mut sd);
-    }
-
-    let rpc = RpcCoeffs {
-        err_bias,
-        err_rand,
-        line_off: line_off?,
-        samp_off: samp_off?,
-        lat_off: lat_off?,
-        long_off: long_off?,
-        height_off: height_off?,
-        line_scale: line_scale?,
-        samp_scale: samp_scale?,
-        lat_scale: lat_scale?,
-        long_scale: long_scale?,
-        height_scale: height_scale?,
-        line_num_coeff: ln,
-        line_den_coeff: ld,
-        samp_num_coeff: sn,
-        samp_den_coeff: sd,
-        pixel_is_area: false,
-    };
-    rpc_is_valid(&rpc).then_some(rpc)
+    b.finish(false, is_rpc00a)
 }
 
 #[cfg(test)]
