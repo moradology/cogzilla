@@ -221,7 +221,7 @@ where
     }
 
     if method == Method::POST {
-        let (mut geo_meta, mut x_assets) = (None, Vec::new());
+        let mut meta = routes::MosaicResponseMeta::default();
         let res = match sub {
             ["validate"] => routes::handle_validate(req).await,
             ["points"] => async {
@@ -232,13 +232,11 @@ where
                 let (mosaic, body) = (endpoint.resolve(&engine).await?, read_limited_body(req.into_body()).await?);
                 analytics::handle_mosaic_catalog_profile(&engine, mosaic.as_catalog().as_ref(), &pq, raw_query, &body).await
             }.await,
-            [f] if *f == "feature" || f.starts_with("feature.") => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: None, feat_ext_opt: f.strip_prefix("feature."), last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
-            ["feature", dims_ext] => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: Some(dims_ext), feat_ext_opt: None, last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
+            [f] if *f == "feature" || f.starts_with("feature.") => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: None, feat_ext_opt: f.strip_prefix("feature."), last_seg: segs.last().copied() }, req, &mut meta).await,
+            ["feature", dims_ext] => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: Some(dims_ext), feat_ext_opt: None, last_seg: segs.last().copied() }, req, &mut meta).await,
             _ => return method_not_allowed_for_sub(&endpoint, sub),
         };
-        let mut resp = to_http_response(&engine, res, if_none_match);
-        attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
-        return resp;
+        return finish_mosaic_response(&engine, res, if_none_match, meta);
     }
 
     if method == Method::GET && !matches!(sub, ["validate" | "statistics" | "feature" | "points" | "profile", ..]) {
@@ -248,13 +246,32 @@ where
         if let ["tiles", zs, xs, ys] = sub {
             return tiles::render_mosaic_endpoint_tile(&engine, &endpoint, &tiles::MosaicTileReq { tms: "WebMercatorQuad", zs, xs, ys, path, raw_query, last_seg: segs.last().copied(), if_none_match }, &pq).await;
         }
-        let (mut geo_meta, mut x_assets) = (None, Vec::new());
-        let res = routes::handle_mosaic_get(ctx, &endpoint, sub, &pq, segs.last().copied(), &mut geo_meta, &mut x_assets).await;
-        let mut resp = to_http_response(&engine, res, if_none_match);
-        attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
-        return resp;
+        let mut meta = routes::MosaicResponseMeta::default();
+        let res = routes::handle_mosaic_get(ctx, &endpoint, sub, &pq, segs.last().copied(), &mut meta).await;
+        return finish_mosaic_response(&engine, res, if_none_match, meta);
     }
     method_not_allowed_for_sub(&endpoint, sub)
+}
+
+fn finish_mosaic_response(
+    engine: &TileEngine,
+    res: Result<(bytes::Bytes, &'static str), EngineError>,
+    if_none_match: Option<&str>,
+    meta: routes::MosaicResponseMeta,
+) -> Resp {
+    if !meta.failed_assets.is_empty()
+        && let Ok((bytes, content_type)) = res
+    {
+        let mut resp = crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, content_type);
+        let mut extra = crate::tile_cache::TileHeaders::new();
+        extra.push_failed_assets(&meta.failed_assets);
+        crate::tile_cache::attach_cached_headers(&mut resp, &extra.headers, extra.has_failed_assets);
+        attach_geo_and_assets(&mut resp, meta.geo_meta, &meta.x_assets);
+        return resp;
+    }
+    let mut resp = to_http_response(engine, res, if_none_match);
+    attach_geo_and_assets(&mut resp, meta.geo_meta, &meta.x_assets);
+    resp
 }
 
 fn method_not_allowed_for_sub(endpoint: &MosaicEndpoint, sub: &[&str]) -> Resp {
@@ -753,5 +770,169 @@ mod tests {
         assert_eq!(mosaic_hits.load(Ordering::Acquire), 2);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn mosaic_bbox_and_feature_surface_failed_assets_and_disable_caching_2030() {
+        use hyper::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+
+        let tif_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+            &[120.0; 16],
+            1,
+            cogzilla_tiler::deps::raster::SampleType::Uint8,
+            cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                4,
+                4,
+                [-10.0, -10.0, 10.0, 10.0],
+                4326,
+                false,
+            ),
+        );
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let valid_tif_path = std::env::temp_dir().join(format!(
+            "cogzilla_api_mosaicjson_valid_{}_{}.tif",
+            std::process::id(),
+            n
+        ));
+        std::fs::write(&valid_tif_path, &tif_bytes).expect("write valid temp tif");
+        let _valid_guard = TempFileGuard(valid_tif_path.clone());
+        let valid_str = valid_tif_path.to_string_lossy().into_owned();
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "cogzilla_api_mosaicjson_missing_{}_{}.tif",
+            std::process::id(),
+            n
+        ));
+        let missing_str = missing_path.to_string_lossy().into_owned();
+
+        let partial_mj = serde_json::json!({
+            "mosaicjson": "0.0.2",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-10.0, -10.0, 10.0, 10.0],
+            "tiles": { "": [&missing_str, &valid_str] }
+        })
+        .to_string();
+        let partial_mj_file = TempFileGuard::new(&partial_mj);
+
+        let clean_mj = serde_json::json!({
+            "mosaicjson": "0.0.2",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-10.0, -10.0, 10.0, 10.0],
+            "tiles": { "": [&valid_str] }
+        })
+        .to_string();
+        let clean_mj_file = TempFileGuard::new(&clean_mj);
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let feature_body = Bytes::from(
+            serde_json::json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-10.0, -10.0],
+                        [10.0, -10.0],
+                        [10.0, 10.0],
+                        [-10.0, 10.0],
+                        [-10.0, -10.0]
+                    ]]
+                },
+                "properties": {}
+            })
+            .to_string(),
+        );
+
+        // 1. GET /mosaicjson/bbox with one valid COG and one missing file.
+        let partial_bbox_uri = format!(
+            "/mosaicjson/bbox/-10,-10,10,10/64x64.png?url={}",
+            partial_mj_file.path_str()
+        );
+        let (st, hdrs, body) = send_req(&engine, Method::GET, &partial_bbox_uri, Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        assert_eq!(hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert!(hdrs.get(ETAG).is_none(), "partial bbox response must omit ETag");
+        let failed_hdr = hdrs
+            .get("x-failed-assets")
+            .expect("partial bbox response must include X-Failed-Assets")
+            .to_str()
+            .unwrap();
+        assert!(
+            failed_hdr.contains(&missing_str),
+            "X-Failed-Assets ({failed_hdr}) must contain missing path ({missing_str})"
+        );
+        assert!(hdrs.contains_key("x-assets"), "partial bbox response must still include X-Assets");
+        assert!(hdrs.contains_key("content-bbox"), "partial bbox response must still include Content-Bbox");
+
+        // Even with `If-None-Match: *`, partial bbox must return 200 OK (never 304) with no-store and no ETag.
+        let req_inm = Request::builder()
+            .method(Method::GET)
+            .uri(&partial_bbox_uri)
+            .header(IF_NONE_MATCH, "*")
+            .body(Bytes::new())
+            .unwrap();
+        let resp_inm = handle_bytes_request(Arc::clone(&engine), req_inm).await;
+        assert_eq!(resp_inm.status(), StatusCode::OK);
+        assert_eq!(
+            resp_inm.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(resp_inm.headers().get(ETAG).is_none());
+        assert!(resp_inm.headers().contains_key("x-failed-assets"));
+
+        // 2. POST /mosaicjson/feature with the same partial MosaicJSON.
+        let partial_feat_uri = format!(
+            "/mosaicjson/feature/64x64.png?url={}",
+            partial_mj_file.path_str()
+        );
+        let (st, hdrs, body) =
+            send_req(&engine, Method::POST, &partial_feat_uri, feature_body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        assert_eq!(hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert!(hdrs.get(ETAG).is_none(), "partial feature response must omit ETag");
+        let failed_hdr = hdrs
+            .get("x-failed-assets")
+            .expect("partial feature response must include X-Failed-Assets")
+            .to_str()
+            .unwrap();
+        assert!(
+            failed_hdr.contains(&missing_str),
+            "X-Failed-Assets ({failed_hdr}) must contain missing path ({missing_str})"
+        );
+        assert!(hdrs.contains_key("x-assets"), "partial feature response must still include X-Assets");
+
+        // 3. Clean MosaicJSON (no failed assets): ETag present, Cache-Control != no-store, X-Failed-Assets absent.
+        let clean_bbox_uri = format!(
+            "/mosaicjson/bbox/-10,-10,10,10/64x64.png?url={}",
+            clean_mj_file.path_str()
+        );
+        let (st, hdrs, body) = send_req(&engine, Method::GET, &clean_bbox_uri, Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        assert!(hdrs.get("x-failed-assets").is_none());
+        assert!(hdrs.get(ETAG).is_some(), "clean bbox response must include ETag");
+        assert_ne!(
+            hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "clean bbox response must remain cacheable"
+        );
+
+        let clean_feat_uri = format!(
+            "/mosaicjson/feature/64x64.png?url={}",
+            clean_mj_file.path_str()
+        );
+        let (st, hdrs, body) =
+            send_req(&engine, Method::POST, &clean_feat_uri, feature_body).await;
+        assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        assert!(hdrs.get("x-failed-assets").is_none());
+        assert_ne!(
+            hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "clean feature response must not emit no-store"
+        );
     }
 }

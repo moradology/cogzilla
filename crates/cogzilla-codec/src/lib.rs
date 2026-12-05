@@ -280,6 +280,35 @@ fn decompress_deflate_capped(
     }
 }
 
+#[cfg(any(
+    feature = "brotli",
+    all(
+        any(feature = "deflate", feature = "zstd"),
+        not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+    )
+))]
+fn read_to_vec_capped(
+    reader: &mut dyn std::io::Read,
+    init_cap: usize,
+    max_bytes: usize,
+    on_err: impl Fn(std::io::Error) -> CodecError,
+    on_limit: impl FnOnce(usize) -> CodecError,
+) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::with_capacity(init_cap.min(max_bytes));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(&on_err)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        let next_len = out.len().saturating_add(n);
+        if next_len > max_bytes {
+            return Err(on_limit(next_len));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 #[cfg(all(
     feature = "deflate",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
@@ -289,42 +318,20 @@ fn decompress_deflate_capped(
     max_bytes: usize,
     wrapper: DeflateWrapper,
 ) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     validate_deflate_header(src, wrapper)?;
-    let mut out = Vec::with_capacity(src.len().min(max_bytes));
-    let mut buf = [0u8; 8192];
-    let mut read_capped = |reader: &mut dyn Read| -> Result<(), CodecError> {
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| {
-                CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()))
-            })?;
-            if n == 0 {
-                return Ok(());
-            }
-            if out.len().saturating_add(n) > max_bytes {
-                return Err(CodecError::SizeMismatch {
-                    expected: max_bytes,
-                    got: out.len().saturating_add(n),
-                });
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-    };
+    let on_err = |e| CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()));
+    let on_limit = |got| CodecError::SizeMismatch { expected: max_bytes, got };
     match wrapper {
         DeflateWrapper::Gzip => {
-            let mut dec = flate2::read::GzDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::GzDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
         DeflateWrapper::Zlib => {
-            let mut dec = flate2::read::ZlibDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::ZlibDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
         DeflateWrapper::Raw => {
-            let mut dec = flate2::read::DeflateDecoder::new(src);
-            read_capped(&mut dec)?;
+            read_to_vec_capped(&mut flate2::read::DeflateDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
         }
     }
-    Ok(out)
 }
 
 #[cfg(not(feature = "deflate"))]
@@ -370,36 +377,8 @@ fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
 }
 
 /// Compress a byte slice into a gzip stream (RFC 1952) at default level.
-#[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
-    let max_sz = compressor.gzip_compress_bound(input.len());
-    let mut out = vec![0u8; max_sz];
-    let n = compressor
-        .gzip_compress(input, &mut out)
-        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
-    out.truncate(n);
-    Ok(out)
-}
-
-#[cfg(all(
-    feature = "deflate",
-    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
-))]
-pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(input)
-        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
-    enc.finish()
-        .map_err(|e| CodecError::Deflate(format!("gzip compress finish error: {e}")))
-}
-
-#[cfg(not(feature = "deflate"))]
-pub fn compress_gzip(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    Err(CodecError::Unsupported(
-        "gzip compression requires the `deflate` feature".into(),
-    ))
+    compress_deflate_level(input, 6, true)
 }
 
 /// Compress a byte slice into a zlib stream (RFC 1950) at default level.
@@ -553,28 +532,17 @@ pub fn compress_brotli(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// Decompress a Brotli-encoded buffer with an upper bound on decompressed size.
 #[cfg(feature = "brotli")]
 pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     if max_out_bytes == 0 {
         return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
     let mut reader = brotli::Decompressor::new(input, 4096);
-    let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| CodecError::Brotli(format!("brotli decompress error: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::OutputLimitExceeded {
-                limit: max_out_bytes,
-            });
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Ok(out)
+    read_to_vec_capped(
+        &mut reader,
+        input.len(),
+        max_out_bytes,
+        |e| CodecError::Brotli(format!("brotli decompress error: {e}")),
+        |_| CodecError::OutputLimitExceeded { limit: max_out_bytes },
+    )
 }
 
 #[cfg(not(feature = "brotli"))]
@@ -589,89 +557,26 @@ pub fn decompress_brotli_limited(
 
 /// Decompress a gzip-encoded buffer with an upper bound on decompressed size
 /// to guard against decompression bombs.
-#[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    if max_out_bytes == 0 {
-        return Err(CodecError::OutputLimitExceeded { limit: 0 });
+    #[cfg(not(feature = "deflate"))]
+    {
+        let _ = (input, max_out_bytes);
+        Err(CodecError::Unsupported(
+            "gzip decompression requires the `deflate` feature".into(),
+        ))
     }
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err(CodecError::Deflate("invalid gzip header".into()));
-    }
-    let isize_hint = u32::from_le_bytes([
-        input[input.len() - 4],
-        input[input.len() - 3],
-        input[input.len() - 2],
-        input[input.len() - 1],
-    ]) as usize;
-    // Cap initial allocation against an attacker-controlled ISIZE trailer; legitimate high-ratio
-    // streams still grow smoothly via the 2x `InsufficientSpace` loop up to `max_out_bytes`.
-    let max_initial = input.len().saturating_mul(16).max(65_536);
-    let min_cap = 4096usize.min(max_out_bytes);
-    let mut cap = isize_hint
-        .min(max_initial)
-        .max(input.len().saturating_mul(2))
-        .clamp(min_cap, max_out_bytes);
-    loop {
-        let mut out = vec![0u8; cap];
-        let res = CODEC_STATE.with(|cell| cell.borrow_mut().deflate.gzip_decompress(input, &mut out));
-        match res {
-            Ok(n) => {
-                out.truncate(n);
-                return Ok(out);
-            }
-            Err(libdeflater::DecompressionError::InsufficientSpace) => {
-                if cap >= max_out_bytes {
-                    return Err(CodecError::OutputLimitExceeded {
-                        limit: max_out_bytes,
-                    });
-                }
-                cap = cap.saturating_mul(2).min(max_out_bytes);
-            }
-            Err(e) => return Err(CodecError::Deflate(format!("gzip decompression failed: {e}"))),
+    #[cfg(feature = "deflate")]
+    {
+        if max_out_bytes == 0 {
+            return Err(CodecError::OutputLimitExceeded { limit: 0 });
         }
-    }
-}
-
-#[cfg(all(
-    feature = "deflate",
-    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
-))]
-pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
-    if max_out_bytes == 0 {
-        return Err(CodecError::OutputLimitExceeded { limit: 0 });
-    }
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err(CodecError::Deflate("invalid gzip header".into()));
-    }
-    let mut dec = flate2::read::GzDecoder::new(input);
-    let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = dec
-            .read(&mut buf)
-            .map_err(|e| CodecError::Deflate(format!("gzip decompression failed: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::OutputLimitExceeded {
+        decompress_deflate_capped(input, max_out_bytes, DeflateWrapper::Gzip).map_err(|e| match e {
+            CodecError::SizeMismatch { .. } => CodecError::OutputLimitExceeded {
                 limit: max_out_bytes,
-            });
-        }
-        out.extend_from_slice(&buf[..n]);
+            },
+            other => other,
+        })
     }
-    Ok(out)
-}
-
-#[cfg(not(feature = "deflate"))]
-pub fn decompress_gzip_limited(
-    _input: &[u8],
-    _max_out_bytes: usize,
-) -> Result<Vec<u8>, CodecError> {
-    Err(CodecError::Unsupported(
-        "gzip decompression requires the `deflate` feature".into(),
-    ))
 }
 
 /// High-level cause classification for [`CodecError`] and downstream codec/container errors.
@@ -1218,29 +1123,19 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     if max_out_bytes == 0 {
         return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
     }
     validate_zstd_header(src, max_out_bytes)?;
     let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-    let mut out = Vec::with_capacity(src.len().min(max_out_bytes));
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = dec.read(&mut buf).map_err(|_| CodecError::Zstd(1))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_out_bytes {
-            return Err(CodecError::SizeMismatch {
-                expected: max_out_bytes,
-                got: out.len().saturating_add(n),
-            });
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+    read_to_vec_capped(
+        &mut dec,
+        src.len(),
+        max_out_bytes,
+        |_| CodecError::Zstd(1),
+        |got| CodecError::SizeMismatch { expected: max_out_bytes, got },
+    )
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -2705,6 +2600,35 @@ fn parse_lerc_header_dims(blob: &[u8]) -> Option<(usize, usize, usize)> {
     None
 }
 
+#[inline]
+fn opaque_stats<T: Copy + Ord>(
+    mut iter: impl Iterator<Item = T>,
+    to_f32: impl Fn(T) -> f32,
+) -> BlockStats {
+    let Some(first) = iter.next() else {
+        return BlockStats {
+            all_nodata: true,
+            no_nodata: true,
+            min: f32::NAN,
+            max: f32::NAN,
+        };
+    };
+    let (mn, mx) = iter.fold((first, first), |(mn, mx), v| (mn.min(v), mx.max(v)));
+    BlockStats {
+        all_nodata: false,
+        no_nodata: true,
+        min: to_f32(mn),
+        max: to_f32(mx),
+    }
+}
+
+fn alpha_is_all_opaque(alpha: &DecodedBand) -> bool {
+    if alpha.stats.no_nodata && alpha.stats.min > 0.0 {
+        return true;
+    }
+    (0..alpha.data.len()).all(|i| alpha.data.get_f32(i) > 0.0)
+}
+
 fn apply_rgba_alpha_if_present(
     bands: &mut [DecodedBand],
     ifd: &BlockLayout,
@@ -2719,86 +2643,39 @@ fn apply_rgba_alpha_if_present(
     };
     // Clear any GDAL_NODATA metadata accidentally attached to a U8/U16 alpha band so e.g.
     // GDAL_NODATA=255 does not treat opaque alpha=255 as NaN.
-    match &mut bands[alpha_idx].data {
+    let cleared_stats = match &mut bands[alpha_idx].data {
         BandData::U8 { data, nodata } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u8::MAX;
-            let mut mx = u8::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { mn as f32 },
-                max: if data.is_empty() { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         BandData::U16 { data, nodata } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u16::MAX;
-            let mut mx = u16::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { mn as f32 },
-                max: if data.is_empty() { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         BandData::RgbU8Channel { rgb, channel, nodata } if nodata.is_some() => {
             *nodata = None;
             let ch = *channel as usize;
-            let n = rgb.len() / 3;
-            let mut mn = u8::MAX;
-            let mut mx = u8::MIN;
-            for i in 0..n {
-                let v = rgb[i * 3 + ch];
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: n == 0,
-                no_nodata: true,
-                min: if n == 0 { f32::NAN } else { mn as f32 },
-                max: if n == 0 { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(
+                rgb.as_chunks::<3>().0.iter().map(|px| px[ch]),
+                |v| v as f32,
+            ))
         }
         BandData::I64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = i64::MAX;
-            let mut mx = i64::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| {
+                (v as f32).clamp(f32::MIN, f32::MAX)
+            }))
         }
         BandData::U64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u64::MAX;
-            let mut mx = u64::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| {
+                (v as f32).clamp(f32::MIN, f32::MAX)
+            }))
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(stats) = cleared_stats {
+        bands[alpha_idx].stats = stats;
     }
 
     // Apply deferred GDAL_NODATA to non-alpha color bands only, using the same per-dtype
@@ -2876,17 +2753,7 @@ fn apply_rgba_alpha_if_present(
         }
     }
 
-    if !apply_alpha_mask {
-        return;
-    }
-
-    // O(1) fast-path: if the alpha band has no nodata and min > 0, every pixel is opaque!
-    let alpha_stats = bands[alpha_idx].stats;
-    if alpha_stats.no_nodata && alpha_stats.min > 0.0 {
-        return;
-    }
-    let n = bands[alpha_idx].data.len();
-    if (0..n).all(|i| bands[alpha_idx].data.get_f32(i) > 0.0) {
+    if !apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx]) {
         return;
     }
     let (before, rest) = bands.split_at_mut(alpha_idx);
@@ -3161,20 +3028,52 @@ fn reconstruct_bands(
 
 /// Mask pixels in `b` where `is_masked(i, value)` returns `true` (setting them to `NaN`)
 /// and recompute `b.stats` in a single pass across both `BandData::F64` and `f32` storage.
-fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(usize, f64) -> bool) {
-    if let BandData::ComplexF32 { ref mut re, ref mut im } = b.data {
+fn mask_band_where(b: &mut DecodedBand, limit: usize, is_masked: impl FnMut(usize, f64) -> bool) {
+    trait MaskFloat: Copy + PartialOrd {
+        const NAN: Self;
+        const INF: Self;
+        const NEG_INF: Self;
+        fn is_nan(self) -> bool;
+        fn is_finite(self) -> bool;
+        fn hypot(self, other: Self) -> Self;
+        fn to_f64(self) -> f64;
+        fn to_stat_f32(self) -> f32;
+    }
+    impl MaskFloat for f32 {
+        const NAN: Self = Self::NAN;
+        const INF: Self = Self::INFINITY;
+        const NEG_INF: Self = Self::NEG_INFINITY;
+        #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+        #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
+        #[inline(always)] fn hypot(self, o: Self) -> Self { self.hypot(o) }
+        #[inline(always)] fn to_f64(self) -> f64 { f64::from(self) }
+        #[inline(always)] fn to_stat_f32(self) -> f32 { self }
+    }
+    impl MaskFloat for f64 {
+        const NAN: Self = Self::NAN;
+        const INF: Self = Self::INFINITY;
+        const NEG_INF: Self = Self::NEG_INFINITY;
+        #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+        #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
+        #[inline(always)] fn hypot(self, o: Self) -> Self { self.hypot(o) }
+        #[inline(always)] fn to_f64(self) -> f64 { self }
+        #[inline(always)] fn to_stat_f32(self) -> f32 { (self as f32).clamp(f32::MIN, f32::MAX) }
+    }
+    #[inline]
+    fn mask_complex<F: MaskFloat>(
+        re: &mut [F],
+        im: &mut [F],
+        limit: usize,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
         let n = re.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f32::INFINITY;
-        let mut mx = f32::NEG_INFINITY;
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, F::INF, F::NEG_INF);
         for i in 0..n {
-            let rv = re[i];
-            let iv = im[i];
-            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f32::NAN };
-            if amp.is_nan() || is_masked(i, f64::from(amp)) {
-                re[i] = f32::NAN;
-                im[i] = f32::NAN;
+            let (rv, iv) = (re[i], im[i]);
+            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { F::NAN };
+            if amp.is_nan() || is_masked(i, amp.to_f64()) {
+                re[i] = F::NAN;
+                im[i] = F::NAN;
                 no_nd = false;
             } else {
                 all_nd = false;
@@ -3182,53 +3081,29 @@ fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(
                 if amp > mx { mx = amp; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { mn },
-            max: if all_nd { f32::NAN } else { mx },
-        };
-        return;
-    }
-    if let BandData::ComplexF64 { ref mut re, ref mut im } = b.data {
-        let n = re.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for i in 0..n {
-            let rv = re[i];
-            let iv = im[i];
-            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f64::NAN };
-            if amp.is_nan() || is_masked(i, amp) {
-                re[i] = f64::NAN;
-                im[i] = f64::NAN;
-                no_nd = false;
-            } else {
-                all_nd = false;
-                if amp < mn { mn = amp; }
-                if amp > mx { mx = amp; }
-            }
+            min: if all_nd { f32::NAN } else { mn.to_stat_f32() },
+            max: if all_nd { f32::NAN } else { mx.to_stat_f32() },
         }
-        b.stats = BlockStats {
-            all_nodata: all_nd,
-            no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
     }
-    if let BandData::I64 { ref data, nodata, ref mut valid } = b.data {
-        let len = data.len();
-        let n = len.min(limit);
-        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = i64::MAX;
-        let mut mx = i64::MIN;
+    #[inline]
+    fn mask_int64<T: Copy + Ord>(
+        data: &[T],
+        nodata: Option<T>,
+        valid: &mut Option<Box<[u8]>>,
+        limit: usize,
+        (init_min, init_max): (T, T),
+        to_f64: impl Fn(T) -> f64,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
+        let n = data.len().min(limit);
+        let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, init_min, init_max);
         for i in 0..n {
             let v = data[i];
-            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
+            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, to_f64(v)) {
                 mask_buf[i] = 0;
                 no_nd = false;
             } else {
@@ -3237,115 +3112,58 @@ fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(
                 if v > mx { mx = v; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
-    }
-    if let BandData::U64 { ref data, nodata, ref mut valid } = b.data {
-        let len = data.len();
-        let n = len.min(limit);
-        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = u64::MAX;
-        let mut mx = u64::MIN;
-        for i in 0..n {
-            let v = data[i];
-            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
-                mask_buf[i] = 0;
-                no_nd = false;
-            } else {
-                all_nd = false;
-                if v < mn { mn = v; }
-                if v > mx { mx = v; }
-            }
+            min: if all_nd { f32::NAN } else { (to_f64(mn) as f32).clamp(f32::MIN, f32::MAX) },
+            max: if all_nd { f32::NAN } else { (to_f64(mx) as f32).clamp(f32::MIN, f32::MAX) },
         }
-        b.stats = BlockStats {
-            all_nodata: all_nd,
-            no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
     }
-    if let BandData::F64(ref mut slice) = b.data {
+    #[inline]
+    fn mask_float<F: MaskFloat>(
+        slice: &mut [F],
+        limit: usize,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
         let n = slice.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, F::INF, F::NEG_INF);
         for (i, slot) in slice[..n].iter_mut().enumerate() {
             let v = *slot;
-            if v.is_nan() || is_masked(i, v) {
-                *slot = f64::NAN;
+            if v.is_nan() || is_masked(i, v.to_f64()) {
+                *slot = F::NAN;
                 no_nd = false;
             } else {
                 all_nd = false;
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd {
-                f32::NAN
-            } else {
-                (mn as f32).clamp(f32::MIN, f32::MAX)
-            },
-            max: if all_nd {
-                f32::NAN
-            } else {
-                (mx as f32).clamp(f32::MIN, f32::MAX)
-            },
-        };
-        return;
-    }
-    let slice = b.data.make_f32_mut();
-    let n = slice.len().min(limit);
-    let mut all_nd = true;
-    let mut no_nd = true;
-    let mut mn = f32::INFINITY;
-    let mut mx = f32::NEG_INFINITY;
-    for (i, slot) in slice[..n].iter_mut().enumerate() {
-        let v = *slot;
-        if v.is_nan() || is_masked(i, f64::from(v)) {
-            *slot = f32::NAN;
-            no_nd = false;
-        } else {
-            all_nd = false;
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
+            min: if all_nd { f32::NAN } else { mn.to_stat_f32() },
+            max: if all_nd { f32::NAN } else { mx.to_stat_f32() },
         }
     }
-    b.stats = BlockStats {
-        all_nodata: all_nd,
-        no_nodata: no_nd,
-        min: if all_nd { f32::NAN } else { mn },
-        max: if all_nd { f32::NAN } else { mx },
+
+    b.stats = match &mut b.data {
+        BandData::ComplexF32 { re, im } => mask_complex(re, im, limit, is_masked),
+        BandData::ComplexF64 { re, im } => mask_complex(re, im, limit, is_masked),
+        BandData::I64 { data, nodata, valid } => {
+            mask_int64(data, *nodata, valid, limit, (i64::MAX, i64::MIN), |v| v as f64, is_masked)
+        }
+        BandData::U64 { data, nodata, valid } => {
+            mask_int64(data, *nodata, valid, limit, (u64::MAX, u64::MIN), |v| v as f64, is_masked)
+        }
+        BandData::F64(slice) => mask_float(slice, limit, is_masked),
+        _ => mask_float(b.data.make_f32_mut(), limit, is_masked),
     };
 }
 
 /// Mask transparent pixels (`alpha == 0` or `NaN`) to `f32::NAN` in a single-band decoded tile
 /// (used for `PlanarConfig::Planar` Gray+Alpha / RGBA COGs where the alpha channel lives in a separate plane).
 pub fn apply_alpha_band_to_tile(tile: &mut DecodedTile, alpha: &DecodedBand) {
-    if alpha.stats.no_nodata && alpha.stats.min > 0.0 {
-        return;
-    }
-    let n = alpha.data.len();
-    if (0..n).all(|i| alpha.data.get_f32(i) > 0.0) {
+    if alpha_is_all_opaque(alpha) {
         return;
     }
     for b in &mut tile.bands {

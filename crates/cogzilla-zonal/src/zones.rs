@@ -317,19 +317,37 @@ impl<'a> FbTable<'a> {
         Ok(Some(target))
     }
 
-    fn get_str(&self, slot: usize) -> Result<Option<String>, IoError> {
+    fn follow_vec_bytes(
+        &self,
+        slot: usize,
+        elem_size: usize,
+        kind: &str,
+    ) -> Result<Option<(usize, &'a [u8])>, IoError> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(None);
         };
         let len = u32::from_le_bytes(read_array_at::<4>(
             self.buf,
             target,
-            "FlatBuffers string length out of bounds",
+            "FlatBuffers vector length out of bounds",
         )?) as usize;
-        let bytes = self
-            .buf
-            .get(target + 4..target + 4 + len)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers string payload out of bounds".into()))?;
+        let byte_len = len
+            .checked_mul(elem_size)
+            .ok_or_else(|| IoError::InvalidZone(format!("FlatBuffers {kind} overflow")))?;
+        let base = target + 4;
+        let slice = base
+            .checked_add(byte_len)
+            .and_then(|end| self.buf.get(base..end))
+            .ok_or_else(|| {
+                IoError::InvalidZone(format!("FlatBuffers {kind} payload out of bounds"))
+            })?;
+        Ok(Some((base, slice)))
+    }
+
+    fn get_str(&self, slot: usize) -> Result<Option<String>, IoError> {
+        let Some((_, bytes)) = self.follow_vec_bytes(slot, 1, "string")? else {
+            return Ok(None);
+        };
         let s = std::str::from_utf8(bytes)
             .map_err(|_| IoError::InvalidZone("FlatBuffers string is not valid UTF-8".into()))?;
         Ok(Some(s.to_string()))
@@ -343,38 +361,13 @@ impl<'a> FbTable<'a> {
     }
 
     fn get_bytes_vec(&self, slot: usize) -> Result<Option<&'a [u8]>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
-            return Ok(None);
-        };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers byte vector length out of bounds",
-        )?) as usize;
-        let end = target + 4 + len;
-        let slice = self
-            .buf
-            .get(target + 4..end)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers byte vector payload out of bounds".into()))?;
-        Ok(Some(slice))
+        Ok(self.follow_vec_bytes(slot, 1, "byte vector")?.map(|(_, s)| s))
     }
 
     fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
+        let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
             return Ok(Vec::new());
         };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers u32 vec len out of bounds",
-        )?) as usize;
-        let byte_len = len
-            .checked_mul(4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec overflow".into()))?;
-        let slice = self
-            .buf
-            .get(target + 4..target + 4 + byte_len)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec payload out of bounds".into()))?;
         Ok(slice
             .as_chunks::<4>()
             .0
@@ -385,21 +378,9 @@ impl<'a> FbTable<'a> {
     }
 
     fn get_f64_vec(&self, slot: usize) -> Result<Vec<f64>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
+        let Some((_, slice)) = self.follow_vec_bytes(slot, 8, "f64 vec")? else {
             return Ok(Vec::new());
         };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers f64 vec len out of bounds",
-        )?) as usize;
-        let byte_len = len
-            .checked_mul(8)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec overflow".into()))?;
-        let slice = self
-            .buf
-            .get(target + 4..target + 4 + byte_len)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec payload out of bounds".into()))?;
         Ok(slice
             .as_chunks::<8>()
             .0
@@ -410,25 +391,10 @@ impl<'a> FbTable<'a> {
     }
 
     fn get_table_vec(&self, slot: usize) -> Result<Vec<FbTable<'a>>, IoError> {
-        let Some(target) = self.follow_uoffset(slot)? else {
+        let Some((base, elem_slice)) = self.follow_vec_bytes(slot, 4, "table vec")? else {
             return Ok(Vec::new());
         };
-        let len = u32::from_le_bytes(read_array_at::<4>(
-            self.buf,
-            target,
-            "FlatBuffers table vec len out of bounds",
-        )?) as usize;
-        let elem_bytes = len
-            .checked_mul(4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec overflow".into()))?;
-        let base = target + 4;
-        let elem_slice = base
-            .checked_add(elem_bytes)
-            .and_then(|end| self.buf.get(base..end))
-            .ok_or_else(|| {
-                IoError::InvalidZone("FlatBuffers table vector offsets out of bounds".into())
-            })?;
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(elem_slice.len() / 4);
         for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
             let elem_pos = base + i * 4;
             let rel = u32::from_le_bytes(rel_bytes) as usize;
@@ -1657,6 +1623,23 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                 "invalid FlatGeobuf sequential feature length".into(),
                             ));
                         }
+                        let mut push_matching = |feat: ZoneFeature| -> Result<(), IoError> {
+                            let keep = match (*query_bbox, feat.geometry.bbox()) {
+                                (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            };
+                            if keep {
+                                *yielded += 1;
+                                if *max_features > 0 && *yielded > *max_features {
+                                    return Err(IoError::InvalidZone(format!(
+                                        "matching zones exceed max_features limit ({max_features})"
+                                    )));
+                                }
+                                batch.push(feat);
+                            }
+                            Ok(())
+                        };
                         if pos + 4 + flen > buf.len() {
                             if !advanced_any {
                                 let abs_end = *offset + 4 + (flen as u64);
@@ -1672,20 +1655,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                     self.id_field.as_deref(),
                                 )?;
                                 *offset = abs_end;
-                                let keep = match (*query_bbox, feat.geometry.bbox()) {
-                                    (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
-                                    (Some(_), None) => false,
-                                    (None, _) => true,
-                                };
-                                if keep {
-                                    *yielded += 1;
-                                    if *max_features > 0 && *yielded > *max_features {
-                                        return Err(IoError::InvalidZone(format!(
-                                            "matching zones exceed max_features limit ({max_features})"
-                                        )));
-                                    }
-                                    batch.push(feat);
-                                }
+                                push_matching(feat)?;
                                 advanced_any = true;
                             }
                             break;
@@ -1698,22 +1668,9 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         pos += 4 + flen;
                         *offset += 4 + (flen as u64);
                         advanced_any = true;
-                        let keep = match (*query_bbox, feat.geometry.bbox()) {
-                            (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
-                            (Some(_), None) => false,
-                            (None, _) => true,
-                        };
-                        if keep {
-                            *yielded += 1;
-                            if *max_features > 0 && *yielded > *max_features {
-                                return Err(IoError::InvalidZone(format!(
-                                    "matching zones exceed max_features limit ({max_features})"
-                                )));
-                            }
-                            batch.push(feat);
-                            if batch.len() >= LEAF_BATCH_TARGET_FEATURES {
-                                break;
-                            }
+                        push_matching(feat)?;
+                        if batch.len() >= LEAF_BATCH_TARGET_FEATURES {
+                            break;
                         }
                     }
                     if !advanced_any || (buf.len() as u64) < (end - *offset + pos as u64) {

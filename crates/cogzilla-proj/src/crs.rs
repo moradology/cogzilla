@@ -657,6 +657,30 @@ impl CrsModel {
                     Err(unsupported("scale factor must be finite and positive"))
                 }
             };
+            let req_finite = |v: Option<f64>, what: &str| {
+                require_finite(v.ok_or_else(|| missing(what))?, what)
+            };
+            let req_lat = |v: Option<f64>, open_poles: bool, what: &str| {
+                require_lat(v.ok_or_else(|| missing(what))?, open_poles, what)
+            };
+            let req_parallels = |open_poles: bool, name: &str| -> Result<(f64, f64), ProjError> {
+                let p1 = require_lat(
+                    gk.std_parallel_1.ok_or_else(|| missing("standard parallel"))?,
+                    open_poles,
+                    "standard parallel 1",
+                )?;
+                let p2 = require_lat(
+                    gk.std_parallel_2.unwrap_or(p1),
+                    open_poles,
+                    "standard parallel 2",
+                )?;
+                if (p1 + p2).abs() < 1e-9 {
+                    return Err(unsupported(&format!(
+                        "{name} standard parallels are symmetric across the equator"
+                    )));
+                }
+                Ok((p1, p2))
+            };
             let lon0 = gk.false_origin_long.or(gk.nat_origin_long).or(gk.center_long);
             let lat0 = gk.false_origin_lat.or(gk.nat_origin_lat).or(gk.center_lat);
             let fe = require_finite(
@@ -673,45 +697,21 @@ impl CrsModel {
                     .unwrap_or(0.0),
                 "false northing",
             )?;
+            let default_k0 = || require_scale(gk.scale_at_nat_origin.unwrap_or(1.0));
             return match ct {
                 // CT_TransverseMercator
                 1 => {
-                    let lon0 = require_finite(
-                        lon0.ok_or_else(|| missing("central meridian"))?,
-                        "central meridian",
-                    )?;
+                    let lon0 = req_finite(lon0, "central meridian")?;
                     let lat0 = require_lat(lat0.unwrap_or(0.0), false, "latitude of origin")?;
-                    let k0 = require_scale(gk.scale_at_nat_origin.unwrap_or(1.0))?;
-                    let mut tm = TransverseMercator::new(ellip, lon0, lat0, k0, fe, fn_m);
+                    let mut tm = TransverseMercator::new(ellip, lon0, lat0, default_k0()?, fe, fn_m);
                     tm.unit = unit;
                     Ok(Self::TransverseMercator(tm))
                 }
                 // CT_LambertConfConic_2SP
                 8 => {
-                    let p1 = require_lat(
-                        gk.std_parallel_1.ok_or_else(|| missing("standard parallel"))?,
-                        true,
-                        "standard parallel 1",
-                    )?;
-                    let p2 = require_lat(
-                        gk.std_parallel_2.unwrap_or(p1),
-                        true,
-                        "standard parallel 2",
-                    )?;
-                    if (p1 + p2).abs() < 1e-9 {
-                        return Err(unsupported(
-                            "LCC standard parallels are symmetric across the equator",
-                        ));
-                    }
-                    let lat0 = require_lat(
-                        lat0.ok_or_else(|| missing("latitude of origin"))?,
-                        true,
-                        "latitude of origin",
-                    )?;
-                    let lon0 = require_finite(
-                        lon0.ok_or_else(|| missing("central meridian"))?,
-                        "central meridian",
-                    )?;
+                    let (p1, p2) = req_parallels(true, "LCC")?;
+                    let lat0 = req_lat(lat0, true, "latitude of origin")?;
+                    let lon0 = req_finite(lon0, "central meridian")?;
                     let mut lcc =
                         LambertConformalConic::new_2sp(ellip, p1, p2, lat0, lon0, fe, fn_m);
                     lcc.unit = unit;
@@ -719,49 +719,21 @@ impl CrsModel {
                 }
                 // CT_LambertConfConic_1SP (CT_LambertConfConic_Helmert)
                 9 => {
-                    let lat0 = require_lat(
-                        lat0.ok_or_else(|| missing("latitude of origin"))?,
-                        true,
-                        "latitude of origin",
-                    )?;
+                    let lat0 = req_lat(lat0, true, "latitude of origin")?;
                     if lat0.abs() < 1e-9 {
                         return Err(unsupported("LCC 1SP latitude of origin cannot be zero"));
                     }
-                    let lon0 = require_finite(
-                        lon0.ok_or_else(|| missing("central meridian"))?,
-                        "central meridian",
-                    )?;
-                    let k0 = require_scale(gk.scale_at_nat_origin.unwrap_or(1.0))?;
-                    let mut lcc = LambertConformalConic::new_1sp(ellip, lat0, lon0, k0, fe, fn_m);
+                    let lon0 = req_finite(lon0, "central meridian")?;
+                    let mut lcc =
+                        LambertConformalConic::new_1sp(ellip, lat0, lon0, default_k0()?, fe, fn_m);
                     lcc.unit = unit;
                     Ok(Self::LambertConformalConic(lcc))
                 }
                 // CT_AlbersEqualArea
                 11 => {
-                    let p1 = require_lat(
-                        gk.std_parallel_1.ok_or_else(|| missing("standard parallel"))?,
-                        false,
-                        "standard parallel 1",
-                    )?;
-                    let p2 = require_lat(
-                        gk.std_parallel_2.unwrap_or(p1),
-                        false,
-                        "standard parallel 2",
-                    )?;
-                    if (p1 + p2).abs() < 1e-9 {
-                        return Err(unsupported(
-                            "Albers standard parallels are symmetric across the equator",
-                        ));
-                    }
-                    let lat0 = require_lat(
-                        lat0.ok_or_else(|| missing("latitude of origin"))?,
-                        false,
-                        "latitude of origin",
-                    )?;
-                    let lon0 = require_finite(
-                        lon0.ok_or_else(|| missing("central meridian"))?,
-                        "central meridian",
-                    )?;
+                    let (p1, p2) = req_parallels(false, "Albers")?;
+                    let lat0 = req_lat(lat0, false, "latitude of origin")?;
+                    let lon0 = req_finite(lon0, "central meridian")?;
                     let mut alb = AlbersEqualArea::new(ellip, p1, p2, lat0, lon0, fe, fn_m);
                     alb.unit = unit;
                     Ok(Self::Albers(alb))
@@ -770,21 +742,18 @@ impl CrsModel {
                 // the natural origin latitude and the central meridian as the
                 // "straight vertical pole longitude".
                 15 => {
-                    let lat_ts = require_lat(
-                        gk.nat_origin_lat
-                            .or(gk.std_parallel_1)
-                            .ok_or_else(|| missing("latitude of true scale"))?,
+                    let lat_ts = req_lat(
+                        gk.nat_origin_lat.or(gk.std_parallel_1),
                         false,
                         "latitude of true scale",
                     )?;
-                    let lon0 = require_finite(
+                    let lon0 = req_finite(
                         gk.straight_vert_pole_long
                             .or(gk.nat_origin_long)
-                            .or(gk.center_long)
-                            .ok_or_else(|| missing("central meridian"))?,
+                            .or(gk.center_long),
                         "central meridian",
                     )?;
-                    let k0 = require_scale(gk.scale_at_nat_origin.unwrap_or(1.0))?;
+                    let k0 = default_k0()?;
                     let mut ps = if lat_ts.abs() > 90.0 - 1e-9 {
                         PolarStereographic::new_pole_scale(ellip, lat_ts < 0.0, k0, lon0, fe, fn_m)
                     } else if (k0 - 1.0).abs() > 1e-12 {
@@ -799,17 +768,13 @@ impl CrsModel {
                 }
                 // CT_LambertAzimEqualArea
                 10 => {
-                    let lat0 = require_lat(
-                        gk.center_lat
-                            .or(gk.nat_origin_lat)
-                            .ok_or_else(|| missing("latitude of origin"))?,
+                    let lat0 = req_lat(
+                        gk.center_lat.or(gk.nat_origin_lat),
                         false,
                         "latitude of origin",
                     )?;
-                    let lon0 = require_finite(
-                        gk.center_long
-                            .or(gk.nat_origin_long)
-                            .ok_or_else(|| missing("central meridian"))?,
+                    let lon0 = req_finite(
+                        gk.center_long.or(gk.nat_origin_long),
                         "central meridian",
                     )?;
                     let mut p = LambertAzimuthalEqualArea::new(ellip, lat0, lon0, fe, fn_m);
@@ -818,10 +783,8 @@ impl CrsModel {
                 }
                 // CT_Sinusoidal
                 24 => {
-                    let lon0 = require_finite(
-                        gk.center_long
-                            .or(gk.nat_origin_long)
-                            .ok_or_else(|| missing("central meridian"))?,
+                    let lon0 = req_finite(
+                        gk.center_long.or(gk.nat_origin_long),
                         "central meridian",
                     )?;
                     let mut p = Sinusoidal::new(ellip, lon0, fe, fn_m);
@@ -831,16 +794,12 @@ impl CrsModel {
                 // CT_CylindricalEqualArea
                 28 => {
                     let lat_ts = require_lat(
-                        gk.std_parallel_1
-                            .or(gk.nat_origin_lat)
-                            .unwrap_or(0.0),
+                        gk.std_parallel_1.or(gk.nat_origin_lat).unwrap_or(0.0),
                         true,
                         "standard parallel",
                     )?;
                     let lon0 = require_finite(
-                        gk.nat_origin_long
-                            .or(gk.center_long)
-                            .unwrap_or(0.0),
+                        gk.nat_origin_long.or(gk.center_long).unwrap_or(0.0),
                         "central meridian",
                     )?;
                     let mut p = CylindricalEqualArea::new(ellip, lat_ts, lon0, fe, fn_m);
@@ -857,25 +816,16 @@ impl CrsModel {
                         let lat_ts = require_lat(lat_ts_raw, true, "standard parallel")?;
                         Mercator::new_2sp(ellip, lat_ts, lon0, fe, fn_m)
                     } else {
-                        let k0 = require_scale(gk.scale_at_nat_origin.unwrap_or(1.0))?;
-                        Mercator::new_1sp(ellip, lon0, k0, fe, fn_m)
+                        Mercator::new_1sp(ellip, lon0, default_k0()?, fe, fn_m)
                     };
                     p.unit = unit;
                     Ok(Self::Mercator(p))
                 }
                 // CT_ObliqueStereographic
                 16 => {
-                    let lat0 = require_lat(
-                        lat0.ok_or_else(|| missing("latitude of origin"))?,
-                        true,
-                        "latitude of origin",
-                    )?;
-                    let lon0 = require_finite(
-                        lon0.ok_or_else(|| missing("central meridian"))?,
-                        "central meridian",
-                    )?;
-                    let k0 = require_scale(gk.scale_at_nat_origin.unwrap_or(1.0))?;
-                    let mut p = ObliqueStereographic::new(ellip, lat0, lon0, k0, fe, fn_m);
+                    let lat0 = req_lat(lat0, true, "latitude of origin")?;
+                    let lon0 = req_finite(lon0, "central meridian")?;
+                    let mut p = ObliqueStereographic::new(ellip, lat0, lon0, default_k0()?, fe, fn_m);
                     p.unit = unit;
                     Ok(Self::ObliqueStereographic(p))
                 }
@@ -894,23 +844,16 @@ impl CrsModel {
                 }
                 // CT_ObliqueMercator (3 / 9812 Variant A, 9815 Variant B)
                 3 | 9812 | 9815 => {
-                    let lat0 = require_lat(
-                        gk.center_lat
-                            .or(gk.nat_origin_lat)
-                            .ok_or_else(|| missing("latitude of center"))?,
+                    let lat0 = req_lat(
+                        gk.center_lat.or(gk.nat_origin_lat),
                         true,
                         "latitude of center",
                     )?;
-                    let lonc = require_finite(
-                        gk.center_long
-                            .or(gk.nat_origin_long)
-                            .ok_or_else(|| missing("longitude of center"))?,
+                    let lonc = req_finite(
+                        gk.center_long.or(gk.nat_origin_long),
                         "longitude of center",
                     )?;
-                    let alpha = require_finite(
-                        gk.azimuth_angle.ok_or_else(|| missing("azimuth angle"))?,
-                        "azimuth angle",
-                    )?;
+                    let alpha = req_finite(gk.azimuth_angle, "azimuth angle")?;
                     let gamma = require_finite(
                         gk.rectified_grid_angle.unwrap_or(alpha),
                         "rectified grid angle",

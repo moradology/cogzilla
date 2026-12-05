@@ -95,6 +95,42 @@ fn wrap_dlon(dlon: f64) -> f64 {
     }
 }
 
+/// Ellipsoidal parallel scale factor `m(lat) = cos(lat) / sqrt(1 - e^2 sin^2(lat))`.
+#[inline(always)]
+fn conformal_m(e2: f64, lat: f64) -> f64 {
+    let (s, c) = lat.sin_cos();
+    c / (1.0 - e2 * s * s).sqrt()
+}
+
+/// Conformal colatitude parameter `t(lat) = tan(pi/4 - lat/2) / ((1 - e sin(lat)) / (1 + e sin(lat)))^(e/2)`.
+#[inline(always)]
+fn isometric_t(e: f64, lat: f64) -> f64 {
+    let es = e * lat.sin();
+    (std::f64::consts::FRAC_PI_4 - 0.5 * lat).tan() / ((1.0 - es) / (1.0 + es)).powf(0.5 * e)
+}
+
+/// Invert `isometric_t(e, lat) = t` for geodetic latitude `lat` (rad).
+#[inline(always)]
+fn lat_from_isometric_t(e: f64, t: f64) -> f64 {
+    let mut lat = std::f64::consts::FRAC_PI_2 - 2.0 * t.atan();
+    for _ in 0..7 {
+        let es = e * lat.sin();
+        lat = std::f64::consts::FRAC_PI_2
+            - 2.0 * (t * ((1.0 - es) / (1.0 + es)).powf(0.5 * e)).atan();
+    }
+    lat
+}
+
+/// Evaluate `angle + sum_{i=0..4} coeffs[i] * sin(2 * (i + 1) * angle)`.
+#[inline(always)]
+fn eval_sin2_series(angle: f64, coeffs: &[f64; 4]) -> f64 {
+    let mut acc = angle;
+    for (i, &c) in coeffs.iter().enumerate() {
+        acc += c * (2.0 * (i as f64 + 1.0) * angle).sin();
+    }
+    acc
+}
+
 /// Krüger 4th-order Transverse Mercator (exact to < 5 nm across UTM zones, matching PROJ).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransverseMercator {
@@ -238,11 +274,7 @@ impl TransverseMercator {
             eta_p -= b * c_xi * s_eta;
         }
         let chi = (xi_p.sin() / eta_p.cosh()).asin();
-        let mut lat = chi;
-        for (idx, &d) in self.delta.iter().enumerate() {
-            let j = (2 * (idx + 1)) as f64;
-            lat += d * (j * chi).sin();
-        }
+        let lat = eval_sin2_series(chi, &self.delta);
         let lon = self.lon0 + eta_p.sinh().atan2(xi_p.cos());
         (lon, lat)
     }
@@ -265,21 +297,6 @@ pub struct AlbersEqualArea {
 }
 
 impl AlbersEqualArea {
-    #[inline(always)]
-    fn q_fn(e: f64, e2: f64, sin_lat: f64) -> f64 {
-        if e < 1e-12 {
-            return 2.0 * sin_lat;
-        }
-        let es = e * sin_lat;
-        (1.0 - e2) * (sin_lat / (1.0 - es * es) - (1.0 / (2.0 * e)) * ((1.0 - es) / (1.0 + es)).ln())
-    }
-
-    #[inline(always)]
-    fn m_fn(e2: f64, lat: f64) -> f64 {
-        let (s, c) = lat.sin_cos();
-        c / (1.0 - e2 * s * s).sqrt()
-    }
-
     pub fn new(
         ellip: Ellipsoid,
         lat1_deg: f64,
@@ -294,11 +311,11 @@ impl AlbersEqualArea {
         let lat0 = lat0_deg.to_radians();
         let lon0 = lon0_deg.to_radians();
 
-        let m1 = Self::m_fn(ellip.e2, lat1);
-        let m2 = Self::m_fn(ellip.e2, lat2);
-        let q1 = Self::q_fn(ellip.e, ellip.e2, lat1.sin());
-        let q2 = Self::q_fn(ellip.e, ellip.e2, lat2.sin());
-        let q0 = Self::q_fn(ellip.e, ellip.e2, lat0.sin());
+        let m1 = conformal_m(ellip.e2, lat1);
+        let m2 = conformal_m(ellip.e2, lat2);
+        let q1 = authalic_q(ellip.e, ellip.e2, lat1.sin());
+        let q2 = authalic_q(ellip.e, ellip.e2, lat2.sin());
+        let q0 = authalic_q(ellip.e, ellip.e2, lat0.sin());
 
         let raw_n = if (lat1 - lat2).abs() < 1e-10 {
             lat1.sin()
@@ -330,7 +347,7 @@ impl AlbersEqualArea {
     /// domain.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
-        let q = Self::q_fn(self.e, self.e2, lat.sin());
+        let q = authalic_q(self.e, self.e2, lat.sin());
         let rho = self.a * (self.c - self.n * q).max(0.0).sqrt() / self.n;
         let theta = self.n * wrap_dlon(lon - self.lon0);
         let (st, ct) = theta.sin_cos();
@@ -357,23 +374,11 @@ impl AlbersEqualArea {
         }
         let lon = self.lon0 + dlon;
         let q = (self.c - (rho * self.n / self.a).powi(2)) / self.n;
-        let qp = Self::q_fn(self.e, self.e2, 1.0);
+        let qp = authalic_q(self.e, self.e2, 1.0);
         if !q.is_finite() || q.abs() > qp + 1e-12 {
             return (f64::NAN, f64::NAN);
         }
-        let mut lat = (q / qp).clamp(-1.0, 1.0).asin();
-        for _ in 0..6 {
-            let s = lat.sin();
-            let c = lat.cos();
-            if c.abs() < 1e-12 {
-                break;
-            }
-            let es = self.e * s;
-            let one_m_e2s2 = 1.0 - es * es;
-            let fq = Self::q_fn(self.e, self.e2, s) - q;
-            let dfq = (1.0 - self.e2) * 2.0 * c / (one_m_e2s2 * one_m_e2s2);
-            lat = (lat - fq / dfq).clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-        }
+        let lat = lat_from_authalic_q(self.e, self.e2, q, qp);
         (lon, lat)
     }
 }
@@ -394,20 +399,6 @@ pub struct LambertConformalConic {
 }
 
 impl LambertConformalConic {
-    #[inline(always)]
-    fn t_fn(e: f64, lat: f64) -> f64 {
-        let sin_lat = lat.sin();
-        let es = e * sin_lat;
-        (std::f64::consts::FRAC_PI_4 - 0.5 * lat).tan()
-            / ((1.0 - es) / (1.0 + es)).powf(0.5 * e)
-    }
-
-    #[inline(always)]
-    fn m_fn(e2: f64, lat: f64) -> f64 {
-        let (s, c) = lat.sin_cos();
-        c / (1.0 - e2 * s * s).sqrt()
-    }
-
     pub fn new_2sp(
         ellip: Ellipsoid,
         lat1_deg: f64,
@@ -422,11 +413,11 @@ impl LambertConformalConic {
         let lat0 = lat0_deg.to_radians();
         let lon0 = lon0_deg.to_radians();
 
-        let m1 = Self::m_fn(ellip.e2, lat1);
-        let m2 = Self::m_fn(ellip.e2, lat2);
-        let t1 = Self::t_fn(ellip.e, lat1);
-        let t2 = Self::t_fn(ellip.e, lat2);
-        let t0 = Self::t_fn(ellip.e, lat0);
+        let m1 = conformal_m(ellip.e2, lat1);
+        let m2 = conformal_m(ellip.e2, lat2);
+        let t1 = isometric_t(ellip.e, lat1);
+        let t2 = isometric_t(ellip.e, lat2);
+        let t0 = isometric_t(ellip.e, lat0);
 
         let n_raw = if (lat1 - lat2).abs() < 1e-10 {
             lat1.sin()
@@ -490,7 +481,7 @@ impl LambertConformalConic {
         {
             0.0
         } else {
-            let t = Self::t_fn(self.e, lat);
+            let t = isometric_t(self.e, lat);
             self.a * self.f_const * t.powf(self.n)
         };
         let theta = self.n * wrap_dlon(lon - self.lon0);
@@ -517,13 +508,7 @@ impl LambertConformalConic {
         }
         let lon = self.lon0 + dlon;
         let t = (rho / (self.a * self.f_const)).max(1e-15).powf(1.0 / self.n);
-        let mut lat = std::f64::consts::FRAC_PI_2 - 2.0 * t.atan();
-        for _ in 0..7 {
-            let es = self.e * lat.sin();
-            lat = std::f64::consts::FRAC_PI_2
-                - 2.0 * (t * ((1.0 - es) / (1.0 + es)).powf(0.5 * self.e)).atan();
-        }
-        (lon, lat)
+        (lon, lat_from_isometric_t(self.e, t))
     }
 }
 
@@ -551,11 +536,7 @@ impl PolarStereographic {
     ) -> Self {
         let south = lat_ts_deg < 0.0;
         let lat_ts = lat_ts_deg.abs().to_radians();
-        let sin_ts = lat_ts.sin();
-        let m_c = lat_ts.cos() / (1.0 - ellip.e2 * sin_ts * sin_ts).sqrt();
-        let t_c = (std::f64::consts::FRAC_PI_4 - 0.5 * lat_ts).tan()
-            / ((1.0 - ellip.e * sin_ts) / (1.0 + ellip.e * sin_ts)).powf(0.5 * ellip.e);
-        let scale_factor = ellip.a * m_c / t_c;
+        let scale_factor = ellip.a * conformal_m(ellip.e2, lat_ts) / isometric_t(ellip.e, lat_ts);
 
         Self {
             a: ellip.a,
@@ -606,10 +587,7 @@ impl PolarStereographic {
         if phi <= -std::f64::consts::FRAC_PI_2 + 1e-12 {
             return (f64::NAN, f64::NAN);
         }
-        let sin_p = phi.sin();
-        let t = (std::f64::consts::FRAC_PI_4 - 0.5 * phi).tan()
-            / ((1.0 - self.e * sin_p) / (1.0 + self.e * sin_p)).powf(0.5 * self.e);
-        let rho = self.scale_factor * t;
+        let rho = self.scale_factor * isometric_t(self.e, phi);
         let dlon = lon - self.lon0;
         let (s, c) = dlon.sin_cos();
         let x = self.false_easting + rho * s / self.unit;
@@ -625,13 +603,7 @@ impl PolarStereographic {
         let dx = (easting - self.false_easting) * self.unit;
         let dy = (northing - self.false_northing) * self.unit;
         let rho = (dx * dx + dy * dy).sqrt();
-        let t = rho / self.scale_factor;
-        let mut phi = std::f64::consts::FRAC_PI_2 - 2.0 * t.atan();
-        for _ in 0..7 {
-            let es = self.e * phi.sin();
-            phi = std::f64::consts::FRAC_PI_2
-                - 2.0 * (t * ((1.0 - es) / (1.0 + es)).powf(0.5 * self.e)).atan();
-        }
+        let phi = lat_from_isometric_t(self.e, rho / self.scale_factor);
         let lon = self.lon0 + if self.south { dx.atan2(dy) } else { dx.atan2(-dy) };
         let lat = if self.south { -phi } else { phi };
         (lon, lat)
@@ -662,7 +634,7 @@ fn lat_from_authalic_q(e: f64, e2: f64, q: f64, qp: f64) -> f64 {
         }
         let one_m = 1.0 - e2 * s * s;
         let step = (authalic_q(e, e2, s) - q) * one_m * one_m / ((1.0 - e2) * 2.0 * c);
-        lat -= step;
+        lat = (lat - step).clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
         if step.abs() < 1e-15 {
             break;
         }
@@ -879,10 +851,7 @@ impl Sinusoidal {
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let dlon = wrap_dlon(lon - self.lon0);
         let (s, c) = lat.sin_cos();
-        let mut mu = lat;
-        for (i, k) in self.to_mu.iter().enumerate() {
-            mu += k * (2.0 * (i as f64 + 1.0) * lat).sin();
-        }
+        let mu = eval_sin2_series(lat, &self.to_mu);
         let x = self.a * dlon * c / (1.0 - self.e2 * s * s).sqrt();
         let y = self.rect_a * mu;
         (
@@ -903,10 +872,7 @@ impl Sinusoidal {
         if mu.abs() > std::f64::consts::FRAC_PI_2 + 1e-12 {
             return (f64::NAN, f64::NAN);
         }
-        let mut lat = mu;
-        for (i, k) in self.from_mu.iter().enumerate() {
-            lat += k * (2.0 * (i as f64 + 1.0) * mu).sin();
-        }
+        let lat = eval_sin2_series(mu, &self.from_mu);
         let (s, c) = lat.sin_cos();
         if c.abs() < 1e-12 {
             // The Sinusoidal lobe has zero width at ±90°; any nonzero x lies outside Earth.
@@ -953,9 +919,7 @@ impl CylindricalEqualArea {
         false_easting: f64,
         false_northing: f64,
     ) -> Self {
-        let lat_ts = lat_ts_deg.to_radians();
-        let (sin_ts, cos_ts) = lat_ts.sin_cos();
-        let k0 = cos_ts / (1.0 - ellip.e2 * sin_ts * sin_ts).sqrt();
+        let k0 = conformal_m(ellip.e2, lat_ts_deg.to_radians());
         let qp = authalic_q(ellip.e, ellip.e2, 1.0);
         Self {
             a: ellip.a,
@@ -1056,6 +1020,17 @@ impl EqualEarth {
         }
     }
 
+    #[inline(always)]
+    fn poly(theta: f64) -> (f64, f64) {
+        let t2 = theta * theta;
+        let t6 = t2 * t2 * t2;
+        let t8 = t6 * t2;
+        (
+            theta * (Self::A1 + Self::A2 * t2 + Self::A3 * t6 + Self::A4 * t8),
+            Self::A1 + 3.0 * Self::A2 * t2 + 7.0 * Self::A3 * t6 + 9.0 * Self::A4 * t8,
+        )
+    }
+
     /// Forward Equal Earth projection: geodetic `(lon, lat)` in **radians** ->
     /// `(easting, northing)` in CRS linear units.
     ///
@@ -1065,12 +1040,9 @@ impl EqualEarth {
         let dlon = wrap_dlon(lon - self.lon0);
         let sin_b = (authalic_q(self.e, self.e2, lat.sin()) / self.qp).clamp(-1.0, 1.0);
         let theta = (Self::M * sin_b).asin();
-        let t2 = theta * theta;
-        let t6 = t2 * t2 * t2;
-        let t8 = t6 * t2;
-        let denom = Self::M * (Self::A1 + 3.0 * Self::A2 * t2 + 7.0 * Self::A3 * t6 + 9.0 * Self::A4 * t8);
-        let x = self.rq * dlon * theta.cos() / denom;
-        let y = self.rq * theta * (Self::A1 + Self::A2 * t2 + Self::A3 * t6 + Self::A4 * t8);
+        let (p, dp) = Self::poly(theta);
+        let x = self.rq * dlon * theta.cos() / (Self::M * dp);
+        let y = self.rq * p;
         (
             self.false_easting + x / self.unit,
             self.false_northing + y / self.unit,
@@ -1086,31 +1058,22 @@ impl EqualEarth {
         let y = (northing - self.false_northing) * self.unit / self.rq;
         // Maximum |y| at the poles (theta = asin(sqrt(3)/2) = pi/3).
         const THETA_MAX: f64 = std::f64::consts::FRAC_PI_3;
-        let tm2 = THETA_MAX * THETA_MAX;
-        let tm6 = tm2 * tm2 * tm2;
-        let y_max = THETA_MAX * (Self::A1 + Self::A2 * tm2 + Self::A3 * tm6 + Self::A4 * tm6 * tm2);
+        let (y_max, _) = Self::poly(THETA_MAX);
         if y.abs() > y_max * (1.0 + 1e-9) {
             return (f64::NAN, f64::NAN);
         }
         let y_clamped = y.clamp(-y_max, y_max);
         let mut theta = (y_clamped / Self::A1).clamp(-THETA_MAX, THETA_MAX);
         for _ in 0..10 {
-            let t2 = theta * theta;
-            let t6 = t2 * t2 * t2;
-            let t8 = t6 * t2;
-            let f = theta * (Self::A1 + Self::A2 * t2 + Self::A3 * t6 + Self::A4 * t8) - y_clamped;
-            let df = Self::A1 + 3.0 * Self::A2 * t2 + 7.0 * Self::A3 * t6 + 9.0 * Self::A4 * t8;
-            let dt = f / df;
+            let (p, dp) = Self::poly(theta);
+            let dt = (p - y_clamped) / dp;
             theta -= dt;
             if dt.abs() < 1e-13 {
                 break;
             }
         }
         theta = theta.clamp(-THETA_MAX, THETA_MAX);
-        let t2 = theta * theta;
-        let t6 = t2 * t2 * t2;
-        let t8 = t6 * t2;
-        let df = Self::A1 + 3.0 * Self::A2 * t2 + 7.0 * Self::A3 * t6 + 9.0 * Self::A4 * t8;
+        let (_, df) = Self::poly(theta);
         let dlon = x * (Self::M * df) / theta.cos();
         if dlon.abs() > std::f64::consts::PI + 1e-9 {
             return (f64::NAN, f64::NAN);
@@ -1336,18 +1299,14 @@ impl Equirectangular {
         false_northing: f64,
     ) -> Self {
         let lat_ts = lat_ts_deg.to_radians();
-        let (sin_ts, cos_ts) = lat_ts.sin_cos();
-        let r_parallel = ellip.a * cos_ts / (1.0 - ellip.e2 * sin_ts * sin_ts).sqrt();
+        let cos_ts = lat_ts.cos();
+        let r_parallel = ellip.a * conformal_m(ellip.e2, lat_ts);
         let lat0 = lat0_deg.to_radians();
         let (rect_a, to_mu, from_mu) = meridional_arc_series(ellip);
         let m0 = if ellip.e2 == 0.0 {
             ellip.a * lat0
         } else {
-            let mut mu0 = lat0;
-            for (i, k) in to_mu.iter().enumerate() {
-                mu0 += k * (2.0 * (i as f64 + 1.0) * lat0).sin();
-            }
-            rect_a * mu0
+            rect_a * eval_sin2_series(lat0, &to_mu)
         };
         Self {
             a: ellip.a,
@@ -1368,11 +1327,7 @@ impl Equirectangular {
 
     #[inline(always)]
     fn meridional_arc(&self, lat: f64) -> f64 {
-        let mut mu = lat;
-        for (i, k) in self.to_mu.iter().enumerate() {
-            mu += k * (2.0 * (i as f64 + 1.0) * lat).sin();
-        }
-        self.rect_a * mu
+        self.rect_a * eval_sin2_series(lat, &self.to_mu)
     }
 
     /// Forward Equirectangular easting from longitude `lon` in **radians** -> CRS linear units.
@@ -1422,11 +1377,7 @@ impl Equirectangular {
             if !mu.is_finite() || mu.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 {
                 return (f64::NAN, f64::NAN);
             }
-            let mut lat = mu;
-            for (i, k) in self.from_mu.iter().enumerate() {
-                lat += k * (2.0 * (i as f64 + 1.0) * mu).sin();
-            }
-            lat
+            eval_sin2_series(mu, &self.from_mu)
         };
         (
             self.lon0 + dlon,
@@ -1474,9 +1425,7 @@ impl Mercator {
         false_easting: f64,
         false_northing: f64,
     ) -> Self {
-        let lat_ts = lat_ts_deg.to_radians();
-        let sin_ts = lat_ts.sin();
-        let k = lat_ts.cos() / (1.0 - ellip.e2 * sin_ts * sin_ts).sqrt();
+        let k = conformal_m(ellip.e2, lat_ts_deg.to_radians());
         Self::new_1sp(ellip, lon0_deg, k, false_easting, false_northing)
     }
 

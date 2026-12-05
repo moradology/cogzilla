@@ -690,6 +690,14 @@ fn collect_missing_ifd_tag_ranges(
         }
         Ok(())
     };
+    let probe_bytes = |entry: &TagEntry, missing: &mut Vec<(u64, u64)>| {
+        if entry.count > 0
+            && let Err(TiffError::NeedRange { offset, end }) =
+                r.need(entry.value_offset, entry.count)
+        {
+            missing.push((offset, end));
+        }
+    };
 
     for entry in entries {
         if is_recognized_tag(entry.tag) {
@@ -772,12 +780,7 @@ fn collect_missing_ifd_tag_ranges(
                 {
                     return Err(TiffError::Corrupt("JPEGTables exceeds 64 KiB limit"));
                 }
-                if entry.count > 0
-                    && let Err(TiffError::NeedRange { offset, end }) =
-                        r.need(entry.value_offset, entry.count)
-                {
-                    missing.push((offset, end));
-                }
+                probe_bytes(entry, missing);
             }
             TAG_YCBCR_COEFFICIENTS if entry.ty == TYPE_RATIONAL && entry.count == 3 => {
                 probe_typed_array(entry, 8, 8, missing)?;
@@ -826,12 +829,7 @@ fn collect_missing_ifd_tag_ranges(
                 if entry.count > MAX_TAG_ARRAY_BYTES {
                     return Err(TiffError::Corrupt("GeoAsciiParamsTag exceeds max size"));
                 }
-                if entry.count > 0
-                    && let Err(TiffError::NeedRange { offset, end }) =
-                        r.need(entry.value_offset, entry.count)
-                {
-                    missing.push((offset, end));
-                }
+                probe_bytes(entry, missing);
             }
             TAG_GDAL_METADATA | TAG_GDAL_NODATA if is_first_image_ifd => {
                 if !matches!(entry.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
@@ -842,12 +840,7 @@ fn collect_missing_ifd_tag_ranges(
                 if entry.count > MAX_TAG_ARRAY_BYTES {
                     return Err(TiffError::Corrupt("ASCII tag exceeds max size"));
                 }
-                if entry.count > 0
-                    && let Err(TiffError::NeedRange { offset, end }) =
-                        r.need(entry.value_offset, entry.count)
-                {
-                    missing.push((offset, end));
-                }
+                probe_bytes(entry, missing);
             }
             _ => {}
         }
@@ -1406,119 +1399,102 @@ fn try_build_mask_ifd(
         });
     }
 
-    if raw.tile_width > 0 && raw.tile_height > 0 {
-        if let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) {
-            let ta = raw.width.div_ceil(raw.tile_width);
-            let td = raw.height.div_ceil(raw.tile_height);
-            let exp = (ta as usize).saturating_mul(td as usize);
-            if offs.len() < exp || cnts.len() < exp {
-                return Err(TiffError::Corrupt(
-                    "mask IFD tile offset/byte-count table shorter than tile grid",
-                ));
+    let (tile_width, tile_height, ta, td, is_stripped, offs, cnts, short_err) =
+        if raw.tile_width > 0 && raw.tile_height > 0 {
+            let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) else {
+                return Ok(None);
+            };
+            (
+                raw.tile_width,
+                raw.tile_height,
+                raw.width.div_ceil(raw.tile_width),
+                raw.height.div_ceil(raw.tile_height),
+                false,
+                offs,
+                cnts,
+                "mask IFD tile offset/byte-count table shorter than tile grid",
+            )
+        } else if let (Some(offs), Some(cnts)) = (raw.strip_offsets, raw.strip_byte_counts)
+            && raw.width > 0
+            && raw.height > 0
+        {
+            let rps = if raw.rows_per_strip == 0 {
+                raw.height
+            } else {
+                raw.rows_per_strip
             }
-            let offs: Box<[u64]> = if offs.len() > exp { offs[..exp].into() } else { offs };
-            let cnts: Box<[u32]> = if cnts.len() > exp { cnts[..exp].into() } else { cnts };
-            let bytes = offs
-                .len()
-                .saturating_mul(8)
-                .saturating_add(cnts.len().saturating_mul(4));
-            state.charge_meta_bytes(bytes)?;
-            return Ok(Some(MaskIfdMeta {
-                width: raw.width,
-                height: raw.height,
-                tile_width: raw.tile_width,
-                tile_height: raw.tile_height,
-                tiles_across: ta,
-                tiles_down: td,
-                bits_per_sample: mask_bps,
-                compression: raw.compression,
-                predictor: raw.predictor,
-                is_stripped: false,
-                layout: MaskBlockLayout {
-                    tile_width: raw.tile_width,
-                    tile_height: raw.tile_height,
-                    bits_per_sample: mask_bps,
-                    compression: raw.compression,
-                    predictor: raw.predictor,
-                },
-                tile_offsets: offs,
-                tile_byte_counts: cnts,
-            }));
-        }
-    } else if let (Some(offs), Some(cnts)) = (raw.strip_offsets, raw.strip_byte_counts) {
-        let rps = if raw.rows_per_strip == 0 {
-            raw.height
+            .clamp(1, raw.height.max(1));
+            (
+                raw.width,
+                rps,
+                1,
+                raw.height.div_ceil(rps),
+                true,
+                offs,
+                cnts,
+                "mask IFD strip offset/byte-count table shorter than strip count",
+            )
         } else {
-            raw.rows_per_strip
-        }
-        .clamp(1, raw.height.max(1));
-        if raw.width > 0 && raw.height > 0 {
-            let td = raw.height.div_ceil(rps);
-            let exp = td as usize;
-            if offs.len() < exp || cnts.len() < exp {
-                return Err(TiffError::Corrupt(
-                    "mask IFD strip offset/byte-count table shorter than strip count",
-                ));
-            }
-            let offs: Box<[u64]> = if offs.len() > exp { offs[..exp].into() } else { offs };
-            let cnts: Box<[u32]> = if cnts.len() > exp { cnts[..exp].into() } else { cnts };
-            let bytes = offs
-                .len()
-                .saturating_mul(8)
-                .saturating_add(cnts.len().saturating_mul(4));
-            state.charge_meta_bytes(bytes)?;
-            return Ok(Some(MaskIfdMeta {
-                width: raw.width,
-                height: raw.height,
-                tile_width: raw.width,
-                tile_height: rps,
-                tiles_across: 1,
-                tiles_down: td,
-                bits_per_sample: mask_bps,
-                compression: raw.compression,
-                predictor: raw.predictor,
-                is_stripped: true,
-                layout: MaskBlockLayout {
-                    tile_width: raw.width,
-                    tile_height: rps,
-                    bits_per_sample: mask_bps,
-                    compression: raw.compression,
-                    predictor: raw.predictor,
-                },
-                tile_offsets: offs,
-                tile_byte_counts: cnts,
-            }));
-        }
+            return Ok(None);
+        };
+
+    let exp = (ta as usize).saturating_mul(td as usize);
+    if offs.len() < exp || cnts.len() < exp {
+        return Err(TiffError::Corrupt(short_err));
     }
-    Ok(None)
+    let offs: Box<[u64]> = if offs.len() > exp { offs[..exp].into() } else { offs };
+    let cnts: Box<[u32]> = if cnts.len() > exp { cnts[..exp].into() } else { cnts };
+    let bytes = offs
+        .len()
+        .saturating_mul(8)
+        .saturating_add(cnts.len().saturating_mul(4));
+    state.charge_meta_bytes(bytes)?;
+    Ok(Some(MaskIfdMeta {
+        width: raw.width,
+        height: raw.height,
+        tile_width,
+        tile_height,
+        tiles_across: ta,
+        tiles_down: td,
+        bits_per_sample: mask_bps,
+        compression: raw.compression,
+        predictor: raw.predictor,
+        is_stripped,
+        layout: MaskBlockLayout {
+            tile_width,
+            tile_height,
+            bits_per_sample: mask_bps,
+            compression: raw.compression,
+            predictor: raw.predictor,
+        },
+        tile_offsets: offs,
+        tile_byte_counts: cnts,
+    }))
 }
 
 fn resolve_sample_type(
     bits_per_sample: Option<&[u16]>,
     sample_format: Option<&[u16]>,
 ) -> Result<SampleType, TiffError> {
-    let bps = match bits_per_sample {
+    let uniform = |slice: Option<&[u16]>, default: u16, msg: &'static str| match slice {
         Some(v) if !v.is_empty() => {
             if v.iter().any(|&x| x != v[0]) {
-                return Err(TiffError::Corrupt(
-                    "heterogeneous BitsPerSample across bands is not supported",
-                ));
+                return Err(TiffError::Corrupt(msg));
             }
-            v[0]
+            Ok(v[0])
         }
-        _ => 0,
+        _ => Ok(default),
     };
-    let fmt = match sample_format {
-        Some(v) if !v.is_empty() => {
-            if v.iter().any(|&x| x != v[0]) {
-                return Err(TiffError::Corrupt(
-                    "heterogeneous SampleFormat across bands is not supported",
-                ));
-            }
-            v[0]
-        }
-        _ => 1,
-    };
+    let bps = uniform(
+        bits_per_sample,
+        0,
+        "heterogeneous BitsPerSample across bands is not supported",
+    )?;
+    let fmt = uniform(
+        sample_format,
+        1,
+        "heterogeneous SampleFormat across bands is not supported",
+    )?;
     match (fmt, bps) {
         (1, 1) => Ok(SampleType::Uint1),
         (1, 4) => Ok(SampleType::Uint4),
