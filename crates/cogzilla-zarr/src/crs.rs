@@ -23,6 +23,7 @@ use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
     KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, Mollweide,
+    parse_linear_unit_metres,
     PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
     validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
     validate_wkt_against_model_with_ellipsoid,
@@ -284,7 +285,7 @@ fn finalize_epsg_crs(
     if let Some(target_unit) = explicit_linear_unit {
         let current_unit = crs.model.linear_unit_metres();
         if (target_unit - current_unit).abs() / current_unit.max(target_unit) > 1e-6 {
-            crs.model = rescale_model_to_unit(crs.model.clone(), target_unit);
+            crs.model = crs.model.clone().with_linear_unit(target_unit);
         }
     }
     Ok(())
@@ -804,25 +805,6 @@ fn resolve_crs_in_scope<'a>(
     })
 }
 
-fn parse_linear_unit_metres(raw: &str) -> Option<f64> {
-    let norm = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
-    let norm: String = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-    match norm.as_str() {
-        "m" | "meter" | "meters" | "metre" | "metres" => Some(1.0),
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => Some(1000.0),
-        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(0.01),
-        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(0.001),
-        "dm" | "decimeter" | "decimeters" | "decimetre" | "decimetres" => Some(0.1),
-        "ft" | "foot" | "feet" | "international foot" | "international feet"
-        | "foot international" => Some(0.3048),
-        "ftus" | "us survey foot" | "us survey feet" | "survey foot" | "survey feet"
-        | "foot us" | "us foot" | "us feet" | "us ft" | "ft us" => Some(1200.0 / 3937.0),
-        "mi" | "mile" | "miles" | "statute mile" | "international mile" => Some(1609.344),
-        "yd" | "yard" | "yards" | "international yard" => Some(0.9144),
-        _ => None,
-    }
-}
-
 fn resolve_projected_linear_unit(
     crs_label: &str,
     x_units: Option<&str>,
@@ -858,104 +840,6 @@ fn resolve_projected_linear_unit(
         return Ok(Some(u));
     }
     parse(gm_units)
-}
-
-fn rescale_model_to_unit(model: CrsModel, new_unit: f64) -> CrsModel {
-    let scale_fe_fn = |fe: &mut f64, fn_: &mut f64, old_unit: &mut f64| {
-        let ratio = *old_unit / new_unit;
-        *fe *= ratio;
-        *fn_ *= ratio;
-        *old_unit = new_unit;
-    };
-    match model {
-        CrsModel::Epsg3857 => {
-            if (new_unit - 1.0).abs() < 1e-9 {
-                CrsModel::Epsg3857
-            } else {
-                let mut m = Mercator::new_1sp(Ellipsoid::sphere(6_378_137.0), 0.0, 1.0, 0.0, 0.0);
-                m.unit = new_unit;
-                CrsModel::Mercator(m)
-            }
-        }
-        CrsModel::WorldMercator => {
-            if (new_unit - 1.0).abs() < 1e-9 {
-                CrsModel::WorldMercator
-            } else {
-                let mut m = Mercator::new_1sp(Ellipsoid::WGS84, 0.0, 1.0, 0.0, 0.0);
-                m.unit = new_unit;
-                CrsModel::Mercator(m)
-            }
-        }
-        CrsModel::Geographic | CrsModel::RotatedPole(_) => model,
-        CrsModel::TransverseMercator(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::TransverseMercator(p)
-        }
-        CrsModel::Albers(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Albers(p)
-        }
-        CrsModel::LambertConformalConic(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::LambertConformalConic(p)
-        }
-        CrsModel::PolarStereographic(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::PolarStereographic(p)
-        }
-        CrsModel::Laea(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Laea(p)
-        }
-        CrsModel::Sinusoidal(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Sinusoidal(p)
-        }
-        CrsModel::CylindricalEqualArea(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::CylindricalEqualArea(p)
-        }
-        CrsModel::EqualEarth(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::EqualEarth(p)
-        }
-        CrsModel::Mollweide(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Mollweide(p)
-        }
-        CrsModel::Equirectangular(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Equirectangular(p)
-        }
-        CrsModel::Mercator(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Mercator(p)
-        }
-        CrsModel::ObliqueStereographic(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::ObliqueStereographic(p)
-        }
-        CrsModel::SwissObliqueMercator(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::SwissObliqueMercator(p)
-        }
-        CrsModel::Geostationary(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Geostationary(p)
-        }
-        CrsModel::HotineObliqueMercator(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::HotineObliqueMercator(p)
-        }
-        CrsModel::Krovak(mut p) => {
-            scale_fe_fn(&mut p.false_easting, &mut p.false_northing, &mut p.unit);
-            CrsModel::Krovak(p)
-        }
-        CrsModel::DatumShifted { inner, helmert } => CrsModel::DatumShifted {
-            inner: Box::new(rescale_model_to_unit(*inner, new_unit)),
-            helmert,
-        },
-    }
 }
 
 fn check_cf_prime_meridian(
