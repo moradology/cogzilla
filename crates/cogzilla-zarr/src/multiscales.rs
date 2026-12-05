@@ -445,51 +445,22 @@ fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryStore;
+    use crate::fixture::ZarrFixtureBuilder;
 
     #[tokio::test]
     async fn discovers_geozarr_layout_and_selects_by_ground_resolution() {
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {
-                "multiscales": {
-                    "layout": [
-                        {"asset": "0"},
-                        {"asset": "1"},
-                        {"asset": "2"}
-                    ]
-                }
-            },
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "0": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "0/band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [512, 512],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [256, 256]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
-                    },
-                    "1": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "1/band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [256, 256],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [256, 256]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
-                    },
-                    "2": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "2/band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [128, 128],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [128, 128]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
-                    }
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(serde_json::json!({
+                "multiscales": {"layout": [{"asset": "0"}, {"asset": "1"}, {"asset": "2"}]}
+            }))
+            .group("0", serde_json::json!({}))
+            .array_meta("0/band", &[512, 512], &[256, 256], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .group("1", serde_json::json!({}))
+            .array_meta("1/band", &[256, 256], &[256, 256], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .group("2", serde_json::json!({}))
+            .array_meta("2/band", &[128, 128], &[128, 128], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         let pyr = MultiscalePyramid::discover(&h, &g, None).unwrap().unwrap();
@@ -545,46 +516,24 @@ mod tests {
 
     #[tokio::test]
     async fn discovers_ome_zarr_sorts_finest_first_and_honors_requested_variable() {
-        let mut store = MemoryStore::new();
-        let make_arr = |h: u64, w: u64| {
-            serde_json::json!({
-                "zarr_format": 3, "node_type": "array", "shape": [h, w],
-                "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
-            })
-        };
         // Intentionally list coarsest level first, and include a missing level + multi-variable groups
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "pyr": {
-                        "zarr_format": 3,
-                        "node_type": "group",
-                        "attributes": {
-                            "multiscales": [{
-                                "datasets": [
-                                    {"path": "coarse"},
-                                    {"path": "missing_level"},
-                                    {"path": "fine"}
-                                ]
-                            }]
-                        }
-                    },
-                    "pyr/coarse": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "pyr/coarse/red": make_arr(100, 50),
-                    "pyr/coarse/nir": make_arr(100, 50),
-                    "pyr/fine": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "pyr/fine/red": make_arr(200, 200),
-                    "pyr/fine/nir": make_arr(200, 200),
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group(
+                "pyr",
+                serde_json::json!({
+                    "multiscales": [{
+                        "datasets": [{"path": "coarse"}, {"path": "missing_level"}, {"path": "fine"}]
+                    }]
+                }),
+            )
+            .group("pyr/coarse", serde_json::json!({}))
+            .array_meta("pyr/coarse/red", &[100, 50], &[100, 50], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("pyr/coarse/nir", &[100, 50], &[100, 50], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .group("pyr/fine", serde_json::json!({}))
+            .array_meta("pyr/fine/red", &[200, 200], &[200, 200], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("pyr/fine/nir", &[200, 200], &[200, 200], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(Some("pyr")).unwrap();
 
@@ -612,33 +561,13 @@ mod tests {
 
     #[tokio::test]
     async fn discover_returns_none_when_no_multiscales_or_fewer_than_two_levels() {
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "plain": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "single": {
-                        "zarr_format": 3,
-                        "node_type": "group",
-                        "attributes": {
-                            "multiscales": {"layout": [{"asset": "0"}]}
-                        }
-                    },
-                    "single/0": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "single/0/b": {
-                        "zarr_format": 3, "node_type": "array", "shape": [64, 64],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
-                    }
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group("plain", serde_json::json!({}))
+            .group("single", serde_json::json!({"multiscales": {"layout": [{"asset": "0"}]}}))
+            .group("single/0", serde_json::json!({}))
+            .array_meta("single/0/b", &[64, 64], &[64, 64], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
 
         assert!(
@@ -687,51 +616,23 @@ mod tests {
     #[tokio::test]
     async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
         // Exact reproducer from #1881: OME-NGFF 0.4 / Zarr v2 with direct 0 (4x4) and 1 (2x2) arrays.
-        let mut store = MemoryStore::new();
-        store.insert(".zgroup", br#"{"zarr_format": 2}"#.to_vec());
-        let root_attrs = serde_json::json!({
-            "multiscales": [{
-                "version": "0.4",
-                "axes": [
-                    {"name": "y", "type": "space"},
-                    {"name": "x", "type": "space"}
-                ],
-                "datasets": [
-                    {
-                        "path": "0",
-                        "coordinateTransformations": [
-                            {"type": "scale", "scale": [1, 1]}
-                        ]
-                    },
-                    {
-                        "path": "1",
-                        "coordinateTransformations": [
+        let store = ZarrFixtureBuilder::v2()
+            .group_attrs(serde_json::json!({
+                "multiscales": [{
+                    "version": "0.4",
+                    "axes": [{"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
+                    "datasets": [
+                        {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
+                        {"path": "1", "coordinateTransformations": [
                             {"type": "scale", "scale": [2, 2]},
                             {"type": "translation", "translation": [0.5, 0.5]}
-                        ]
-                    }
-                ]
-            }]
-        });
-        store.insert(".zattrs", serde_json::to_vec(&root_attrs).unwrap());
-
-        let v2_arr = |h: u64, w: u64| {
-            serde_json::json!({
-                "zarr_format": 2,
-                "shape": [h, w],
-                "chunks": [h, w],
-                "dtype": "<u2",
-                "compressor": null,
-                "fill_value": 0,
-                "order": "C",
-                "filters": null
-            })
-        };
-        let dim_attrs = br#"{"_ARRAY_DIMENSIONS": ["y", "x"]}"#.to_vec();
-        store.insert("0/.zarray", serde_json::to_vec(&v2_arr(4, 4)).unwrap());
-        store.insert("0/.zattrs", dim_attrs.clone());
-        store.insert("1/.zarray", serde_json::to_vec(&v2_arr(2, 2)).unwrap());
-        store.insert("1/.zattrs", dim_attrs);
+                        ]}
+                    ]
+                }]
+            }))
+            .array_meta("0", &[4, 4], &[4, 4], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .array_meta("1", &[2, 2], &[2, 2], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
@@ -781,60 +682,22 @@ mod tests {
     async fn discovers_ome_ngff_05_v3_direct_arrays_and_transforms() {
         // Exact reproducer from #1881: OME-NGFF 0.5 / Zarr v3 with `attributes.ome.multiscales`
         // and direct 0 (4x4) and 1 (2x2) arrays.
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {
+        let store = ZarrFixtureBuilder::v3()
+            .group_attrs(serde_json::json!({
                 "ome": {
                     "version": "0.5",
                     "multiscales": [{
-                        "axes": [
-                            {"name": "y", "type": "space"},
-                            {"name": "x", "type": "space"}
-                        ],
+                        "axes": [{"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
                         "datasets": [
-                            {
-                                "path": "0",
-                                "coordinateTransformations": [
-                                    {"type": "scale", "scale": [1, 1]}
-                                ]
-                            },
-                            {
-                                "path": "1",
-                                "coordinateTransformations": [
-                                    {"type": "scale", "scale": [2, 2]}
-                                ]
-                            }
+                            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
+                            {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [2, 2]}]}
                         ]
                     }]
                 }
-            }
-        });
-        let v3_arr = |h: u64, w: u64| {
-            serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [h, w],
-                "data_type": "uint16",
-                "dimension_names": ["y", "x"],
-                "chunk_grid": {
-                    "name": "regular",
-                    "configuration": {"chunk_shape": [h, w]}
-                },
-                "chunk_key_encoding": {
-                    "name": "default",
-                    "configuration": {"separator": "/"}
-                },
-                "codecs": [
-                    {"name": "bytes", "configuration": {"endian": "little"}}
-                ],
-                "fill_value": 0
-            })
-        };
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-        store.insert("0/zarr.json", serde_json::to_vec(&v3_arr(4, 4)).unwrap());
-        store.insert("1/zarr.json", serde_json::to_vec(&v3_arr(2, 2)).unwrap());
+            }))
+            .array_meta("0", &[4, 4], &[4, 4], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .array_meta("1", &[2, 2], &[2, 2], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
@@ -878,51 +741,25 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_wrong_rank_and_negative_scales_and_composes_multiscale_transforms() {
-        let v3_arr = |h: u64, w: u64| {
-            serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [h, w],
-                "data_type": "uint16",
-                "dimension_names": ["y", "x"],
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "fill_value": 0
-            })
-        };
-
         // 1. Wrong-rank ([8, 8, 99] on 2D) and negative ([-8, -8]) scales must be ignored so
         //    downsample_factor falls back cleanly to shape ratio (4/2 = 2.0, 4/1 = 4.0).
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {
+        let store = ZarrFixtureBuilder::v3()
+            .group_attrs(serde_json::json!({
                 "ome": {
                     "version": "0.5",
                     "multiscales": [{
                         "datasets": [
-                            {
-                                "path": "0",
-                                "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]
-                            },
-                            {
-                                "path": "1",
-                                "coordinateTransformations": [{"type": "scale", "scale": [8, 8, 99]}]
-                            },
-                            {
-                                "path": "2",
-                                "coordinateTransformations": [{"type": "scale", "scale": [-8, -8]}]
-                            }
+                            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
+                            {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [8, 8, 99]}]},
+                            {"path": "2", "coordinateTransformations": [{"type": "scale", "scale": [-8, -8]}]}
                         ]
                     }]
                 }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-        store.insert("0/zarr.json", serde_json::to_vec(&v3_arr(4, 4)).unwrap());
-        store.insert("1/zarr.json", serde_json::to_vec(&v3_arr(2, 2)).unwrap());
-        store.insert("2/zarr.json", serde_json::to_vec(&v3_arr(1, 1)).unwrap());
+            }))
+            .array_meta("0", &[4, 4], &[4, 4], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .array_meta("1", &[2, 2], &[2, 2], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .array_meta("2", &[1, 1], &[1, 1], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .build_memory();
 
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
@@ -936,11 +773,8 @@ mod tests {
         assert_eq!(pyr.levels[2].downsample_factor, 4.0);
 
         // 2. Top-level multiscale coordinateTransformations compose after dataset transforms.
-        let mut comp_store = MemoryStore::new();
-        let comp_root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {
+        let comp_store = ZarrFixtureBuilder::v3()
+            .group_attrs(serde_json::json!({
                 "ome": {
                     "version": "0.5",
                     "multiscales": [{
@@ -949,25 +783,18 @@ mod tests {
                             {"type": "translation", "translation": [5, 5]}
                         ],
                         "datasets": [
-                            {
-                                "path": "0",
-                                "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]
-                            },
-                            {
-                                "path": "1",
-                                "coordinateTransformations": [
-                                    {"type": "scale", "scale": [2, 2]},
-                                    {"type": "translation", "translation": [1, 1]}
-                                ]
-                            }
+                            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
+                            {"path": "1", "coordinateTransformations": [
+                                {"type": "scale", "scale": [2, 2]},
+                                {"type": "translation", "translation": [1, 1]}
+                            ]}
                         ]
                     }]
                 }
-            }
-        });
-        comp_store.insert("zarr.json", serde_json::to_vec(&comp_root).unwrap());
-        comp_store.insert("0/zarr.json", serde_json::to_vec(&v3_arr(4, 4)).unwrap());
-        comp_store.insert("1/zarr.json", serde_json::to_vec(&v3_arr(2, 2)).unwrap());
+            }))
+            .array_meta("0", &[4, 4], &[4, 4], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .array_meta("1", &[2, 2], &[2, 2], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+            .build_memory();
 
         let ch = ZarrHierarchy::open(&comp_store).await.unwrap();
         let cg = ch.group(None).unwrap();
