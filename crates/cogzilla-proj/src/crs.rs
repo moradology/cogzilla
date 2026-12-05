@@ -18,33 +18,7 @@ use crate::zoom::{
     CELL0_CRS84, CELL0_MERC, MAX_Z_CRS84, MAX_Z_MERC, warped_diagonal_res, zoom_range_from_res,
 };
 
-/// High-level cause classification for [`ProjError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller CRS string or projection parameter.
-    InvalidInput,
-    /// Requested EPSG entry or resource does not exist.
-    NotFound,
-    /// Coordinate or zoom level falls outside the valid projection domain.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// Coordinate reference system or projection method is not supported.
-    Unsupported,
-    /// Request or operation exceeded a configured limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Input metadata is structurally corrupt or truncated.
-    Corrupt,
-    /// Underlying I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

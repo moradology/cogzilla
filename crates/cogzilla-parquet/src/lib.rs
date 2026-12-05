@@ -83,33 +83,7 @@ pub use metadata::{
     parse_footer_from_tail,
 };
 
-/// High-level cause classification for [`ParquetError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input.
-    InvalidInput,
-    /// Requested Parquet column or entry does not exist.
-    NotFound,
-    /// Coordinate or index falls outside the valid range.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// Parquet encoding, compression codec, or logical type is not supported.
-    Unsupported,
-    /// Payload or metadata exceeded a configured size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Parquet header, footer, Thrift metadata, or page payload is structurally corrupt or truncated.
-    Corrupt,
-    /// Underlying I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

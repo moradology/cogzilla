@@ -90,33 +90,7 @@ pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::PmTilesBuilder;
 
-/// High-level cause classification for [`PmTilesError`] and [`LookupError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input.
-    InvalidInput,
-    /// Requested object or entry does not exist.
-    NotFound,
-    /// Tile coordinate or zoom level falls outside the PMTiles v3 range.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// Archive version or compression algorithm is not supported.
-    Unsupported,
-    /// Payload or directory exceeded a configured size cap.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Archive header, directory, metadata, or compressed stream is structurally corrupt or truncated.
-    Corrupt,
-    /// Underlying range-read or I/O callback failed.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]
