@@ -92,6 +92,78 @@ pub(crate) fn finalize_stats(any_valid: bool, any_nodata: bool, min: f32, max: f
     }
 }
 
+/// Per-band running min/max/validity accumulator replacing 4 parallel `Vec`s in tile loops.
+#[derive(Clone, Copy)]
+pub(super) struct BandStatAcc<T> {
+    pub any_valid: bool,
+    pub any_nodata: bool,
+    pub min: T,
+    pub max: T,
+}
+
+impl BandStatAcc<f32> {
+    pub(super) const EMPTY: Self = Self {
+        any_valid: false,
+        any_nodata: false,
+        min: f32::INFINITY,
+        max: f32::NEG_INFINITY,
+    };
+
+    #[inline(always)]
+    pub(super) fn record(&mut self, v: f32, is_nd: bool) {
+        if is_nd {
+            self.any_nodata = true;
+        } else {
+            self.any_valid = true;
+            if v < self.min {
+                self.min = v;
+            }
+            if v > self.max {
+                self.max = v;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn finalize(self) -> BlockStats {
+        finalize_stats(self.any_valid, self.any_nodata, self.min, self.max)
+    }
+}
+
+impl BandStatAcc<f64> {
+    pub(super) const EMPTY: Self = Self {
+        any_valid: false,
+        any_nodata: false,
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+    };
+
+    #[inline(always)]
+    pub(super) fn record(&mut self, v: f64, is_nd: bool) {
+        if is_nd {
+            self.any_nodata = true;
+        } else {
+            self.any_valid = true;
+            if v < self.min {
+                self.min = v;
+            }
+            if v > self.max {
+                self.max = v;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn finalize(self) -> BlockStats {
+        finalize_stats(
+            self.any_valid,
+            self.any_nodata,
+            clamp_f64_stat(self.min),
+            clamp_f64_stat(self.max),
+        )
+    }
+}
+
 #[inline(always)]
 pub(super) fn check_val(v: f32, finite_nodata: Option<f32>) -> (f32, bool) {
     if v.is_nan() {
