@@ -17,6 +17,7 @@ pub(super) enum AssetSchema {
     StructHrefs(Vec<(String, usize)>),
     JsonString(usize),
     DirectHref(usize),
+    None,
 }
 
 pub(super) fn parse_bbox4_ordered(v: &Value) -> Option<[f64; 4]> {
@@ -353,6 +354,7 @@ pub(super) fn extract_row_assets(
             }
             Ok(out)
         }
+        AssetSchema::None => Ok(vec![BTreeMap::new(); n_rows]),
     }
 }
 #[cfg(test)]
