@@ -64,7 +64,7 @@ pub use self::tms_ops::{
     grid_extent_wgs84_mercator, mosaic_item_assets_to_catalog_scene, pad_degenerate_wgs84_bbox,
     parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs,
     resolve_item_bbox_placed, resolve_part_bboxes, rings_on_grid, tile_polygon_wgs84,
-    tms_tile_limits, tms_tile_polygon_wgs84, tms_tilejson_extent, validate_renderer_assets,
+    tms_tile_polygon_wgs84, tms_tilejson_extent, validate_renderer_assets,
     wants_planes_mosaic,
 };
 #[cfg(feature = "native-io")]

@@ -3,11 +3,14 @@
 
 use serde_json::{Value, json};
 
+use crate::api::ogc_docs::{
+    OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
+};
 use crate::api::parsing::QueryParseError;
 use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
 use super::search_meta::{
-    PgStacWmtsRenderSpec, bounding_box, encoded_query, info_links, is_doc_negotiation_param,
-    quote_plus, render_wmts_xml, search_json, unknown_asset_message,
+    PgStacWmtsRenderSpec, encoded_query, info_links, is_doc_negotiation_param, quote_plus,
+    render_wmts_xml, search_json, unknown_asset_message,
 };
 use cogzilla_pgstac::{MosaicItem, PgStac, PgStacError, SearchRecord};
 
@@ -139,6 +142,46 @@ pub fn build_wmts_xml(
     ))
 }
 
+fn build_pgstac_tileset_entry(
+    host: &str,
+    base: &str,
+    tms: &str,
+    crs_uri: &str,
+    bounds: [f64; 4],
+    qs: &str,
+    limits: Option<Vec<Value>>,
+) -> Value {
+    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
+    let is_detail = limits.is_some();
+    let self_href = format!("{host}{base}/tiles/{tms}");
+    let tile_href = with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D"));
+    let tile_link = if is_detail {
+        json!({ "href": tile_href, "rel": "tile", "templated": true, "title": "Templated link for retrieving Raster tiles" })
+    } else {
+        json!({ "href": tile_href, "rel": "tile", "title": "Templated link for retrieving Raster tiles" })
+    };
+    let mut links = vec![
+        json!({ "href": if is_detail { self_href } else { with_qs(self_href) }, "rel": "self", "type": "application/json", "title": format!("Tileset tiled using {tms} TileMatrixSet") }),
+        tile_link,
+        json!({ "href": format!("{host}/tileMatrixSets/{tms}"), "rel": TILING_SCHEME_REL, "type": "application/json", "title": format!("Definition of '{tms}' tileMatrixSet") }),
+    ];
+    if is_detail {
+        links.push(json!({ "href": with_qs(format!("{host}{base}/{tms}/map.html")), "rel": "data", "type": "text/html", "title": format!("Map viewer for '{tms}' tileMatrixSet") }));
+    }
+    build_ogc_tileset_doc(OgcTilesetSpec {
+        title: format!("tileset tiled using {tms} TileMatrixSet"),
+        crs: crs_uri,
+        bounds,
+        bbox_crs: "http://www.opengis.net/def/crs/EPSG/0/4326",
+        id: None,
+        tile_matrix_set_id: None,
+        tile_matrix_set_uri: None,
+        access_constraints: Some("unclassified"),
+        limits,
+        links,
+    })
+}
+
 /// Build the JSON body for `GET {base}/tiles/{tms}`.
 pub fn build_tileset_doc(
     host: &str,
@@ -150,21 +193,7 @@ pub fn build_tileset_doc(
     pairs: &[(String, String)],
 ) -> Value {
     let qs = encoded_query(pairs);
-    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
-    json!({
-        "title": format!("tileset tiled using {tms} TileMatrixSet"),
-        "dataType": "map",
-        "crs": crs_uri,
-        "links": [
-            { "href": format!("{host}{base}/tiles/{tms}"), "rel": "self", "type": "application/json", "title": format!("Tileset tiled using {tms} TileMatrixSet") },
-            { "href": with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D")), "rel": "tile", "templated": true, "title": "Templated link for retrieving Raster tiles" },
-            { "href": format!("{host}/tileMatrixSets/{tms}"), "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": format!("Definition of '{tms}' tileMatrixSet") },
-            { "href": with_qs(format!("{host}{base}/{tms}/map.html")), "rel": "data", "type": "text/html", "title": format!("Map viewer for '{tms}' tileMatrixSet") }
-        ],
-        "tileMatrixSetLimits": limits,
-        "boundingBox": bounding_box(bounds),
-        "accessConstraints": "unclassified"
-    })
+    build_pgstac_tileset_entry(host, base, tms, crs_uri, bounds, &qs, Some(limits))
 }
 
 /// Build the JSON body for `GET {base}/tiles`.
@@ -176,25 +205,11 @@ pub fn build_tilesets_doc<'a>(
     pairs: &[(String, String)],
 ) -> Value {
     let qs = encoded_query(pairs);
-    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
-    let list: Vec<Value> = tms_entries
-        .into_iter()
-        .map(|(tms, crs_uri)| {
-            json!({
-                "title": format!("tileset tiled using {tms} TileMatrixSet"),
-                "dataType": "map",
-                "crs": crs_uri,
-                "links": [
-                    { "href": with_qs(format!("{host}{base}/tiles/{tms}")), "rel": "self", "type": "application/json", "title": format!("Tileset tiled using {tms} TileMatrixSet") },
-                    { "href": with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D")), "rel": "tile", "title": "Templated link for retrieving Raster tiles" },
-                    { "href": format!("{host}/tileMatrixSets/{tms}"), "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": format!("Definition of '{tms}' tileMatrixSet") }
-                ],
-                "boundingBox": bounding_box(bounds),
-                "accessConstraints": "unclassified"
-            })
-        })
-        .collect();
-    json!({ "tilesets": list })
+    build_ogc_tilesets_list_doc(
+        tms_entries
+            .into_iter()
+            .map(|(tms, crs_uri)| build_pgstac_tileset_entry(host, base, tms, crs_uri, bounds, &qs, None)),
+    )
 }
 
 /// Build the TileJSON 3.0.0 document for `GET {base}/{tms}/tilejson.json`.
@@ -661,5 +676,63 @@ mod tests {
             err,
             ParamError::Invalid { loc: "query", name: "dst_crs", ref msg } if msg.contains("CRS")
         ));
+    }
+
+    #[test]
+    fn pgstac_tileset_detail_and_list_wire_parity() {
+        let pairs = vec![("assets".into(), "red".into()), ("f".into(), "json".into())];
+        let bounds = [-10.0, 20.0, 30.0, 40.0];
+        let lim = json!({"tileMatrix": "0", "minTileRow": 0, "maxTileRow": 0, "minTileCol": 0, "maxTileCol": 0});
+        let detail = build_tileset_doc(
+            "https://h",
+            "/searches/s1",
+            "WebMercatorQuad",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+            vec![lim.clone()],
+            bounds,
+            &pairs,
+        );
+        assert_eq!(
+            detail,
+            json!({
+                "title": "tileset tiled using WebMercatorQuad TileMatrixSet",
+                "dataType": "map",
+                "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
+                "links": [
+                    { "href": "https://h/searches/s1/tiles/WebMercatorQuad", "rel": "self", "type": "application/json", "title": "Tileset tiled using WebMercatorQuad TileMatrixSet" },
+                    { "href": "https://h/searches/s1/tiles/WebMercatorQuad/%7Bz%7D/%7Bx%7D/%7By%7D?assets=red", "rel": "tile", "templated": true, "title": "Templated link for retrieving Raster tiles" },
+                    { "href": "https://h/tileMatrixSets/WebMercatorQuad", "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": "Definition of 'WebMercatorQuad' tileMatrixSet" },
+                    { "href": "https://h/searches/s1/WebMercatorQuad/map.html?assets=red", "rel": "data", "type": "text/html", "title": "Map viewer for 'WebMercatorQuad' tileMatrixSet" }
+                ],
+                "tileMatrixSetLimits": [lim],
+                "boundingBox": { "lowerLeft": [-10.0, 20.0], "upperRight": [30.0, 40.0], "crs": "http://www.opengis.net/def/crs/EPSG/0/4326" },
+                "accessConstraints": "unclassified"
+            })
+        );
+
+        let list = build_tilesets_doc(
+            "https://h",
+            "/searches/s1",
+            [("WebMercatorQuad", "http://www.opengis.net/def/crs/EPSG/0/3857")],
+            bounds,
+            &pairs,
+        );
+        assert_eq!(
+            list,
+            json!({
+                "tilesets": [{
+                    "title": "tileset tiled using WebMercatorQuad TileMatrixSet",
+                    "dataType": "map",
+                    "crs": "http://www.opengis.net/def/crs/EPSG/0/3857",
+                    "links": [
+                        { "href": "https://h/searches/s1/tiles/WebMercatorQuad?assets=red", "rel": "self", "type": "application/json", "title": "Tileset tiled using WebMercatorQuad TileMatrixSet" },
+                        { "href": "https://h/searches/s1/tiles/WebMercatorQuad/%7Bz%7D/%7Bx%7D/%7By%7D?assets=red", "rel": "tile", "title": "Templated link for retrieving Raster tiles" },
+                        { "href": "https://h/tileMatrixSets/WebMercatorQuad", "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": "Definition of 'WebMercatorQuad' tileMatrixSet" }
+                    ],
+                    "boundingBox": { "lowerLeft": [-10.0, 20.0], "upperRight": [30.0, 40.0], "crs": "http://www.opengis.net/def/crs/EPSG/0/4326" },
+                    "accessConstraints": "unclassified"
+                }]
+            })
+        );
     }
 }

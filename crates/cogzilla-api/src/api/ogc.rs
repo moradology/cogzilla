@@ -3,6 +3,11 @@
 pub use cogzilla_tiler::deps::raster::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
+use super::ogc_docs::{
+    CRS84_URI, OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc,
+    build_ogc_tilesets_list_doc, tile_matrix_limits_json,
+};
+
 /// Parameters for [`build_ogc_tileset_json`].
 #[derive(Debug, Clone, Copy)]
 pub struct OgcTilesetParams<'a> {
@@ -39,7 +44,7 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
     } else {
         format!("?{tile_q}")
     };
-    let [w, s, e, n] = bounds.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+    let wgs84 = bounds.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
     let limits: Vec<serde_json::Value> = tms_def
         .matrices
         .iter()
@@ -49,52 +54,41 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
             };
             minzoom.is_none_or(|mn| z >= mn) && maxzoom.is_none_or(|mx| z <= mx)
         })
-        .map(|m| {
-            let (min_col, max_col, min_row, max_row) =
-                tms_def.tile_limits_for_wgs84_bounds(m, [w, s, e, n]);
-            serde_json::json!({
-                "tileMatrix": m.id,
-                "minTileRow": min_row,
-                "maxTileRow": max_row,
-                "minTileCol": min_col,
-                "maxTileCol": max_col,
-            })
-        })
+        .map(|m| tile_matrix_limits_json(tms_def, m, wgs84))
         .collect();
-    serde_json::json!({
-        "title": tms_def.id,
-        "id": tms_def.id,
-        "tileMatrixSetId": tms_def.id,
-        "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms_def.id),
-        "dataType": "map",
-        "crs": tms_def.crs_uri,
-        "accessConstraints": "unclassified",
-        "boundingBox": {
-            "lowerLeft": [w, s],
-            "upperRight": [e, n],
-            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-        },
-        "tileMatrixSetLimits": limits,
-        "links": [
-            {
+    build_ogc_tileset_doc(OgcTilesetSpec {
+        title: tms_def.id.to_string(),
+        crs: tms_def.crs_uri,
+        bounds: wgs84,
+        bbox_crs: CRS84_URI,
+        id: Some(tms_def.id),
+        tile_matrix_set_id: Some(tms_def.id),
+        tile_matrix_set_uri: Some(format!(
+            "http://www.opengis.net/def/tilematrixset/OGC/1.0/{}",
+            tms_def.id
+        )),
+        access_constraints: Some("unclassified"),
+        limits: Some(limits),
+        links: vec![
+            serde_json::json!({
                 "href": format!("{origin}/{route_prefix}/tiles/{}{q_suffix}", tms_def.id),
                 "rel": "self",
                 "type": "application/json",
                 "title": tms_def.id,
-            },
-            {
+            }),
+            serde_json::json!({
                 "href": format!("{origin}/tileMatrixSets/{}", tms_def.id),
-                "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
+                "rel": TILING_SCHEME_REL,
                 "type": "application/json",
                 "title": format!("Definition of '{}' tile matrix set", tms_def.id),
-            },
-            {
+            }),
+            serde_json::json!({
                 "href": format!("{origin}/{route_prefix}/tiles/{}/{{tileMatrix}}/{{tileCol}}/{{tileRow}}{tile_q_suffix}", tms_def.id),
                 "rel": "item",
                 "type": "image/png",
                 "title": "Tiles",
                 "templated": true,
-            },
+            }),
         ],
     })
 }
@@ -106,22 +100,18 @@ pub fn build_ogc_tilesets_list(
     raw_query: &str,
     bounds: Option<[f64; 4]>,
 ) -> serde_json::Value {
-    let tilesets: Vec<serde_json::Value> = cogzilla_tiler::deps::tms::ALL_TMS
-        .iter()
-        .map(|t| {
-            build_ogc_tileset_json(&OgcTilesetParams {
-                host,
-                forwarded_prefix,
-                route_prefix,
-                tms_def: t,
-                raw_query,
-                bounds,
-                minzoom: None,
-                maxzoom: None,
-            })
+    build_ogc_tilesets_list_doc(cogzilla_tiler::deps::tms::ALL_TMS.iter().map(|t| {
+        build_ogc_tileset_json(&OgcTilesetParams {
+            host,
+            forwarded_prefix,
+            route_prefix,
+            tms_def: t,
+            raw_query,
+            bounds,
+            minzoom: None,
+            maxzoom: None,
         })
-        .collect();
-    serde_json::json!({ "tilesets": tilesets })
+    }))
 }
 
 pub fn strip_null_object_fields(mut v: serde_json::Value) -> serde_json::Value {
@@ -132,6 +122,7 @@ pub fn strip_null_object_fields(mut v: serde_json::Value) -> serde_json::Value {
 }
 
 pub fn utc_now_rfc3339() -> String {
+    use cogzilla_tiler::deps::raster::datetime::{NS_PER_SEC, format_utc_ns_rfc3339};
     #[cfg(not(target_arch = "wasm32"))]
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -139,22 +130,8 @@ pub fn utc_now_rfc3339() -> String {
         .unwrap_or(0);
     #[cfg(target_arch = "wasm32")]
     let secs = 0i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    format_utc_ns_rfc3339(i128::from(secs) * NS_PER_SEC)
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
 pub fn build_stac_render_entry(

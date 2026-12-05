@@ -40,6 +40,7 @@ pub fn serve_dataset_wmts_with_zooms<R: DatasetReader>(
             tile_query: req.tile_query,
             capabilities_query: req.capabilities_query,
             use_epsg: req.use_epsg,
+            layer_identifier: None,
         },
     )
 }

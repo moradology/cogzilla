@@ -9,6 +9,10 @@ use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};
 use serde_json::{Value, json};
 
 use super::normalize_http_origin;
+use super::ogc_docs::{
+    CRS84_URI, OgcTilesetSpec, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
+    tile_matrix_limits_json,
+};
 pub use super::ogc_docs::{
     TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
     build_wmts_capabilities_xml, wmts_media_type,
@@ -27,6 +31,8 @@ pub struct WmtsParams<'a> {
     pub tile_query: &'a str,
     pub capabilities_query: &'a str,
     pub use_epsg: bool,
+    /// Optional `<ows:Identifier>` override for single-layer capabilities (defaults to `"cogeo"`).
+    pub layer_identifier: Option<&'a str>,
 }
 
 /// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document for `/cog`, `/stac`, or `/mosaicjson`
@@ -56,15 +62,6 @@ pub fn build_wmts_capabilities_multi(
     explicit_tms: Option<&str>,
     params: &WmtsParams<'_>,
 ) -> String {
-    build_wmts_capabilities_inner(tms_entries, explicit_tms, "cogeo", params)
-}
-
-fn build_wmts_capabilities_inner(
-    tms_entries: &[(&str, u8, u8)],
-    explicit_tms: Option<&str>,
-    single_layer_id: &str,
-    params: &WmtsParams<'_>,
-) -> String {
     let WmtsParams {
         host,
         family,
@@ -75,7 +72,9 @@ fn build_wmts_capabilities_inner(
         tile_query,
         capabilities_query,
         use_epsg,
+        layer_identifier,
     } = *params;
+    let single_layer_id = layer_identifier.unwrap_or("cogeo");
     let origin = normalize_http_origin(host);
     let scale_str = if tile_scale > 1 {
         format!("@{tile_scale}x")
@@ -232,33 +231,24 @@ fn build_zarr_tileset_entry(
     qs: &str,
     limits: Option<Vec<Value>>,
 ) -> Value {
-    let mut doc = json!({
-        "title": format!("Zarr tileset ({})", tms.id),
-        "dataType": "map",
-        "crs": tms.crs_uri,
-        "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
-        "boundingBox": {
-            "lowerLeft": [wgs84[0], wgs84[1]],
-            "upperRight": [wgs84[2], wgs84[3]],
-            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-        },
-        "links": [
-            {
-                "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
-                "rel": "self",
-                "type": "application/json",
-            },
-            {
-                "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
-                "rel": "item",
-                "templated": true,
-            },
+    build_ogc_tileset_doc(OgcTilesetSpec {
+        title: format!("Zarr tileset ({})", tms.id),
+        crs: tms.crs_uri,
+        bounds: wgs84,
+        bbox_crs: CRS84_URI,
+        id: None,
+        tile_matrix_set_id: None,
+        tile_matrix_set_uri: Some(format!(
+            "http://www.opengis.net/def/tilematrixset/OGC/1.0/{}",
+            tms.id
+        )),
+        access_constraints: None,
+        limits,
+        links: vec![
+            json!({ "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id), "rel": "self", "type": "application/json" }),
+            json!({ "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id), "rel": "item", "templated": true }),
         ],
-    });
-    if let (Some(limits), Some(obj)) = (limits, doc.as_object_mut()) {
-        obj.insert("tileMatrixSetLimits".into(), Value::Array(limits));
-    }
-    doc
+    })
 }
 
 /// Build the OGC Tilesets list JSON for `/zarr/tiles`.
@@ -266,11 +256,11 @@ pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) 
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let qs = query_suffix(raw_query);
-    let tilesets: Vec<Value> = ALL_TMS
-        .iter()
-        .map(|tms| build_zarr_tileset_entry(tms, &origin, wgs84, &qs, None))
-        .collect();
-    json!({ "tilesets": tilesets })
+    build_ogc_tilesets_list_doc(
+        ALL_TMS
+            .iter()
+            .map(|tms| build_zarr_tileset_entry(tms, &origin, wgs84, &qs, None)),
+    )
 }
 
 /// Build an OGC Tileset JSON document for `/zarr/tiles/{tms}`.
@@ -284,17 +274,7 @@ pub fn build_zarr_tileset_json(
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
     let limits: Vec<Value> = (minz..=maxz)
-        .filter_map(|z| {
-            let m = tms.matrix(z)?;
-            let (min_col, max_col, min_row, max_row) = tms.tile_limits_for_wgs84_bounds(m, wgs84);
-            Some(json!({
-                "tileMatrix": m.id,
-                "minTileRow": min_row,
-                "maxTileRow": max_row,
-                "minTileCol": min_col,
-                "maxTileCol": max_col,
-            }))
-        })
+        .filter_map(|z| Some(tile_matrix_limits_json(tms, tms.matrix(z)?, wgs84)))
         .collect();
     let qs = query_suffix(raw_query);
     build_zarr_tileset_entry(tms, &origin, wgs84, &qs, Some(limits))
@@ -342,10 +322,10 @@ pub fn build_zarr_wmts_xml(
 ) -> String {
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
     let tile_q = filter_tile_template_query(opts.raw_query);
-    build_wmts_capabilities_inner(
-        &[(tms.id, minz, maxz)],
-        Some(tms.id),
-        var_name,
+    build_wmts_capabilities(
+        tms.id,
+        minz,
+        maxz,
         &WmtsParams {
             host: opts.host,
             family: "zarr",
@@ -360,6 +340,7 @@ pub fn build_zarr_wmts_xml(
             tile_query: &tile_q,
             capabilities_query: opts.raw_query,
             use_epsg: opts.use_epsg,
+            layer_identifier: Some(var_name),
         },
     )
 }
@@ -402,6 +383,7 @@ mod tests {
             tile_query: "url=s3://b/a.tif&rescale=0,100",
             capabilities_query: "url=s3://b/a.tif&tile_scale=2",
             use_epsg: false,
+            layer_identifier: None,
         };
         let xml = build_wmts_capabilities("WebMercatorQuad", 2, 12, &params);
         assert!(xml.contains("http://tiles.example.com/cog/WebMercatorQuad/WMTSCapabilities.xml?url=s3://b/a.tif&amp;tile_scale=2"));
@@ -424,6 +406,7 @@ mod tests {
             tile_query: "",
             capabilities_query: "",
             use_epsg: true,
+            layer_identifier: None,
         };
         let xml = build_wmts_capabilities_multi(
             &[("WebMercatorQuad", 0, 8), ("WorldCRS84Quad", 0, 6)],
@@ -540,7 +523,8 @@ mod tests {
                 use_epsg: false,
             },
         );
-        // Empty tile_format defaults to png; tile_scale 8 clamps to 4 (@4x)
+        // Empty tile_format defaults to png; tile_scale 8 clamps to 4 (@4x); identifier uses var_name
+        assert!(xml.contains("<ows:Identifier>temperature</ows:Identifier>"));
         assert!(xml.contains("image/png"));
         assert!(xml.contains("@4x.png"));
         assert!(xml.contains("/zarr/WebMercatorQuad/WMTSCapabilities.xml?url=s3://b/z&amp;variable=temperature&amp;tile_format=png&amp;tile_scale=8"));

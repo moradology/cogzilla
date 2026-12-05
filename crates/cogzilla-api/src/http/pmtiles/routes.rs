@@ -281,6 +281,7 @@ async fn handle_wmts(
             tile_query: &tile_query,
             capabilities_query: raw_query,
             use_epsg: pq.use_epsg,
+            layer_identifier: None,
         },
     );
     Ok(plain_resp(StatusCode::OK, Bytes::from(xml), "application/xml"))
