@@ -83,15 +83,9 @@ impl IoError {
             },
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             IoError::Http(req_err) => {
-                let mut src: Option<&(dyn std::error::Error + 'static)> =
-                    std::error::Error::source(req_err);
-                while let Some(s) = src {
-                    if matches!(s.downcast_ref::<IoError>(), Some(IoError::Forbidden(_))) {
-                        return ErrorKind::Forbidden;
-                    }
-                    src = s.source();
-                }
-                if req_err.is_timeout() {
+                if find_forbidden_source(req_err).is_some() {
+                    ErrorKind::Forbidden
+                } else if req_err.is_timeout() {
                     ErrorKind::Timeout
                 } else {
                     ErrorKind::Upstream
@@ -287,17 +281,27 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
     format_error_chain(err)
 }
 
+/// Walk an error's `source()` chain and return the first nested [`IoError::Forbidden`] (if any),
+/// such as an allowlist refusal thrown by the redirect policy hook.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a IoError> {
+    let mut src = err.source();
+    while let Some(s) = src {
+        if let Some(io_e @ IoError::Forbidden(_)) = s.downcast_ref::<IoError>() {
+            return Some(io_e);
+        }
+        src = s.source();
+    }
+    None
+}
+
 /// Convert a `reqwest::Error` into `IoError`, surfacing any nested `IoError::Forbidden` thrown
 /// by the redirect-allowlist policy hook as top-level `IoError::Forbidden` so every caller maps
 /// cross-allowlist redirects to `403 Forbidden`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub fn io_error_from_reqwest(e: reqwest::Error) -> IoError {
-    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-    while let Some(s) = src {
-        if let Some(IoError::Forbidden(u)) = s.downcast_ref::<IoError>() {
-            return IoError::Forbidden(u.clone());
-        }
-        src = s.source();
+    if let Some(IoError::Forbidden(u)) = find_forbidden_source(&e) {
+        return IoError::Forbidden(u.clone());
     }
     IoError::Http(e.without_url())
 }
@@ -777,5 +781,18 @@ mod tests {
             total_size: None,
         };
         assert!(v_etag.check_response("https://ex/a", &empty_416).is_ok());
+    }
+
+    #[test]
+    fn redact_urls_in_text_handles_plain_single_multi_and_delimiters() {
+        assert_eq!(
+            redact_urls_in_text("plain error without urls"),
+            "plain error without urls"
+        );
+        let raw = "failed reading \"https://ak:sk@cdn.example/a.zarr?sig=123#top\" and (s3+https://u:p@bucket.example/b.zarr?token=xyz), <http://host.example/c?k=v>";
+        assert_eq!(
+            redact_urls_in_text(raw),
+            "failed reading \"https://cdn.example/a.zarr\" and (s3+https://bucket.example/b.zarr), <http://host.example/c>"
+        );
     }
 }

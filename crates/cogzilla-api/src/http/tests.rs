@@ -395,6 +395,11 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedGcpGeoreferencing(2)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::OutputLimitExceeded { limit: 1024 }), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Codec(cogzilla_tiler::deps::codec::CodecError::OutputLimitExceeded { limit: 1024 })), StatusCode::BAD_REQUEST),
+        (cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")), StatusCode::INTERNAL_SERVER_ERROR),
+        (cogzilla_tiler::deps::io::IoError::RangeNotSupported { url: "https://example.com/a.tif".into() }, StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::ResponseTooLarge { limit: 1024, actual: Some(2048) }, StatusCode::BAD_GATEWAY),
         (cogzilla_tiler::deps::io::IoError::UpstreamTimeout("fetch deadline exceeded".into()), StatusCode::GATEWAY_TIMEOUT),
     ] {
         assert_eq!(error_to_http_response(&EngineError::Io(io_err)).status(), want);
