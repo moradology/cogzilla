@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
@@ -20,8 +20,11 @@ use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
-use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
-use crate::mosaic::gpu::FoldGpuExt;
+use crate::mosaic::fold::{
+    FirstAccumulator, MosaicFoldState, SceneErrorTracker, encode_f32_raw_or_npy,
+    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    resolve_f64_npy_sample_type, scene_absent_f64, style_is_full_identity_bands,
+};
 use crate::ortho::OrthoOptions;
 use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 
@@ -44,24 +47,6 @@ pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -
 }
 
 pub use crate::plan::dims::reads_whole_numbers;
-
-fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
-    match style {
-        RenderStyle::SingleBand { band_1based: 1, .. } => data_bands == 1,
-        RenderStyle::Rgb {
-            bands_1based: [1, 2, 3],
-            ..
-        } => data_bands == 3,
-        RenderStyle::MultiBand { bands_1based } => {
-            bands_1based.len() == usize::from(data_bands)
-                && bands_1based
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &b)| usize::from(b) == i + 1)
-        }
-        _ => false,
-    }
-}
 
 pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
     if cogs.len() == 1 {
@@ -511,10 +496,7 @@ where
     let method = opts.pixel_selection;
     let wide_f64 =
         method != Selection::Count && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
-    let mut fold: Option<Fold> = None;
-    let mut fold_f64: Option<Fold<f64>> = None;
-    let mut dtype_rule = DtypeRule::empty();
-    let mut taken = 0usize;
+    let mut fold_state = MosaicFoldState::new();
     let mut tracker = SceneErrorTracker::default();
 
     // Non-`First` pixel selections never early-exit, so pipeline up to `MOSAIC_SCENES_AHEAD`
@@ -557,20 +539,14 @@ where
                 .collect();
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
-            if method.by_last_band()
-                && opts.bidx_empty
-                && !opts.has_expr
-                && !opts.has_algorithm
-                && data_bands >= 2
-                && matches!(
-                    scene_bands,
-                    RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. }
-                )
-            {
-                scene_bands = RenderStyle::MultiBand {
-                    bands_1based: (1..=data_bands).collect(),
-                };
-            }
+            promote_by_last_band_style(
+                &mut scene_bands,
+                method,
+                opts.bidx_empty,
+                opts.has_expr,
+                opts.has_algorithm,
+                data_bands,
+            );
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -625,11 +601,7 @@ where
             let score_round =
                 SceneRounding::of(!opts.unscale && scene_dtype_rule.is_all_integer(), sample_type, resample);
             let absent_cog = cogs.last().unwrap_or(&cogs[0]);
-            let absent = opts
-                .nodata
-                .or(absent_cog.index.nodata_f64)
-                .or_else(|| absent_cog.index.nodata.map(f64::from))
-                .unwrap_or(0.0);
+            let absent = scene_absent_f64(opts.nodata, absent_cog);
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
                 local_tracker,
@@ -680,16 +652,14 @@ where
             score_round,
             absent,
         } = *opened;
-        dtype_rule = dtype_rule.merge(scene_dtype_rule);
+        fold_state.merge_dtype(scene_dtype_rule);
         if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
             first_lut = resolve_lut(&first_cog, &scene_bands)?;
         }
         tracker.merge(local_tracker);
         if let Some(raw) = rendered? {
             if wide_f64 {
-                push_raw_f64_scene_to_fold(
-                    &mut fold_f64,
-                    &mut taken,
+                fold_state.push_f64(
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
                         raw: &raw,
@@ -705,27 +675,23 @@ where
                     },
                 )?;
             } else {
-                push_raw_f32_scene_to_fold(
-                    &mut fold,
-                    &mut taken,
-                    &RawSceneFoldParams {
-                        raw: &raw,
-                        score_raw: score_raw.as_deref(),
-                        n_px,
-                        method,
-                        integer,
-                        absent: absent as f32,
-                        quality_expr: opts.quality_expr,
-                        limit_hint: "tile_size, buffer, or band count",
-                        round,
-                        score_round,
-                    },
-                )?;
+                fold_state.push_f32(&RawSceneFoldParams {
+                    raw: &raw,
+                    score_raw: score_raw.as_deref(),
+                    n_px,
+                    method,
+                    integer,
+                    absent: absent as f32,
+                    quality_expr: opts.quality_expr,
+                    limit_hint: "tile_size, buffer, or band count",
+                    round,
+                    score_round,
+                })?;
             }
         }
     }
 
-    let widest_sample_type = dtype_rule.resolve();
+    let widest_sample_type = fold_state.widest_sample_type();
     failed_out.append(&mut tracker.failed_assets);
 
     if !tracker.any_ok()
@@ -733,36 +699,62 @@ where
     {
         return Err(err);
     }
+    let default_nb = default_raw_band_count(&treq.style, method);
     if wide_f64 {
-        let offload_cpu =
-            fold_f64.is_some() && n_px >= 256 * 256 && (method.holds_scenes() || n_px >= 512 * 512);
+        let offload_cpu = fold_state.has_f64()
+            && n_px >= 256 * 256
+            && (method.holds_scenes() || n_px >= 512 * 512);
         return block_in_place_if_multithread(offload_cpu, || {
-            let selected = fold_f64.and_then(Fold::finish).unwrap_or_else(|| {
-                let bands = default_raw_band_count(&treq.style, method);
-                Selected {
-                    bands,
-                    values: vec![f64::NAN; bands * n_px],
-                }
-            });
-            if matches!(treq.format, OutputFormat::NpyF64) {
-                let kind = match method {
-                    Selection::Count => {
-                        if scenes.len() <= 255 {
-                            SampleType::Uint8
-                        } else {
-                            SampleType::Uint16
-                        }
-                    }
-                    Selection::Stdev => SampleType::Float64,
-                    Selection::Iqr => SampleType::Float32,
-                    _ if opts.unscale => SampleType::Float64,
-                    _ => widest_sample_type.unwrap_or(SampleType::Float64),
-                };
-                return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                    &selected.values,
+            let selected = fold_state.finish_f64(default_nb, n_px, f64::NAN);
+            let kind = resolve_f64_npy_sample_type(
+                method,
+                scenes.len(),
+                opts.unscale,
+                widest_sample_type,
+            );
+            Ok(encode_f64_raw_or_npy(
+                &selected.values,
+                selected.bands,
+                out_dim as usize,
+                out_dim as usize,
+                treq.format,
+                kind,
+                crate::output::select::npy_absent_fill(
+                    opts.unscale,
+                    opts.return_mask,
+                    opts.nodata,
+                ),
+                opts.return_mask,
+            ))
+        });
+    }
+    let gpu_selected = fold_state.try_gpu_composite(tiler, out_dim, out_dim);
+
+    let offload_cpu = gpu_selected.is_none()
+        && fold_state.has_f32()
+        && n_px >= 256 * 256
+        && (method.holds_scenes() || n_px >= 512 * 512);
+    block_in_place_if_multithread(offload_cpu, || {
+        let selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, f32::NAN);
+
+        if matches!(
+            treq.format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        ) {
+            if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
+                let kind = resolve_f64_npy_sample_type(
+                    method,
+                    scenes.len(),
+                    opts.unscale,
+                    widest_sample_type,
+                );
+                return Ok(encode_f64_raw_or_npy(
+                    &vals_f64,
                     selected.bands,
                     out_dim as usize,
                     out_dim as usize,
+                    treq.format,
                     kind,
                     crate::output::select::npy_absent_fill(
                         opts.unscale,
@@ -772,104 +764,22 @@ where
                     opts.return_mask,
                 ));
             }
-            let mut out = BytesMut::with_capacity(selected.values.len() * 8);
-            for v in selected.values {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out.freeze())
-        });
-    }
-    let gpu_selected: Option<Selected<f32>> = fold
-        .as_ref()
-        .and_then(|f| f.try_gpu_composite(tiler, out_dim, out_dim));
-
-    let offload_cpu = gpu_selected.is_none()
-        && fold.is_some()
-        && n_px >= 256 * 256
-        && (method.holds_scenes() || n_px >= 512 * 512);
-    block_in_place_if_multithread(offload_cpu, || {
-        let selected = gpu_selected
-            .or_else(|| fold.and_then(Fold::finish))
-            .unwrap_or_else(|| {
-                let bands = default_raw_band_count(&treq.style, method);
-                Selected {
-                    bands,
-                    values: vec![f32::NAN; bands * n_px],
-                }
-            });
-
-        if matches!(
-            treq.format,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        ) {
-            if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-                let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
-                if matches!(treq.format, OutputFormat::NpyF64) {
-                    let kind = match method {
-                        Selection::Count => {
-                            if scenes.len() <= 255 {
-                                SampleType::Uint8
-                            } else {
-                                SampleType::Uint16
-                            }
-                        }
-                        Selection::Stdev => SampleType::Float64,
-                        Selection::Iqr => SampleType::Float32,
-                        _ if opts.unscale => SampleType::Float64,
-                        _ => widest_sample_type.unwrap_or(SampleType::Float64),
-                    };
-                    return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                        &vals_f64,
-                        selected.bands,
-                        out_dim as usize,
-                        out_dim as usize,
-                        kind,
-                        crate::output::select::npy_absent_fill(
-                            opts.unscale,
-                            opts.return_mask,
-                            opts.nodata,
-                        ),
-                        opts.return_mask,
-                    ));
-                }
-                let mut out = BytesMut::with_capacity(vals_f64.len() * 8);
-                for v in vals_f64 {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                return Ok(out.freeze());
-            }
-            let mut out = BytesMut::with_capacity(selected.values.len() * 4);
-            for v in &selected.values {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            let raw = out.freeze();
-            if matches!(treq.format, OutputFormat::Npy) {
-                return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                    raw,
-                    selected.bands,
-                    out_dim,
-                    out_dim,
-                    opts.return_mask,
-                ));
-            }
-            return Ok(raw);
+            return Ok(encode_f32_raw_or_npy(
+                &selected.values,
+                selected.bands,
+                out_dim,
+                out_dim,
+                treq.format,
+                opts.return_mask,
+            ));
         }
 
         let mut rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
         if let Some(fill) = treq.style.terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
-        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        if let Some(gpu) = tiler.accelerated() {
-            return Ok(gpu.encode_rgba_output(
-                out_dim as usize,
-                out_dim as usize,
-                &rgba,
-                treq.format,
-                opts.return_mask,
-            ));
-        }
-        Ok(encode_rgba_output(
+        Ok(encode_rgba_with_gpu_fallback(
+            tiler,
             out_dim as usize,
             out_dim as usize,
             &rgba,
@@ -1222,42 +1132,41 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         {
             return Err(err);
         }
+        let has_unfilled_pixels = acc.has_unfilled();
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
-            let (nb, vals, _, filled, out_kind) = acc.into_f64(default_nb);
-            let has_unfilled_pixels = n_px > 0 && filled < n_px;
-            let bytes = if matches!(treq.format, OutputFormat::NpyF64) {
-                let kind = if opts.unscale { SampleType::Float64 } else { out_kind.unwrap_or(SampleType::Float64) };
-                cogzilla_kernel::encode_npy_typed_f64(
-                    &vals, nb, out_dim as usize, out_dim as usize, kind, None, opts.return_mask,
-                )
+            let (nb, vals, _, _, out_kind) = acc.into_f64(default_nb);
+            let kind = if opts.unscale {
+                SampleType::Float64
             } else {
-                let mut out = BytesMut::with_capacity(vals.len() * 8);
-                for v in vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out.freeze()
+                out_kind.unwrap_or(SampleType::Float64)
             };
+            let bytes = encode_f64_raw_or_npy(
+                &vals,
+                nb,
+                out_dim as usize,
+                out_dim as usize,
+                treq.format,
+                kind,
+                None,
+                opts.return_mask,
+            );
             return Ok(MosaicStyledTile { bytes, has_unfilled_pixels });
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
-            let (nb, vals, _, filled) = acc.into_f32(default_nb);
-            let has_unfilled_pixels = n_px > 0 && filled < n_px;
-            let mut out = BytesMut::with_capacity(vals.len() * 4);
-            for v in vals {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            let raw = out.freeze();
-            let bytes = if matches!(treq.format, OutputFormat::Npy) {
-                cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, out_dim, out_dim, opts.return_mask)
-            } else {
-                raw
-            };
+            let (nb, vals, _, _) = acc.into_f32(default_nb);
+            let bytes = encode_f32_raw_or_npy(
+                &vals,
+                nb,
+                out_dim,
+                out_dim,
+                treq.format,
+                opts.return_mask,
+            );
             return Ok(MosaicStyledTile { bytes, has_unfilled_pixels });
         }
-        let (comp, filled, _) = acc.into_rgba();
-        let has_unfilled_pixels = n_px > 0 && filled < n_px;
+        let (comp, _, _) = acc.into_rgba();
         return Ok(MosaicStyledTile {
             bytes: encode_mosaic_rgba_output(
                 &treq.style,
