@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 
-use crate::array_type::{DtypeRule, wider_type};
+use crate::array_type::{DtypeRule, SceneRounding, wider_type};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
@@ -211,16 +211,34 @@ pub(crate) struct RawSceneFoldParams<'a, T = f32> {
     pub(crate) absent: T,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) limit_hint: &'a str,
+    /// The scene's [`SceneRounding`], put on `raw` as it enters the fold.
+    pub(crate) round: Option<SceneRounding>,
+    /// The [`SceneRounding`] of the bands in `score_raw`, which may differ from `round` (an
+    /// expression's output is not rounded, the plain bands it scores on are).
+    pub(crate) score_round: Option<SceneRounding>,
 }
 
-fn push_raw_scene_to_fold<T>(
+/// Add one scene to `f`, with separate score planes when it has them.
+fn add_scene<T: cogzilla_kernel::pixel_selection::Sample>(
+    f: &mut Fold<T>,
+    vals: impl Iterator<Item = T>,
+    score: Option<&[T]>,
+    integer: bool,
+) {
+    match score {
+        Some(score) => f.add_with_score_planes(vals, score, integer),
+        None => f.add(vals, integer),
+    }
+}
+
+fn push_raw_scene_to_fold<'a, T>(
     fold: &mut Option<Fold<T>>,
     taken: &mut usize,
     nb: usize,
-    p: &RawSceneFoldParams<'_, T>,
+    p: &RawSceneFoldParams<'a, T>,
 ) -> Result<bool, TilerError>
 where
-    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel,
+    T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel + crate::array_type::RoundSample,
 {
     let RawSceneFoldParams {
         raw,
@@ -231,6 +249,8 @@ where
         absent,
         quality_expr,
         limit_hint,
+        round,
+        score_round,
     } = *p;
     let stride_bytes = n_px * T::BYTES;
     let score_pair = match score_raw {
@@ -277,12 +297,14 @@ where
         limit_hint,
     )
     .map_err(catalog_err_to_tiler)?;
-    let vals = (0..raw.len() / T::BYTES).map(|i| T::read_le(raw, i));
-    if let Some((sr, _)) = score_pair {
-        let score_vals: Vec<T> = (0..sr.len() / T::BYTES).map(|i| T::read_le(sr, i)).collect();
-        f.add_with_score_planes(vals, &score_vals, integer);
-    } else {
-        f.add(vals, integer);
+    let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
+    let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
+        Some(r) => read(sr).map(move |v| r.apply_to(v)).collect(),
+        None => read(sr).collect(),
+    });
+    match round {
+        Some(r) => add_scene(f, read(raw).map(move |v| r.apply_to(v)), score_vals.as_deref(), integer),
+        None => add_scene(f, read(raw), score_vals.as_deref(), integer),
     }
     Ok(true)
 }
@@ -504,6 +526,8 @@ where
         score_raw: Option<Bytes>,
         dtype_rule: DtypeRule,
         integer: bool,
+        round: Option<SceneRounding>,
+        score_round: Option<SceneRounding>,
         absent: f64,
     }
     struct ScenePipelineOutcome {
@@ -619,6 +643,10 @@ where
             };
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
                 && scene_dtype_rule.is_all_integer();
+            let round = SceneRounding::of(integer, sample_type, resample);
+            // `score_raw` holds the bands as read, which round whatever the style is.
+            let score_round =
+                SceneRounding::of(!opts.unscale && scene_dtype_rule.is_all_integer(), sample_type, resample);
             let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = opts
                 .nodata
@@ -634,6 +662,8 @@ where
                     score_raw,
                     dtype_rule: scene_dtype_rule,
                     integer,
+                    round,
+                    score_round,
                     absent,
                 })),
             })
@@ -669,6 +699,8 @@ where
             score_raw,
             dtype_rule: scene_dtype_rule,
             integer,
+            round,
+            score_round,
             absent,
         } = *opened;
         dtype_rule = dtype_rule.merge(scene_dtype_rule);
@@ -691,6 +723,8 @@ where
                         absent,
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
+                        round,
+                        score_round,
                     },
                 )?;
             } else {
@@ -706,6 +740,8 @@ where
                         absent: absent as f32,
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
+                        round,
+                        score_round,
                     },
                 )?;
             }
@@ -1176,7 +1212,10 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     continue;
                 };
                 let expected_nb = scene_bands.output_bands().max(1);
-                acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize)?;
+                let round = scene_rule.resolve().and_then(|kind| {
+                    SceneRounding::of(reads_whole_numbers(opts.unscale, &scene_bands, kind), kind, resample)
+                });
+                acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize, round)?;
                 if acc.is_complete() {
                     break;
                 }
@@ -1994,6 +2033,8 @@ mod tests {
                         absent: 0.0,
                         quality_expr: None,
                         limit_hint: "test",
+                        round: None,
+                        score_round: None,
                     },
                 )
                 .unwrap()
@@ -2388,6 +2429,102 @@ mod tests {
             "bidx=2&quality_expr=b1 without expression: expected scene 1 (200.0), got {:?}",
             &vals[..4]
         );
+    }
+
+    /// #2059: each resampled integer scene rounds as read before the pixel selection, and so do
+    /// the bands as read that `quality_expr` scores an expression's scenes on.
+    #[tokio::test]
+    async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::{ColormapName, ExprProgram};
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let tile = TileCoord { z: 4, x: 8, y: 5 };
+        let (w, s, e, _) = tile_bounds_3857(tile);
+        let res = (e - w) / 8.0;
+        // 0.3 of a pixel off the tile's grid, so columns of 18 and 20 read as 18.6 and 19.4.
+        let cog = |bands: [fn(u32) -> f64; 2]| {
+            let vals: Vec<f64> = bands.iter().flat_map(|b| (0..16 * 16).map(move |i| b(i % 16))).collect();
+            let grid = GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: [w - 4.3 * res, s - 4.0 * res, w + 11.7 * res, s + 12.0 * res],
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            };
+            write_geotiff_typed_f64_with_nodata_and_options(&vals, 2, SampleType::Uint8, None, grid).to_vec()
+        };
+        let store = MemoryByteStore::new();
+        store.insert("mem://r2059_a.tif", cog([|_| 100.0, |x| 18.0 + 2.0 * f64::from(x % 2)]));
+        store.insert("mem://r2059_b.tif", cog([|_| 200.0, |x| 20.0 + 2.0 * f64::from(x % 2)]));
+        store.insert("mem://r2059_c.tif", cog([|_| 200.0, |_| 19.0]));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let b2 = RenderStyle::SingleBand { band_1based: 2, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale };
+        let expr_b1 = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("b1").unwrap(),
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        // Band 2 of a and b rounds to 19 and 21 per scene: a mean of 20, not 19 from 19.6.
+        // Scored on b2, a's 18.6 rounds to c's 19: quality_high keeps a (b1 100) on the tie.
+        let cases = [
+            (["a", "b"], b2, Selection::Mean, None, 20.0),
+            (["a", "c"], expr_b1, Selection::QualityHigh, Some("b2"), 100.0),
+        ];
+        for (names, style, method, quality_expr, want) in cases {
+            let scenes: Vec<Vec<String>> = names.iter().map(|n| vec![format!("mem://r2059_{n}.tif")]).collect();
+            for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
+                let raw = render_mosaic_scenes_pixel_selection(
+                    &tiler,
+                    &scenes,
+                    MosaicTileSpec {
+                        tile,
+                        tile_size: 8,
+                        style: style.clone(),
+                        resample: ResampleMode::Bilinear,
+                        format,
+                        unscale: false,
+                    },
+                    &MosaicTileRenderOpts {
+                        pixel_selection: method,
+                        nodata: None,
+                        buffer: 0.0,
+                        unscale: false,
+                        return_mask: true,
+                        bidx_empty: false,
+                        has_expr: quality_expr.is_some(),
+                        has_algorithm: false,
+                        has_custom_colormap: false,
+                        colormap_explicit: false,
+                        color_formula: None,
+                        quality_expr,
+                    },
+                    &mut Vec::new(),
+                    MosaicPixelSelectionCallbacks {
+                        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+                        resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
+                        resolve_resample: |_: &OpenedCog| ResampleMode::Bilinear,
+                        paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
+                            Ok(Vec::new())
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+                let vals: Vec<f64> = if format == OutputFormat::RawF32 {
+                    raw.as_chunks::<4>().0.iter().map(|&c| f64::from(f32::from_le_bytes(c))).collect()
+                } else {
+                    raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect()
+                };
+                assert_eq!(vals.len(), 64);
+                let off = vals.iter().filter(|&&v| (v - want).abs() > 1e-3).count();
+                assert_eq!(off, 0, "{names:?} {method:?} {format:?}: {:?}", &vals[..4]);
+            }
+        }
     }
 
     #[tokio::test]

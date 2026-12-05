@@ -146,6 +146,20 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
     total_pixels: usize,
     filled: &mut usize,
 ) {
+    composite_float_first_with(canvas, filled_mask, src, bands, total_pixels, filled, |v| v);
+}
+
+/// [`composite_float_first`], passing each value a pixel takes through `prepare` (a scene's
+/// [`crate::array_type::SceneRounding`]) on its way into `canvas`.
+pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
+    canvas: &mut [Dst],
+    filled_mask: &mut [bool],
+    src: &[u8],
+    bands: usize,
+    total_pixels: usize,
+    filled: &mut usize,
+    prepare: impl Fn(Dst) -> Dst,
+) {
     if src.len() != bands * total_pixels * Src::BYTES {
         return;
     }
@@ -162,7 +176,7 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
         }
         if any_valid {
             for b in 0..bands {
-                canvas[b * total_pixels + i] = Dst::from(Src::read_le(src, b * total_pixels + i));
+                canvas[b * total_pixels + i] = prepare(Dst::from(Src::read_le(src, b * total_pixels + i)));
             }
             filled_mask[i] = true;
             *filled += 1;
@@ -492,7 +506,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: &TileRequest,
-        each: impl FnMut(&[u8]),
+        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = TileDispatch {
@@ -510,7 +524,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
-        mut each: impl FnMut(&[u8]),
+        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
             return Err(TilerError::BadRequest(
@@ -530,9 +544,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .all(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan())
         };
         while let Some(scene) = reading.next().await {
-            let (scene, _) = scene.map_err(SceneFailure::into_error)?;
+            let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
             if scene.len() == len && !nothing(&scene) {
-                each(&scene);
+                each(&scene, kind.resolve());
             }
         }
         Ok(())
@@ -591,7 +605,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         p: &MosaicSceneFoldParams<'_>,
         acc: &mut FirstAccumulator,
-        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes),
+        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes, crate::array_type::DtypeRule),
     ) -> Result<SceneErrorTracker, TilerError> {
         let MosaicSceneFoldParams {
             scenes,
@@ -628,7 +642,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Err(failure) => return Err(failure.into_error()),
             };
             acc.merge_dtype(st);
-            on_scene(acc, &src);
+            on_scene(acc, &src, st);
         }
 
         Ok(tracker)
@@ -691,6 +705,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 format: OutputFormat::RawF64,
                 ..req
             };
+            let scene_rounding = |rule: crate::array_type::DtypeRule| {
+                let kind = rule.resolve()?;
+                let whole = crate::plan::dims::reads_whole_numbers(req.unscale, req.style, kind);
+                crate::array_type::SceneRounding::of(whole, kind, req.resample)
+            };
             let mut tracker = self
                 .fold_mosaic_scenes(
                     &MosaicSceneFoldParams {
@@ -701,7 +720,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         skip_unopened,
                     },
                     &mut acc,
-                    |acc, src| acc.push_f64_or_widened_f32_bytes(src),
+                    |acc, src, st| acc.push_f64_or_widened_f32_bytes(src, scene_rounding(st)),
                 )
                 .await?;
 
@@ -763,7 +782,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         skip_unopened,
                     },
                     &mut acc,
-                    |acc, src| {
+                    |acc, src, _| {
                         if src.as_ptr() == empty_f32_sentinel.as_ptr() {
                             return;
                         }
@@ -821,7 +840,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     skip_unopened,
                 },
                 &mut acc,
-                |acc, src| {
+                |acc, src, _| {
                     if src.as_ptr() == empty_rgba_sentinel.as_ptr() {
                         return;
                     }

@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
-use crate::array_type::DtypeRule;
+use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
@@ -474,9 +474,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
                         continue;
                     };
-                    let (flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
+                    let (mut flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
                     let mut nb = raw_nb;
                     scenes_evaluated += 1;
+                    // Each scene's values round as read (SceneRounding::of), the bands it reads
+                    // as they are; an expression's output does not.
+                    let plain_round = |rule: DtypeRule| {
+                        let whole = !opts.unscale && rule.is_all_integer();
+                        rule.resolve().and_then(|kind| SceneRounding::of(whole, kind, opts.resample))
+                    };
                     let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
                         if flat_raw.len() != raw_nb * n_px {
                             continue;
@@ -484,24 +490,30 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         let src_slices: Vec<&[f32]> = (0..raw_nb)
                             .map(|b| &flat_raw.as_slice()[b * n_px..(b + 1) * n_px])
                             .collect();
+                        let mut out_flat = Vec::with_capacity(progs.len() * n_px);
+                        for prog in progs {
+                            out_flat.extend(eval_expr_on_planes(prog, &src_slices, n_px)?);
+                        }
                         // Leave expression outputs NaN wherever the scene had no valid input band
                         // (mirrors `pgstac_ops::warp_math::band_math`), so NaN-aware `where(...)`
                         // cannot turn a scene's nodata pixel into a valid value that wins the fold.
+                        // The bands as read then score the scene, rounded as read.
+                        let score_round = plain_round(scene_rule).filter(|_| method.accepts_quality_expr());
                         let mut any_valid = vec![false; n_px];
-                        for plane in &src_slices {
-                            for (v, valid) in plane.iter().zip(&mut any_valid) {
+                        for plane in flat_raw.as_mut_slice().chunks_exact_mut(n_px) {
+                            for (v, valid) in plane.iter_mut().zip(&mut any_valid) {
                                 *valid |= v.is_finite();
+                                if let Some(r) = score_round {
+                                    *v = r.apply_to(*v);
+                                }
                             }
                         }
-                        let mut out_flat = Vec::with_capacity(progs.len() * n_px);
-                        for prog in progs {
-                            let mut p = eval_expr_on_planes(prog, &src_slices, n_px)?;
+                        for p in out_flat.chunks_exact_mut(n_px) {
                             for (dst, &valid) in p.iter_mut().zip(&any_valid) {
                                 if !valid {
                                     *dst = f32::NAN;
                                 }
                             }
-                            out_flat.extend_from_slice(&p);
                         }
                         nb = progs.len();
                         st = SampleType::Float32;
@@ -510,6 +522,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     } else {
                         None
                     };
+                    let plain = matches!(scene_read_opts.bands, BandSelection::All | BandSelection::Indices(_));
+                    if let Some(r) = plain_round(scene_rule).filter(|_| plain && expr_flat.is_none()) {
+                        // A pass of its own vectorises; inside the fold's loop it cost about 3%.
+                        for v in flat_raw.as_mut_slice() {
+                            *v = r.apply_to(*v);
+                        }
+                    }
                     let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
                     let integer =
                         expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
@@ -1094,12 +1113,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         .nodata_f64
                         .or_else(|| cogs[0].index.nodata.map(f64::from));
                 }
+                let mut scene_round = None;
                 if is_f64_out {
                     let scene_rule: DtypeRule = cogs
                         .iter()
                         .map(|c| c.index.full_res().sample_type)
                         .collect();
                     acc.merge_dtype(scene_rule);
+                    scene_round = scene_rule.resolve().and_then(|kind| {
+                        let whole = crate::plan::dims::reads_whole_numbers(plan.unscale, &scene_style, kind);
+                        SceneRounding::of(whole, kind, plan.resample)
+                    });
                 }
                 let folded_scene = (plan.unscale && !scene_style.needs_source_unscale(scene_fmt))
                     .then(|| {
@@ -1179,7 +1203,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
                 if is_f64_out {
                     let expected_nb = scene_style.output_bands().max(1);
-                    acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w)?;
+                    acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?;
                 } else if is_f32_out {
                     acc.push_f32_bytes(&scene_bytes, true);
                 } else {
@@ -4034,6 +4058,111 @@ mod tests {
             buf.validate().expect("band_meta count must match output planes");
             assert_eq!(buf.band_meta.len(), 1);
             assert_eq!(buf.band_meta[0].name, expected_name);
+        }
+    }
+
+    /// #2059: TiTiler reads each scene into its own integer type (GDAL rounds a resampled value
+    /// to the nearest) before the pixel selection, and casts the selection's result back.
+    #[tokio::test]
+    async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let (min_x, min_y, max_x, max_y) =
+            cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 4, x: 8, y: 5 });
+        let bbox_3857 = [min_x, min_y, max_x, max_y];
+        let store = MemoryByteStore::new();
+        type Pixel = fn(u32, u32) -> u32;
+        let rasters: [(&str, Pixel); 5] = [
+            ("u8", |x, y| (x * 7 + y * 3) % 251),
+            ("18_20", |x, _| 18 + 2 * (x % 2)),
+            ("20_22", |x, _| 20 + 2 * (x % 2)),
+            ("19", |_, _| 19),
+            ("20", |_, _| 20),
+        ];
+        for (name, value) in rasters {
+            let spec = GeoTiffSpec {
+                width: 256,
+                height: 256,
+                bands: 1,
+                sample: GeoTiffSample::U8,
+                sample_format_tag: false,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bbox_3857,
+                epsg: 3857,
+            };
+            let cog = write_geotiff(&spec, |buf| {
+                for y in 0u32..256 {
+                    for x in 0u32..256 {
+                        buf.extend_from_slice(&[value(x, y) as u8]);
+                    }
+                }
+            });
+            store.insert(format!("mem://r2059/{name}.tif"), cog.to_vec());
+        }
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let mosaic = |selection, names: [&str; 2]| {
+            let scenes = names.iter().zip([2, 1]).map(|(name, priority)| SceneEntry {
+                uri: format!("mem://r2059/{name}.tif"),
+                bbox_3857,
+                priority,
+            });
+            MosaicReader::new(
+                Arc::clone(&ctx),
+                Arc::new(InMemoryCatalog::new(scenes.collect())),
+                MosaicQuery { pixel_selection: selection, ..Default::default() },
+            )
+        };
+        // The first band plane of an `.npy`, whatever its dtype.
+        let band = |npy: &[u8], n: usize| -> Vec<f64> {
+            let body = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+            let header = std::str::from_utf8(&npy[10..body]).unwrap();
+            let body = &npy[body..];
+            if header.contains("'|u1'") {
+                body[..n].iter().map(|&v| f64::from(v)).collect()
+            } else if header.contains("'<f4'") {
+                body.as_chunks::<4>().0[..n].iter().map(|&c| f64::from(f32::from_le_bytes(c))).collect()
+            } else {
+                assert!(header.contains("'<f8'"), "{header}");
+                body.as_chunks::<8>().0[..n].iter().map(|&c| f64::from_le_bytes(c)).collect()
+            }
+        };
+        let plan = |format, return_mask| {
+            let mut plan = RenderPlan::new(RenderStyle::default(), TilerOutputFormat::Raster(format));
+            plan.return_mask = return_mask;
+            plan
+        };
+
+        // On the grid, bilinear lands a hair below whole numbers (18.999999999999996).
+        let geobox = GeoBox::from_bbox(bbox_3857, CrsModel::Epsg3857, 256, 256).unwrap();
+        let cog_reader = CogReader::open(Arc::clone(&ctx), "mem://r2059/u8.tif").await.unwrap();
+        for selection in [Selection::First, Selection::Mean] {
+            let mosaic = mosaic(selection, ["u8", "u8"]);
+            for return_mask in [false, true] {
+                let plan = plan(OutputFormat::NpyF64, return_mask);
+                let want = band(&cog_reader.render(&geobox, &plan).await.unwrap().bytes, 256 * 256);
+                let got = band(&mosaic.render(&geobox, &plan).await.unwrap().bytes, 256 * 256);
+                let off = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                assert_eq!(off, 0, "{selection:?} return_mask={return_mask}: samples off CogReader");
+            }
+        }
+
+        // 0.3 of a pixel off the grid, columns of 18 and 20 read as 18.6 and 19.4, and of 20 and
+        // 22 as 20.6 and 21.4: each scene rounds to 19 and 21, so the mean is 20 (not 19 from
+        // 19.6). Whole scenes of 19 and 20 average 19.5, cast back to 19 (not rounded to 20).
+        let res = (max_x - min_x) / 256.0;
+        let off_grid = [min_x + 64.3 * res, min_y + 64.0 * res, min_x + 128.3 * res, min_y + 128.0 * res];
+        let geobox = GeoBox::from_bbox(off_grid, CrsModel::Epsg3857, 64, 64).unwrap();
+        for (names, want) in [(["18_20", "20_22"], 20.0), (["19", "20"], 19.0)] {
+            let mosaic = mosaic(Selection::Mean, names);
+            for format in [OutputFormat::NpyF64, OutputFormat::Npy] {
+                let got = band(&mosaic.render(&geobox, &plan(format, false)).await.unwrap().bytes, 64 * 64);
+                let off = got.iter().filter(|&&v| v != want).count();
+                assert_eq!(off, 0, "{names:?} {format:?}: {:?}", &got[..4]);
+            }
         }
     }
 }
