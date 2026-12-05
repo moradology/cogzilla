@@ -491,49 +491,38 @@ pub fn write_zarr_v3_f32_4326(
         px_h,
     } = grid;
     let (chunk_w, chunk_h) = chunk_size;
-    write_zarr_v3_group(dir, json!({}));
-    let arr_dir = dir.join(var);
-    fs::create_dir_all(&arr_dir).unwrap();
-    let arr_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [height, width],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_h, chunk_w] } },
-        "chunk_key_encoding": { "name": "default" },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "attributes": {
-            "_ARRAY_DIMENSIONS": ["y", "x"],
-            "crs": "EPSG:4326",
-            "transform": [px_w, 0.0, origin_lon, 0.0, -px_h, origin_lat]
-        }
-    });
-    fs::write(arr_dir.join("zarr.json"), serde_json::to_vec(&arr_meta).unwrap()).unwrap();
-
     let xs: Vec<f64> = (0..width).map(|i| origin_lon + (i as f64 + 0.5) * px_w).collect();
     let ys: Vec<f64> = (0..height).map(|i| origin_lat - (i as f64 + 0.5) * px_h).collect();
-    write_zarr_v3_coord_f64(dir, "x", "x", &xs, Some("degrees_east"));
-    write_zarr_v3_coord_f64(dir, "y", "y", &ys, Some("degrees_north"));
-
-    let ntx = width.div_ceil(chunk_w);
-    let nty = height.div_ceil(chunk_h);
-    for ty in 0..nty {
-        for tx in 0..ntx {
-            let chunk_path = arr_dir.join("c").join(ty.to_string()).join(tx.to_string());
-            fs::create_dir_all(chunk_path.parent().unwrap()).unwrap();
+    let mut b = cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+        .coord_f64("x", &xs, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .coord_f64("y", &ys, json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .array_meta(
+            var,
+            &[u64::from(height), u64::from(width)],
+            &[u64::from(chunk_h), u64::from(chunk_w)],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({
+                "_ARRAY_DIMENSIONS": ["y", "x"],
+                "crs": "EPSG:4326",
+                "transform": [px_w, 0.0, origin_lon, 0.0, -px_h, origin_lat]
+            }),
+        );
+    for ty in 0..height.div_ceil(chunk_h) {
+        for tx in 0..width.div_ceil(chunk_w) {
             let mut raw = Vec::with_capacity((chunk_w * chunk_h * 4) as usize);
             for py in 0..chunk_h {
                 for px in 0..chunk_w {
-                    let gx = tx * chunk_w + px;
-                    let gy = ty * chunk_h + py;
+                    let (gx, gy) = (tx * chunk_w + px, ty * chunk_h + py);
                     let v = if gx < width && gy < height { val_at(gx, gy) } else { f32::NAN };
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            fs::write(chunk_path, raw).unwrap();
+            b = b.chunk(var, &[ty as usize, tx as usize], raw);
         }
     }
+    b.write_to_dir(dir);
 }
 
 /// Write a minimal valid STAC Item JSON file referencing local GeoTIFF assets.
