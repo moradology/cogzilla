@@ -436,6 +436,7 @@ mod tests {
             render_query_error(&pairs("resampling=cubic&pixel_selection=median&color_formula=Gamma%20RGB%201.5&colormap_name=viridis"))
                 .is_none()
         );
+        assert!(render_query_error(&pairs("rescale=[0,10]&rescale=[[0,10],[20,30]]")).is_none());
         assert_eq!(
             render_query_error(&pairs("pixel_selection=bogus")).unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
