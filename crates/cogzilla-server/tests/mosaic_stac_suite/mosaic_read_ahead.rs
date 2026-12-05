@@ -16,8 +16,7 @@ use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_server::engine::MOSAIC_SCENES_AHEAD;
 use cogzilla_server::{BandRequest, TileEngine, TileRequest};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 
 const DELAY: Duration = Duration::from_millis(60);
 
@@ -38,80 +37,31 @@ impl Seen {
 }
 
 /// Serve `body` under every path, with byte ranges, `DELAY` after each request arrives.
-async fn slow_storage(body: Arc<Vec<u8>>, seen: Arc<Seen>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let (body, seen) = (body.clone(), seen.clone());
-            tokio::spawn(async move {
-                let mut pending = Vec::new();
-                loop {
-                    // One request head at a time; the client sends no bodies.
-                    let end = loop {
-                        if let Some(at) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break at + 4;
-                        }
-                        let mut chunk = [0u8; 4096];
-                        match stream.read(&mut chunk).await {
-                            Ok(n) if n > 0 => pending.extend_from_slice(&chunk[..n]),
-                            _ => return,
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&pending[..end]).into_owned();
-                    pending.drain(..end);
-                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let range = head
-                        .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string))
-                        .and_then(|r| {
-                            let (a, b) = r.trim().split_once('-')?;
-                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()))
-                        });
-                    seen.paths.lock().unwrap().insert(path.clone());
-                    {
-                        let mut in_flight = seen.in_flight.lock().unwrap();
-                        *in_flight.entry(path.clone()).or_default() += 1;
-                        seen.peak.fetch_max(in_flight.len(), Ordering::SeqCst);
-                    }
-                    tokio::time::sleep(DELAY).await;
-                    {
-                        let mut in_flight = seen.in_flight.lock().unwrap();
-                        let left = in_flight.get_mut(&path).map(|n| {
-                            *n -= 1;
-                            *n
-                        });
-                        if left == Some(0) {
-                            in_flight.remove(&path);
-                        }
-                    }
-                    let total = body.len();
-                    let (status, from, to) = match range {
-                        Some((a, b)) if a < total => ("206 Partial Content", a, b.map_or(total, |b| (b + 1).min(total))),
-                        Some(_) => ("416 Range Not Satisfiable", 0, 0),
-                        None => ("200 OK", 0, total),
-                    };
-                    let mut reply = format!(
-                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\naccept-ranges: bytes\r\n",
-                        to - from
-                    );
-                    if status.starts_with("206") {
-                        reply.push_str(&format!("content-range: bytes {from}-{}/{total}\r\n", to - 1));
-                    }
-                    reply.push_str("\r\n");
-                    if stream.write_all(reply.as_bytes()).await.is_err()
-                        || stream.write_all(&body[from..to]).await.is_err()
-                    {
-                        return;
+async fn slow_storage(body: Arc<Vec<u8>>, seen: Arc<Seen>) -> MockHttpServer {
+    MockHttpServer::spawn_async(move |req| {
+        let (body, seen) = (body.clone(), seen.clone());
+        async move {
+            let path = req.path.clone();
+            seen.paths.lock().unwrap().insert(path.clone());
+            {
+                let mut in_flight = seen.in_flight.lock().unwrap();
+                *in_flight.entry(path.clone()).or_default() += 1;
+                seen.peak.fetch_max(in_flight.len(), Ordering::SeqCst);
+            }
+            tokio::time::sleep(DELAY).await;
+            {
+                let mut in_flight = seen.in_flight.lock().unwrap();
+                if let Some(n) = in_flight.get_mut(&path) {
+                    *n -= 1;
+                    if *n == 0 {
+                        in_flight.remove(&path);
                     }
                 }
-            });
+            }
+            MockResponse::range_bytes(&req, &body)
         }
-    });
-    format!("http://{addr}")
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -142,7 +92,8 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
         .tiles_bytes(tiles)
         .build();
     let seen = Arc::new(Seen::default());
-    let storage = slow_storage(Arc::new(body), seen.clone()).await;
+    let _storage_srv = slow_storage(Arc::new(body), seen.clone()).await;
+    let storage = _storage_srv.url();
     let engine = TileEngine::new(64 * 1024 * 1024);
     // The fixture covers 100 km in Web Mercator. At zoom 12 it reaches 14% of the way into
     // column 652, so that tile is never full; tile 655/1583 lies wholly inside it.

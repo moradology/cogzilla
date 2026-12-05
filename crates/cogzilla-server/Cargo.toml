@@ -46,7 +46,7 @@ required-features = ["pgstac"]
 bytes.workspace = true
 cogzilla-catalog = { workspace = true, default-features = true, features = ["test-fixtures"] }
 cogzilla-codec = { workspace = true, default-features = true }
-cogzilla-io = { workspace = true, default-features = true }
+cogzilla-io = { workspace = true, default-features = true, features = ["test-util"] }
 cogzilla-kernel = { workspace = true, default-features = true }
 cogzilla-parquet = { workspace = true, default-features = true }
 cogzilla-pgstac.workspace = true

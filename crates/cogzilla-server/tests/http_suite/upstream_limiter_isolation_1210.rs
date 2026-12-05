@@ -10,23 +10,15 @@
 //!   (`504 Gateway Timeout`) instead of hanging forever.
 
 use crate::common;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use cogzilla_api::{AimdLimiter, TileEngine};
 use cogzilla_io::{CogStore, OriginLimiterPool, upstream_origin_key};
 use common::{GeoTiffBuilder, get, get_ok_json};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, RETRY_AFTER};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use hyper::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -44,120 +36,49 @@ fn minimal_cog_bytes() -> Arc<Vec<u8>> {
 async fn spawn_healthy_origin(
     data: Arc<Vec<u8>>,
     delay: Duration,
-) -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+) -> (cogzilla_io::test_http::MockHttpServer, Arc<AtomicUsize>) {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));
     let max_ret = max_active.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let data = data.clone();
-            let active = active.clone();
-            let max_active = max_active.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let data = data.clone();
-                    let active = active.clone();
-                    let max_active = max_active.clone();
-                    async move {
-                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_active.fetch_max(cur, Ordering::SeqCst);
-                        struct Guard(Arc<AtomicUsize>);
-                        impl Drop for Guard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _g = Guard(active);
-
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-
-                        let total = data.len();
-                        let range = req
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("bytes="));
-                        if let Some(r) = range
-                            && let Some((a, b)) = r.split_once('-')
-                        {
-                            let start: usize = a.parse().unwrap_or(0);
-                            let end_incl: usize = b.parse().unwrap_or(total - 1).min(total - 1);
-                            let slice = &data[start..=end_incl];
-                            let mut resp =
-                                Response::new(Full::new(Bytes::copy_from_slice(slice)));
-                            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                            resp.headers_mut()
-                                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                            resp.headers_mut().insert(
-                                CONTENT_RANGE,
-                                HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}"))
-                                    .unwrap(),
-                            );
-                            resp.headers_mut().insert(
-                                CONTENT_LENGTH,
-                                HeaderValue::from_str(&slice.len().to_string()).unwrap(),
-                            );
-                            return Ok::<_, Infallible>(resp);
-                        }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(&data))))
-                    }
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
+    let srv = MockHttpServer::spawn_async(move |req| {
+        let (data, active, max_active) = (data.clone(), active.clone(), max_active.clone());
+        async move {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(cur, Ordering::SeqCst);
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _g = Guard(active);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            MockResponse::range_bytes(&req, &data)
         }
-    });
-
-    (addr, max_ret)
+    })
+    .await;
+    (srv, max_ret)
 }
 
 /// Failing HTTP origin:
 /// - `/bare503...` returns `503 Service Unavailable` without `Retry-After`
 /// - `/throttled503...` returns `503 Service Unavailable` with `Retry-After: 0`
 /// - `/429...` returns `429 Too Many Requests`
-async fn spawn_failing_origin() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            tokio::spawn(async move {
-                let svc = service_fn(|req: Request<Incoming>| async move {
-                    let path = req.uri().path();
-                    let mut resp = Response::new(Full::new(Bytes::from_static(b"unavailable")));
-                    if path.starts_with("/throttled503") {
-                        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                        resp.headers_mut()
-                            .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-                    } else if path.starts_with("/429") {
-                        *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-                    } else {
-                        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                    }
-                    Ok::<_, Infallible>(resp)
-                });
-                let _ = ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
+async fn spawn_failing_origin() -> cogzilla_io::test_http::MockHttpServer {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    MockHttpServer::spawn(|req| {
+        if req.path.starts_with("/throttled503") {
+            MockResponse::status(503, b"unavailable").header("Retry-After", "0")
+        } else if req.path.starts_with("/429") {
+            MockResponse::status(429, b"unavailable")
+        } else {
+            MockResponse::status(503, b"unavailable")
         }
-    });
-
-    addr
+    })
+    .await
 }
 
 /// Trickle TCP origin that immediately sends `206 Partial Content` headers and then writes
@@ -206,9 +127,11 @@ fn engine_with_pool(pool: Arc<OriginLimiterPool>) -> Arc<TileEngine> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failing_origin_does_not_throttle_healthy_origin_and_stats_stay_valid() {
     let cog = minimal_cog_bytes();
-    let failing_addr = spawn_failing_origin().await;
-    let (healthy_addr, healthy_max_active) =
+    let _failing_srv = spawn_failing_origin().await;
+    let failing_addr = _failing_srv.addr();
+    let (_healthy_srv, healthy_max_active) =
         spawn_healthy_origin(cog, Duration::from_millis(35)).await;
+    let healthy_addr = _healthy_srv.addr();
 
     let pool = Arc::new(
         OriginLimiterPool::new(2, 16)
@@ -295,7 +218,8 @@ async fn failing_origin_does_not_throttle_healthy_origin_and_stats_stay_valid() 
 async fn trickle_origin_hits_total_fetch_deadline_without_stalling_healthy_origin() {
     let cog = minimal_cog_bytes();
     let trickle_addr = spawn_trickle_origin().await;
-    let (healthy_addr, _) = spawn_healthy_origin(cog, Duration::from_millis(5)).await;
+    let (_healthy_srv, _) = spawn_healthy_origin(cog, Duration::from_millis(5)).await;
+    let healthy_addr = _healthy_srv.addr();
 
     let pool = Arc::new(
         OriginLimiterPool::new(2, 4)
@@ -357,8 +281,10 @@ async fn trickle_origin_hits_total_fetch_deadline_without_stalling_healthy_origi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saturated_origin_permit_wait_times_out_with_504_while_other_origin_succeeds() {
     let cog = minimal_cog_bytes();
-    let (slow_addr, _) = spawn_healthy_origin(cog.clone(), Duration::from_millis(700)).await;
-    let (fast_addr, _) = spawn_healthy_origin(cog, Duration::from_millis(5)).await;
+    let (_slow_srv, _) = spawn_healthy_origin(cog.clone(), Duration::from_millis(700)).await;
+    let slow_addr = _slow_srv.addr();
+    let (_fast_srv, _) = spawn_healthy_origin(cog, Duration::from_millis(5)).await;
+    let fast_addr = _fast_srv.addr();
 
     // Per-origin cap of 2, short permit-wait timeout (160ms), longer fetch deadline (3s) so
     // the 2 in-flight requests succeed while the 3rd queued request hits the permit-wait timeout.

@@ -1465,7 +1465,7 @@ async fn upstream_http_faults_and_uri_schemes_return_semantic_statuses() {
 #[tokio::test]
 async fn sweep17_v4_non_cog_ifd_seeking_and_v5_tight_block_fetch() {
     use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 
     let block_bytes = 256usize * 256 * 4;
     let tiles: Vec<Vec<u8>> = (0..4)
@@ -1484,35 +1484,17 @@ async fn sweep17_v4_non_cog_ifd_seeking_and_v5_tight_block_fetch() {
     );
 
     let (req_count, bytes_sent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
     let (tif_srv, rc_srv, bs_srv) = (tif_arc.clone(), req_count.clone(), bytes_sent.clone());
-    let mock_task = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = mock_listener.accept().await {
-            let (data, rc, bs) = (tif_srv.clone(), rc_srv.clone(), bs_srv.clone());
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 { return; }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let total = data.len();
-                let (s, e) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                    .and_then(|l| l.split("bytes=").nth(1))
-                    .map(|spec| {
-                        let mut p = spec.trim().split('-');
-                        (p.next().unwrap_or("0").parse().unwrap_or(0), p.next().and_then(|v| v.parse().ok()).unwrap_or(total - 1).min(total - 1))
-                    })
-                    .unwrap_or((0, total - 1));
-                let slice = &data[s..=e];
-                rc.fetch_add(1, Ordering::Relaxed);
-                bs.fetch_add(slice.len(), Ordering::Relaxed);
-                let hdr = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slice.len());
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(slice).await;
-                let _ = sock.shutdown().await;
-            });
-        }
-    });
+    let mock_srv = MockHttpServer::spawn(move |req| {
+        let total = tif_srv.len();
+        let (s, e) = req.range_span(total).unwrap_or((0, total - 1));
+        let slice = &tif_srv[s..=e];
+        rc_srv.fetch_add(1, Ordering::Relaxed);
+        bs_srv.fetch_add(slice.len(), Ordering::Relaxed);
+        MockResponse::partial(slice, s, e, total)
+    })
+    .await;
+    let mock_addr = mock_srv.addr();
 
     let srv = TestServer::with_cache(16 * 1024 * 1024).await;
     let url = format!("http://{mock_addr}/noncog.tif");
@@ -1527,7 +1509,7 @@ async fn sweep17_v4_non_cog_ifd_seeking_and_v5_tight_block_fetch() {
     srv.get_status(&format!("/cog/bbox/10.0,44.744,10.256,45.0/256x256.npy?url={url}&coord_crs=EPSG:4326&dst_crs=EPSG:4326"), 200).await;
     assert_eq!(req_count.load(Ordering::Relaxed), 1, "V5 expected 1 range request");
     assert_eq!(bytes_sent.load(Ordering::Relaxed), block_bytes, "V5 expected 1 block");
-    mock_task.abort();
+    mock_srv.abort();
 }
 
 #[tokio::test]
@@ -1579,7 +1561,7 @@ async fn sweep16_u3_ungeoreferenced_and_u2b_nonlinear_gcp_self_contained() {
 
 #[tokio::test]
 async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 
     let tmp = TempDir::new("w1_w2");
     let build_geo_tiff = |w: u32, h: u32, fill_val: f32| -> Vec<u8> {
@@ -1591,52 +1573,21 @@ async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
 
     // Mutable remote HTTP origin supporting Range, ETag, If-Match (412), and If-None-Match (304)
     let remote_state = Arc::new(std::sync::Mutex::new(("\"v1\"".to_string(), build_geo_tiff(64, 64, 111.0))));
-    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
     let rs_srv = remote_state.clone();
-    let mock_task = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = mock_listener.accept().await {
-            let rs = rs_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 { return; }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let (mut if_match, mut if_none_match, mut range_spec) = (None, None, None);
-                for line in req.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        match k.trim().to_ascii_lowercase().as_str() {
-                            "if-match" => if_match = Some(v.trim().to_string()),
-                            "if-none-match" => if_none_match = Some(v.trim().to_string()),
-                            "range" => range_spec = Some(v.trim().to_string()),
-                            _ => {}
-                        }
-                    }
-                }
-                let (etag, data) = rs.lock().unwrap().clone();
-                if if_match.as_deref().is_some_and(|im| im != etag) {
-                    let _ = sock.write_all(format!("HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                    return;
-                }
-                if if_none_match.as_deref() == Some(etag.as_str()) {
-                    let _ = sock.write_all(format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                    return;
-                }
-                let total = data.len();
-                let (s, e) = range_spec.as_deref().and_then(|r| r.strip_prefix("bytes=")).map(|spec| {
-                    let mut p = spec.split('-');
-                    (p.next().unwrap_or("0").parse().unwrap_or(0), p.next().and_then(|v| v.parse().ok()).unwrap_or(total - 1).min(total - 1))
-                }).unwrap_or((0, total - 1));
-                let slice = &data[s..=e];
-                let hdr = format!("HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slice.len());
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(slice).await;
-                let _ = sock.shutdown().await;
-            });
+    let mock_srv = MockHttpServer::spawn(move |req| {
+        let (etag, data) = rs_srv.lock().unwrap().clone();
+        if req.header("if-match").is_some_and(|im| im != etag) {
+            return MockResponse::status(412, []).header("ETag", etag);
         }
-    });
+        if req.header("if-none-match") == Some(etag.as_str()) {
+            return MockResponse::status(304, []).header("ETag", etag);
+        }
+        let total = data.len();
+        let (s, e) = req.range_span(total).unwrap_or((0, total - 1));
+        MockResponse::partial(&data[s..=e], s, e, total).header("ETag", etag)
+    })
+    .await;
+    let mock_addr = mock_srv.addr();
 
     let mut store = cogzilla_io::CogStore::new(16 * 1024 * 1024);
     store.remote_cache_ttl = std::time::Duration::ZERO;
@@ -1680,7 +1631,7 @@ async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
     let mj_partial = tmp.write_json("mj_partial.json", &json!({"mosaicjson":"0.0.2","minzoom":10,"maxzoom":14,"quadkey_zoom":12,"bounds":[-122.5,37.644,-122.244,37.9],"tiles":{qk:[gone_path.to_string_lossy(),valid_path.to_string_lossy()]}}));
     let r = srv.get_status(&format!("/mosaicjson/tiles/WebMercatorQuad/12/655/1583.png?url={}", mj_partial.display()), 200).await;
     assert!(r.headers().get("x-failed-assets").and_then(|v| v.to_str().ok()).unwrap_or("").contains("gone_asset.tif"));
-    mock_task.abort();
+    mock_srv.abort();
 }
 
 #[tokio::test]

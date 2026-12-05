@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +92,20 @@ impl MockResponse {
         Self::status(206, slice).header("Content-Range", format!("bytes {start}-{end_inc}/{total}"))
     }
 
+    /// Serve `data` honoring an optional HTTP `Range` header (`206`, `416`, or `200`).
+    #[must_use]
+    pub fn range_bytes(req: &MockRequest, data: &[u8]) -> Self {
+        if req.header("range").is_some() {
+            match req.range_span(data.len()) {
+                Some((s, e)) => Self::partial(&data[s..=e], s, e, data.len()),
+                None => Self::status(416, []),
+            }
+        } else {
+            Self::ok(data)
+        }
+        .header("Accept-Ranges", "bytes")
+    }
+
     /// Append a response header.
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -139,6 +154,32 @@ impl MockHttpServer {
     where
         B: FnOnce(SocketAddr) -> F,
         F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        Self::spawn_async_with_addr(|addr| {
+            let f = make_handler(addr);
+            move |req| {
+                let resp = f(req);
+                async move { resp }
+            }
+        })
+        .await
+    }
+
+    /// Spawn a mock HTTP/1.1 server that invokes an async `handler` for every incoming request.
+    pub async fn spawn_async<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(MockRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = MockResponse> + Send + 'static,
+    {
+        Self::spawn_async_with_addr(|_| handler).await
+    }
+
+    /// Spawn a mock HTTP/1.1 server whose async handler is constructed from the bound address.
+    pub async fn spawn_async_with_addr<B, F, Fut>(make_handler: B) -> Self
+    where
+        B: FnOnce(SocketAddr) -> F,
+        F: Fn(MockRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = MockResponse> + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -195,7 +236,7 @@ impl MockHttpServer {
                     hits_c.fetch_add(1, Ordering::SeqCst);
                     let req = parse_request(&buf);
                     let is_head = req.method == "HEAD";
-                    let resp = handler_c(req);
+                    let resp = handler_c(req).await;
                     let mut out = format!(
                         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
                         resp.status,
