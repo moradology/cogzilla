@@ -100,38 +100,27 @@ pub(in crate::http) fn strict_render_error(
 
     let dialect = QueryDialect::StrictTiTilerPgStac;
 
-    if scope == StrictRenderScope::Point {
-        for (key, value) in pairs {
-            let wrong = match key.as_str() {
-                "resampling" => dialect
-                    .parse_resample("resampling", value)
-                    .is_none()
-                    .then_some(("resampling", "Input should be a resampling method")),
-                "nodata" => py_number(value).is_none().then_some(("nodata", "Input should be a valid number")),
-                "unscale" => parse_bool_strict(value).is_none().then_some(("unscale", "Input should be a valid boolean")),
-                _ => None,
-            };
-            if let Some((name, msg)) = wrong {
-                return Some(ParamError::invalid("query", name, msg));
-            }
+    if scope == StrictRenderScope::Picture {
+        if let Some(err) = tile_bounds_error(pairs) {
+            return Some(err);
         }
-        return None;
-    }
-
-    if let Some(err) = tile_bounds_error(pairs) {
-        return Some(err);
-    }
-    if let Some(map) = query_value(pairs, "colormap")
-        && !map.is_empty()
-        && !matches!(map.trim(), "NaN" | "Infinity" | "-Infinity")
-        && serde_json::from_str::<Value>(map).map_or(true, |v| v.is_string())
-    {
-        return Some(ParamError::BadRequest("Could not parse the colormap value.".into()));
-    }
-    if let Some(err) = validate_colormap_name(pairs, |n| dialect.parse_colormap_name(n).is_some()) {
-        return Some(err);
+        if let Some(map) = query_value(pairs, "colormap")
+            && !map.is_empty()
+            && !matches!(map.trim(), "NaN" | "Infinity" | "-Infinity")
+            && serde_json::from_str::<Value>(map).map_or(true, |v| v.is_string())
+        {
+            return Some(ParamError::BadRequest("Could not parse the colormap value.".into()));
+        }
+        if let Some(err) = validate_colormap_name(pairs, |n| dialect.parse_colormap_name(n).is_some()) {
+            return Some(err);
+        }
     }
     for (key, value) in pairs {
+        if scope == StrictRenderScope::Point
+            && !matches!(key.as_str(), "resampling" | "nodata" | "unscale")
+        {
+            continue;
+        }
         let wrong = match key.as_str() {
             "rescale" => (!is_valid_strict_rescale(value))
                 .then_some(("rescale", "Input should be a range, as min,max")),

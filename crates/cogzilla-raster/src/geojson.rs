@@ -278,6 +278,18 @@ fn emit_xy_slice<V: GeoJsonVisitor>(
     Ok(())
 }
 
+fn array_or_empty<'a>(
+    value: &'a Value,
+    mode: GeoJsonMode,
+    strict_msg: &'static str,
+) -> Result<&'a [Value], GeoJsonError> {
+    match value.as_array() {
+        Some(a) => Ok(a.as_slice()),
+        None if mode == GeoJsonMode::Strict => Err(GeoJsonError(strict_msg.into())),
+        None => Ok(&[]),
+    }
+}
+
 fn walk_rings<V: GeoJsonVisitor>(
     rings: &[Value],
     mode: GeoJsonMode,
@@ -285,13 +297,7 @@ fn walk_rings<V: GeoJsonVisitor>(
 ) -> Result<(), V::Error> {
     visitor.begin_geometry(GeoJsonKind::Polygon, rings.len())?;
     for ring in rings {
-        let pts = match ring.as_array() {
-            Some(a) => a.as_slice(),
-            None if mode == GeoJsonMode::Strict => {
-                return Err(GeoJsonError("invalid GeoJSON coordinate array".into()).into());
-            }
-            None => &[],
-        };
+        let pts = array_or_empty(ring, mode, "invalid GeoJSON coordinate array")?;
         visitor.begin_ring(pts.len())?;
         emit_xy_slice(pts, mode, visitor)?;
     }
@@ -315,46 +321,22 @@ fn walk_leaf<V: GeoJsonVisitor>(
             Err(_) => visitor.on_null(),
         },
         "MultiPoint" => {
-            let pts = match coords.as_array() {
-                Some(a) => a.as_slice(),
-                None if mode == GeoJsonMode::Strict => {
-                    return Err(GeoJsonError("invalid MultiPoint coords".into()).into());
-                }
-                None => &[],
-            };
+            let pts = array_or_empty(coords, mode, "invalid MultiPoint coords")?;
             visitor.begin_geometry(GeoJsonKind::MultiPoint, pts.len())?;
             emit_xy_slice(pts, mode, visitor)?;
             visitor.end_geometry(GeoJsonKind::MultiPoint)
         }
         "LineString" => {
-            let pts = match coords.as_array() {
-                Some(a) => a.as_slice(),
-                None if mode == GeoJsonMode::Strict => {
-                    return Err(GeoJsonError("invalid GeoJSON coordinate array".into()).into());
-                }
-                None => &[],
-            };
+            let pts = array_or_empty(coords, mode, "invalid GeoJSON coordinate array")?;
             visitor.begin_geometry(GeoJsonKind::LineString, pts.len())?;
             emit_xy_slice(pts, mode, visitor)?;
             visitor.end_geometry(GeoJsonKind::LineString)
         }
         "MultiLineString" => {
-            let lines = match coords.as_array() {
-                Some(a) => a.as_slice(),
-                None if mode == GeoJsonMode::Strict => {
-                    return Err(GeoJsonError("invalid MultiLineString coords".into()).into());
-                }
-                None => &[],
-            };
+            let lines = array_or_empty(coords, mode, "invalid MultiLineString coords")?;
             visitor.begin_geometry(GeoJsonKind::MultiLineString, lines.len())?;
             for line in lines {
-                let pts = match line.as_array() {
-                    Some(a) => a.as_slice(),
-                    None if mode == GeoJsonMode::Strict => {
-                        return Err(GeoJsonError("invalid GeoJSON coordinate array".into()).into());
-                    }
-                    None => &[],
-                };
+                let pts = array_or_empty(line, mode, "invalid GeoJSON coordinate array")?;
                 visitor.begin_geometry(GeoJsonKind::LineString, pts.len())?;
                 emit_xy_slice(pts, mode, visitor)?;
                 visitor.end_geometry(GeoJsonKind::LineString)?;
@@ -362,13 +344,7 @@ fn walk_leaf<V: GeoJsonVisitor>(
             visitor.end_geometry(GeoJsonKind::MultiLineString)
         }
         "Polygon" => {
-            let rings = match coords.as_array() {
-                Some(a) => a.as_slice(),
-                None if mode == GeoJsonMode::Strict => {
-                    return Err(GeoJsonError("invalid Polygon coords".into()).into());
-                }
-                None => &[],
-            };
+            let rings = array_or_empty(coords, mode, "invalid Polygon coords")?;
             walk_rings(rings, mode, visitor)
         }
         "MultiPolygon" => {
@@ -382,13 +358,7 @@ fn walk_leaf<V: GeoJsonVisitor>(
             };
             visitor.begin_geometry(GeoJsonKind::MultiPolygon, polys.len())?;
             for poly in polys {
-                let rings = match poly.as_array() {
-                    Some(a) => a.as_slice(),
-                    None if mode == GeoJsonMode::Strict => {
-                        return Err(GeoJsonError("invalid polygon".into()).into());
-                    }
-                    None => &[],
-                };
+                let rings = array_or_empty(poly, mode, "invalid polygon")?;
                 walk_rings(rings, mode, visitor)?;
             }
             visitor.end_geometry(GeoJsonKind::MultiPolygon)

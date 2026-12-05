@@ -195,6 +195,18 @@ pub(crate) fn tile_div(n: f32, d: f32) -> f32 {
     if d.abs() < DIV_EPSILON { f32::NAN } else { n / d }
 }
 
+/// Shared post-quotient `ModPow2` remainder for scalar (`q = a / c`) and row (`q = a * c.recip()`).
+#[inline(always)]
+fn mod_pow2_finish(a: f32, c: f32, q: f32) -> f32 {
+    if a.is_finite() && !q.is_finite() {
+        0.0
+    } else if a < 0.0 && q == 0.0 {
+        a + c
+    } else {
+        a - c * q.floor()
+    }
+}
+
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
 /// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
 /// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
@@ -1568,14 +1580,7 @@ fn eval_ops_scalar(
                 }
                 Op::ModPow2(c) => {
                     let a = stack[sp - 1];
-                    let q = a / c;
-                    stack[sp - 1] = if a.is_finite() && !q.is_finite() {
-                        0.0
-                    } else if a < 0.0 && q == 0.0 {
-                        a + c
-                    } else {
-                        a - c * q.floor()
-                    };
+                    stack[sp - 1] = mod_pow2_finish(a, c, a / c);
                 }
                 Op::Mod => {
                     sp -= 1;
@@ -2294,14 +2299,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let r = c.recip();
                     for v in s.iter_mut() {
                         let a = *v;
-                        let q = a * r;
-                        *v = if a.is_finite() && !q.is_finite() {
-                            0.0
-                        } else if a < 0.0 && q == 0.0 {
-                            a + c
-                        } else {
-                            a - c * q.floor()
-                        };
+                        *v = mod_pow2_finish(a, c, a * r);
                     }
                 }
                 Op::Mod => {
@@ -3939,17 +3937,19 @@ mod tests {
             assert!(!ExprCapabilities::CPU_F64.spatial_ops);
             assert!(!ExprCapabilities::GPU_WGSL.spatial_ops);
         }
-        assert_eq!(ExprCapabilities::CPU_F32.dialect, ExprDialect::TileF32);
-        assert_eq!(ExprCapabilities::CPU_F32.precision, ExprPrecision::F32);
-        assert_eq!(
-            ExprCapabilities::CPU_F32.arithmetic,
-            ExprArithmetic::Tile { div_epsilon: DIV_EPSILON }
-        );
-        assert_eq!(ExprCapabilities::CPU_F32.bitwise_width, 32);
-        assert_eq!(ExprCapabilities::CPU_F32.max_bands, Some(MAX_EXPR_BANDS));
-        assert_eq!(ExprCapabilities::CPU_F32.max_ops, OpBudget::Default(ExprProgram::MAX_OPS));
-        assert!(ExprCapabilities::CPU_F32.caret_pow());
-        assert!(ExprCapabilities::CPU_F32.nan_literal());
+        for (caps, max_bands, max_ops) in [
+            (ExprCapabilities::CPU_F32, MAX_EXPR_BANDS, OpBudget::Default(ExprProgram::MAX_OPS)),
+            (ExprCapabilities::GPU_WGSL, GPU_MAX_BANDS, OpBudget::Hard(GPU_MAX_OPS)),
+        ] {
+            assert_eq!(caps.dialect, ExprDialect::TileF32);
+            assert_eq!(caps.precision, ExprPrecision::F32);
+            assert_eq!(caps.arithmetic, ExprArithmetic::Tile { div_epsilon: DIV_EPSILON });
+            assert_eq!(caps.bitwise_width, 32);
+            assert_eq!(caps.max_bands, Some(max_bands));
+            assert_eq!(caps.max_ops, max_ops);
+            assert!(caps.caret_pow());
+            assert!(caps.nan_literal());
+        }
 
         assert_eq!(ExprCapabilities::CPU_F64.dialect, ExprDialect::PointF64);
         assert_eq!(ExprCapabilities::CPU_F64.precision, ExprPrecision::F64);
@@ -3959,18 +3959,6 @@ mod tests {
         assert_eq!(ExprCapabilities::CPU_F64.max_ops, OpBudget::NoBytecode);
         assert!(!ExprCapabilities::CPU_F64.caret_pow());
         assert!(!ExprCapabilities::CPU_F64.nan_literal());
-
-        assert_eq!(ExprCapabilities::GPU_WGSL.dialect, ExprDialect::TileF32);
-        assert_eq!(ExprCapabilities::GPU_WGSL.precision, ExprPrecision::F32);
-        assert_eq!(
-            ExprCapabilities::GPU_WGSL.arithmetic,
-            ExprArithmetic::Tile { div_epsilon: DIV_EPSILON }
-        );
-        assert_eq!(ExprCapabilities::GPU_WGSL.bitwise_width, 32);
-        assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(GPU_MAX_BANDS));
-        assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
-        assert!(ExprCapabilities::GPU_WGSL.caret_pow());
-        assert!(ExprCapabilities::GPU_WGSL.nan_literal());
 
         // `gpu_supports_call` matches `Op::gpu_supported()` without a duplicate allowlist.
         assert!(gpu_supports_call(ResolvedCall::In(3)));

@@ -3923,83 +3923,10 @@ mod tests {
 
     #[tokio::test]
     async fn issue_1983_catalog_order_retry_tolerate_and_cancellation() {
+        use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
         use cogzilla_catalog::CatalogScene;
-        use cogzilla_io::{ByteStore, IoError, RangeResponse};
         use std::collections::BTreeMap;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        struct InFlightGuard(Arc<AtomicUsize>);
-        impl Drop for InFlightGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        #[derive(Clone)]
-        struct GatedStore {
-            inner: MemoryByteStore,
-            opened: Arc<Mutex<Vec<String>>>,
-            active: Arc<AtomicUsize>,
-            gate_uri: Option<String>,
-            signal_uri: Option<String>,
-            released: Arc<AtomicBool>,
-            gate: Arc<tokio::sync::Notify>,
-            entered: Arc<tokio::sync::Notify>,
-            signaled: Arc<tokio::sync::Notify>,
-        }
-
-        impl GatedStore {
-            async fn maybe_gate(&self, uri: &str) -> InFlightGuard {
-                self.opened.lock().unwrap().push(uri.to_string());
-                self.active.fetch_add(1, Ordering::SeqCst);
-                let guard = InFlightGuard(Arc::clone(&self.active));
-                if self.gate_uri.as_deref() == Some(uri) && !self.released.load(Ordering::SeqCst) {
-                    let notified = self.gate.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if !self.released.load(Ordering::SeqCst) {
-                        self.entered.notify_one();
-                        notified.await;
-                    }
-                }
-                guard
-            }
-
-            fn maybe_signal(&self, uri: &str) {
-                if self.signal_uri.as_deref() == Some(uri) {
-                    self.signaled.notify_one();
-                }
-            }
-        }
-
-        impl ByteStore for GatedStore {
-            async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_range(uri, offset, len).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_suffix(&self, uri: &str, len: u64) -> Result<Option<RangeResponse>, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_suffix(uri, len).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_size(uri).await;
-                self.maybe_signal(uri);
-                res
-            }
-            async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<bytes::Bytes, IoError> {
-                let _g = self.maybe_gate(uri).await;
-                let res = self.inner.get_bytes_capped(uri, max_bytes).await;
-                self.maybe_signal(uri);
-                res
-            }
-        }
-        impl CogBlockStore for GatedStore {}
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct RecordingCatalog {
             pruned: Vec<CatalogScene>,
@@ -4077,21 +4004,8 @@ mod tests {
         };
 
         // 1. Fully covered first scene opens zero rear scenes.
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let ctx = Arc::new(TilerContext::new(
-            GatedStore {
-                inner: make_mem(),
-                opened: Arc::clone(&opened),
-                active: Arc::new(AtomicUsize::new(0)),
-                gate_uri: None,
-                signal_uri: None,
-                released: Arc::new(AtomicBool::new(true)),
-                gate: Arc::new(tokio::sync::Notify::new()),
-                entered: Arc::new(tokio::sync::Notify::new()),
-                signaled: Arc::new(tokio::sync::Notify::new()),
-            },
-            0,
-        ));
+        let store = GatedStore::new(make_mem(), GateMode::Disabled, None);
+        let ctx = Arc::new(TilerContext::new(store.clone(), 0));
         let full_cat = Arc::new(RecordingCatalog {
             pruned: vec![
                 RecordingCatalog::scene("s0", "mem://1983/front_full.tif", bounds),
@@ -4118,28 +4032,15 @@ mod tests {
         assert_eq!(full_cat.unpruned_calls.load(Ordering::SeqCst), 0);
         assert!(buf.band_to_f32(0).unwrap().iter().all(|&v| v == 11.0));
         assert!(
-            opened.lock().unwrap().iter().all(|u| u == "mem://1983/front_full.tif"),
+            store.opened.lock().unwrap().iter().all(|u| u == "mem://1983/front_full.tif"),
             "fully covered front scene must not open rear scenes"
         );
 
         // 2. Pruned front hole -> one unpruned retry, deduplicating front, tolerating missing,
         //    and enforcing the cross-pass max_scenes=3 ceiling even while holes remain.
         for use_render in [false, true] {
-            let opened = Arc::new(Mutex::new(Vec::new()));
-            let ctx = Arc::new(TilerContext::new(
-                GatedStore {
-                    inner: make_mem(),
-                    opened: Arc::clone(&opened),
-                    active: Arc::new(AtomicUsize::new(0)),
-                    gate_uri: None,
-                    signal_uri: None,
-                    released: Arc::new(AtomicBool::new(true)),
-                    gate: Arc::new(tokio::sync::Notify::new()),
-                    entered: Arc::new(tokio::sync::Notify::new()),
-                    signaled: Arc::new(tokio::sync::Notify::new()),
-                },
-                0,
-            ));
+            let store = GatedStore::new(make_mem(), GateMode::Disabled, None);
+            let ctx = Arc::new(TilerContext::new(store.clone(), 0));
             // `pruned` tries 1 scene (`front_hole`), leaving `remaining = 2` for `unpruned`.
             // `unpruned` returns 3 new scenes without repeating `front_hole`, and `rear_partial`
             // still leaves holes — so `.take(remaining)` must stop before `rear_extra`.
@@ -4184,7 +4085,7 @@ mod tests {
                 assert!(vals[8..].iter().all(|&v| v.is_nan()));
             }
             assert_eq!(cat.unpruned_calls.load(Ordering::SeqCst), 1);
-            let seen = opened.lock().unwrap();
+            let seen = store.opened.lock().unwrap();
             assert!(seen.iter().any(|u| u == "mem://1983/missing.tif"));
             assert!(seen.iter().any(|u| u == "mem://1983/rear_partial.tif"));
             assert!(seen.iter().all(|u| u != "mem://1983/rear_extra.tif"));
@@ -4202,24 +4103,12 @@ mod tests {
         };
         tie_mem.insert("mem://1983/tie_s0.tif", make_tie_cog(11.0));
         tie_mem.insert("mem://1983/tie_s1.tif", make_tie_cog(93.0));
-        let released = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let signaled = Arc::new(tokio::sync::Notify::new());
-        let ctx = Arc::new(TilerContext::new(
-            GatedStore {
-                inner: tie_mem,
-                opened: Arc::new(Mutex::new(Vec::new())),
-                active: Arc::new(AtomicUsize::new(0)),
-                gate_uri: Some("mem://1983/tie_s0.tif".to_string()),
-                signal_uri: Some("mem://1983/tie_s1.tif".to_string()),
-                released: Arc::clone(&released),
-                gate: Arc::clone(&gate),
-                entered: Arc::clone(&entered),
-                signaled: Arc::clone(&signaled),
-            },
-            0,
-        ));
+        let store = GatedStore::new(
+            tie_mem,
+            GateMode::Exact("mem://1983/tie_s0.tif".to_string()),
+            Some("mem://1983/tie_s1.tif"),
+        );
+        let ctx = Arc::new(TilerContext::new(store.clone(), 0));
         let tie_cat = Arc::new(RecordingCatalog {
             pruned: vec![],
             unpruned: vec![
@@ -4239,39 +4128,20 @@ mod tests {
             },
         );
         // Release scene 0 ONLY after scene 1 has completed a store read concurrently.
-        let release = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                entered.notified().await;
-                signaled.notified().await;
-            })
-            .await
-            .expect("rear scene must progress while head scene is gated");
-            released.store(true, Ordering::SeqCst);
-            gate.notify_waiters();
-        });
+        let release = store.spawn_release_after_signal(
+            "rear scene must progress while head scene is gated",
+        );
         let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
         release.await.unwrap();
         assert!(buf.band_to_f32(0).unwrap().iter().all(|&v| v == 11.0));
 
         // 4. Cancellation drops in-flight reads and never opens rear scenes.
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let ctx = Arc::new(TilerContext::new(
-            GatedStore {
-                inner: make_mem(),
-                opened: Arc::clone(&opened),
-                active: Arc::clone(&active),
-                gate_uri: Some("mem://1983/front_full.tif".to_string()),
-                signal_uri: None,
-                released: Arc::new(AtomicBool::new(false)),
-                gate: Arc::clone(&gate),
-                entered: Arc::clone(&entered),
-                signaled: Arc::new(tokio::sync::Notify::new()),
-            },
-            0,
-        ));
+        let store = GatedStore::new(
+            make_mem(),
+            GateMode::Exact("mem://1983/front_full.tif".to_string()),
+            None,
+        );
+        let ctx = Arc::new(TilerContext::new(store.clone(), 0));
         let reader = MosaicReader::new(
             ctx,
             full_cat,
@@ -4287,11 +4157,11 @@ mod tests {
             tokio::pin!(fut);
             tokio::select! {
                 _ = &mut fut => panic!("gated read should not complete before release"),
-                _ = entered.notified() => {}
+                _ = store.entered.notified() => {}
             }
-            assert_eq!(active.load(Ordering::SeqCst), 1);
+            assert_eq!(store.active.load(Ordering::SeqCst), 1);
         }
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert!(opened.lock().unwrap().iter().all(|u| u == "mem://1983/front_full.tif"));
+        assert_eq!(store.active.load(Ordering::SeqCst), 0);
+        assert!(store.opened.lock().unwrap().iter().all(|u| u == "mem://1983/front_full.tif"));
     }
 }

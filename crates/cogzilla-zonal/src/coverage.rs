@@ -1677,14 +1677,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
         if polys_px.is_empty() {
             return;
         }
-        let RasterWindow {
-            c0,
-            r0,
-            win_w,
-            win_h,
-            width,
-            height,
-        } = self.window;
+        let RasterWindow { c0, r0, win_w, win_h, .. } = self.window;
         let cov = rasterize_exact_coverage(polys_px, &[], &[], c0, r0, win_w, win_h);
         for lr in 0..win_h {
             let row = r0 + lr;
@@ -1700,9 +1693,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                 for ring in poly {
                     let n = ring.len();
                     for i in 0..n {
-                        let (x0, y0) = ring[i];
-                        let (x1, y1) = ring[(i + 1) % n];
-                        traverse_segment_dda(x0, y0, x1, y1, width, height, &mut self.emit);
+                        self.segment(ring[i], ring[(i + 1) % n]);
                     }
                 }
             }
@@ -2431,49 +2422,40 @@ mod tests {
         }
     }
 
+    fn mask_from_geom(gtype: &str, coords: serde_json::Value) -> PolygonMask {
+        PolygonMask::from_geojson(&serde_json::json!({ "type": gtype, "coordinates": coords }))
+            .unwrap()
+            .0
+    }
+
+    fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
+        mask.iter()
+            .enumerate()
+            .filter_map(|(i, &b)| b.then_some((i % width, i / width)))
+            .collect()
+    }
+
     #[test]
     fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
         let geo = CrsModel::Geographic;
         // [0, 360] geographic grid covering longitudes 200..260 (equivalent to -160..-100).
         let bbox_360 = [200.0, 20.0, 260.0, 50.0];
-        let (pt, _) = PolygonMask::from_geojson(&serde_json::json!({
-            "type": "Point",
-            "coordinates": [-120.0, 35.0]
-        }))
-        .unwrap();
+        let pt = mask_from_geom("Point", serde_json::json!([-120.0, 35.0]));
         let pt_mask = pt.rasterize_all_touched(60, 30, bbox_360, &geo);
         // lon=-120 + 360 = 240 => col 40; lat=35 => row 15
         assert!(pt_mask[15 * 60 + 40], "point at -120° must wrap onto 240° in [200, 260]");
         assert_eq!(pt_mask.iter().filter(|&&b| b).count(), 1);
 
         // Full-period [0, 360] grid: point at 0° must burn only col 0 (not both col 0 and col 359).
-        let (prime_pt, _) = PolygonMask::from_geojson(&serde_json::json!({
-            "type": "Point",
-            "coordinates": [0.0, 0.0]
-        }))
-        .unwrap();
+        let prime_pt = mask_from_geom("Point", serde_json::json!([0.0, 0.0]));
         let full_mask = prime_pt.rasterize_all_touched(360, 180, [0.0, -90.0, 360.0, 90.0], &geo);
-        let set_cells: Vec<(usize, usize)> = full_mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| b.then_some((i % 360, i / 360)))
-            .collect();
-        assert_eq!(set_cells, vec![(0, 90)]);
+        assert_eq!(touched_cells(&full_mask, 360), vec![(0, 90)]);
 
         // Horizontal line at lat=35.5° (row 14) from -150° to -110° => cols 10..=50.
-        let (line, _) = PolygonMask::from_geojson(&serde_json::json!({
-            "type": "LineString",
-            "coordinates": [[-150.0, 35.5], [-110.0, 35.5]]
-        }))
-        .unwrap();
+        let line = mask_from_geom("LineString", serde_json::json!([[-150.0, 35.5], [-110.0, 35.5]]));
         let line_mask = line.rasterize_all_touched(60, 30, bbox_360, &geo);
-        let line_cells: Vec<(usize, usize)> = line_mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| b.then_some((i % 60, i / 60)))
-            .collect();
         let expected: Vec<(usize, usize)> = (10..=50).map(|c| (c, 14)).collect();
-        assert_eq!(line_cells, expected);
+        assert_eq!(touched_cells(&line_mask, 60), expected);
     }
 
     #[test]
@@ -2490,11 +2472,7 @@ mod tests {
         let max_y = y0.max(y1).max(ym) + 50_000.0;
         let (w, h) = (128, 128);
         let polar_bbox = [min_x, min_y, max_x, max_y];
-        let (arc, _) = PolygonMask::from_geojson(&serde_json::json!({
-            "type": "LineString",
-            "coordinates": [[-30.0, 70.0], [30.0, 70.0]]
-        }))
-        .unwrap();
+        let arc = mask_from_geom("LineString", serde_json::json!([[-30.0, 70.0], [30.0, 70.0]]));
         let arc_mask = arc.rasterize_all_touched(w, h, polar_bbox, &polar);
         let proj = GridProjector::from_bbox(polar_bbox, w, h, &polar).unwrap();
         let (mc, mr) = proj.target_to_pixel(xm, ym);

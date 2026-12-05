@@ -196,11 +196,10 @@ fn parse_searches_request_with_norm(raw_query: &str, normalize_numbers: bool) ->
             (!raw_query.is_empty()).then_some(raw_query),
             parse::ParseOpts {
                 dialect: QueryDialect::StrictTiTilerPgStac,
-                zarr: None,
-                pmtiles: None,
                 pairs_out: Some(&mut pairs),
                 normalize_numbers,
                 normalized_query_out: Some(&mut normalized_query),
+                ..parse::ParseOpts::default()
             },
         );
         FamilyRequestParams {
@@ -240,17 +239,7 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
     let mut pp = PmTilesParams::default();
     let common = parse::parse_query_with_opts(
         (!raw_query.is_empty()).then_some(raw_query),
-        parse::ParseOpts {
-            dialect: QueryDialect::StandardCogzilla,
-            zarr: None,
-            pmtiles: Some(&mut pp),
-            #[cfg(feature = "pgstac")]
-            pairs_out: None,
-            #[cfg(feature = "pgstac")]
-            normalize_numbers: false,
-            #[cfg(feature = "pgstac")]
-            normalized_query_out: None,
-        },
+        parse::ParseOpts { pmtiles: Some(&mut pp), ..parse::ParseOpts::default() },
     );
     FamilyRequestParams {
         common,
@@ -267,17 +256,7 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
     let mut zp = ZarrParams::default();
     let common = parse::parse_query_with_opts(
         (!raw_query.is_empty()).then_some(raw_query),
-        parse::ParseOpts {
-            dialect: QueryDialect::StandardCogzilla,
-            zarr: Some(&mut zp),
-            pmtiles: None,
-            #[cfg(feature = "pgstac")]
-            pairs_out: None,
-            #[cfg(feature = "pgstac")]
-            normalize_numbers: false,
-            #[cfg(feature = "pgstac")]
-            normalized_query_out: None,
-        },
+        parse::ParseOpts { zarr: Some(&mut zp), ..parse::ParseOpts::default() },
     );
     FamilyRequestParams {
         common,

@@ -886,11 +886,7 @@ pub async fn zarr_validators_hash<S: ZarrByteStore>(
     caches: &Arc<ZarrCaches>,
     urls: &[String],
 ) -> Option<(String, bool)> {
-    if urls.is_empty() {
-        return None;
-    }
     let mut out = String::new();
-    let mut count = 0usize;
     let mut any_local_mutable = false;
     for u in urls {
         if let Ok((_, _, revision)) = open_store_and_hierarchy_url(store, caches, u).await {
@@ -898,10 +894,9 @@ pub async fn zarr_validators_hash<S: ZarrByteStore>(
             any_local_mutable |= revision.is_local_mutable();
             let key = revision.cache_scope_key();
             let _ = write!(out, "{}:{key};", key.len());
-            count += 1;
         }
     }
-    (count > 0).then_some((out, any_local_mutable))
+    (!out.is_empty()).then_some((out, any_local_mutable))
 }
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
@@ -1356,6 +1351,29 @@ mod tests {
         let caches = Arc::new(ZarrCaches::default());
         let url = format!("http://{addr}/store");
 
+        async fn resolve_temp_geo<S: cogzilla_zarr::ZarrStore>(
+            caches: &ZarrCaches,
+            url: &str,
+            adapter: &S,
+            h: &ZarrHierarchy,
+            revision: &ZarrSourceRevision,
+        ) -> Arc<cogzilla_zarr::ZarrGeo> {
+            let group = h.group(None).unwrap();
+            let meta = h.array("temp").unwrap();
+            caches
+                .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+                    url: Some(url),
+                    revision,
+                    store: adapter,
+                    group: &group,
+                    group_path: None,
+                    variable: "temp",
+                    meta,
+                })
+                .await
+                .expect("resolve_geo_cached")
+        }
+
         // 1. Cold open gets a fresh mutable data generation and resolves lat=[10, 20].
         let (adapter1, h1, rev1) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
             .await
@@ -1364,20 +1382,7 @@ mod tests {
             rev1.data_generation().is_some(),
             "cold open must allocate mutable data generation: {rev1:?}"
         );
-        let g1 = h1.group(None).unwrap();
-        let meta1 = h1.array("temp").unwrap();
-        let geo1 = caches
-            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
-                url: Some(&url),
-                revision: &rev1,
-                store: &adapter1,
-                group: &g1,
-                group_path: None,
-                variable: "temp",
-                meta: meta1,
-            })
-            .await
-            .expect("geo1");
+        let geo1 = resolve_temp_geo(&caches, &url, &adapter1, &h1, &rev1).await;
         assert!(
             (geo1.bounds[1] - 5.0).abs() < 1e-6 && (geo1.bounds[3] - 25.0).abs() < 1e-6,
             "expected v1 lat bounds [5, 25], got {:?}",
@@ -1395,20 +1400,7 @@ mod tests {
         assert_eq!(rev1.root(), rev2.root());
         assert_ne!(rev1.data_generation(), rev2.data_generation());
         assert!(Arc::ptr_eq(&h1, &h2), "parsed hierarchy should be reused across TTL renewal");
-        let g2 = h2.group(None).unwrap();
-        let meta2 = h2.array("temp").unwrap();
-        let geo2 = caches
-            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
-                url: Some(&url),
-                revision: &rev2,
-                store: &adapter2,
-                group: &g2,
-                group_path: None,
-                variable: "temp",
-                meta: meta2,
-            })
-            .await
-            .expect("geo2");
+        let geo2 = resolve_temp_geo(&caches, &url, &adapter2, &h2, &rev2).await;
         assert!(
             (geo2.bounds[1] - 45.0).abs() < 1e-6 && (geo2.bounds[3] - 65.0).abs() < 1e-6,
             "coordinate cache must rotate on mutable Zarr TTL renewal; expected [45, 65], got {:?}",

@@ -151,10 +151,6 @@ pub(crate) enum DeclaredDatum {
 }
 
 impl DeclaredDatum {
-    pub(crate) fn from_expected(d: ExpectedDatum) -> Self {
-        Self::Known(d)
-    }
-
     pub(crate) fn matches(&self, expected: ExpectedDatum) -> bool {
         match (self, expected) {
             (Self::Known(d), exp) => *d == exp,
@@ -479,35 +475,15 @@ mod tests {
 
     #[test]
     fn cf_datum_gate_handles_sphere_endpoint_and_zero_towgs84() {
+        let base = CfDatumDeclaration {
+            horizontal_datum_name: None,
+            reference_ellipsoid_name: None,
+            has_numeric_ellipsoid: true,
+            towgs84: None,
+        };
         // CF sphere gate uses half-open `6.35e6..6.40e6`.
-        let sphere_ok = Ellipsoid::sphere(6_371_229.0);
-        assert!(
-            resolve_cf_datum(
-                sphere_ok,
-                CfDatumDeclaration {
-                    horizontal_datum_name: None,
-                    reference_ellipsoid_name: None,
-                    has_numeric_ellipsoid: true,
-                    towgs84: None,
-                },
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        let sphere_upper_edge = Ellipsoid::sphere(6_400_000.0);
-        assert!(
-            resolve_cf_datum(
-                sphere_upper_edge,
-                CfDatumDeclaration {
-                    horizontal_datum_name: None,
-                    reference_ellipsoid_name: None,
-                    has_numeric_ellipsoid: true,
-                    towgs84: None,
-                },
-            )
-            .is_err()
-        );
+        assert!(resolve_cf_datum(Ellipsoid::sphere(6_371_229.0), base).unwrap().is_none());
+        assert!(resolve_cf_datum(Ellipsoid::sphere(6_400_000.0), base).is_err());
 
         // Zero towgs84 on a historical ellipsoid still produces a Helmert transform (ellipsoid shift).
         let clarke66 = Ellipsoid::new(6_378_206.4, 294.978_698_213_898_2);
@@ -516,8 +492,8 @@ mod tests {
             CfDatumDeclaration {
                 horizontal_datum_name: Some("NAD27"),
                 reference_ellipsoid_name: Some("Clarke 1866"),
-                has_numeric_ellipsoid: true,
-                towgs84: Some(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                towgs84: Some(&[0.0; 7]),
+                ..base
             },
         )
         .unwrap();
@@ -528,9 +504,8 @@ mod tests {
             Ellipsoid::WGS84,
             CfDatumDeclaration {
                 horizontal_datum_name: Some("WGS 84"),
-                reference_ellipsoid_name: None,
-                has_numeric_ellipsoid: true,
-                towgs84: Some(&[0.0, 0.0, 0.0]),
+                towgs84: Some(&[0.0; 3]),
+                ..base
             },
         )
         .unwrap();
