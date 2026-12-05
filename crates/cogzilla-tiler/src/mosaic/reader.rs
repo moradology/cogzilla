@@ -522,11 +522,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     } else {
                         None
                     };
+                    let plain = matches!(scene_read_opts.bands, BandSelection::All | BandSelection::Indices(_));
+                    if let Some(r) = plain_round(scene_rule).filter(|_| plain && expr_flat.is_none()) {
+                        // A pass of its own vectorises; inside the fold's loop it cost about 3%.
+                        for v in flat_raw.as_mut_slice() {
+                            *v = r.apply_to(*v);
+                        }
+                    }
                     let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
                     let integer =
                         expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
-                    let plain = matches!(scene_read_opts.bands, BandSelection::All | BandSelection::Indices(_));
-                    let round = plain_round(scene_rule).filter(|_| plain && expr_flat.is_none());
                     let open = match open_fold.take() {
                         Some(open) => open,
                         None => {
@@ -587,8 +592,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             scene_rule,
                             integer,
                         )
-                    } else if let Some(r) = round {
-                        open.push_scene(flat_slice.iter().map(move |&v| r.apply_to(v)), scene_rule, integer)
                     } else {
                         open.push_scene(flat_slice.iter().copied(), scene_rule, integer)
                     };
