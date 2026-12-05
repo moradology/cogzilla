@@ -1142,9 +1142,9 @@ impl<'a> BandSource<'a> {
                 None
             };
             match blk {
-                Some(b) if ly < b.height => {
+                Some(b) if ly < b.height && lx < b.width => {
                     let base = ly as usize * self.tile_w as usize + lx as usize;
-                    let valid = (b.width.saturating_sub(lx) as usize).min(run);
+                    let valid = ((b.width - lx) as usize).min(run);
                     match b.data.as_f32_slice() {
                         Some(sl) if self.nodata_override.is_none() && self.scale_offset.is_none() => {
                             dst[..valid].copy_from_slice(&sl[base..base + valid]);
@@ -2475,5 +2475,50 @@ mod tests {
             .with_scale_offset_f64(scale, offset)
             .without_scale_offset();
         assert!(!with_nd.no_nodata());
+    }
+
+    #[test]
+    fn read_row_segment_minimally_backed_partial_block_beyond_width_returns_nan() {
+        // tile_w = 4, tile_h = 4, partial block 2x2 backed by exact minimum (2-1)*4 + 2 = 6 f32s.
+        let mut slab = AlignedF32Slab::new_uninit(6);
+        slab.as_mut_slice().copy_from_slice(&[1.0, 2.0, 0.0, 0.0, 5.0, 6.0]);
+        let blk = DecodedBand {
+            width: 2,
+            height: 2,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                min: 1.0,
+                max: 6.0,
+                all_nodata: false,
+                no_nodata: true,
+            },
+        };
+        let blocks = [Some(&blk)];
+        let src = BandSource::try_new(4, 4, 4, 4, 0, 0, 1, 1, &blocks).unwrap();
+
+        // Reading starting at lx = 3 (> blk.width, so base = 7 > slab len 6) on the last row
+        // (ly = 1) must not panic and must match sample_checked (NaN).
+        let mut out_past = [0.0f32; 1];
+        src.read_row_segment(1, 3, &mut out_past);
+        assert_eq!(out_past[0].to_bits(), src.sample_checked(3, 1).to_bits());
+        assert!(out_past[0].is_nan());
+
+        // Reading starting at lx = 2 (== blk.width) on the last row also returns NaN.
+        let mut out = [0.0f32; 2];
+        src.read_row_segment(1, 2, &mut out);
+        for (k, &v) in out.iter().enumerate() {
+            assert_eq!(v.to_bits(), src.sample_checked(2 + k as i32, 1).to_bits());
+            assert!(v.is_nan());
+        }
+
+        // Reading across the valid width boundary on row 1 also matches sample_checked.
+        let mut row1 = [0.0f32; 4];
+        src.read_row_segment(1, 0, &mut row1);
+        for (k, &v) in row1.iter().enumerate() {
+            assert_eq!(v.to_bits(), src.sample_checked(k as i32, 1).to_bits());
+        }
+        assert_eq!(row1[0], 5.0);
+        assert_eq!(row1[1], 6.0);
+        assert!(row1[2].is_nan() && row1[3].is_nan());
     }
 }

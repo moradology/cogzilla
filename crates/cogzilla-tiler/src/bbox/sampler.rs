@@ -1,6 +1,7 @@
 //! Shared CPU band-sampling and spatial-stencil evaluators for bbox/preview renders.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cogzilla_codec::{DecodedBand, DecodedTile};
@@ -10,6 +11,233 @@ use cogzilla_kernel::{
 };
 
 use super::coord_map::BboxCoordMap;
+
+/// Maximum output pixels for whole-plane separable nearest caching (matches `WIDE_GRID_MAX_PIXELS`).
+const NEAREST_GRID_MAX_PIXELS: usize = 4 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NearestRowOp {
+    Invalid,
+    Gather(i32),
+    Copy(usize),
+}
+
+/// Plane buffer returned by [`BboxSampler::plane_of`]: either a cached `Rc<[f32]>` from
+/// `WidenedSampler` or an owned `Vec<f32>` gathered directly by `NearestGrid` (avoiding an extra
+/// `Vec -> Rc` copy and peak-memory spike).
+pub(super) enum PlaneBuf {
+    Shared(std::rc::Rc<[f32]>),
+    Owned(Vec<f32>),
+}
+
+impl std::ops::Deref for PlaneBuf {
+    type Target = [f32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Shared(rc) => rc,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Precomputed separable nearest-neighbor gather plan for a single bbox request.
+///
+/// Built once per `BboxSampler` (shared across all bands in multi-band/RGB reads) so repeated
+/// source rows are gathered once and copied into duplicate output rows without per-pixel
+/// coordinate rounding or `sample_mode` dispatch.
+struct NearestGrid {
+    w: usize,
+    h: usize,
+    col_x: Vec<i32>,
+    col_min: i32,
+    col_max: i32,
+    valid_cols: usize,
+    all_cols_valid: bool,
+    contiguous_asc: bool,
+    row_ops: Vec<NearestRowOp>,
+}
+
+impl NearestGrid {
+    #[inline(always)]
+    fn nearest_index(c: f32, dim: i32) -> i32 {
+        if !c.is_finite() {
+            return -1;
+        }
+        let i = (c + 0.5_f32).floor() as i32;
+        if i >= 0 && i < dim { i } else { -1 }
+    }
+
+    fn new(us: &[f32], vs: &[f32], ifd_w: i32, ifd_h: i32) -> Option<Self> {
+        let w = us.len();
+        let h = vs.len();
+        if w == 0 || h == 0 || w.saturating_mul(h) > NEAREST_GRID_MAX_PIXELS {
+            return None;
+        }
+        let mut col_x = Vec::with_capacity(w);
+        let mut col_min = i32::MAX;
+        let mut col_max = i32::MIN;
+        let mut valid_cols = 0usize;
+        for &u in us {
+            let x = Self::nearest_index(u, ifd_w);
+            if x >= 0 {
+                col_min = col_min.min(x);
+                col_max = col_max.max(x);
+                valid_cols += 1;
+            }
+            col_x.push(x);
+        }
+        let all_cols_valid = valid_cols == w;
+        let contiguous_asc = all_cols_valid
+            && col_x
+                .iter()
+                .enumerate()
+                .all(|(px, &x)| x == col_min + px as i32);
+
+        let mut row_ops = Vec::with_capacity(h);
+        let mut seen_monotonic_max = -1i32;
+        let mut last_yi = -1i32;
+        let mut last_first_py = 0usize;
+        let mut seen_map: Option<HashMap<i32, usize>> = None;
+        for (py, &v) in vs.iter().enumerate() {
+            let yi = Self::nearest_index(v, ifd_h);
+            if yi < 0 {
+                row_ops.push(NearestRowOp::Invalid);
+                continue;
+            }
+            if let Some(map) = seen_map.as_mut() {
+                match map.entry(yi) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        row_ops.push(NearestRowOp::Copy(*e.get()));
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(py);
+                        row_ops.push(NearestRowOp::Gather(yi));
+                    }
+                }
+            } else if yi == last_yi {
+                row_ops.push(NearestRowOp::Copy(last_first_py));
+            } else if yi > seen_monotonic_max {
+                seen_monotonic_max = yi;
+                last_yi = yi;
+                last_first_py = py;
+                row_ops.push(NearestRowOp::Gather(yi));
+            } else {
+                // Non-monotonic valid rows (e.g. south-up or scrambled): backfill map once.
+                let mut map = HashMap::with_capacity(h);
+                for (prev_py, op) in row_ops.iter().enumerate() {
+                    if let NearestRowOp::Gather(prev_yi) = *op {
+                        map.insert(prev_yi, prev_py);
+                    }
+                }
+                let op = match map.entry(yi) {
+                    std::collections::hash_map::Entry::Occupied(e) => NearestRowOp::Copy(*e.get()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(py);
+                        NearestRowOp::Gather(yi)
+                    }
+                };
+                row_ops.push(op);
+                seen_map = Some(map);
+            }
+        }
+
+        Some(Self {
+            w,
+            h,
+            col_x,
+            col_min,
+            col_max,
+            valid_cols,
+            all_cols_valid,
+            contiguous_asc,
+            row_ops,
+        })
+    }
+
+    #[inline(always)]
+    fn gather_from_row(
+        row_src: &[f32],
+        col_min: i32,
+        col_x: &[i32],
+        all_cols_valid: bool,
+        dst_row: &mut [f32],
+    ) {
+        if all_cols_valid {
+            for (dst, &x) in dst_row.iter_mut().zip(col_x) {
+                *dst = row_src[(x - col_min) as usize];
+            }
+        } else {
+            for (dst, &x) in dst_row.iter_mut().zip(col_x) {
+                if x >= 0 {
+                    *dst = row_src[(x - col_min) as usize];
+                }
+            }
+        }
+    }
+
+    fn plane(&self, src: &BandSource<'_>) -> Vec<f32> {
+        let w = self.w;
+        let mut out = vec![f32::NAN; w * self.h];
+        if self.valid_cols == 0 {
+            return out;
+        }
+        let col_min = self.col_min;
+        let span = (self.col_max - col_min + 1) as usize;
+        let dense = span <= self.valid_cols.saturating_mul(2);
+        let mut seg = Vec::new();
+        for (py, &op) in self.row_ops.iter().enumerate() {
+            match op {
+                NearestRowOp::Invalid => {}
+                NearestRowOp::Copy(first_py) => {
+                    let src_start = first_py * w;
+                    out.copy_within(src_start..src_start + w, py * w);
+                }
+                NearestRowOp::Gather(yi) => {
+                    let dst_row = &mut out[py * w..(py + 1) * w];
+                    if self.contiguous_asc {
+                        src.read_row_segment(yi, col_min, dst_row);
+                    } else if let Some(row_src) = src.row_segment_f32_ref(yi, col_min, span) {
+                        Self::gather_from_row(
+                            row_src,
+                            col_min,
+                            &self.col_x,
+                            self.all_cols_valid,
+                            dst_row,
+                        );
+                    } else if dense {
+                        if seg.len() < span {
+                            seg.resize(span, f32::NAN);
+                        }
+                        src.read_row_segment(yi, col_min, &mut seg[..span]);
+                        Self::gather_from_row(
+                            &seg[..span],
+                            col_min,
+                            &self.col_x,
+                            self.all_cols_valid,
+                            dst_row,
+                        );
+                    } else {
+                        let uy = yi as u32;
+                        if self.all_cols_valid {
+                            for (dst, &x) in dst_row.iter_mut().zip(&self.col_x) {
+                                *dst = src.sample_inbounds(x as u32, uy);
+                            }
+                        } else {
+                            for (dst, &x) in dst_row.iter_mut().zip(&self.col_x) {
+                                if x >= 0 {
+                                    *dst = src.sample_inbounds(x as u32, uy);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 pub(super) struct BboxSampler<'a> {
     pub w: usize,
@@ -42,6 +270,7 @@ pub(super) struct BboxSampler<'a> {
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
     wide_cell: OnceCell<Option<WidenedSampler>>,
     ms_wide_cell: OnceCell<Option<WidenedSampler>>,
+    nearest_grid: OnceCell<Option<NearestGrid>>,
     dem_math_cell: OnceCell<Vec<Option<DecodedBand>>>,
 }
 
@@ -108,6 +337,7 @@ impl<'a> BboxSampler<'a> {
             cog_tiles: p.cog_tiles,
             wide_cell: OnceCell::new(),
             ms_wide_cell: OnceCell::new(),
+            nearest_grid: OnceCell::new(),
             dem_math_cell: OnceCell::new(),
         }
     }
@@ -157,8 +387,46 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub(super) fn plane_of(&self, src: &BandSource<'_>) -> Option<std::rc::Rc<[f32]>> {
-        self.wide_for(self.resample).and_then(|wd| wd.grid_plane(src))
+    pub(super) fn plane_of(&self, src: &BandSource<'_>) -> Option<PlaneBuf> {
+        if src.is_complex() {
+            return None;
+        }
+        if self.resample == ResampleMode::Nearest {
+            let grid = self
+                .nearest_grid
+                .get_or_init(|| match self.coord_map {
+                    BboxCoordMap::Separable { u_cols, v_rows } => NearestGrid::new(
+                        u_cols,
+                        v_rows,
+                        self.ifd_width as i32,
+                        self.ifd_height as i32,
+                    ),
+                    _ => None,
+                })
+                .as_ref()?;
+            return Some(PlaneBuf::Owned(grid.plane(src)));
+        }
+        self.wide_for(self.resample)
+            .and_then(|wd| wd.grid_plane(src))
+            .map(PlaneBuf::Shared)
+    }
+
+    pub(super) fn for_each_nearest_or_sample(
+        &self,
+        src: &BandSource<'_>,
+        mut f: impl FnMut(usize, f32),
+    ) {
+        if self.resample == ResampleMode::Nearest
+            && let Some(p) = self.plane_of(src)
+        {
+            for (i, &v) in p[..self.w * self.h].iter().enumerate() {
+                f(i, v);
+            }
+            return;
+        }
+        self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
+            f(i, self.sample(src, u, v));
+        });
     }
 
     pub(super) fn sample_mode(&self, src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) -> f32 {
@@ -379,7 +647,12 @@ impl<'a> BboxSampler<'a> {
             return None;
         }
         if let Some(p) = self.plane_of(&alpha_src) {
-            Some(p[..self.w * self.h].to_vec())
+            Some(
+                p[..self.w * self.h]
+                    .iter()
+                    .map(|&v| if v.is_finite() { v } else { 0.0 })
+                    .collect(),
+            )
         } else {
             let mut buf = vec![0.0f32; self.w * self.h];
             self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
@@ -1412,5 +1685,301 @@ mod tests {
         let coh = c_sampler.eval_complex_coherence_plane([1, 2], 3);
         assert_eq!(coh.len(), 4);
         assert!((coh[0] - 1.0).abs() < 1e-4, "identical complex bands must have coherence 1.0, got {}", coh[0]);
+    }
+
+    fn assert_plane_bit_identical_to_sample_mode(sampler: &BboxSampler<'_>, src: &BandSource<'_>) {
+        let plane = sampler
+            .plane_of(src)
+            .expect("eligible separable nearest request must produce plane");
+        assert_eq!(plane.len(), sampler.w * sampler.h);
+        sampler.coord_map.for_each_uv(sampler.w, sampler.h, |i, u, v| {
+            let expected = sampler.sample_mode(src, u, v, ResampleMode::Nearest);
+            let actual = plane[i];
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "bit mismatch at px={} py={} (u={u:?}, v={v:?}): plane={actual:?} ({:#010x}) vs sample_mode={expected:?} ({:#010x})",
+                i % sampler.w,
+                i / sampler.w,
+                actual.to_bits(),
+                expected.to_bits()
+            );
+        });
+    }
+
+    #[test]
+    fn nearest_grid_bit_identical_edges_nonmonotonic_payloads_and_row_dedup() {
+        let custom_nan = f32::from_bits(0x7fc0_1234);
+        // 4x4 F32 tile with -0.0, custom NaN payload, and distinct finite values
+        let vals = [
+            -0.0, 1.0, 2.0, 3.0,
+            10.0, custom_nan, 12.0, 13.0,
+            20.0, 21.0, f32::NAN, 23.0,
+            30.0, 31.0, 32.0, 33.0,
+        ];
+        let tile = Arc::new(DecodedTile {
+            bands: vec![make_f32_band(4, 4, &vals)],
+        });
+        let tiles = vec![vec![Some(tile)]];
+
+        // Edge coords: below -0.5, exact -0.5, just below 3.5, exact 3.5 (rounds to 4 -> OOB),
+        // non-finite, reversed & repeated columns, non-adjacent repeated rows.
+        let just_below_neg_half = f32::from_bits((-0.5f32).to_bits() + 1);
+        let just_below_hi_edge = f32::from_bits(3.5f32.to_bits() - 1);
+        let u_cols = vec![
+            just_below_neg_half,
+            -0.5,
+            3.0,
+            1.0,
+            f32::NAN,
+            0.0,
+            just_below_hi_edge,
+            3.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.4999,
+        ];
+        let v_rows = vec![
+            2.0,
+            0.0,
+            f32::NAN,
+            2.0, // non-adjacent repeat of row 0
+            -0.5, // rounds to 0 -> repeat of row 1
+            3.5, // rounds to 4 -> invalid
+            1.0,
+            just_below_hi_edge, // rounds to 3
+            1.2, // repeat of row 6
+        ];
+
+        // Verify NearestGrid row deduplication: exactly one Gather per distinct valid yi {2, 0, 1, 3}.
+        let grid = NearestGrid::new(&u_cols, &v_rows, 4, 4).unwrap();
+        let gather_count = grid
+            .row_ops
+            .iter()
+            .filter(|op| matches!(op, NearestRowOp::Gather(_)))
+            .count();
+        assert_eq!(gather_count, 4);
+        assert_eq!(grid.row_ops[3], NearestRowOp::Copy(0));
+        assert_eq!(grid.row_ops[4], NearestRowOp::Copy(1));
+        assert_eq!(grid.row_ops[5], NearestRowOp::Invalid);
+        assert_eq!(grid.row_ops[8], NearestRowOp::Copy(6));
+
+        let cmap = BboxCoordMap::Separable {
+            u_cols: u_cols.clone(),
+            v_rows: v_rows.clone(),
+        };
+        let mut p = default_params(u_cols.len(), v_rows.len(), 4, 4, &cmap, &tiles);
+        p.resample = ResampleMode::Nearest;
+        let sampler = BboxSampler::new(p);
+        let refs = sampler.band_refs(1);
+        let src = sampler.make_src(&refs);
+        assert_plane_bit_identical_to_sample_mode(&sampler, &src);
+
+        // All-invalid axes
+        let empty_cmap = BboxCoordMap::Separable {
+            u_cols: vec![f32::NAN, -1.0, 4.0],
+            v_rows: vec![-0.6, 3.5],
+        };
+        let mut p_empty = default_params(3, 2, 4, 4, &empty_cmap, &tiles);
+        p_empty.resample = ResampleMode::Nearest;
+        let s_empty = BboxSampler::new(p_empty);
+        let r_empty = s_empty.band_refs(1);
+        let src_empty = s_empty.make_src(&r_empty);
+        assert_plane_bit_identical_to_sample_mode(&s_empty, &src_empty);
+    }
+
+    #[test]
+    fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_and_sparse() {
+        let stats_ok = BlockStats {
+            min: 0.0,
+            max: 100.0,
+            all_nodata: false,
+            no_nodata: false,
+        };
+        // 2x2 grid of 4x4 tiles (8x8 IFD), with top-right block missing (`None`)
+        let make_block_f32 = |base: f32| {
+            let vals: Vec<f32> = (0..16).map(|i| base + i as f32).collect();
+            make_f32_band(4, 4, &vals)
+        };
+        let tiles_grid: Vec<Vec<Option<Arc<DecodedTile>>>> = vec![vec![
+            Some(Arc::new(DecodedTile {
+                bands: vec![make_block_f32(0.0)],
+            })),
+            None, // missing sparse block
+            Some(Arc::new(DecodedTile {
+                bands: vec![make_block_f32(100.0)],
+            })),
+            Some(Arc::new(DecodedTile {
+                bands: vec![make_block_f32(200.0)],
+            })),
+        ]];
+
+        // Test 3 column regimes on the 2x2 tile grid:
+        // 1. Contiguous ascending across seam
+        // 2. Dense upsampling across seam (10 cols spanning 8 source cols)
+        // 3. Sparse wide span (2 cols spanning 8 source cols: span=8 > 2*2=4 -> sample_inbounds)
+        let cases: &[(&str, Vec<f32>, Vec<f32>)] = &[
+            ("contiguous_asc", (0..8).map(|i| i as f32).collect(), (0..8).map(|i| i as f32).collect()),
+            (
+                "dense_upsample",
+                (0..11).map(|i| i as f32 * 0.7).collect(),
+                (0..11).map(|i| i as f32 * 0.7).collect(),
+            ),
+            ("sparse_wide", vec![0.0, 7.0], vec![0.0, 3.0, 4.0, 7.0]),
+        ];
+
+        for &(_label, ref us, ref vs) in cases {
+            for (nodata_ov, unscale) in [(None, false), (Some(5.0), false), (Some(102.0), true)] {
+                let cmap = BboxCoordMap::Separable {
+                    u_cols: us.clone(),
+                    v_rows: vs.clone(),
+                };
+                let so = [(2.5f32, -10.0f32)];
+                let mut p = default_params(us.len(), vs.len(), 8, 8, &cmap, &tiles_grid);
+                p.ifd_tile_width = 4;
+                p.ifd_tile_height = 4;
+                p.grid_w = 2;
+                p.grid_h = 2;
+                p.resample = ResampleMode::Nearest;
+                p.nodata_override = nodata_ov;
+                p.band_scale_offsets = &so;
+                p.apply_source_unscale = unscale;
+                let sampler = BboxSampler::new(p);
+                let refs = sampler.band_refs(1);
+                let src = sampler.make_src(&refs);
+                assert_plane_bit_identical_to_sample_mode(&sampler, &src);
+            }
+        }
+
+        // Exercise every scalar BandData variant: F64 (with override sensitive to f32 narrowing),
+        // U8, U16, I64 (with valid mask), U64 (with valid mask), RgbU8Channel.
+        let f64_near_one = 1.0_f64 + 1e-12; // rounds to 1.0f32 when narrowed!
+        let scalar_bands = vec![
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::F64(
+                    vec![f64_near_one, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0].into(),
+                ),
+                stats: stats_ok,
+            },
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::U8 {
+                    data: vec![0, 1, 2, 255, 4, 5, 6, 7].into(),
+                    nodata: Some(255),
+                },
+                stats: stats_ok,
+            },
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::U16 {
+                    data: vec![0, 10, 65535, 30, 40, 50, 60, 70].into(),
+                    nodata: Some(65535),
+                },
+                stats: stats_ok,
+            },
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::I64 {
+                    data: vec![-5, 1, 2, 3, 4, 5, 6, 7].into(),
+                    nodata: Some(-5),
+                    valid: Some(vec![1u8, 0, 1, 1, 1, 1, 1, 1].into()),
+                },
+                stats: stats_ok,
+            },
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::U64 {
+                    data: vec![0, 10, 20, 30, 40, 50, 60, 70].into(),
+                    nodata: Some(0),
+                    valid: Some(vec![1u8, 1, 0, 1, 1, 1, 1, 1].into()),
+                },
+                stats: stats_ok,
+            },
+            DecodedBand {
+                width: 4,
+                height: 2,
+                data: BandData::RgbU8Channel {
+                    rgb: Arc::from((0..24u8).collect::<Vec<_>>()),
+                    channel: 1,
+                    nodata: Some(4),
+                },
+                stats: stats_ok,
+            },
+        ];
+        let dtype_tiles = vec![vec![Some(Arc::new(DecodedTile {
+            bands: scalar_bands,
+        }))]];
+        let dtype_cmap = BboxCoordMap::Separable {
+            u_cols: vec![-0.6, 0.0, 0.4, 1.2, 2.0, 3.0, 3.6],
+            v_rows: vec![0.0, 0.2, 1.0, 1.6],
+        };
+        let so = [(0.5f32, 3.0f32); 6];
+        let mut p_dt = default_params(7, 4, 4, 2, &dtype_cmap, &dtype_tiles);
+        p_dt.ifd_tile_width = 4;
+        p_dt.ifd_tile_height = 2;
+        p_dt.resample = ResampleMode::Nearest;
+        p_dt.nodata_override = Some(1.0); // matches narrowed f64_near_one
+        p_dt.band_scale_offsets = &so;
+        p_dt.apply_source_unscale = true;
+        let s_dt = BboxSampler::new(p_dt);
+        for b1 in 1..=6 {
+            let refs = s_dt.band_refs(b1);
+            let src = s_dt.make_src(&refs);
+            assert_plane_bit_identical_to_sample_mode(&s_dt, &src);
+        }
+
+        // Complex source must decline plane_of (both Nearest and Bilinear) and preserve
+        // component-wise override, scale/offset, and complex interpolation.
+        let ctile = Arc::new(DecodedTile {
+            bands: vec![make_complex_band(2, 2, &[3.0, 9.0, 1.0, -1.0], &[4.0, 0.0, 0.0, 0.0])],
+        });
+        let ctiles = vec![vec![Some(ctile)]];
+        let c_cmap = BboxCoordMap::Separable {
+            u_cols: vec![0.0, 1.0],
+            v_rows: vec![0.0, 1.0],
+        };
+        let c_so = [(2.0f32, 1.0f32)];
+        let mut p_c = default_params(2, 2, 2, 2, &c_cmap, &ctiles);
+        p_c.resample = ResampleMode::Nearest;
+        p_c.nodata_override = Some(9.0);
+        p_c.band_scale_offsets = &c_so;
+        p_c.apply_source_unscale = true;
+        let s_c = BboxSampler::new(p_c);
+        let r_c = s_c.band_refs(1);
+        let src_c = s_c.make_src(&r_c);
+        assert!(s_c.plane_of(&src_c).is_none());
+        assert!(s_c.sample(&src_c, 1.0, 0.0).is_nan());
+        // (3*2 + 1, 4*2) = (7, 8) -> hypot(7, 8)
+        assert!((s_c.sample(&src_c, 0.0, 0.0) - 7.0f32.hypot(8.0)).abs() < 1e-5);
+
+        // Bilinear on complex also declines plane_of so midpoint of (1+0i) and (-1+0i) is 0, not 1.
+        let mut p_cb = default_params(2, 2, 2, 2, &c_cmap, &ctiles);
+        p_cb.resample = ResampleMode::Bilinear;
+        let s_cb = BboxSampler::new(p_cb);
+        let r_cb = s_cb.band_refs(1);
+        let src_cb = s_cb.make_src(&r_cb);
+        assert!(s_cb.plane_of(&src_cb).is_none());
+        assert!(s_cb.sample(&src_cb, 0.5, 1.0).abs() < 1e-5);
+
+        // SeparableMasked must decline plane_of.
+        let masked_cmap = BboxCoordMap::SeparableMasked {
+            u_cols: vec![0.0, 1.0],
+            v_rows: vec![0.0, 1.0],
+            mask_bits: vec![0b0101],
+        };
+        let mut p_m = default_params(2, 2, 4, 2, &masked_cmap, &dtype_tiles);
+        p_m.ifd_tile_width = 4;
+        p_m.ifd_tile_height = 2;
+        p_m.resample = ResampleMode::Nearest;
+        let s_m = BboxSampler::new(p_m);
+        let r_m = s_m.band_refs(1);
+        let src_m = s_m.make_src(&r_m);
+        assert!(s_m.plane_of(&src_m).is_none());
     }
 }
