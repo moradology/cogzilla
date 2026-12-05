@@ -348,23 +348,26 @@ where
             if raw_array && !array {
                 return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
             }
-            let integer = (cb.reads_whole_numbers)(&treq.bands, full.sample_type);
             let bands = value_bands(&treq.bands);
             let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
-            let round = SceneRounding::of(integer, full.sample_type, treq.resample);
             let pixels = bands * dim * dim * 4;
             // Rounded in a pass of its own, which vectorises: inside the fold's loop it cost
             // about 4% of a 512-pixel two-scene tile, this way under 1%.
             let mut rounded: Vec<f32> = Vec::new();
             tiler
-                .mosaic_scene_values(p.scenes, &treq, |scene| match round {
-                    Some(r) if scene.len() == pixels => {
-                        rounded.clear();
-                        rounded.extend(scene.as_chunks::<4>().0.iter().map(move |&c| r.apply_to(f32::from_le_bytes(c))));
-                        fold.add(rounded.iter().copied(), integer);
+                .mosaic_scene_values(p.scenes, &treq, |scene, kind| {
+                    // Each scene rounds into its own type, as GDAL reads it for TiTiler.
+                    let kind = kind.unwrap_or(full.sample_type);
+                    let integer = (cb.reads_whole_numbers)(&treq.bands, kind);
+                    match SceneRounding::of(integer, kind, treq.resample) {
+                        Some(r) if scene.len() == pixels => {
+                            rounded.clear();
+                            rounded.extend(scene.as_chunks::<4>().0.iter().map(move |&c| r.apply_to(f32::from_le_bytes(c))));
+                            fold.add(rounded.iter().copied(), integer);
+                        }
+                        Some(_) => {}
+                        None => fold.add_le_bytes(scene, integer),
                     }
-                    Some(_) => {}
-                    None => fold.add_le_bytes(scene, integer),
                 })
                 .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());

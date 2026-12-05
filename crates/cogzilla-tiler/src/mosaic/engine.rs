@@ -506,7 +506,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: &TileRequest,
-        each: impl FnMut(&[u8]),
+        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = TileDispatch {
@@ -524,7 +524,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
-        mut each: impl FnMut(&[u8]),
+        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
             return Err(TilerError::BadRequest(
@@ -544,9 +544,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .all(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan())
         };
         while let Some(scene) = reading.next().await {
-            let (scene, _) = scene.map_err(SceneFailure::into_error)?;
+            let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
             if scene.len() == len && !nothing(&scene) {
-                each(&scene);
+                each(&scene, kind.resolve());
             }
         }
         Ok(())
