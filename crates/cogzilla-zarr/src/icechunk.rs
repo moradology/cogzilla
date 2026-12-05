@@ -1213,154 +1213,26 @@ pub mod tests {
     use crate::hierarchy::MemoryStore;
     use crate::store::RangeWithValidator;
 
-    // Minimal back-to-front spec FlatBuffers builder for Icechunk test fixtures.
-    // Every `FbOff` stores byte distance from the buffer end (`buf.len() - pos`).
-    #[derive(Debug)]
-    pub struct FbBuilder {
-        buf: Vec<u8>,
-        head: usize,
-    }
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
 
-    impl Default for FbBuilder {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl FbBuilder {
-        pub fn new() -> Self {
-            let cap = 128 * 1024;
-            Self {
-                buf: vec![0u8; cap],
-                head: cap,
-            }
-        }
-
-        #[inline]
-        fn cur_dist(&self) -> usize {
-            self.buf.len() - self.head
-        }
-
-        pub fn align(&mut self, a: usize) {
-            while !self.cur_dist().is_multiple_of(a) {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-        }
-
-        fn push_raw(&mut self, bytes: &[u8]) -> usize {
-            self.head -= bytes.len();
-            self.buf[self.head..self.head + bytes.len()].copy_from_slice(bytes);
-            self.cur_dist()
-        }
-
-        pub fn finish(mut self, root_dist: usize) -> Vec<u8> {
-            self.align(4);
-            let root_slot = self.cur_dist() + 4;
-            let rel = (root_slot - root_dist) as u32;
-            self.push_raw(&rel.to_le_bytes());
-            self.buf[self.head..].to_vec()
-        }
-
-        pub fn push_str(&mut self, s: &str) -> usize {
-            self.align(4);
-            let pad = (4 - ((s.len() + 1) % 4)) % 4;
-            for _ in 0..pad {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-            self.push_raw(&[0u8]);
-            self.push_raw(s.as_bytes());
-            self.push_raw(&(s.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_bytes(&mut self, bytes: &[u8]) -> usize {
-            self.align(4);
-            let pad = (4 - (bytes.len() % 4)) % 4;
-            for _ in 0..pad {
-                self.head -= 1;
-                self.buf[self.head] = 0;
-            }
-            self.push_raw(bytes);
-            self.push_raw(&(bytes.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
-            self.align(4);
-            for &v in vals.iter().rev() {
-                self.push_raw(&v.to_le_bytes());
-            }
-            self.push_raw(&(vals.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
-            self.align(4);
-            for it in items.iter().rev() {
-                self.push_raw(it);
-            }
-            self.push_raw(&(items.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_table_vec(&mut self, targets: &[usize]) -> usize {
-            self.align(4);
-            for &target_dist in targets.iter().rev() {
-                let slot_dist = self.cur_dist() + 4;
-                let rel = (slot_dist - target_dist) as u32;
-                self.push_raw(&rel.to_le_bytes());
-            }
-            self.push_raw(&(targets.len() as u32).to_le_bytes())
-        }
-
-        pub fn push_table(&mut self, max_vt: usize, fields: &[(usize, Vec<u8>, Option<usize>)]) -> usize {
-            let mut field_offsets: HashMap<usize, usize> = HashMap::new();
-            let mut cursor = 4usize;
-            for (vt, data, indirect) in fields {
-                if indirect.is_some() {
-                    cursor = cursor.div_ceil(4) * 4;
-                    field_offsets.insert(*vt, cursor);
-                    cursor += 4;
-                } else {
-                    if data.len() >= 8 {
-                        cursor = cursor.div_ceil(8) * 8;
-                    } else if data.len() >= 4 {
-                        cursor = cursor.div_ceil(4) * 4;
-                    }
-                    field_offsets.insert(*vt, cursor);
-                    cursor += data.len();
-                }
-            }
-            let table_len = cursor.div_ceil(8) * 8;
-            self.align(8);
-            self.head -= table_len;
-            let table_pos = self.head;
-            let table_dist = self.cur_dist();
-            self.buf[table_pos..table_pos + table_len].fill(0);
-
-            for (vt, data, indirect) in fields {
-                let off = field_offsets[vt];
-                if let Some(target_dist) = indirect {
-                    let slot_dist = table_dist - off;
-                    let rel = (slot_dist - *target_dist) as u32;
-                    self.buf[table_pos + off..table_pos + off + 4].copy_from_slice(&rel.to_le_bytes());
-                } else {
-                    self.buf[table_pos + off..table_pos + off + data.len()].copy_from_slice(data);
-                }
-            }
-
-            let vt_len = max_vt + 2;
-            self.align(4);
-            let mut vt_bytes = Vec::with_capacity(vt_len);
-            vt_bytes.extend_from_slice(&(vt_len as u16).to_le_bytes());
-            vt_bytes.extend_from_slice(&(table_len as u16).to_le_bytes());
-            for vt in (4..vt_len).step_by(2) {
-                let off = field_offsets.get(&vt).copied().unwrap_or(0) as u16;
-                vt_bytes.extend_from_slice(&off.to_le_bytes());
-            }
-            let vt_dist = self.push_raw(&vt_bytes);
-            let rel_vt = (vt_dist as isize - table_dist as isize) as i32;
-            self.buf[table_pos..table_pos + 4].copy_from_slice(&rel_vt.to_le_bytes());
-            table_dist
-        }
+    fn push_vt_table(
+        fb: &mut FbBuilder,
+        max_vt: usize,
+        fields: &[(usize, Vec<u8>, Option<usize>)],
+    ) -> usize {
+        let num_slots = (max_vt.saturating_sub(2)) / 2;
+        let mapped: Vec<(usize, FbField<'_>)> = fields
+            .iter()
+            .map(|(vt, data, indirect)| {
+                let slot = (vt - 4) / 2;
+                let f = match *indirect {
+                    Some(t) => FbField::Offset(t),
+                    None => FbField::Inline(data.as_slice()),
+                };
+                (slot, f)
+            })
+            .collect();
+        fb.push_table(num_slots, &mapped)
     }
 
     pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
@@ -1398,11 +1270,12 @@ pub mod tests {
                 TestChunk::Inline(idx, data) => {
                     let ip = fb.push_u32_vec(idx);
                     let dp = fb.push_bytes(data);
-                    fb.push_table(6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
+                    push_vt_table(&mut fb, 6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
                 }
                 TestChunk::Native(idx, cid, off, len) => {
                     let ip = fb.push_u32_vec(idx);
-                    fb.push_table(
+                    push_vt_table(
+                        &mut fb,
                         12,
                         &[
                             (4, vec![], Some(ip)),
@@ -1415,7 +1288,8 @@ pub mod tests {
                 TestChunk::Virtual(idx, loc, off, len) => {
                     let ip = fb.push_u32_vec(idx);
                     let lp = fb.push_str(loc);
-                    fb.push_table(
+                    push_vt_table(
+                        &mut fb,
                         14,
                         &[
                             (4, vec![], Some(ip)),
@@ -1428,10 +1302,10 @@ pub mod tests {
             };
             cref_tabs.push(tab);
         }
-        let crefs_vec = fb.push_table_vec(&cref_tabs);
-        let arr_man = fb.push_table(6, &[(4, node_id.to_vec(), None), (6, vec![], Some(crefs_vec))]);
-        let arrs_vec = fb.push_table_vec(&[arr_man]);
-        let root = fb.push_table(6, &[(4, id.to_vec(), None), (6, vec![], Some(arrs_vec))]);
+        let crefs_vec = fb.push_offset_vec(&cref_tabs);
+        let arr_man = push_vt_table(&mut fb, 6, &[(4, node_id.to_vec(), None), (6, vec![], Some(crefs_vec))]);
+        let arrs_vec = fb.push_offset_vec(&[arr_man]);
+        let root = push_vt_table(&mut fb, 6, &[(4, id.to_vec(), None), (6, vec![], Some(arrs_vec))]);
         wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
     }
 
@@ -1459,8 +1333,9 @@ pub mod tests {
         // Root group node
         let root_path = fb.push_str("/");
         let root_ud = fb.push_bytes(root_attrs_json);
-        let g_tab = fb.push_table(4, &[]);
-        node_tabs.push(fb.push_table(
+        let g_tab = push_vt_table(&mut fb, 4, &[]);
+        node_tabs.push(push_vt_table(
+            &mut fb,
             12,
             &[
                 (4, vec![0u8; 8], None),
@@ -1485,9 +1360,9 @@ pub mod tests {
             let mut dn_tabs = Vec::with_capacity(arr.dim_names.len());
             for name in &arr.dim_names {
                 let np = fb.push_str(name);
-                dn_tabs.push(fb.push_table(4, &[(4, vec![], Some(np))]));
+                dn_tabs.push(push_vt_table(&mut fb, 4, &[(4, vec![], Some(np))]));
             }
-            let dn_vec = fb.push_table_vec(&dn_tabs);
+            let dn_vec = fb.push_offset_vec(&dn_tabs);
 
             let mut mr_tabs = Vec::with_capacity(arr.manifests.len());
             for (mid, extents) in &arr.manifests {
@@ -1500,11 +1375,12 @@ pub mod tests {
                 }
                 let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
                 let ex_vec = fb.push_struct_vec(&ex_slices);
-                mr_tabs.push(fb.push_table(6, &[(4, mid.to_vec(), None), (6, vec![], Some(ex_vec))]));
+                mr_tabs.push(push_vt_table(&mut fb, 6, &[(4, mid.to_vec(), None), (6, vec![], Some(ex_vec))]));
             }
-            let mr_vec = fb.push_table_vec(&mr_tabs);
+            let mr_vec = fb.push_offset_vec(&mr_tabs);
 
-            let arr_data = fb.push_table(
+            let arr_data = push_vt_table(
+                &mut fb,
                 8,
                 &[
                     (4, vec![], Some(shape_vec)),
@@ -1514,7 +1390,8 @@ pub mod tests {
             );
             let p_str = fb.push_str(&arr.path);
             let ud = fb.push_bytes(&arr.zarr_json);
-            node_tabs.push(fb.push_table(
+            node_tabs.push(push_vt_table(
+                &mut fb,
                 12,
                 &[
                     (4, arr.node_id.to_vec(), None),
@@ -1526,8 +1403,8 @@ pub mod tests {
             ));
         }
 
-        let nodes_vec = fb.push_table_vec(&node_tabs);
-        let snap_tab = fb.push_table(8, &[(4, snap_id.to_vec(), None), (8, vec![], Some(nodes_vec))]);
+        let nodes_vec = fb.push_offset_vec(&node_tabs);
+        let snap_tab = push_vt_table(&mut fb, 8, &[(4, snap_id.to_vec(), None), (8, vec![], Some(nodes_vec))]);
         wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
     }
 

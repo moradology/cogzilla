@@ -301,3 +301,199 @@ impl<'a> FbTable<'a> {
         Ok(slice.chunks_exact(elem_size).collect())
     }
 }
+
+/// Field value for [`FbBuilder::push_table`].
+#[derive(Debug, Clone, Copy)]
+pub enum FbField<'a> {
+    /// Inline `u8` scalar.
+    U8(u8),
+    /// Inline `u16` scalar.
+    U16(u16),
+    /// Inline `i32` scalar.
+    I32(i32),
+    /// Inline `u64` scalar.
+    U64(u64),
+    /// Arbitrary inline bytes (scalar or fixed-size struct).
+    Inline(&'a [u8]),
+    /// Indirect `uoffset` targeting a previously pushed table, string, or vector.
+    Offset(usize),
+}
+
+/// Minimal bottom-up FlatBuffers encoder (bytes written right-to-left and reversed on [`Self::finish`]).
+///
+/// Returned offsets represent byte distances from the end of the buffer and are passed back into
+/// [`FbField::Offset`] or [`Self::push_offset_vec`] when constructing parent tables or vectors.
+#[derive(Debug, Default)]
+pub struct FbBuilder {
+    buf: Vec<u8>,
+}
+
+impl FbBuilder {
+    /// Create a new empty FlatBuffers builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn cur_off(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn align(&mut self, a: usize) {
+        while !self.buf.len().is_multiple_of(a) {
+            self.buf.push(0);
+        }
+    }
+
+    fn write_bytes_rev(&mut self, b: &[u8]) {
+        self.buf.extend(b.iter().rev().copied());
+    }
+
+    fn pad_to_align_after(&mut self, payload_len: usize, align: usize) {
+        let rem = (self.buf.len() + payload_len) % align;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (align - rem), 0);
+        }
+    }
+
+    /// Push a NUL-terminated UTF-8 string and return its offset.
+    pub fn push_str(&mut self, s: &str) -> usize {
+        self.pad_to_align_after(s.len() + 1, 4);
+        self.buf.push(0);
+        self.write_bytes_rev(s.as_bytes());
+        self.write_bytes_rev(&(s.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a byte vector and return its offset.
+    pub fn push_bytes(&mut self, b: &[u8]) -> usize {
+        self.pad_to_align_after(b.len(), 4);
+        self.write_bytes_rev(b);
+        self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a `u32` vector and return its offset.
+    pub fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
+        self.align(4);
+        for v in vals.iter().rev() {
+            self.write_bytes_rev(&v.to_le_bytes());
+        }
+        self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push an `f64` vector and return its offset.
+    pub fn push_f64_vec(&mut self, vals: &[f64]) -> usize {
+        self.align(8);
+        for v in vals.iter().rev() {
+            self.write_bytes_rev(&v.to_le_bytes());
+        }
+        self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a vector of inline fixed-size structs and return its offset.
+    pub fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
+        self.align(4);
+        for it in items.iter().rev() {
+            self.write_bytes_rev(it);
+        }
+        self.write_bytes_rev(&(items.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a vector of indirect offsets (tables or strings) and return its offset.
+    pub fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
+        self.align(4);
+        for &t in targets.iter().rev() {
+            let elem_off = self.cur_off() + 4;
+            let rel = (elem_off - t) as u32;
+            self.write_bytes_rev(&rel.to_le_bytes());
+        }
+        self.write_bytes_rev(&(targets.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
+    /// Push a table with `num_slots` 0-based vtable slots and return its offset.
+    pub fn push_table(&mut self, num_slots: usize, fields: &[(usize, FbField<'_>)]) -> usize {
+        let mut slot_voffs = vec![0u16; num_slots];
+        let mut body = Vec::<u8>::new();
+        let mut offset_patches: Vec<(usize, usize)> = Vec::new();
+        let mut cur_rel = 4usize;
+
+        for &(slot, field) in fields {
+            let align = match field {
+                FbField::U8(_) => 1,
+                FbField::U16(_) => 2,
+                FbField::I32(_) | FbField::Offset(_) => 4,
+                FbField::U64(_) => 8,
+                FbField::Inline(b) if b.len() >= 8 => 8,
+                FbField::Inline(b) if b.len() >= 4 => 4,
+                FbField::Inline(_) => 1,
+            };
+            let padded = cur_rel.div_ceil(align) * align;
+            body.resize(body.len() + (padded - cur_rel), 0);
+            cur_rel = padded;
+            slot_voffs[slot] = cur_rel as u16;
+            match field {
+                FbField::U8(v) => {
+                    body.push(v);
+                    cur_rel += 1;
+                }
+                FbField::U16(v) => {
+                    body.extend_from_slice(&v.to_le_bytes());
+                    cur_rel += 2;
+                }
+                FbField::I32(v) => {
+                    body.extend_from_slice(&v.to_le_bytes());
+                    cur_rel += 4;
+                }
+                FbField::U64(v) => {
+                    body.extend_from_slice(&v.to_le_bytes());
+                    cur_rel += 8;
+                }
+                FbField::Inline(b) => {
+                    body.extend_from_slice(b);
+                    cur_rel += b.len();
+                }
+                FbField::Offset(target) => {
+                    offset_patches.push((cur_rel, target));
+                    body.extend_from_slice(&0u32.to_le_bytes());
+                    cur_rel += 4;
+                }
+            }
+        }
+
+        self.align(8);
+        let tbl_len = 4 + body.len();
+        let tbl_start = self.cur_off() + tbl_len;
+        for (rel_off, target) in offset_patches {
+            let field_off = tbl_start - rel_off;
+            let uoff = (field_off - target) as u32;
+            body[rel_off - 4..rel_off].copy_from_slice(&uoff.to_le_bytes());
+        }
+        self.write_bytes_rev(&body);
+        let vtable_len = (4 + num_slots * 2) as u16;
+        self.write_bytes_rev(&(vtable_len as i32).to_le_bytes());
+        let tbl_pos = self.cur_off();
+
+        let mut vt = Vec::with_capacity(vtable_len as usize);
+        vt.extend_from_slice(&vtable_len.to_le_bytes());
+        vt.extend_from_slice(&(tbl_len as u16).to_le_bytes());
+        for s in slot_voffs {
+            vt.extend_from_slice(&s.to_le_bytes());
+        }
+        self.write_bytes_rev(&vt);
+        tbl_pos
+    }
+
+    /// Finalize the buffer with `root` as the root table offset.
+    #[must_use]
+    pub fn finish(mut self, root: usize) -> Vec<u8> {
+        let root_uoff = (self.cur_off() + 4 - root) as u32;
+        self.write_bytes_rev(&root_uoff.to_le_bytes());
+        self.buf.reverse();
+        self.buf
+    }
+}
