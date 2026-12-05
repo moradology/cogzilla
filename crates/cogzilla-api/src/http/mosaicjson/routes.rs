@@ -567,7 +567,7 @@ pub(super) async fn handle_mosaic_get(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::handle_bytes_request;
+    
     use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
     use hyper::Method;
     use hyper::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -599,24 +599,7 @@ mod tests {
         )
     }
 
-    async fn send_req(
-        engine: &Arc<TileEngine>,
-        method: Method,
-        uri: &str,
-        headers: &[(&str, &str)],
-        body: Bytes,
-    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        for &(k, v) in headers {
-            builder = builder.header(k, v);
-        }
-        let req = builder.body(body).unwrap();
-        let resp = handle_bytes_request(Arc::clone(engine), req).await;
-        let status = resp.status();
-        let hdrs = resp.headers().clone();
-        let bytes = resp.into_body();
-        (status, hdrs, bytes)
-    }
+    use crate::http::test_support::send_req;
 
     #[tokio::test]
     async fn mosaic_register_and_delete_enforce_admin_token_and_json_content_type() {

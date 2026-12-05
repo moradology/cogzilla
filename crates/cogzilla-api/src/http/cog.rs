@@ -1050,43 +1050,19 @@ mod bounds_crs_tests {
 #[cfg(test)]
 mod cog_unit_tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    
+    
 
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
-    use http_body_util::{BodyExt, Full};
+    
+    
 
-    use crate::http::handle_request;
+    use crate::http::test_support::TempTestFile;
 
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-
-    struct TempTif {
-        path: PathBuf,
-    }
-
+    struct TempTif;
     impl TempTif {
-        fn create_wgs84(bounds: [f64; 4], values: &[f64], w: u32, h: u32) -> Self {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("cogzilla_cog_unit_{}_{id}.tif", std::process::id()));
-            let tif = write_geotiff_typed_f64(
-                values,
-                1,
-                SampleType::Uint8,
-                GeoTiffGridSpec::uncompressed(w, h, bounds, 4326, false),
-            );
-            std::fs::write(&path, tif.as_ref()).unwrap();
-            Self { path }
-        }
-
-        fn url(&self) -> String {
-            self.path.to_string_lossy().to_string()
-        }
-    }
-
-    impl Drop for TempTif {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        fn create_wgs84(bounds: [f64; 4], values: &[f64], w: u32, h: u32) -> TempTestFile {
+            TempTestFile::write_geotiff("cog", 4326, bounds, 1, SampleType::Uint8, values, w, h)
         }
     }
 
@@ -1097,16 +1073,7 @@ mod cog_unit_tests {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        for &(k, v) in headers {
-            builder = builder.header(k, v);
-        }
-        let req = builder.body(Full::new(Bytes::copy_from_slice(body))).unwrap();
-        let resp = handle_request(Arc::clone(engine), req).await.unwrap();
-        let status = resp.status();
-        let hdrs = resp.headers().clone();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, hdrs, bytes)
+        crate::http::test_support::send_req(engine, method, uri, headers, Bytes::copy_from_slice(body)).await
     }
 
     #[tokio::test]

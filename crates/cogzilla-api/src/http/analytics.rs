@@ -416,60 +416,29 @@ pub(super) async fn finish_zarr_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    
+    
 
     use cogzilla_tiler::deps::catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
     use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
     use cogzilla_tiler::deps::proj::Affine2D;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    
     use cogzilla_tiler::deps::zarr::{MemoryStore, ZarrCrs, ZarrGrid};
 
     use crate::http::query::parse_query;
     use crate::stac::{StacSource, stac_item_from_json};
 
-    static NEXT_TMP_ID: AtomicUsize = AtomicUsize::new(1);
+    use crate::http::test_support::TempTestFile;
 
-    struct TempFile {
-        path: PathBuf,
-    }
-
+    struct TempFile;
     impl TempFile {
-        fn new_geotiff(bounds: [f64; 4], values: &[f64], bands: usize, w: u32, h: u32) -> Self {
-            let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_analytics_test_{}_{id}.tif",
-                std::process::id()
-            ));
-            let tif = write_geotiff_typed_f64(
-                values,
-                bands,
-                SampleType::Float32,
-                GeoTiffGridSpec::uncompressed(w, h, bounds, 4326, false),
-            );
-            std::fs::write(&path, tif.as_ref()).unwrap();
-            Self { path }
+        fn new_geotiff(bounds: [f64; 4], values: &[f64], bands: usize, w: u32, h: u32) -> TempTestFile {
+            TempTestFile::write_geotiff("analytics", 4326, bounds, bands, SampleType::Float32, values, w, h)
         }
 
-        fn new_json(value: &serde_json::Value) -> Self {
-            let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_analytics_stac_{}_{id}.json",
-                std::process::id()
-            ));
-            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-            Self { path }
-        }
-
-        fn url(&self) -> String {
-            self.path.to_string_lossy().to_string()
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        fn new_json(value: &serde_json::Value) -> TempTestFile {
+            TempTestFile::write_json("analytics_stac", value)
         }
     }
 

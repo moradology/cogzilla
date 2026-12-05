@@ -1021,10 +1021,9 @@ mod tests {
         assert!(std::str::from_utf8(&body).unwrap().contains("code=\"InvalidPoint\""));
     }
 
-    struct TempTif {
-        path: std::path::PathBuf,
-    }
+    use crate::http::test_support::TempTestFile;
 
+    struct TempTif;
     impl TempTif {
         fn create(
             epsg: u16,
@@ -1034,33 +1033,8 @@ mod tests {
             values: &[f64],
             w: u32,
             h: u32,
-        ) -> Self {
-            use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "cogzilla_wms_unit_{}_{id}.tif",
-                std::process::id()
-            ));
-            let tif = write_geotiff_typed_f64(
-                values,
-                bands,
-                sample_type,
-                GeoTiffGridSpec::uncompressed(w, h, bounds, epsg, false),
-            );
-            std::fs::write(&path, tif.as_ref()).unwrap();
-            Self { path }
-        }
-
-        fn url(&self) -> String {
-            self.path.to_string_lossy().to_string()
-        }
-    }
-
-    impl Drop for TempTif {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        ) -> TempTestFile {
+            TempTestFile::write_geotiff("wms", epsg, bounds, bands, sample_type, values, w, h)
         }
     }
 

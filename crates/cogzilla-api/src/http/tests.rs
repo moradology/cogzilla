@@ -15,7 +15,7 @@ use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_pix
 use crate::http::query::{RescaleSpec, parse_query};
 use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection_len, read_limited_body_with_timeout};
 use crate::http::responses::{classify_io_error, error_to_http_response};
-use crate::http::router::{PreferredEncoding, X_REQUEST_ID, handle_request, negotiate_encoding};
+use crate::http::router::{PreferredEncoding, X_REQUEST_ID, negotiate_encoding};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
@@ -24,10 +24,9 @@ use crate::http::wms::{
 use crate::stac::get_colormap_image;
 use crate::stats::{PolygonMask, WmtsParams, build_wmts_capabilities, encode_rgba_output, get_algorithm_json, list_algorithms_json};
 use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Response, StatusCode};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use std::sync::Arc;
-use http_body_util::BodyExt;
 #[cfg(feature = "pgstac")]
 use tokio::net::TcpListener;
 
@@ -39,21 +38,7 @@ fn selected(bands: usize, values: &[f32]) -> Selected {
     Selected { bands, values: values.to_vec() }
 }
 
-async fn send_req(
-    engine: &Arc<TileEngine>,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Bytes,
-) -> (StatusCode, hyper::HeaderMap, Bytes) {
-    let mut rb = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        rb = rb.header(k, v);
-    }
-    let resp = handle_request(engine.clone(), rb.body(Full::new(body)).unwrap()).await.unwrap();
-    let (st, hdrs) = (resp.status(), resp.headers().clone());
-    (st, hdrs, resp.into_body().collect().await.unwrap().to_bytes())
-}
+use crate::http::test_support::send_req;
 
 async fn get_req(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, hyper::HeaderMap, Bytes) {
     send_req(engine, Method::GET, uri, &[], Bytes::new()).await
