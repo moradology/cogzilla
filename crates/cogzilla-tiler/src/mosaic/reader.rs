@@ -432,6 +432,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             MOSAIC_SCENES_AHEAD
         };
+        let mut tracker = SceneErrorTracker::new();
         let mut queried_unpruned = false;
         let mut tried_count = 0usize;
         loop {
@@ -446,19 +447,34 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let ctx = Arc::clone(&self.ctx);
                     let opts = scene_read_opts.clone();
                     async move {
-                        let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
-                        match res {
-                            Ok(v) => Ok(Some(v)),
-                            Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => Ok(None),
-                            Err(e) => Err(e),
+                        match Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await {
+                            Err(e)
+                                if !matches!(e, TilerError::NotFound(_))
+                                    && !(self.query.tolerate_asset_failure
+                                        && is_skippable_scene_error(&e)) =>
+                            {
+                                Err(e)
+                            }
+                            res => Ok(res),
                         }
                     }
                 });
                 let batch_results = TilerContext::<S>::scope_bulk_export(try_join_all(futs)).await?;
 
                 let mut done = false;
-                for item in batch_results.into_iter().flatten() {
-                    let (flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
+                for item in batch_results {
+                    let (flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = match item {
+                        Ok(planes) => planes,
+                        Err(TilerError::NotFound(_)) => {
+                            tracker.record_oob();
+                            continue;
+                        }
+                        Err(e) => {
+                            tracker.record_skippable_err(&[], false, e);
+                            continue;
+                        }
+                    };
+                    tracker.record_rendered();
                     let mut nb = raw_nb;
                     scenes_evaluated += 1;
                     let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
@@ -604,6 +620,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
         }
 
+        tracker.finish()?;
         let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
         let (selected, sample_type, gpu_used): (Option<Selected<f32>>, SampleType, bool) =
             match closed {
@@ -3988,6 +4005,27 @@ mod tests {
         let cap_alpha = cap_buf.mask.to_alpha_vec(256 * 256);
         assert_eq!(cap_alpha.iter().filter(|&&a| a == 255).count(), 34_304);
         assert_eq!(cap_alpha.iter().filter(|&&a| a == 0).count(), 31_232);
+
+        // 7. Every selection fails when all scenes fail, and is empty when none overlap (#1965).
+        let far = GeoBox::from_bbox([60.0, 60.0, 61.0, 61.0], CrsModel::Geographic, 8, 8).unwrap();
+        for pixel_selection in [Selection::First, Selection::Mean] {
+            for tolerate_asset_failure in [false, true] {
+                for (uri, ok) in [("mem://issue1885_b.tif", true), ("mem://issue1885_missing_rear.tif", false)] {
+                    let reader = MosaicReader::new(
+                        Arc::clone(&ctx),
+                        Arc::new(MockPruningCatalog::new(&[uri], bounds)),
+                        MosaicQuery {
+                            assets: vec!["visual".into()],
+                            pixel_selection,
+                            tolerate_asset_failure,
+                            ..Default::default()
+                        },
+                    );
+                    let case = (pixel_selection, tolerate_asset_failure, uri);
+                    assert_eq!(reader.render(&far, &bbox_plan).await.is_ok(), ok, "{case:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
