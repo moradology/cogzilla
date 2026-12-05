@@ -513,6 +513,24 @@ impl SceneErrorTracker {
         self.used_assets.extend(other.used_assets);
         self.failed_assets.extend(other.failed_assets);
     }
+
+    pub(crate) fn finish_temporal_window(
+        self,
+        window_idx: usize,
+        failed_assets: &mut Vec<String>,
+    ) -> Result<(), TilerError> {
+        if !self.rendered_any
+            && let Some(err) = self.last_err
+        {
+            return Err(err);
+        }
+        failed_assets.extend(
+            self.failed_assets
+                .into_iter()
+                .map(|u| format!("t{}:{u}", window_idx + 1)),
+        );
+        Ok(())
+    }
 }
 
 /// Whether `bands_1based` selects every data band `1..=data_bands` in order.
