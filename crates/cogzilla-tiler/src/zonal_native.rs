@@ -794,7 +794,8 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let crs_owned = crs.clone();
     let p2c = ifd.pixel_to_crs;
     let mut opts_owned = opts.clone();
-    let band_dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
+    let band_dtype =
+        crate::statistics::band_hist_dtype(ifd.sample_type, unscale, use_f64 && unscale_needs_f64);
     if opts_owned.expressions.is_none() {
         opts_owned.hist_dtype.get_or_insert(band_dtype);
     }

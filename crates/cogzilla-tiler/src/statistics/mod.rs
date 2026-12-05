@@ -44,6 +44,18 @@ pub(crate) fn band_unscale_needs_f64(cog: &OpenedCog, b0: usize) -> bool {
     scale_offset_needs_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0))
 }
 
+/// The default histogram edge type for a band of `sample_type`. Values kept in `f64` because
+/// `f32` cannot hold the scale/offset (`f64_unscale`) take the edges of `f64` samples.
+#[inline]
+pub(crate) fn band_hist_dtype(
+    sample_type: cogzilla_raster::SampleType,
+    unscale: bool,
+    f64_unscale: bool,
+) -> HistDtype {
+    let st = if f64_unscale { cogzilla_raster::SampleType::Float64 } else { sample_type };
+    HistDtype::for_sample_type(st, unscale)
+}
+
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
 /// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
 /// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).

@@ -10,7 +10,7 @@ use super::expr::{
     ExprStatsParams, build_stats_separable_coords, compute_expression_statistics_cpu,
     stats_band_blocks,
 };
-use super::{band_unscale_needs_f64, scale_offset_needs_f64};
+use super::{band_hist_dtype, band_unscale_needs_f64, scale_offset_needs_f64};
 use super::tiles::StatsTiles;
 
 pub(super) struct CpuStatsParams<'a> {
@@ -516,7 +516,11 @@ pub(super) fn compute_statistics_cpu(
             nodata_override,
             description: &bname,
             opts,
-            dtype: Some(HistDtype::for_sample_type(ifd.sample_type, unscale)),
+            dtype: Some(band_hist_dtype(
+                ifd.sample_type,
+                unscale,
+                unscale && band_unscale_needs_f64(cog, b),
+            )),
         });
         out.insert(bname, val);
     }

@@ -122,7 +122,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 .map(|(plane, &so)| plane.chunks_exact(4).map(|c| value(c, so) as f32).collect())
                 .collect()
         };
-        let band_dtype = HistDtype::for_sample_type(sample_type, unscale);
+        let band_dtype = super::band_hist_dtype(sample_type, unscale, wide);
         let finish = |acc: BandStatsAcc, desc: &str, dtype: HistDtype| {
             acc.finalize(&BandStatsFinalize {
                 denom_pixels: n_px,
@@ -1030,6 +1030,27 @@ mod tests {
         let expected = 1000.0 * scale + offset;
         assert_eq!(json["b1"]["min"].as_f64(), Some(expected));
         assert_eq!(json["b1"]["max"].as_f64(), Some(expected));
+        // Float32 edges would round below the f64 value and leave every bin empty.
+        let hist_total = |b: &serde_json::Value| -> f64 {
+            b["histogram"][0].as_array().unwrap().iter().filter_map(|c| c.as_f64()).sum()
+        };
+        assert_eq!(hist_total(&json["b1"]), 16.0);
+
+        // Exact zonal (polygon) and whole-raster statistics keep the f64 values and edges too.
+        let (pm, _) = cogzilla_zonal::PolygonMask::from_geojson(&serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[1.0, 1.0], [7.0, 1.0], [7.0, 7.0], [1.0, 7.0], [1.0, 1.0]]],
+        }))
+        .unwrap();
+        for pm in [Some(&pm), None] {
+            let json =
+                compute_statistics_with_options(&ctx, &cog, 64, pm, true, None, &StatsOptions::default())
+                    .await
+                    .unwrap();
+            let b1 = &json["b1"];
+            assert_eq!(b1["max"].as_f64(), Some(expected), "polygon: {}", pm.is_some());
+            assert_eq!(Some(hist_total(b1)), b1["count"].as_f64(), "polygon: {}", pm.is_some());
+        }
     }
 
     #[tokio::test]
