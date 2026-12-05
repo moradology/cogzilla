@@ -655,10 +655,19 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
 
 /// ARM NEON 4-wide bilinear row sampler for interleaved `RgbU8Channel` on `Separable1D`
 /// (hoisted `y0`/`fy` once per scanline, 1 cache-line load per sample pair).
-#[cfg(target_arch = "aarch64")]
+/// Portable SIMD bilinear row sampler for interleaved `RgbU8Channel` on `Separable1D`
+/// (hoisted `y0`/`fy` once per scanline) across NEON, AVX2+FMA, and WASM `simd128`.
+// SAFETY: Caller checks target SIMD (+AVX2/FMA on x86_64) and guarantees `r0_ptr`/`r1_ptr` have
+// `>= (max_x + 2) * 3` bytes and `row_rgb.len() >= N * 3`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[allow(clippy::too_many_arguments)]
-#[inline]
-unsafe fn bilinear_row_rgb_u8_separable_neon<const N: usize>(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
     u_coords: &[f32; N],
     bc: f32,
     r0_ptr: *const u8,
@@ -670,376 +679,75 @@ unsafe fn bilinear_row_rgb_u8_separable_neon<const N: usize>(
     identity: bool,
     row_rgb: &mut [u8],
 ) {
-    use std::arch::aarch64::*;
-    let (
-        v_bc,
-        v_fy,
-        v_zero_i,
-        v_max_x,
-        v_zero,
-        v_255,
-        v_half,
-        v_inv0,
-        v_inv1,
-        v_inv2,
-        v_min0,
-        v_min1,
-        v_min2,
-    ) = unsafe {
-        (
-            vdupq_n_f32(bc),
-            vdupq_n_f32(fy),
-            vdupq_n_s32(0),
-            vdupq_n_s32(max_x),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(255.0),
-            vdupq_n_f32(0.5),
-            vdupq_n_f32(inv[0]),
-            vdupq_n_f32(inv[1]),
-            vdupq_n_f32(inv[2]),
-            vdupq_n_f32(mins[0]),
-            vdupq_n_f32(mins[1]),
-            vdupq_n_f32(mins[2]),
-        )
-    };
-    let mut xs = [0i32; 4];
-    let mut out_r = [0i32; 4];
-    let mut out_g = [0i32; 4];
-    let mut out_b = [0i32; 4];
-    let mut px = 0usize;
-    while px + 4 <= N {
-        unsafe {
-            let u = vsubq_f32(vld1q_f32(u_coords.as_ptr().add(px)), v_bc);
-            let x0_f = vrndmq_f32(u);
-            let fx = vsubq_f32(u, x0_f);
-            let vx = vminq_s32(vmaxq_s32(vcvtq_s32_f32(x0_f), v_zero_i), v_max_x);
-            vst1q_s32(xs.as_mut_ptr(), vx);
+    use crate::simd_f32::ops;
+    unsafe {
+        let v_bc = ops::splat(bc);
+        let v_fy = ops::splat(fy);
+        let v_zero = ops::splat(0.0);
+        let v_255 = ops::splat(255.0);
+        let v_half = ops::splat(0.5);
+        let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
+        let v_min = [ops::splat(mins[0]), ops::splat(mins[1]), ops::splat(mins[2])];
 
-            let o0 = (xs[0] as usize) * 3;
-            let o1 = (xs[1] as usize) * 3;
-            let o2 = (xs[2] as usize) * 3;
-            let o3 = (xs[3] as usize) * 3;
+        let mut out_r = [0i32; ops::LANES];
+        let mut out_g = [0i32; ops::LANES];
+        let mut out_b = [0i32; ops::LANES];
+        let mut px = 0usize;
+        while px + ops::LANES <= N {
+            let u = ops::sub(ops::load(u_coords.as_ptr().add(px)), v_bc);
+            let (xs, fx) = ops::floor_clamp_indices(u, max_x);
+            let mut os = [0usize; ops::LANES];
+            for k in 0..ops::LANES {
+                os[k] = (xs[k] as usize) * 3;
+            }
 
             macro_rules! eval_ch {
-                ($ch:expr, $v_inv:expr, $v_min:expr, $out:expr) => {{
-                    let a00 = [
-                        *r0_ptr.add(o0 + $ch) as f32,
-                        *r0_ptr.add(o1 + $ch) as f32,
-                        *r0_ptr.add(o2 + $ch) as f32,
-                        *r0_ptr.add(o3 + $ch) as f32,
-                    ];
-                    let a10 = [
-                        *r0_ptr.add(o0 + 3 + $ch) as f32,
-                        *r0_ptr.add(o1 + 3 + $ch) as f32,
-                        *r0_ptr.add(o2 + 3 + $ch) as f32,
-                        *r0_ptr.add(o3 + 3 + $ch) as f32,
-                    ];
-                    let a01 = [
-                        *r1_ptr.add(o0 + $ch) as f32,
-                        *r1_ptr.add(o1 + $ch) as f32,
-                        *r1_ptr.add(o2 + $ch) as f32,
-                        *r1_ptr.add(o3 + $ch) as f32,
-                    ];
-                    let a11 = [
-                        *r1_ptr.add(o0 + 3 + $ch) as f32,
-                        *r1_ptr.add(o1 + 3 + $ch) as f32,
-                        *r1_ptr.add(o2 + 3 + $ch) as f32,
-                        *r1_ptr.add(o3 + 3 + $ch) as f32,
-                    ];
-                    let v00 = vld1q_f32(a00.as_ptr());
-                    let v10 = vld1q_f32(a10.as_ptr());
-                    let v01 = vld1q_f32(a01.as_ptr());
-                    let v11 = vld1q_f32(a11.as_ptr());
-                    let top = vfmaq_f32(v00, vsubq_f32(v10, v00), fx);
-                    let bot = vfmaq_f32(v01, vsubq_f32(v11, v01), fx);
-                    let val = vfmaq_f32(top, vsubq_f32(bot, top), v_fy);
-                    let rounded = if identity {
-                        vaddq_f32(val, v_half)
-                    } else {
-                        let scaled = vmulq_f32(vsubq_f32(val, $v_min), $v_inv);
-                        vminq_f32(vmaxq_f32(scaled, v_zero), v_255)
-                    };
-                    vst1q_s32($out.as_mut_ptr(), vcvtq_s32_f32(rounded));
-                }};
-            }
-
-            eval_ch!(0, v_inv0, v_min0, out_r);
-            eval_ch!(1, v_inv1, v_min1, out_g);
-            eval_ch!(2, v_inv2, v_min2, out_b);
-
-            let base = px * 3;
-            for k in 0..4 {
-                *row_rgb.get_unchecked_mut(base + k * 3) = out_r[k] as u8;
-                *row_rgb.get_unchecked_mut(base + k * 3 + 1) = out_g[k] as u8;
-                *row_rgb.get_unchecked_mut(base + k * 3 + 2) = out_b[k] as u8;
-            }
-        }
-        px += 4;
-    }
-    while px < N {
-        let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc);
-        let o = (x0_raw.clamp(0, max_x) as usize) * 3;
-        unsafe {
-            let off = px * 3;
-            for ch in 0..3 {
-                let v00 = *r0_ptr.add(o + ch) as f32;
-                let v10 = *r0_ptr.add(o + 3 + ch) as f32;
-                let v01 = *r1_ptr.add(o + ch) as f32;
-                let v11 = *r1_ptr.add(o + 3 + ch) as f32;
-                let top = v00 + (v10 - v00) * fx;
-                let bot = v01 + (v11 - v01) * fx;
-                let val = top + (bot - top) * fy;
-                *row_rgb.get_unchecked_mut(off + ch) = if identity {
-                    (val + 0.5) as u8
-                } else {
-                    rescale_u8(val, inv[ch], mins[ch])
-                };
-            }
-        }
-        px += 1;
-    }
-}
-
-/// WebAssembly `simd128` 4-wide bilinear row sampler for interleaved `RgbU8Channel` on
-/// `Separable1D` (hoisted `y0`/`fy` once per scanline).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::too_many_arguments)]
-#[inline]
-unsafe fn bilinear_row_rgb_u8_separable_wasm<const N: usize>(
-    u_coords: &[f32; N],
-    bc: f32,
-    r0_ptr: *const u8,
-    r1_ptr: *const u8,
-    max_x: i32,
-    fy: f32,
-    inv: [f32; 3],
-    mins: [f32; 3],
-    identity: bool,
-    row_rgb: &mut [u8],
-) {
-    use core::arch::wasm32::*;
-    let v_bc = f32x4_splat(bc);
-    let v_fy = f32x4_splat(fy);
-    let v_zero_i = i32x4_splat(0);
-    let v_max_x = i32x4_splat(max_x);
-    let v_zero = f32x4_splat(0.0);
-    let v_255 = f32x4_splat(255.0);
-    let v_half = f32x4_splat(0.5);
-    let v_inv0 = f32x4_splat(inv[0]);
-    let v_inv1 = f32x4_splat(inv[1]);
-    let v_inv2 = f32x4_splat(inv[2]);
-    let v_min0 = f32x4_splat(mins[0]);
-    let v_min1 = f32x4_splat(mins[1]);
-    let v_min2 = f32x4_splat(mins[2]);
-
-    let mut px = 0usize;
-    while px + 4 <= N {
-        unsafe {
-            let u = f32x4_sub(v128_load(u_coords.as_ptr().add(px) as *const v128), v_bc);
-            let x0_f = f32x4_floor(u);
-            let fx = f32x4_sub(u, x0_f);
-            let vx = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(x0_f), v_zero_i), v_max_x);
-
-            let o0 = (i32x4_extract_lane::<0>(vx) as usize) * 3;
-            let o1 = (i32x4_extract_lane::<1>(vx) as usize) * 3;
-            let o2 = (i32x4_extract_lane::<2>(vx) as usize) * 3;
-            let o3 = (i32x4_extract_lane::<3>(vx) as usize) * 3;
-
-            macro_rules! eval_ch {
-                ($ch:expr, $v_inv:expr, $v_min:expr) => {{
-                    let v00 = f32x4(
-                        *r0_ptr.add(o0 + $ch) as f32,
-                        *r0_ptr.add(o1 + $ch) as f32,
-                        *r0_ptr.add(o2 + $ch) as f32,
-                        *r0_ptr.add(o3 + $ch) as f32,
-                    );
-                    let v10 = f32x4(
-                        *r0_ptr.add(o0 + 3 + $ch) as f32,
-                        *r0_ptr.add(o1 + 3 + $ch) as f32,
-                        *r0_ptr.add(o2 + 3 + $ch) as f32,
-                        *r0_ptr.add(o3 + 3 + $ch) as f32,
-                    );
-                    let v01 = f32x4(
-                        *r1_ptr.add(o0 + $ch) as f32,
-                        *r1_ptr.add(o1 + $ch) as f32,
-                        *r1_ptr.add(o2 + $ch) as f32,
-                        *r1_ptr.add(o3 + $ch) as f32,
-                    );
-                    let v11 = f32x4(
-                        *r1_ptr.add(o0 + 3 + $ch) as f32,
-                        *r1_ptr.add(o1 + 3 + $ch) as f32,
-                        *r1_ptr.add(o2 + 3 + $ch) as f32,
-                        *r1_ptr.add(o3 + 3 + $ch) as f32,
-                    );
-                    let top = f32x4_add(v00, f32x4_mul(f32x4_sub(v10, v00), fx));
-                    let bot = f32x4_add(v01, f32x4_mul(f32x4_sub(v11, v01), fx));
-                    let val = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), v_fy));
-                    let rounded = if identity {
-                        f32x4_add(val, v_half)
-                    } else {
-                        let scaled = f32x4_mul(f32x4_sub(val, $v_min), $v_inv);
-                        f32x4_pmin(v_255, f32x4_pmax(v_zero, scaled))
-                    };
-                    u32x4_trunc_sat_f32x4(rounded)
-                }};
-            }
-
-            let vr = eval_ch!(0, v_inv0, v_min0);
-            let vg = eval_ch!(1, v_inv1, v_min1);
-            let vb = eval_ch!(2, v_inv2, v_min2);
-
-            let base = px * 3;
-            *row_rgb.get_unchecked_mut(base) = u32x4_extract_lane::<0>(vr) as u8;
-            *row_rgb.get_unchecked_mut(base + 1) = u32x4_extract_lane::<0>(vg) as u8;
-            *row_rgb.get_unchecked_mut(base + 2) = u32x4_extract_lane::<0>(vb) as u8;
-            *row_rgb.get_unchecked_mut(base + 3) = u32x4_extract_lane::<1>(vr) as u8;
-            *row_rgb.get_unchecked_mut(base + 4) = u32x4_extract_lane::<1>(vg) as u8;
-            *row_rgb.get_unchecked_mut(base + 5) = u32x4_extract_lane::<1>(vb) as u8;
-            *row_rgb.get_unchecked_mut(base + 6) = u32x4_extract_lane::<2>(vr) as u8;
-            *row_rgb.get_unchecked_mut(base + 7) = u32x4_extract_lane::<2>(vg) as u8;
-            *row_rgb.get_unchecked_mut(base + 8) = u32x4_extract_lane::<2>(vb) as u8;
-            *row_rgb.get_unchecked_mut(base + 9) = u32x4_extract_lane::<3>(vr) as u8;
-            *row_rgb.get_unchecked_mut(base + 10) = u32x4_extract_lane::<3>(vg) as u8;
-            *row_rgb.get_unchecked_mut(base + 11) = u32x4_extract_lane::<3>(vb) as u8;
-        }
-        px += 4;
-    }
-    while px < N {
-        let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc);
-        let o = (x0_raw.clamp(0, max_x) as usize) * 3;
-        unsafe {
-            let off = px * 3;
-            for ch in 0..3 {
-                let v00 = *r0_ptr.add(o + ch) as f32;
-                let v10 = *r0_ptr.add(o + 3 + ch) as f32;
-                let v01 = *r1_ptr.add(o + ch) as f32;
-                let v11 = *r1_ptr.add(o + 3 + ch) as f32;
-                let top = v00 + (v10 - v00) * fx;
-                let bot = v01 + (v11 - v01) * fx;
-                let val = top + (bot - top) * fy;
-                *row_rgb.get_unchecked_mut(off + ch) = if identity {
-                    (val + 0.5) as u8
-                } else {
-                    rescale_u8(val, inv[ch], mins[ch])
-                };
-            }
-        }
-        px += 1;
-    }
-}
-
-/// x86_64 AVX2+FMA 8-wide bilinear row sampler for interleaved `RgbU8Channel` on `Separable1D`.
-// SAFETY: Caller checks AVX2+FMA and guarantees `r0_ptr`/`r1_ptr` have `>= (max_x + 2) * 3` bytes and `row_rgb.len() >= N * 3`.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn bilinear_row_rgb_u8_separable_avx2<const N: usize>(
-    u_coords: &[f32; N],
-    bc: f32,
-    r0_ptr: *const u8,
-    r1_ptr: *const u8,
-    max_x: i32,
-    fy: f32,
-    inv: [f32; 3],
-    mins: [f32; 3],
-    identity: bool,
-    row_rgb: &mut [u8],
-) {
-    use std::arch::x86_64::*;
-    let v_bc = _mm256_set1_ps(bc);
-    let v_fy = _mm256_set1_ps(fy);
-    let v_zero_i = _mm256_setzero_si256();
-    let v_max_x = _mm256_set1_epi32(max_x);
-    let v_zero = _mm256_setzero_ps();
-    let v_255 = _mm256_set1_ps(255.0);
-    let v_half = _mm256_set1_ps(0.5);
-    let v_inv0 = _mm256_set1_ps(inv[0]);
-    let v_inv1 = _mm256_set1_ps(inv[1]);
-    let v_inv2 = _mm256_set1_ps(inv[2]);
-    let v_min0 = _mm256_set1_ps(mins[0]);
-    let v_min1 = _mm256_set1_ps(mins[1]);
-    let v_min2 = _mm256_set1_ps(mins[2]);
-    let mut xs = [0i32; 8];
-    let mut out_r = [0i32; 8];
-    let mut out_g = [0i32; 8];
-    let mut out_b = [0i32; 8];
-    let mut px = 0usize;
-    while px + 8 <= N {
-        // SAFETY: `px + 8 <= N` guarantees 8 readable `f32`s in `u_coords` and `xs` holds 8 `i32`s.
-        let u = _mm256_sub_ps(unsafe { _mm256_loadu_ps(u_coords.as_ptr().add(px)) }, v_bc);
-        let x0_f = _mm256_floor_ps(u);
-        let fx = _mm256_sub_ps(u, x0_f);
-        let vx = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(x0_f), v_zero_i), v_max_x);
-        unsafe { _mm256_storeu_si256(xs.as_mut_ptr() as *mut __m256i, vx) };
-
-        let mut os = [0usize; 8];
-        for k in 0..8 {
-            os[k] = (xs[k] as usize) * 3;
-        }
-
-        macro_rules! eval_ch {
-            ($ch:expr, $v_inv:expr, $v_min:expr, $out:expr) => {{
-                let mut a00 = [0.0f32; 8];
-                let mut a10 = [0.0f32; 8];
-                let mut a01 = [0.0f32; 8];
-                let mut a11 = [0.0f32; 8];
-                for k in 0..8 {
-                    let o = os[k];
-                    // SAFETY: `xs[k] <= max_x` guarantees `o + 3 + $ch < (max_x + 2) * 3`.
-                    unsafe {
+                ($ch:expr, $out:expr) => {{
+                    let mut a00 = [0.0f32; ops::LANES];
+                    let mut a10 = [0.0f32; ops::LANES];
+                    let mut a01 = [0.0f32; ops::LANES];
+                    let mut a11 = [0.0f32; ops::LANES];
+                    for k in 0..ops::LANES {
+                        let o = os[k];
                         a00[k] = *r0_ptr.add(o + $ch) as f32;
                         a10[k] = *r0_ptr.add(o + 3 + $ch) as f32;
                         a01[k] = *r1_ptr.add(o + $ch) as f32;
                         a11[k] = *r1_ptr.add(o + 3 + $ch) as f32;
                     }
-                }
-                // SAFETY: `a00..a11` are 8-element `f32` stack arrays (32 bytes each).
-                let (v00, v10, v01, v11) = unsafe {
-                    (
-                        _mm256_loadu_ps(a00.as_ptr()),
-                        _mm256_loadu_ps(a10.as_ptr()),
-                        _mm256_loadu_ps(a01.as_ptr()),
-                        _mm256_loadu_ps(a11.as_ptr()),
-                    )
-                };
-                let top = _mm256_fmadd_ps(_mm256_sub_ps(v10, v00), fx, v00);
-                let bot = _mm256_fmadd_ps(_mm256_sub_ps(v11, v01), fx, v01);
-                let val = _mm256_fmadd_ps(_mm256_sub_ps(bot, top), v_fy, top);
-                let rounded = if identity {
-                    _mm256_add_ps(val, v_half)
-                } else {
-                    let scaled = _mm256_mul_ps(_mm256_sub_ps(val, $v_min), $v_inv);
-                    _mm256_min_ps(_mm256_max_ps(scaled, v_zero), v_255)
-                };
-                // SAFETY: `$out` is an 8-element `i32` stack array (32 bytes).
-                unsafe {
-                    _mm256_storeu_si256($out.as_mut_ptr() as *mut __m256i, _mm256_cvttps_epi32(rounded));
-                }
-            }};
-        }
+                    let v00 = ops::load(a00.as_ptr());
+                    let v10 = ops::load(a10.as_ptr());
+                    let v01 = ops::load(a01.as_ptr());
+                    let v11 = ops::load(a11.as_ptr());
+                    let top = ops::fma(ops::sub(v10, v00), fx, v00);
+                    let bot = ops::fma(ops::sub(v11, v01), fx, v01);
+                    let val = ops::fma(ops::sub(bot, top), v_fy, top);
+                    let rounded = if identity {
+                        ops::add(val, v_half)
+                    } else {
+                        let scaled = ops::mul(ops::sub(val, v_min[$ch]), v_inv[$ch]);
+                        ops::min(ops::max(scaled, v_zero), v_255)
+                    };
+                    ops::store_i32_trunc(&mut $out, rounded);
+                }};
+            }
 
-        eval_ch!(0, v_inv0, v_min0, out_r);
-        eval_ch!(1, v_inv1, v_min1, out_g);
-        eval_ch!(2, v_inv2, v_min2, out_b);
+            eval_ch!(0, out_r);
+            eval_ch!(1, out_g);
+            eval_ch!(2, out_b);
 
-        let base = px * 3;
-        // SAFETY: `px + 8 <= N` guarantees `base + 24 <= N * 3 <= row_rgb.len()`.
-        unsafe {
-            for k in 0..8 {
+            let base = px * 3;
+            for k in 0..ops::LANES {
                 *row_rgb.get_unchecked_mut(base + k * 3) = out_r[k] as u8;
                 *row_rgb.get_unchecked_mut(base + k * 3 + 1) = out_g[k] as u8;
                 *row_rgb.get_unchecked_mut(base + k * 3 + 2) = out_b[k] as u8;
             }
+            px += ops::LANES;
         }
-        px += 8;
-    }
-    while px < N {
-        let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc);
-        let o = (x0_raw.clamp(0, max_x) as usize) * 3;
-        let off = px * 3;
-        for ch in 0..3 {
-            // SAFETY: `o <= max_x * 3` and `off + ch < N * 3 <= row_rgb.len()`.
-            unsafe {
+        while px < N {
+            let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc);
+            let o = (x0_raw.clamp(0, max_x) as usize) * 3;
+            let off = px * 3;
+            for ch in 0..3 {
                 let v00 = *r0_ptr.add(o + ch) as f32;
                 let v10 = *r0_ptr.add(o + 3 + ch) as f32;
                 let v01 = *r1_ptr.add(o + ch) as f32;
@@ -1053,8 +761,8 @@ unsafe fn bilinear_row_rgb_u8_separable_avx2<const N: usize>(
                     rescale_u8(val, inv[ch], mins[ch])
                 };
             }
+            px += 1;
         }
-        px += 1;
     }
 }
 
@@ -1101,36 +809,25 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                 let y0 = y0_raw.clamp(0, max_y) as usize;
                 let r0_ptr = unsafe { ptr.add(y0 * stride3) };
                 let r1_ptr = unsafe { ptr.add((y0 + 1) * stride3) };
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                ))]
                 {
-                    unsafe {
-                        bilinear_row_rgb_u8_separable_neon::<N>(
-                            u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
-                        );
-                    }
-                    return;
-                }
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if std::is_x86_feature_detected!("avx2")
-                        && std::is_x86_feature_detected!("fma")
-                    {
+                    #[cfg(target_arch = "x86_64")]
+                    let use_simd = std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma");
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let use_simd = true;
+                    if use_simd {
                         unsafe {
-                            bilinear_row_rgb_u8_separable_avx2::<N>(
+                            bilinear_row_rgb_u8_separable_simd::<N>(
                                 u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
                             );
                         }
                         return;
                     }
-                }
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    unsafe {
-                        bilinear_row_rgb_u8_separable_wasm::<N>(
-                            u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
-                        );
-                    }
-                    return;
                 }
                 #[cfg(not(any(
                     target_arch = "aarch64",
