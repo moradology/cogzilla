@@ -2705,6 +2705,35 @@ fn parse_lerc_header_dims(blob: &[u8]) -> Option<(usize, usize, usize)> {
     None
 }
 
+#[inline]
+fn opaque_stats<T: Copy + Ord>(
+    mut iter: impl Iterator<Item = T>,
+    to_f32: impl Fn(T) -> f32,
+) -> BlockStats {
+    let Some(first) = iter.next() else {
+        return BlockStats {
+            all_nodata: true,
+            no_nodata: true,
+            min: f32::NAN,
+            max: f32::NAN,
+        };
+    };
+    let (mn, mx) = iter.fold((first, first), |(mn, mx), v| (mn.min(v), mx.max(v)));
+    BlockStats {
+        all_nodata: false,
+        no_nodata: true,
+        min: to_f32(mn),
+        max: to_f32(mx),
+    }
+}
+
+fn alpha_is_all_opaque(alpha: &DecodedBand) -> bool {
+    if alpha.stats.no_nodata && alpha.stats.min > 0.0 {
+        return true;
+    }
+    (0..alpha.data.len()).all(|i| alpha.data.get_f32(i) > 0.0)
+}
+
 fn apply_rgba_alpha_if_present(
     bands: &mut [DecodedBand],
     ifd: &BlockLayout,
@@ -2719,86 +2748,39 @@ fn apply_rgba_alpha_if_present(
     };
     // Clear any GDAL_NODATA metadata accidentally attached to a U8/U16 alpha band so e.g.
     // GDAL_NODATA=255 does not treat opaque alpha=255 as NaN.
-    match &mut bands[alpha_idx].data {
+    let cleared_stats = match &mut bands[alpha_idx].data {
         BandData::U8 { data, nodata } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u8::MAX;
-            let mut mx = u8::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { mn as f32 },
-                max: if data.is_empty() { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         BandData::U16 { data, nodata } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u16::MAX;
-            let mut mx = u16::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { mn as f32 },
-                max: if data.is_empty() { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         BandData::RgbU8Channel { rgb, channel, nodata } if nodata.is_some() => {
             *nodata = None;
             let ch = *channel as usize;
-            let n = rgb.len() / 3;
-            let mut mn = u8::MAX;
-            let mut mx = u8::MIN;
-            for i in 0..n {
-                let v = rgb[i * 3 + ch];
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: n == 0,
-                no_nodata: true,
-                min: if n == 0 { f32::NAN } else { mn as f32 },
-                max: if n == 0 { f32::NAN } else { mx as f32 },
-            };
+            Some(opaque_stats(
+                rgb.as_chunks::<3>().0.iter().map(|px| px[ch]),
+                |v| v as f32,
+            ))
         }
         BandData::I64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = i64::MAX;
-            let mut mx = i64::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| {
+                (v as f32).clamp(f32::MIN, f32::MAX)
+            }))
         }
         BandData::U64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            let mut mn = u64::MAX;
-            let mut mx = u64::MIN;
-            for &v in data.iter() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            bands[alpha_idx].stats = BlockStats {
-                all_nodata: data.is_empty(),
-                no_nodata: true,
-                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-            };
+            Some(opaque_stats(data.iter().copied(), |v| {
+                (v as f32).clamp(f32::MIN, f32::MAX)
+            }))
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(stats) = cleared_stats {
+        bands[alpha_idx].stats = stats;
     }
 
     // Apply deferred GDAL_NODATA to non-alpha color bands only, using the same per-dtype
@@ -2876,17 +2858,7 @@ fn apply_rgba_alpha_if_present(
         }
     }
 
-    if !apply_alpha_mask {
-        return;
-    }
-
-    // O(1) fast-path: if the alpha band has no nodata and min > 0, every pixel is opaque!
-    let alpha_stats = bands[alpha_idx].stats;
-    if alpha_stats.no_nodata && alpha_stats.min > 0.0 {
-        return;
-    }
-    let n = bands[alpha_idx].data.len();
-    if (0..n).all(|i| bands[alpha_idx].data.get_f32(i) > 0.0) {
+    if !apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx]) {
         return;
     }
     let (before, rest) = bands.split_at_mut(alpha_idx);
@@ -3161,20 +3133,52 @@ fn reconstruct_bands(
 
 /// Mask pixels in `b` where `is_masked(i, value)` returns `true` (setting them to `NaN`)
 /// and recompute `b.stats` in a single pass across both `BandData::F64` and `f32` storage.
-fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(usize, f64) -> bool) {
-    if let BandData::ComplexF32 { ref mut re, ref mut im } = b.data {
+fn mask_band_where(b: &mut DecodedBand, limit: usize, is_masked: impl FnMut(usize, f64) -> bool) {
+    trait MaskFloat: Copy + PartialOrd {
+        const NAN: Self;
+        const INF: Self;
+        const NEG_INF: Self;
+        fn is_nan(self) -> bool;
+        fn is_finite(self) -> bool;
+        fn hypot(self, other: Self) -> Self;
+        fn to_f64(self) -> f64;
+        fn to_stat_f32(self) -> f32;
+    }
+    impl MaskFloat for f32 {
+        const NAN: Self = Self::NAN;
+        const INF: Self = Self::INFINITY;
+        const NEG_INF: Self = Self::NEG_INFINITY;
+        #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+        #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
+        #[inline(always)] fn hypot(self, o: Self) -> Self { self.hypot(o) }
+        #[inline(always)] fn to_f64(self) -> f64 { f64::from(self) }
+        #[inline(always)] fn to_stat_f32(self) -> f32 { self }
+    }
+    impl MaskFloat for f64 {
+        const NAN: Self = Self::NAN;
+        const INF: Self = Self::INFINITY;
+        const NEG_INF: Self = Self::NEG_INFINITY;
+        #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
+        #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
+        #[inline(always)] fn hypot(self, o: Self) -> Self { self.hypot(o) }
+        #[inline(always)] fn to_f64(self) -> f64 { self }
+        #[inline(always)] fn to_stat_f32(self) -> f32 { (self as f32).clamp(f32::MIN, f32::MAX) }
+    }
+    #[inline]
+    fn mask_complex<F: MaskFloat>(
+        re: &mut [F],
+        im: &mut [F],
+        limit: usize,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
         let n = re.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f32::INFINITY;
-        let mut mx = f32::NEG_INFINITY;
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, F::INF, F::NEG_INF);
         for i in 0..n {
-            let rv = re[i];
-            let iv = im[i];
-            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f32::NAN };
-            if amp.is_nan() || is_masked(i, f64::from(amp)) {
-                re[i] = f32::NAN;
-                im[i] = f32::NAN;
+            let (rv, iv) = (re[i], im[i]);
+            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { F::NAN };
+            if amp.is_nan() || is_masked(i, amp.to_f64()) {
+                re[i] = F::NAN;
+                im[i] = F::NAN;
                 no_nd = false;
             } else {
                 all_nd = false;
@@ -3182,53 +3186,29 @@ fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(
                 if amp > mx { mx = amp; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { mn },
-            max: if all_nd { f32::NAN } else { mx },
-        };
-        return;
-    }
-    if let BandData::ComplexF64 { ref mut re, ref mut im } = b.data {
-        let n = re.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for i in 0..n {
-            let rv = re[i];
-            let iv = im[i];
-            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f64::NAN };
-            if amp.is_nan() || is_masked(i, amp) {
-                re[i] = f64::NAN;
-                im[i] = f64::NAN;
-                no_nd = false;
-            } else {
-                all_nd = false;
-                if amp < mn { mn = amp; }
-                if amp > mx { mx = amp; }
-            }
+            min: if all_nd { f32::NAN } else { mn.to_stat_f32() },
+            max: if all_nd { f32::NAN } else { mx.to_stat_f32() },
         }
-        b.stats = BlockStats {
-            all_nodata: all_nd,
-            no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
     }
-    if let BandData::I64 { ref data, nodata, ref mut valid } = b.data {
-        let len = data.len();
-        let n = len.min(limit);
-        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = i64::MAX;
-        let mut mx = i64::MIN;
+    #[inline]
+    fn mask_int64<T: Copy + Ord>(
+        data: &[T],
+        nodata: Option<T>,
+        valid: &mut Option<Box<[u8]>>,
+        limit: usize,
+        (init_min, init_max): (T, T),
+        to_f64: impl Fn(T) -> f64,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
+        let n = data.len().min(limit);
+        let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, init_min, init_max);
         for i in 0..n {
             let v = data[i];
-            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
+            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, to_f64(v)) {
                 mask_buf[i] = 0;
                 no_nd = false;
             } else {
@@ -3237,115 +3217,58 @@ fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(
                 if v > mx { mx = v; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
-    }
-    if let BandData::U64 { ref data, nodata, ref mut valid } = b.data {
-        let len = data.len();
-        let n = len.min(limit);
-        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = u64::MAX;
-        let mut mx = u64::MIN;
-        for i in 0..n {
-            let v = data[i];
-            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
-                mask_buf[i] = 0;
-                no_nd = false;
-            } else {
-                all_nd = false;
-                if v < mn { mn = v; }
-                if v > mx { mx = v; }
-            }
+            min: if all_nd { f32::NAN } else { (to_f64(mn) as f32).clamp(f32::MIN, f32::MAX) },
+            max: if all_nd { f32::NAN } else { (to_f64(mx) as f32).clamp(f32::MIN, f32::MAX) },
         }
-        b.stats = BlockStats {
-            all_nodata: all_nd,
-            no_nodata: no_nd,
-            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
-            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
-        };
-        return;
     }
-    if let BandData::F64(ref mut slice) = b.data {
+    #[inline]
+    fn mask_float<F: MaskFloat>(
+        slice: &mut [F],
+        limit: usize,
+        mut is_masked: impl FnMut(usize, f64) -> bool,
+    ) -> BlockStats {
         let n = slice.len().min(limit);
-        let mut all_nd = true;
-        let mut no_nd = true;
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
+        let (mut all_nd, mut no_nd, mut mn, mut mx) = (true, true, F::INF, F::NEG_INF);
         for (i, slot) in slice[..n].iter_mut().enumerate() {
             let v = *slot;
-            if v.is_nan() || is_masked(i, v) {
-                *slot = f64::NAN;
+            if v.is_nan() || is_masked(i, v.to_f64()) {
+                *slot = F::NAN;
                 no_nd = false;
             } else {
                 all_nd = false;
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
         }
-        b.stats = BlockStats {
+        BlockStats {
             all_nodata: all_nd,
             no_nodata: no_nd,
-            min: if all_nd {
-                f32::NAN
-            } else {
-                (mn as f32).clamp(f32::MIN, f32::MAX)
-            },
-            max: if all_nd {
-                f32::NAN
-            } else {
-                (mx as f32).clamp(f32::MIN, f32::MAX)
-            },
-        };
-        return;
-    }
-    let slice = b.data.make_f32_mut();
-    let n = slice.len().min(limit);
-    let mut all_nd = true;
-    let mut no_nd = true;
-    let mut mn = f32::INFINITY;
-    let mut mx = f32::NEG_INFINITY;
-    for (i, slot) in slice[..n].iter_mut().enumerate() {
-        let v = *slot;
-        if v.is_nan() || is_masked(i, f64::from(v)) {
-            *slot = f32::NAN;
-            no_nd = false;
-        } else {
-            all_nd = false;
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
+            min: if all_nd { f32::NAN } else { mn.to_stat_f32() },
+            max: if all_nd { f32::NAN } else { mx.to_stat_f32() },
         }
     }
-    b.stats = BlockStats {
-        all_nodata: all_nd,
-        no_nodata: no_nd,
-        min: if all_nd { f32::NAN } else { mn },
-        max: if all_nd { f32::NAN } else { mx },
+
+    b.stats = match &mut b.data {
+        BandData::ComplexF32 { re, im } => mask_complex(re, im, limit, is_masked),
+        BandData::ComplexF64 { re, im } => mask_complex(re, im, limit, is_masked),
+        BandData::I64 { data, nodata, valid } => {
+            mask_int64(data, *nodata, valid, limit, (i64::MAX, i64::MIN), |v| v as f64, is_masked)
+        }
+        BandData::U64 { data, nodata, valid } => {
+            mask_int64(data, *nodata, valid, limit, (u64::MAX, u64::MIN), |v| v as f64, is_masked)
+        }
+        BandData::F64(slice) => mask_float(slice, limit, is_masked),
+        _ => mask_float(b.data.make_f32_mut(), limit, is_masked),
     };
 }
 
 /// Mask transparent pixels (`alpha == 0` or `NaN`) to `f32::NAN` in a single-band decoded tile
 /// (used for `PlanarConfig::Planar` Gray+Alpha / RGBA COGs where the alpha channel lives in a separate plane).
 pub fn apply_alpha_band_to_tile(tile: &mut DecodedTile, alpha: &DecodedBand) {
-    if alpha.stats.no_nodata && alpha.stats.min > 0.0 {
-        return;
-    }
-    let n = alpha.data.len();
-    if (0..n).all(|i| alpha.data.get_f32(i) > 0.0) {
+    if alpha_is_all_opaque(alpha) {
         return;
     }
     for b in &mut tile.bands {
