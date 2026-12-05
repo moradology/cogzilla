@@ -298,6 +298,13 @@ where
     Ok((Bytes::from(strip_null_object_fields(raw).to_string()), "application/json"))
 }
 
+#[derive(Default)]
+pub(super) struct MosaicResponseMeta {
+    pub(super) geo_meta: Option<([f64; 4], Option<u16>, bool)>,
+    pub(super) x_assets: Vec<String>,
+    pub(super) failed_assets: Vec<String>,
+}
+
 struct MosaicCompositeReq<'a> {
     out_bbox: [f64; 4],
     dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
@@ -314,20 +321,20 @@ async fn composite_and_attach(
     scenes: &[Vec<String>],
     req: &MosaicCompositeReq<'_>,
     pq: &ParsedQuery,
-    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-    x_assets: &mut Vec<String>,
+    meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let MosaicCompositeReq { out_bbox, dst_crs, dst_epsg, out_w, out_h, mask, ext, last_seg } = *req;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-    let (data, used, _failed) = render_mosaic_scenes_bbox_composite(
+    let (data, used, failed) = render_mosaic_scenes_bbox_composite(
         engine,
         scenes,
         &MosaicCompositeTarget { bbox: out_bbox, dst_crs, out_w, out_h, poly_mask: mask, fmt, ct, epsg: dst_epsg },
         pq,
     ).await?;
     let data = mosaic_array_in_its_type(engine, array_asked(pq, last_seg.as_ref()), &used, pq.pixel_selection, data).await;
-    *x_assets = used;
-    *geo_meta = Some((out_bbox, Some(dst_epsg), false));
+    meta.x_assets = used;
+    meta.failed_assets = failed;
+    meta.geo_meta = Some((out_bbox, Some(dst_epsg), false));
     Ok((data, ct))
 }
 
@@ -340,7 +347,7 @@ pub(super) struct MosaicFeaturePath<'a> {
 
 pub(super) async fn handle_mosaic_feature<B>(
     engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, path: &MosaicFeaturePath<'_>,
-    req: Request<B>, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
+    req: Request<B>, meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), EngineError>
 where
     B: hyper::body::Body,
@@ -356,7 +363,7 @@ where
         engine,
         &scenes,
         &MosaicCompositeReq { out_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, mask: pq.shape_mask.then_some(&mask), ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), last_seg: path.last_seg },
-        pq, geo_meta, x_assets,
+        pq, meta,
     ).await
 }
 
@@ -369,7 +376,7 @@ struct MosaicBboxPath<'a> {
 
 async fn handle_mosaic_bbox(
     engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, path: &MosaicBboxPath<'_>,
-    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
+    meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let Some((raw_bbox, bbox_ext)) = parse_bbox4(path.bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
     let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(path.dims_ext_opt, bbox_ext)?);
@@ -380,7 +387,7 @@ async fn handle_mosaic_bbox(
         engine,
         &scenes,
         &MosaicCompositeReq { out_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, mask: None, ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), last_seg: path.last_seg },
-        pq, geo_meta, x_assets,
+        pq, meta,
     ).await
 }
 
@@ -392,7 +399,7 @@ async fn handle_tile_assets(engine: &TileEngine, endpoint: &MosaicEndpoint, pq: 
 
 pub(super) async fn handle_mosaic_get(
     ctx: crate::http::RequestCtx<'_>, endpoint: &MosaicEndpoint, sub: &[&str], pq: &ParsedQuery,
-    last_seg: Option<&str>, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
+    last_seg: Option<&str>, meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let crate::http::RequestCtx { engine, path, raw_query, host, forwarded_prefix, .. } = ctx;
     let prefix = endpoint.prefix();
@@ -433,7 +440,7 @@ pub(super) async fn handle_mosaic_get(
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
         }
         ["bounds"] => Ok((Bytes::from(build_mosaic_bounds_json(&endpoint.resolve(engine).await?, pq.bounds_crs.as_ref().map(|(c, epsg)| (c, *epsg)))?.to_string()), "application/json")),
-        ["bbox", bbox_seg] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: None, last_seg }, geo_meta, x_assets).await,
+        ["bbox", bbox_seg] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: None, last_seg }, meta).await,
         ["bbox", bbox_seg, "assets"] => {
             let Some((raw_bbox, _)) = parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
             let (mosaic, wgs_bbox) = (endpoint.resolve(engine).await?, bbox_to_wgs84(resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, pq.coord_crs.as_ref())?);
@@ -442,7 +449,7 @@ pub(super) async fn handle_mosaic_get(
             let (_, grouped) = cogzilla_tiler::mosaic::catalog_ops::query_scenes_wgs84(&mosaic, wgs_bbox, &params, None).await?;
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
         }
-        ["bbox", bbox_seg, dims_ext] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: Some(dims_ext), last_seg }, geo_meta, x_assets).await,
+        ["bbox", bbox_seg, dims_ext] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: Some(dims_ext), last_seg }, meta).await,
         ["tiles"] => Ok((Bytes::from(build_ogc_tilesets_list(host, forwarded_prefix, &prefix, raw_query, endpoint.resolve_optional(engine).await?.and_then(|m| m.bounds_wgs84())).to_string()), "application/json")),
         ["tiles", tms] => {
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;

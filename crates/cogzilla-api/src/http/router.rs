@@ -408,7 +408,9 @@ where
         resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
     if is_post {
-        resp.headers_mut().remove(CACHE_CONTROL);
+        if resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()) != Some("no-store") {
+            resp.headers_mut().remove(CACHE_CONTROL);
+        }
         resp.headers_mut().remove(ETAG);
     } else if is_get_or_head
         && resp.status() == StatusCode::OK
