@@ -5,7 +5,6 @@ use cogzilla_io::is_local_or_non_remote_uri;
 use cogzilla_parquet::compact::{CompactType, CompactWriter};
 use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn build_three_rg_stac_geoparquet(
     href_rg1: &str,
@@ -32,67 +31,22 @@ async fn geoparquet_prunes_rowgroups_stops_on_coverage_and_blocks_ssrf() {
     let rg0_reads = Arc::new(AtomicU64::new(0));
     let rg2_reads = Arc::new(AtomicU64::new(0));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let blob_s = Arc::clone(&blob);
     let r0_s = Arc::clone(&rg0_reads);
     let r2_s = Arc::clone(&rg2_reads);
 
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let b_h = Arc::clone(&blob_s);
-            let r0_h = Arc::clone(&r0_s);
-            let r2_h = Arc::clone(&r2_s);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    let mut range_hdr = None;
-                    for line in req_str.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                        {
-                            range_hdr = Some(v.trim().to_string());
-                        }
-                    }
-                    let (s, e) = if let Some(r) = range_hdr {
-                        let spec = r.strip_prefix("bytes=").unwrap();
-                        if let Some(suf) = spec.strip_prefix('-') {
-                            let t: usize = suf.parse().unwrap();
-                            (b_h.len().saturating_sub(t), b_h.len() - 1)
-                        } else {
-                            let (ss, ee) = spec.split_once('-').unwrap();
-                            (ss.parse().unwrap(), ee.parse::<usize>().unwrap().min(b_h.len() - 1))
-                        }
-                    } else {
-                        (0, b_h.len() - 1)
-                    };
-                    if s < rg0_end {
-                        r0_h.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if s < footer_start && e >= rg2_start && s < footer_start.saturating_sub(65536) {
-                        r2_h.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
-                        b_h.len(),
-                        e - s + 1
-                    );
-                    if sock.write_all(hdr.as_bytes()).await.is_err()
-                        || sock.write_all(&b_h[s..=e]).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+    let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
+        let (s, e) = req.range_span(blob_s.len()).unwrap_or((0, blob_s.len() - 1));
+        if s < rg0_end {
+            r0_s.fetch_add(1, Ordering::Relaxed);
         }
-    });
+        if s < footer_start && e >= rg2_start && s < footer_start.saturating_sub(65536) {
+            r2_s.fetch_add(1, Ordering::Relaxed);
+        }
+        cogzilla_io::test_http::MockResponse::partial(&blob_s[s..=e], s, e, blob_s.len())
+    })
+    .await;
+    let addr = srv.addr();
 
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
     let cat = GeoparquetCatalog::open(
@@ -204,10 +158,6 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
         true,
     );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
-
     let manifest_json = serde_json::json!({
         "assets": ["red", "nir"],
         "partitions": [
@@ -257,80 +207,29 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     let jun_rg2_span = jun_spans[2];
     let jun_footer_start = part_june.len() - 4096;
 
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let routes_h = Arc::clone(&routes);
-            let may_c = Arc::clone(&may_h);
-            let r0_c = Arc::clone(&r0_h);
-            let r2_c = Arc::clone(&r2_h);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req_str.lines();
-                    let first = lines.next().unwrap_or("");
-                    let target = first.split_whitespace().nth(1).unwrap_or("/");
-                    let mut range_hdr = None;
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                        {
-                            range_hdr = Some(v.trim().to_string());
-                        }
-                    }
-                    if target == "/part_may.parquet" {
-                        may_c.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let Some(blob) = routes_h.get(target) else {
-                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-                        continue;
-                    };
-                    let (hdr, body) = if let Some(r) = range_hdr {
-                        let spec = r.strip_prefix("bytes=").unwrap();
-                        let (s, e) = if let Some(suf) = spec.strip_prefix('-') {
-                            let t: usize = suf.parse().unwrap();
-                            (blob.len().saturating_sub(t), blob.len() - 1)
-                        } else {
-                            let (ss, ee) = spec.split_once('-').unwrap();
-                            (ss.parse().unwrap(), ee.parse::<usize>().unwrap().min(blob.len() - 1))
-                        };
-                        if target == "/part_june.parquet" && s < jun_footer_start {
-                            if s < jun_rg0_span.1 && e >= jun_rg0_span.0 {
-                                r0_c.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if s < jun_rg2_span.1 && e >= jun_rg2_span.0 {
-                                r2_c.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        (
-                            format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
-                                blob.len(),
-                                e - s + 1
-                            ),
-                            blob[s..=e].to_vec(),
-                        )
-                    } else {
-                        (
-                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", blob.len()),
-                            blob.clone(),
-                        )
-                    };
-                    if sock.write_all(hdr.as_bytes()).await.is_err()
-                        || sock.write_all(&body).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+    let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
+        if req.path == "/part_may.parquet" {
+            may_h.fetch_add(1, Ordering::Relaxed);
         }
-    });
+        let Some(blob) = routes.get(&req.path) else {
+            return cogzilla_io::test_http::MockResponse::status(404, "");
+        };
+        if let Some((s, e)) = req.range_span(blob.len()) {
+            if req.path == "/part_june.parquet" && s < jun_footer_start {
+                if s < jun_rg0_span.1 && e >= jun_rg0_span.0 {
+                    r0_h.fetch_add(1, Ordering::Relaxed);
+                }
+                if s < jun_rg2_span.1 && e >= jun_rg2_span.0 {
+                    r2_h.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            cogzilla_io::test_http::MockResponse::partial(&blob[s..=e], s, e, blob.len())
+        } else {
+            cogzilla_io::test_http::MockResponse::ok(blob.clone())
+        }
+    })
+    .await;
+    let base = srv.url();
 
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
 
