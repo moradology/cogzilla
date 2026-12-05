@@ -554,8 +554,9 @@ impl TileEngine {
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
         let tiler = Arc::new(TilerContext::from_cog_store((*store).clone()));
         let gpu = tiler.gpu.clone();
-        // Size admission for the GPU while its init is still running in the background.
-        let has_gpu = gpu.is_some() || gpu.is_pending();
+        // Size admission for the GPU while its init is still running in the background. Pending
+        // is read first: once it reads false, the slot's value is final.
+        let has_gpu = gpu.is_pending() || gpu.is_some();
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
         let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));

@@ -1087,8 +1087,14 @@ impl std::ops::Deref for TestGpuBackend {
 /// Longest a caller that needs a GPU answer now waits for initialization before using CPU.
 pub const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The one worker that runs every GPU init in this process, one at a time.
-static GPU_INIT_WORKER: init::InitWorker = init::InitWorker::new();
+/// The one worker that runs every GPU init in this process, one at a time. A child forked
+/// (e.g. by Python `os.fork`) gets a fresh worker: the parent's thread did not survive the fork,
+/// and its lock may have been held, so the inherited one is left untouched.
+fn gpu_init_worker() -> &'static init::InitWorker {
+    static WORKER: cogzilla_io::fork_safe::ForkSafeStatic<init::InitWorker> =
+        cogzilla_io::fork_safe::ForkSafeStatic::new();
+    WORKER.get_or_init(|| init::InitWorker::new(DEFAULT_GPU_INIT_TIMEOUT))
+}
 
 /// A context's GPU backend: empty while the background init runs (or when there is no GPU),
 /// set once when it finishes. Clones share the slot.
@@ -1198,7 +1204,7 @@ impl GpuBackend {
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
     /// `COGZILLA_GPU_POLICY != never`, waiting for the answer.
     ///
-    /// Waits while inits make progress and gives up once [`DEFAULT_GPU_INIT_TIMEOUT`] passes
+    /// Waits while inits make progress and gives up once the 10 s init timeout passes
     /// without any; returns `None` at once when the init in flight has stalled that long, so a
     /// wedged driver costs CPU fallback, not a hang. Prefer [`Self::init_in_background`] where
     /// the caller can start on CPU: it does not wait and never discards a slow init.
@@ -1206,7 +1212,7 @@ impl GpuBackend {
         if PolicyOverride::from_env() == PolicyOverride::Never {
             return None;
         }
-        GPU_INIT_WORKER.run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes))
+        gpu_init_worker().run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes))
     }
 
     /// Queue GPU init and return at once. The returned slot is empty until init finishes, then
@@ -1216,7 +1222,7 @@ impl GpuBackend {
         if PolicyOverride::from_env() == PolicyOverride::Never {
             return GpuSlot::none();
         }
-        GPU_INIT_WORKER.start(Self::init_job(slab_cache_bytes))
+        gpu_init_worker().start(Self::init_job(slab_cache_bytes))
     }
 
     /// Device creation runs on the shared GPU init thread, one at a time (concurrent Vulkan

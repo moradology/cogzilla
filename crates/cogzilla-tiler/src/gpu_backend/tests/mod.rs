@@ -31,14 +31,14 @@ fn release_gate(gate: &Gate) {
 
 #[test]
 fn run_with_init_timeout_returns_some_when_init_finishes_in_time() {
-    static WORKER: InitWorker = InitWorker::new();
+    static WORKER: InitWorker = InitWorker::new(Duration::from_secs(10));
     let result = WORKER.run_with_timeout(Duration::from_secs(1), |fill| fill.set(Some(42u32)));
     assert_eq!(result, Some(42));
 }
 
 #[test]
 fn run_with_init_timeout_returns_none_promptly_when_init_stalls() {
-    static WORKER: InitWorker = InitWorker::new();
+    static WORKER: InitWorker = InitWorker::new(Duration::from_secs(10));
     let gate = gate();
     let gate_worker = Arc::clone(&gate);
 
@@ -61,7 +61,7 @@ fn run_with_init_timeout_returns_none_promptly_when_init_stalls() {
 
 #[test]
 fn run_with_init_timeout_second_caller_behind_stalled_init_returns_without_queueing() {
-    static WORKER: InitWorker = InitWorker::new();
+    static WORKER: InitWorker = InitWorker::new(Duration::from_millis(50));
     let gate = gate();
 
     // First caller stalls inside init.
@@ -85,12 +85,17 @@ fn run_with_init_timeout_second_caller_behind_stalled_init_returns_without_queue
     );
     assert_eq!(WORKER.queued(), 0, "second caller must not queue another init");
 
+    // A background start is refused too: its slot resolves to no GPU instead of waiting forever.
+    let background = WORKER.start(|fill| fill.set(Some(3u32)));
+    assert!(!background.is_pending() && background.is_none());
+    assert_eq!(WORKER.queued(), 0, "a stalled worker must not queue background inits");
+
     release_gate(&gate);
 }
 
 #[test]
 fn run_with_init_timeout_returns_none_when_init_panics() {
-    static WORKER: InitWorker = InitWorker::new();
+    static WORKER: InitWorker = InitWorker::new(Duration::from_secs(10));
     let start = Instant::now();
     let result: Option<u32> = WORKER.run_with_timeout(Duration::from_secs(5), |_| {
         panic!("simulated GPU driver panic during init");
@@ -111,7 +116,7 @@ fn run_with_init_timeout_returns_none_when_init_panics() {
 
 #[test]
 fn background_init_finishing_late_is_kept_and_later_callers_share_its_thread() {
-    static WORKER: InitWorker = InitWorker::new();
+    static WORKER: InitWorker = InitWorker::new(Duration::from_secs(10));
     let gate = gate();
     let gate_first = Arc::clone(&gate);
 

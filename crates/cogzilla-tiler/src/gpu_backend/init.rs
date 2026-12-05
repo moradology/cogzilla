@@ -5,6 +5,8 @@
 //! engine picks its backend up from an [`InitSlot`] whenever the init finishes, so a slow init
 //! (e.g. a cold shader cache) is never thrown away. Waits are bounded, and return at once when
 //! the job in flight has already run that long (a wedged driver), without spawning anything.
+//! While it looks wedged, new inits are refused (their slots resolve to "no GPU") rather than
+//! queued behind it.
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -28,10 +30,12 @@ pub(crate) struct InitWorker {
     state: Mutex<QueueState>,
     /// Signalled (under `state`) whenever a slot resolves.
     resolved: Condvar,
+    /// How long the job in flight may run before the worker counts as stalled.
+    stall_after: Duration,
 }
 
 impl InitWorker {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(stall_after: Duration) -> Self {
         Self {
             state: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
@@ -40,6 +44,7 @@ impl InitWorker {
                 progress_at: None,
             }),
             resolved: Condvar::new(),
+            stall_after,
         }
     }
 
@@ -59,6 +64,13 @@ impl InitWorker {
 
     fn submit(&'static self, job: InitJob) {
         let mut st = self.lock();
+        if Self::stalled(&st, self.stall_after) {
+            drop(st);
+            tracing::warn!("GPU backend initialization stalled; not queueing another, using CPU");
+            // Dropping the unrun job (outside the lock) resolves its slot as "no GPU".
+            drop(job);
+            return;
+        }
         st.jobs.push_back(job);
         if st.running {
             return;
@@ -109,9 +121,10 @@ impl InitWorker {
             resolved: AtomicBool::new(false),
             worker: Some(self),
         });
-        let fill = Fill(Some(Arc::clone(&cell)));
+        let mut fill = Fill { cell: Some(Arc::clone(&cell)), ran: false };
         self.submit(Box::new(move || {
             if !fill.abandoned() {
+                fill.ran = true;
                 init(fill);
             }
         }));
@@ -153,16 +166,21 @@ struct SlotCell<T> {
 /// Write end of a pending [`InitSlot`]. Resolves the slot when set or dropped (also when the
 /// job is dropped unrun or unwinds), releasing its reference before waking waiters so they can
 /// take the slot back.
-pub(crate) struct Fill<T>(Option<Arc<SlotCell<T>>>);
+pub(crate) struct Fill<T> {
+    cell: Option<Arc<SlotCell<T>>>,
+    /// The init ran. Only then does resolving count as progress: a job refused or skipped
+    /// unrun says nothing about a stalled worker.
+    ran: bool,
+}
 
 impl<T> Fill<T> {
     /// Every other holder dropped the slot: nobody wants the value.
     pub(crate) fn abandoned(&self) -> bool {
-        self.0.as_ref().is_none_or(|c| Arc::strong_count(c) == 1)
+        self.cell.as_ref().is_none_or(|c| Arc::strong_count(c) == 1)
     }
 
     pub(crate) fn set(self, value: Option<T>) {
-        if let (Some(value), Some(cell)) = (value, self.0.as_ref()) {
+        if let (Some(value), Some(cell)) = (value, self.cell.as_ref()) {
             let _ = cell.value.set(value);
         }
     }
@@ -170,7 +188,7 @@ impl<T> Fill<T> {
 
 impl<T> Drop for Fill<T> {
     fn drop(&mut self) {
-        let Some(cell) = self.0.take() else {
+        let Some(cell) = self.cell.take() else {
             return;
         };
         let Some(worker) = cell.worker else {
@@ -178,9 +196,15 @@ impl<T> Drop for Fill<T> {
             return;
         };
         // Flag and release under the worker lock: a waiter (which checks under the same lock)
-        // that sees the slot resolved also sees this reference gone.
+        // that sees the slot resolved also sees this reference gone. When every handle is gone
+        // this was the last reference, and the value (a whole GPU backend) is destroyed here,
+        // still under the lock on purpose: the worker cannot start the next device creation
+        // meanwhile. Destroying a device while another is being created hung the NVIDIA driver,
+        // as concurrent creation does (#2018).
         let mut guard = worker.lock();
-        guard.progress_at = Some(Instant::now());
+        if self.ran {
+            guard.progress_at = Some(Instant::now());
+        }
         cell.resolved.store(true, Ordering::Release);
         drop(cell);
         drop(guard);

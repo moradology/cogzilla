@@ -134,8 +134,9 @@ pub mod disk_cache;
 pub mod env_parse;
 #[forbid(unsafe_code)]
 pub mod error;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-mod fork_safe;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod fork_safe;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;

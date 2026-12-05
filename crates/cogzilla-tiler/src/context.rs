@@ -643,7 +643,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         Self::with_caches_and_gpu(store, block_cache, raw_block_cache, gpu)
     }
 
-    /// [`Self::new`] with the GPU backend chosen by the caller: [`crate::gpu::GpuSlot::none`]
+    /// [`Self::new`] with the GPU backend chosen by the caller: `GpuSlot::none()`
     /// for CPU only, or a slot shared with another context. No backend is initialised here,
     /// so a caller that would replace [`Self::gpu`] anyway does not pay for building one.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
