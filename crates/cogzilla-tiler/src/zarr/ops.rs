@@ -1101,65 +1101,22 @@ mod tests {
         use crate::zarr::store_open::open_store_and_hierarchy_url;
         use cogzilla_io::MemoryByteStore;
 
-        fn f64_le(vals: &[f64]) -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        }
-
         let mem = MemoryByteStore::new();
         let base = "mem://pyr_profile.zarr";
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {
-                    "multiscales": {
-                        "layout": [
-                            { "asset": "0" },
-                            { "asset": "1" }
-                        ]
-                    }
-                },
-                "0/.zgroup": { "zarr_format": 2 },
-                "0/.zattrs": {},
-                "0/x/.zarray": {
-                    "zarr_format": 2, "shape": [8], "chunks": [8],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "0/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "0/y/.zarray": {
-                    "zarr_format": 2, "shape": [8], "chunks": [8],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "0/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "0/dem/.zarray": {
-                    "zarr_format": 2, "shape": [8, 8], "chunks": [8, 8],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "0/dem/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
-                "1/.zgroup": { "zarr_format": 2 },
-                "1/.zattrs": {},
-                "1/x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "1/x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "1/y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "1/y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "1/dem/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "1/dem/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/0/x/0"), f64_le(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]));
-        mem.insert(format!("{base}/0/y/0"), f64_le(&[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5]));
-        mem.insert(format!("{base}/1/x/0"), f64_le(&[1.0, 3.0, 5.0, 7.0]));
-        mem.insert(format!("{base}/1/y/0"), f64_le(&[7.0, 5.0, 3.0, 1.0]));
+        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .group_attrs(json!({ "multiscales": { "layout": [{ "asset": "0" }, { "asset": "1" }] } }))
+            .group("0", json!({}))
+            .coord_f64("0/x", &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+            .coord_f64("0/y", &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+            .array_meta("0/dem", &[8, 8], &[8, 8], "<f4", &["y", "x"], json!("NaN"), json!({}))
+            .group("1", json!({}))
+            .coord_f64("1/x", &[1.0, 3.0, 5.0, 7.0], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
+            .coord_f64("1/y", &[7.0, 5.0, 3.0, 1.0], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
+            .array_meta("1/dem", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}));
+        for (k, v) in b.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
+        }
 
         let caches = Arc::new(ZarrCaches::new());
         let (adapter, hierarchy, validator) =
