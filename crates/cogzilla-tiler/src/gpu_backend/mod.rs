@@ -1374,7 +1374,7 @@ impl GpuBackend {
     /// device can start and inits finish as fast as when each engine had its own init thread.
     fn init_job(slab_cache_bytes: usize) -> impl FnOnce(init::Fill<Arc<Self>>) + Send + 'static {
         move |fill| {
-            let ctx = match GpuContext::new_default() {
+            let ctx = match gpu_init_worker().with_device_lifecycle(GpuContext::new_default) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::info!("GPU backend disabled (no hardware adapter): {e}");

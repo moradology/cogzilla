@@ -145,3 +145,61 @@ fn background_init_finishing_late_is_kept_and_later_callers_share_its_thread() {
     // The init thread released the slot before waking waiters, so its owner can take it.
     assert_eq!(first.take().map(|(_, v)| v), Some(1));
 }
+
+#[test]
+fn abandoned_delegated_init_serializes_teardown_with_next_device_creation() {
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+
+    struct Backend(Sender<()>, Gate);
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            wait_gate(&self.1);
+        }
+    }
+
+    static WORKER: InitWorker = InitWorker::new(Duration::from_secs(10));
+    let timeout = Duration::from_secs(5);
+    let (finish_tx, finish_rx) = channel();
+    let (creation_tx, creation_rx) = channel();
+    let (teardown_tx, teardown_rx) = channel();
+    let creation_gate = gate();
+    let teardown_gate = gate();
+    let first = WORKER.start(move |fill| {
+        assert!(finish_tx.send(fill).is_ok());
+    });
+    let delegated = finish_rx.recv_timeout(timeout).unwrap();
+    drop(first);
+
+    let in_creation = Arc::clone(&creation_gate);
+    let next = WORKER.start(move |fill| {
+        WORKER.with_device_lifecycle(|| {
+            creation_tx.send(()).unwrap();
+            wait_gate(&in_creation);
+        });
+        fill.set(Some(42u32));
+    });
+    creation_rx.recv_timeout(timeout).unwrap();
+
+    let in_teardown = Arc::clone(&teardown_gate);
+    let finisher = std::thread::spawn(move || delegated.set(Some(Backend(teardown_tx, in_teardown))));
+    let during_creation = teardown_rx.recv_timeout(Duration::from_millis(50));
+    release_gate(&creation_gate);
+    let after_creation = if during_creation == Ok(()) {
+        during_creation
+    } else {
+        teardown_rx.recv_timeout(timeout)
+    };
+
+    // Wait on the next slot from a separate thread so the test can release a blocked destructor.
+    let (ready_tx, ready_rx) = channel();
+    let waiter = std::thread::spawn(move || ready_tx.send(next.wait(timeout).copied()).ok());
+    let next_value = ready_rx.recv_timeout(Duration::from_secs(1));
+    release_gate(&teardown_gate);
+    finisher.join().unwrap();
+    waiter.join().unwrap();
+
+    assert_eq!(during_creation, Err(RecvTimeoutError::Timeout));
+    assert_eq!(after_creation, Ok(()));
+    assert_eq!(next_value, Ok(Some(42)));
+}

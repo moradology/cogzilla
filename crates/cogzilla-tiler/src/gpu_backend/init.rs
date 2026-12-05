@@ -28,6 +28,8 @@ struct QueueState {
 /// Serial init queue drained by one lazily spawned worker thread.
 pub(crate) struct InitWorker {
     state: Mutex<QueueState>,
+    /// Serializes device creation with teardown of abandoned backends.
+    device_lifecycle: Mutex<()>,
     /// Signalled (under `state`) whenever a slot resolves.
     resolved: Condvar,
     /// How long the job in flight may run before the worker counts as stalled.
@@ -43,6 +45,7 @@ impl InitWorker {
                 busy_since: None,
                 progress_at: None,
             }),
+            device_lifecycle: Mutex::new(()),
             resolved: Condvar::new(),
             stall_after,
         }
@@ -50,6 +53,14 @@ impl InitWorker {
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn with_device_lifecycle<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .device_lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
     }
 
     #[cfg(test)]
@@ -195,20 +206,22 @@ impl<T> Drop for Fill<T> {
             cell.resolved.store(true, Ordering::Release);
             return;
         };
-        // Flag and release under the worker lock: a waiter (which checks under the same lock)
-        // that sees the slot resolved also sees this reference gone. When every handle is gone
-        // this was the last reference, and the value (a whole GPU backend) is destroyed here,
-        // still under the lock on purpose: the worker cannot start the next device creation
-        // meanwhile. Destroying a device while another is being created hung the NVIDIA driver,
-        // as concurrent creation does (#2018).
+        // Release the fill's reference under the queue lock so a waiter can take the slot
+        // as soon as it observes resolution. Teardown can join GPU threads, so it must leave
+        // the queue available for new submissions and timed waits.
         let mut guard = worker.lock();
         if self.ran {
             guard.progress_at = Some(Instant::now());
         }
         cell.resolved.store(true, Ordering::Release);
-        drop(cell);
+        let abandoned = Arc::into_inner(cell).and_then(|cell| cell.value.into_inner());
         drop(guard);
         worker.resolved.notify_all();
+
+        if let Some(value) = abandoned {
+            // Device creation and destruction must not overlap (NVIDIA Vulkan, #2018).
+            worker.with_device_lifecycle(|| drop(value));
+        }
     }
 }
 
