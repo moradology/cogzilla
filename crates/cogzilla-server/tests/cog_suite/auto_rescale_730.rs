@@ -10,11 +10,10 @@ use common::{
     write_stac_item_json,
 };
 
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_server::TileEngine;
 use cogzilla_server::config::Config;
 use hyper::StatusCode;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 type OverviewTilesSpec<'a> = (u32, u32, u32, u32, &'a [Vec<u8>]);
 
@@ -306,56 +305,25 @@ async fn singleflight_warm_cache_zero_rtt_and_etag_invalidation_on_remote_http()
     let etag_v = Arc::new(std::sync::RwLock::new("\"v1\"".to_string()));
     let range_gets = Arc::new(AtomicUsize::new(0));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let (p_srv, e_srv, cnt_srv) = (Arc::clone(&payload_v1), Arc::clone(&etag_v), Arc::clone(&range_gets));
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
-            let (p, e, cnt) = (Arc::clone(&p_srv), Arc::clone(&e_srv), Arc::clone(&cnt_srv));
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 { break; }
-                    let req_s = String::from_utf8_lossy(&buf[..n]);
-                    let method = req_s.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("GET");
-                    let hdr_val = |key: &str| {
-                        req_s.lines().find(|l| l.to_ascii_lowercase().starts_with(key))
-                            .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string())
-                    };
-                    let (range_hdr, inm_hdr) = (hdr_val("range:"), hdr_val("if-none-match:"));
-                    let data = p.read().unwrap().clone();
-                    let cur_etag = e.read().unwrap().clone();
-                    if method == "HEAD" || inm_hdr.as_deref() == Some(cur_etag.as_str()) {
-                        let is_304 = inm_hdr.as_deref() == Some(cur_etag.as_str());
-                        let (status, clen) = if is_304 { ("304 Not Modified", 0) } else { ("200 OK", data.len()) };
-                        let hdr = format!("HTTP/1.1 {status}\r\nContent-Length: {clen}\r\nETag: {cur_etag}\r\nAccept-Ranges: bytes\r\n\r\n");
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        continue;
-                    }
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    if let Some(r) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
-                        let (a, b) = r.split_once('-').unwrap();
-                        let total = data.len();
-                        let (start, end) = if a.is_empty() {
-                            (total.saturating_sub(b.parse::<usize>().unwrap()), total.saturating_sub(1))
-                        } else {
-                            (a.parse().unwrap(), b.parse().unwrap_or(total - 1).min(total - 1))
-                        };
-                        let slice = &data[start..=end];
-                        let hdr = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: {cur_etag}\r\nAccept-Ranges: bytes\r\n\r\n", slice.len());
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(slice).await;
-                    } else {
-                        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {cur_etag}\r\nAccept-Ranges: bytes\r\n\r\n", data.len());
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&data).await;
-                    }
-                }
-            });
+    let _mock_srv = MockHttpServer::spawn(move |req| {
+        let data = p_srv.read().unwrap().clone();
+        let cur_etag = e_srv.read().unwrap().clone();
+        if req.header("if-none-match") == Some(cur_etag.as_str()) {
+            return MockResponse::status(304, [])
+                .header("ETag", cur_etag)
+                .header("Accept-Ranges", "bytes");
         }
-    });
+        if req.method == "HEAD" {
+            return MockResponse::ok(vec![0; data.len()])
+                .header("ETag", cur_etag)
+                .header("Accept-Ranges", "bytes");
+        }
+        cnt_srv.fetch_add(1, Ordering::SeqCst);
+        MockResponse::range_bytes(&req, &data).header("ETag", cur_etag)
+    })
+    .await;
+    let addr = _mock_srv.addr();
 
     let _ = Config::global();
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(

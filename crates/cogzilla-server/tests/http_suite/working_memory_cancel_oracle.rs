@@ -19,8 +19,6 @@ use cogzilla_io::CogStore;
 use cogzilla_raster::WorkingMemoryBudget;
 use common::{GeoTiffBuilder, MockHttpRangeServer, get};
 use hyper::StatusCode;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 
 fn build_4326_f32_cog(val: f32) -> Vec<u8> {
@@ -45,97 +43,49 @@ struct MidLeaseBarrierServer {
     armed: Arc<Mutex<bool>>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
-    handle: tokio::task::JoinHandle<()>,
+    _server: cogzilla_io::test_http::MockHttpServer,
 }
 
 impl MidLeaseBarrierServer {
     async fn start(data: Vec<u8>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        use cogzilla_io::test_http::{MockHttpServer, MockResponse};
         let data = Arc::new(data);
         let armed = Arc::new(Mutex::new(false));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
+        let (data_c, armed_c, entered_c, release_c) =
+            (Arc::clone(&data), Arc::clone(&armed), Arc::clone(&entered), Arc::clone(&release));
 
-        let data_c = Arc::clone(&data);
-        let armed_c = Arc::clone(&armed);
-        let entered_c = Arc::clone(&entered);
-        let release_c = Arc::clone(&release);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let d = Arc::clone(&data_c);
-                let arm = Arc::clone(&armed_c);
-                let ent = Arc::clone(&entered_c);
-                let rel = Arc::clone(&release_c);
-                tokio::spawn(async move {
-                    let mut buf = Vec::with_capacity(1024);
-                    let mut tmp = [0u8; 1024];
-                    loop {
-                        let Ok(n) = sock.read(&mut tmp).await else { return };
-                        if n == 0 { return; }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
-                            break;
-                        }
+        let server = MockHttpServer::spawn_async(move |req| {
+            let (d, arm, ent, rel) =
+                (Arc::clone(&data_c), Arc::clone(&armed_c), Arc::clone(&entered_c), Arc::clone(&release_c));
+            async move {
+                if req.header("range").is_some() {
+                    let should_pause = {
+                        let mut g = arm.lock().await;
+                        if *g { *g = false; true } else { false }
+                    };
+                    if should_pause {
+                        ent.notify_one();
+                        rel.notified().await;
                     }
-                    let req = String::from_utf8_lossy(&buf);
-                    let mut range: Option<(u64, u64)> = None;
-                    for line in req.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                            && let Some(spec) = v.trim().strip_prefix("bytes=")
-                            && let Some((s, e)) = spec.split_once('-')
-                            && let (Ok(sv), Ok(ev)) = (s.parse::<u64>(), e.parse::<u64>())
-                        {
-                            range = Some((sv, ev));
-                        }
-                    }
-                    if range.is_some() {
-                        let should_pause = {
-                            let mut g = arm.lock().await;
-                            if *g { *g = false; true } else { false }
-                        };
-                        if should_pause {
-                            ent.notify_one();
-                            rel.notified().await;
-                        }
-                    }
-                    let total = d.len() as u64;
-                    if let Some((s, e)) = range {
-                        let end = e.min(total.saturating_sub(1));
-                        let slice = &d[s as usize..=end as usize];
-                        let hdr = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"m1\"\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(slice).await;
-                    } else {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"m1\"\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&d).await;
-                    }
-                });
+                }
+                MockResponse::range_bytes(&req, &d).header("ETag", "\"m1\"")
             }
-        });
+        })
+        .await;
 
         Self {
-            url: format!("http://{addr}/mid_lease.tif"),
+            url: format!("{}/mid_lease.tif", server.url()),
             armed,
             entered,
             release,
-            handle,
+            _server: server,
         }
     }
 
     fn abort(&self) {
-        self.handle.abort();
+        self._server.abort();
     }
 }
 
