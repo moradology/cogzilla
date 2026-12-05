@@ -1,6 +1,16 @@
 //! GeoJSON geometry parsing, CRS extraction, and ray-casting / ALL_TOUCHED polygon masking.
 
+use cogzilla_raster::geojson::{
+    GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson,
+};
+
 use crate::ZonalError;
+
+impl From<GeoJsonError> for ZonalError {
+    fn from(e: GeoJsonError) -> Self {
+        Self::BadRequest(e.0)
+    }
+}
 
 /// Maximum total vertices permitted across a single parsed polygon/zone geometry.
 pub const MAX_POLYGON_VERTICES: usize = 65_536;
@@ -173,15 +183,7 @@ impl<'a> MaskBuilder<'a> {
         }
     }
 
-    fn build_seq<I>(
-        &mut self,
-        len: usize,
-        min_len: usize,
-        items: I,
-    ) -> Result<Vec<(f64, f64)>, ZonalError>
-    where
-        I: IntoIterator<Item = Result<(f64, f64), ZonalError>>,
-    {
+    fn begin_seq(&mut self, len: usize, min_len: usize) -> Result<Vec<(f64, f64)>, ZonalError> {
         if len < min_len {
             return Err(ZonalError::BadRequest(format!(
                 "{} geometry ring/line must have at least {min_len} vertices",
@@ -196,12 +198,75 @@ impl<'a> MaskBuilder<'a> {
             )));
         }
         self.charge_vertices(len)?;
-        let mut out = Vec::with_capacity(len);
-        for item in items {
-            let (x, y) = item?;
-            out.push(self.map_xy(x, y)?);
+        Ok(Vec::with_capacity(len))
+    }
+
+    fn begin_polygon(&mut self, num_rings: usize) {
+        let cap = num_rings.min(MAX_POLYGON_RINGS.saturating_sub(self.total_rings));
+        self.polygons.push(Vec::with_capacity(cap));
+    }
+
+    fn begin_ring(&mut self, len: usize) -> Result<(), ZonalError> {
+        let ring = self.begin_seq(len, 3)?;
+        if let Some(poly) = self.polygons.last_mut() {
+            poly.push(ring);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    fn begin_line(&mut self, len: usize) -> Result<(), ZonalError> {
+        let line = self.begin_seq(len, 2)?;
+        self.lines.push(line);
+        Ok(())
+    }
+
+    fn push_point(&mut self, x: f64, y: f64) -> Result<(), ZonalError> {
+        let pt = self.map_xy(x, y)?;
+        self.points.push(pt);
+        Ok(())
+    }
+
+    fn push_line_xy(&mut self, x: f64, y: f64) -> Result<(), ZonalError> {
+        let pt = self.map_xy(x, y)?;
+        if let Some(line) = self.lines.last_mut() {
+            line.push(pt);
+        }
+        Ok(())
+    }
+
+    fn push_ring_xy(&mut self, x: f64, y: f64) -> Result<(), ZonalError> {
+        let pt = self.map_xy(x, y)?;
+        if let Some(ring) = self.polygons.last_mut().and_then(|p| p.last_mut()) {
+            ring.push(pt);
+        }
+        Ok(())
+    }
+
+    fn push_line_slice(&mut self, pts: &[[f64; 2]]) -> Result<(), ZonalError> {
+        self.begin_line(pts.len())?;
+        for &[x, y] in pts {
+            self.push_line_xy(x, y)?;
+        }
+        Ok(())
+    }
+
+    fn push_polygon_slices(&mut self, rings: &[Vec<[f64; 2]>]) -> Result<(), ZonalError> {
+        self.begin_polygon(rings.len());
+        for r in rings {
+            self.begin_ring(r.len())?;
+            for &[x, y] in r {
+                self.push_ring_xy(x, y)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_points_slice(&mut self, pts: &[[f64; 2]]) -> Result<(), ZonalError> {
+        self.charge_vertices(pts.len())?;
+        for &[x, y] in pts {
+            self.push_point(x, y)?;
+        }
+        Ok(())
     }
 
     fn finish(self) -> Result<(PolygonMask, [f64; 4]), ZonalError> {
@@ -215,19 +280,58 @@ impl<'a> MaskBuilder<'a> {
     }
 }
 
-fn parse_geojson_xy(pt: &serde_json::Value) -> Result<(f64, f64), ZonalError> {
-    let p = pt
-        .as_array()
-        .ok_or_else(|| ZonalError::BadRequest("invalid GeoJSON coord".into()))?;
-    if p.len() < 2 {
-        return Err(ZonalError::BadRequest("coord needs [lon, lat]".into()));
+enum MaskTarget {
+    Point,
+    Line,
+    Ring,
+}
+
+struct MaskGeoJsonVisitor<'a> {
+    builder: MaskBuilder<'a>,
+    target: MaskTarget,
+}
+
+impl GeoJsonVisitor for MaskGeoJsonVisitor<'_> {
+    type Error = ZonalError;
+
+    fn begin_geometry(&mut self, kind: GeoJsonKind, count: usize) -> Result<(), ZonalError> {
+        match kind {
+            GeoJsonKind::Point => {
+                self.builder.charge_vertices(1)?;
+                self.target = MaskTarget::Point;
+            }
+            GeoJsonKind::MultiPoint => {
+                self.builder.charge_vertices(count)?;
+                self.target = MaskTarget::Point;
+            }
+            GeoJsonKind::LineString => {
+                self.builder.begin_line(count)?;
+                self.target = MaskTarget::Line;
+            }
+            GeoJsonKind::Polygon => {
+                self.builder.begin_polygon(count);
+                self.target = MaskTarget::Ring;
+            }
+            GeoJsonKind::MultiLineString
+            | GeoJsonKind::MultiPolygon
+            | GeoJsonKind::GeometryCollection => {}
+        }
+        Ok(())
     }
-    let (Some(x), Some(y)) = (p[0].as_f64(), p[1].as_f64()) else {
-        return Err(ZonalError::BadRequest(
-            "GeoJSON coordinates must be numeric".into(),
-        ));
-    };
-    Ok((x, y))
+
+    fn begin_ring(&mut self, len: usize) -> Result<(), ZonalError> {
+        self.builder.begin_ring(len)?;
+        self.target = MaskTarget::Ring;
+        Ok(())
+    }
+
+    fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<(), ZonalError> {
+        match self.target {
+            MaskTarget::Point => self.builder.push_point(x, y),
+            MaskTarget::Line => self.builder.push_line_xy(x, y),
+            MaskTarget::Ring => self.builder.push_ring_xy(x, y),
+        }
+    }
 }
 
 impl PolygonMask {
@@ -300,132 +404,21 @@ impl PolygonMask {
             }
         }
 
-        // Iteratively flatten any GeometryCollection nodes with bounded depth and leaf count.
-        let mut flat_geoms: Vec<&serde_json::Value> = Vec::with_capacity(geometries.len());
-        let mut stack: Vec<(&serde_json::Value, usize)> =
-            geometries.into_iter().rev().map(|g| (g, 0)).collect();
-        while let Some((g, depth)) = stack.pop() {
-            if g.get("type").and_then(|v| v.as_str()) == Some("GeometryCollection") {
-                if depth >= MAX_GEOM_COLLECTION_DEPTH {
-                    return Err(ZonalError::BadRequest(format!(
-                        "GeoJSON GeometryCollection exceeds max nesting depth {MAX_GEOM_COLLECTION_DEPTH}"
-                    )));
-                }
-                let children = g
-                    .get("geometries")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| {
-                        ZonalError::BadRequest(
-                            "GeoJSON GeometryCollection missing geometries array".into(),
-                        )
-                    })?;
-                if children.len().saturating_add(stack.len()).saturating_add(flat_geoms.len())
-                    > MAX_LEAF_GEOMETRIES
-                {
-                    return Err(ZonalError::BadRequest(format!(
-                        "GeoJSON exceeds max {MAX_LEAF_GEOMETRIES} geometries"
-                    )));
-                }
-                for child in children.iter().rev() {
-                    stack.push((child, depth + 1));
-                }
-            } else {
-                flat_geoms.push(g);
-                if flat_geoms.len() > MAX_LEAF_GEOMETRIES {
-                    return Err(ZonalError::BadRequest(format!(
-                        "GeoJSON exceeds max {MAX_LEAF_GEOMETRIES} geometries"
-                    )));
-                }
-            }
-        }
-
-        let mut builder = MaskBuilder::new(
-            effective_crs,
-            "GeoJSON",
-            "if coordinates are in a projected CRS, specify coord_crs or include a GeoJSON 'crs' member",
-        );
-        let parse_ring = |b: &mut MaskBuilder<'_>,
-                          arr: &serde_json::Value,
-                          min_len: usize|
-         -> Result<Vec<(f64, f64)>, ZonalError> {
-            let list = arr
-                .as_array()
-                .ok_or_else(|| ZonalError::BadRequest("invalid GeoJSON coordinate array".into()))?;
-            b.build_seq(list.len(), min_len, list.iter().map(parse_geojson_xy))
+        let mut visitor = MaskGeoJsonVisitor {
+            builder: MaskBuilder::new(
+                effective_crs,
+                "GeoJSON",
+                "if coordinates are in a projected CRS, specify coord_crs or include a GeoJSON 'crs' member",
+            ),
+            target: MaskTarget::Point,
         };
-
-        for geom in flat_geoms {
-            let gtype = geom
-                .get("type")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ZonalError::BadRequest("GeoJSON missing geometry.type".into()))?;
-            let coords = geom
-                .get("coordinates")
-                .ok_or_else(|| ZonalError::BadRequest("GeoJSON missing coordinates".into()))?;
-            match gtype {
-                "Polygon" => {
-                    let rings = coords
-                        .as_array()
-                        .ok_or_else(|| ZonalError::BadRequest("invalid Polygon coords".into()))?;
-                    let poly = rings
-                        .iter()
-                        .map(|r| parse_ring(&mut builder, r, 3))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    builder.polygons.push(poly);
-                }
-                "MultiPolygon" => {
-                    let polys = coords.as_array().ok_or_else(|| {
-                        ZonalError::BadRequest("invalid MultiPolygon coords".into())
-                    })?;
-                    for p in polys {
-                        let rings = p
-                            .as_array()
-                            .ok_or_else(|| ZonalError::BadRequest("invalid polygon".into()))?;
-                        let poly = rings
-                            .iter()
-                            .map(|r| parse_ring(&mut builder, r, 3))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        builder.polygons.push(poly);
-                    }
-                }
-                "LineString" => {
-                    let line = parse_ring(&mut builder, coords, 2)?;
-                    builder.lines.push(line);
-                }
-                "MultiLineString" => {
-                    let ls = coords.as_array().ok_or_else(|| {
-                        ZonalError::BadRequest("invalid MultiLineString coords".into())
-                    })?;
-                    for l in ls {
-                        let line = parse_ring(&mut builder, l, 2)?;
-                        builder.lines.push(line);
-                    }
-                }
-                "Point" => {
-                    builder.charge_vertices(1)?;
-                    let (x, y) = parse_geojson_xy(coords)?;
-                    let pt = builder.map_xy(x, y)?;
-                    builder.points.push(pt);
-                }
-                "MultiPoint" => {
-                    let pts = coords.as_array().ok_or_else(|| {
-                        ZonalError::BadRequest("invalid MultiPoint coords".into())
-                    })?;
-                    builder.charge_vertices(pts.len())?;
-                    for pt in pts {
-                        let (x, y) = parse_geojson_xy(pt)?;
-                        let mapped = builder.map_xy(x, y)?;
-                        builder.points.push(mapped);
-                    }
-                }
-                other => {
-                    return Err(ZonalError::BadRequest(format!(
-                        "unsupported GeoJSON geometry type '{other}'"
-                    )));
-                }
-            }
-        }
-        builder.finish()
+        let limits = GeoJsonLimits {
+            max_node_depth: MAX_GEOM_COLLECTION_DEPTH,
+            max_collection_levels: Some(MAX_GEOM_COLLECTION_DEPTH),
+            max_leaves: Some(MAX_LEAF_GEOMETRIES),
+        };
+        walk_geojson(geometries.into_iter(), GeoJsonMode::Strict, limits, &mut visitor)?;
+        visitor.builder.finish()
     }
 
     fn finalize_parts(
@@ -534,49 +527,25 @@ impl PolygonMask {
             "zone",
             "specify coord_crs or include CRS metadata in the FlatGeobuf header",
         );
-        let convert_seq = |b: &mut MaskBuilder<'_>, pts: &[[f64; 2]], min_len: usize| {
-            b.build_seq(pts.len(), min_len, pts.iter().map(|&[x, y]| Ok((x, y))))
-        };
         for g in flat {
             match g {
-                ZoneGeometry::Polygon(rings) => {
-                    let poly = rings
-                        .iter()
-                        .map(|r| convert_seq(&mut builder, r, 3))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    builder.polygons.push(poly);
-                }
+                ZoneGeometry::Polygon(rings) => builder.push_polygon_slices(rings)?,
                 ZoneGeometry::MultiPolygon(polys) => {
                     for p in polys {
-                        let poly = p
-                            .iter()
-                            .map(|r| convert_seq(&mut builder, r, 3))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        builder.polygons.push(poly);
+                        builder.push_polygon_slices(p)?;
                     }
                 }
-                ZoneGeometry::LineString(pts) => {
-                    let line = convert_seq(&mut builder, pts, 2)?;
-                    builder.lines.push(line);
-                }
+                ZoneGeometry::LineString(pts) => builder.push_line_slice(pts)?,
                 ZoneGeometry::MultiLineString(ls) => {
                     for l in ls {
-                        let line = convert_seq(&mut builder, l, 2)?;
-                        builder.lines.push(line);
+                        builder.push_line_slice(l)?;
                     }
                 }
                 ZoneGeometry::Point([x, y]) => {
                     builder.charge_vertices(1)?;
-                    let pt = builder.map_xy(*x, *y)?;
-                    builder.points.push(pt);
+                    builder.push_point(*x, *y)?;
                 }
-                ZoneGeometry::MultiPoint(pts) => {
-                    builder.charge_vertices(pts.len())?;
-                    for &[x, y] in pts {
-                        let pt = builder.map_xy(x, y)?;
-                        builder.points.push(pt);
-                    }
-                }
+                ZoneGeometry::MultiPoint(pts) => builder.push_points_slice(pts)?,
                 ZoneGeometry::Null | ZoneGeometry::GeometryCollection(_) => {}
             }
         }
@@ -1600,6 +1569,22 @@ mod tests {
         let corner = &gj["coordinates"][0][2];
         assert!((corner[0].as_f64().unwrap() - 10.0).abs() < 1e-9);
         assert!((corner[1].as_f64().unwrap() - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn feature_collection_combined_frontier_exceeding_max_leaves_returns_bad_request() {
+        let geoms: Vec<serde_json::Value> = (0..MAX_LEAF_GEOMETRIES)
+            .map(|i| json!({ "type": "Point", "coordinates": [i as f64, 0.0] }))
+            .collect();
+        let err = PolygonMask::from_geojson(&json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "geometry": { "type": "GeometryCollection", "geometries": geoms } },
+                { "type": "Feature", "geometry": { "type": "Point", "coordinates": [1.0, 1.0] } }
+            ]
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ZonalError::BadRequest(ref m) if m.contains("max 64")));
     }
 
     #[test]

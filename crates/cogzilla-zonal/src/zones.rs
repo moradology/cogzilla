@@ -1507,79 +1507,125 @@ pub fn json_to_zone_value(val: &serde_json::Value) -> ZoneValue {
     }
 }
 
-fn parse_json_xy_pair(v: &serde_json::Value) -> Option<[f64; 2]> {
-    let arr = v.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-    let x = arr[0].as_f64()?;
-    let y = arr[1].as_f64()?;
-    (x.is_finite() && y.is_finite()).then_some([x, y])
-}
-
-fn parse_json_xy_ring(v: &serde_json::Value) -> Vec<[f64; 2]> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(parse_json_xy_pair).collect())
-        .unwrap_or_default()
-}
-
-fn parse_json_xy_rings(v: &serde_json::Value) -> Vec<Vec<[f64; 2]>> {
-    v.as_array()
-        .map(|a| a.iter().map(parse_json_xy_ring).collect())
-        .unwrap_or_default()
-}
-
-fn json_to_zone_geometry_depth(geom: &serde_json::Value, depth: usize) -> ZoneGeometry {
-    if depth > MAX_GEOJSON_GEOM_DEPTH {
-        return ZoneGeometry::Null;
-    }
-    let Some(obj) = geom.as_object() else {
-        return ZoneGeometry::Null;
-    };
-    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let coords = obj.get("coordinates");
-    match gtype {
-        "Point" => coords
-            .and_then(parse_json_xy_pair)
-            .map(ZoneGeometry::Point)
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPoint" => coords
-            .map(|c| ZoneGeometry::MultiPoint(parse_json_xy_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "LineString" => coords
-            .map(|c| ZoneGeometry::LineString(parse_json_xy_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiLineString" => coords
-            .map(|c| ZoneGeometry::MultiLineString(parse_json_xy_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "Polygon" => coords
-            .map(|c| ZoneGeometry::Polygon(parse_json_xy_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPolygon" => coords
-            .and_then(|c| c.as_array())
-            .map(|polys| {
-                ZoneGeometry::MultiPolygon(polys.iter().map(parse_json_xy_rings).collect())
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        "GeometryCollection" => obj
-            .get("geometries")
-            .and_then(|g| g.as_array())
-            .map(|geoms| {
-                ZoneGeometry::GeometryCollection(
-                    geoms
-                        .iter()
-                        .map(|g| json_to_zone_geometry_depth(g, depth + 1))
-                        .collect(),
-                )
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        _ => ZoneGeometry::Null,
-    }
-}
-
 /// Convert a GeoJSON geometry object (all 7 RFC 7946 geometry types) into a [`ZoneGeometry`].
 pub fn json_to_zone_geometry(geom: &serde_json::Value) -> ZoneGeometry {
-    json_to_zone_geometry_depth(geom, 0)
+    use cogzilla_raster::geojson::{
+        GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor,
+        walk_geojson_geometry,
+    };
+
+    enum Frame {
+        Point(Option<[f64; 2]>),
+        MultiPoint(Vec<[f64; 2]>),
+        LineString(Vec<[f64; 2]>),
+        MultiLineString(Vec<Vec<[f64; 2]>>),
+        Polygon(Vec<Vec<[f64; 2]>>),
+        MultiPolygon(Vec<Vec<Vec<[f64; 2]>>>),
+        GeometryCollection(Vec<ZoneGeometry>),
+    }
+
+    #[derive(Default)]
+    struct Builder {
+        stack: Vec<Frame>,
+        root: Option<ZoneGeometry>,
+    }
+
+    impl Builder {
+        fn finish_node(&mut self, geom: ZoneGeometry) {
+            if let Some(Frame::GeometryCollection(children)) = self.stack.last_mut() {
+                children.push(geom);
+            } else {
+                self.root = Some(geom);
+            }
+        }
+    }
+
+    impl GeoJsonVisitor for Builder {
+        type Error = GeoJsonError;
+
+        fn on_null(&mut self) -> Result<(), GeoJsonError> {
+            self.finish_node(ZoneGeometry::Null);
+            Ok(())
+        }
+
+        fn begin_geometry(&mut self, kind: GeoJsonKind, count: usize) -> Result<(), GeoJsonError> {
+            let frame = match kind {
+                GeoJsonKind::Point => Frame::Point(None),
+                GeoJsonKind::MultiPoint => Frame::MultiPoint(Vec::new()),
+                GeoJsonKind::LineString => Frame::LineString(Vec::new()),
+                GeoJsonKind::MultiLineString => Frame::MultiLineString(Vec::with_capacity(count)),
+                GeoJsonKind::Polygon => Frame::Polygon(Vec::with_capacity(count)),
+                GeoJsonKind::MultiPolygon => Frame::MultiPolygon(Vec::with_capacity(count)),
+                GeoJsonKind::GeometryCollection => {
+                    Frame::GeometryCollection(Vec::with_capacity(count))
+                }
+            };
+            self.stack.push(frame);
+            Ok(())
+        }
+
+        fn begin_ring(&mut self, _len: usize) -> Result<(), GeoJsonError> {
+            if let Some(Frame::Polygon(rings)) = self.stack.last_mut() {
+                rings.push(Vec::new());
+            }
+            Ok(())
+        }
+
+        fn on_xy(&mut self, xy: [f64; 2]) -> Result<(), GeoJsonError> {
+            match self.stack.last_mut() {
+                Some(Frame::Point(slot)) => *slot = Some(xy),
+                Some(Frame::MultiPoint(pts) | Frame::LineString(pts)) => pts.push(xy),
+                Some(Frame::Polygon(rings)) => {
+                    if let Some(ring) = rings.last_mut() {
+                        ring.push(xy);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn end_geometry(&mut self, _kind: GeoJsonKind) -> Result<(), GeoJsonError> {
+            let Some(frame) = self.stack.pop() else {
+                return Ok(());
+            };
+            match frame {
+                Frame::LineString(pts) => {
+                    if let Some(Frame::MultiLineString(lines)) = self.stack.last_mut() {
+                        lines.push(pts);
+                    } else {
+                        self.finish_node(ZoneGeometry::LineString(pts));
+                    }
+                }
+                Frame::Polygon(rings) => {
+                    if let Some(Frame::MultiPolygon(polys)) = self.stack.last_mut() {
+                        polys.push(rings);
+                    } else {
+                        self.finish_node(ZoneGeometry::Polygon(rings));
+                    }
+                }
+                Frame::Point(slot) => {
+                    self.finish_node(slot.map_or(ZoneGeometry::Null, ZoneGeometry::Point));
+                }
+                Frame::MultiPoint(pts) => self.finish_node(ZoneGeometry::MultiPoint(pts)),
+                Frame::MultiLineString(ls) => self.finish_node(ZoneGeometry::MultiLineString(ls)),
+                Frame::MultiPolygon(ps) => self.finish_node(ZoneGeometry::MultiPolygon(ps)),
+                Frame::GeometryCollection(gs) => {
+                    self.finish_node(ZoneGeometry::GeometryCollection(gs));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut builder = Builder::default();
+    let limits = GeoJsonLimits {
+        max_node_depth: MAX_GEOJSON_GEOM_DEPTH,
+        max_collection_levels: None,
+        max_leaves: None,
+    };
+    let _ = walk_geojson_geometry(geom, GeoJsonMode::Lenient, limits, &mut builder);
+    builder.root.unwrap_or(ZoneGeometry::Null)
 }
 
 fn parse_geojson_feature(val: &serde_json::Value, fallback_id: Option<ZoneValue>) -> ZoneFeature {
@@ -2984,6 +3030,22 @@ mod zones_unit_tests {
         assert_eq!(
             json_to_zone_geometry(&ls),
             ZoneGeometry::LineString(vec![[1.0, 2.0], [5.0, 6.0]])
+        );
+    }
+
+    #[test]
+    fn geojson_geometry_malformed_containers_preserve_lenient_shapes() {
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Polygon", "coordinates": "bad"})),
+            ZoneGeometry::Polygon(vec![])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "MultiPolygon", "coordinates": "bad"})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "MultiPolygon", "coordinates": ["bad"]})),
+            ZoneGeometry::MultiPolygon(vec![vec![]])
         );
     }
 

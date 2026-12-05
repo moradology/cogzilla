@@ -1049,108 +1049,47 @@ fn format_feature_label(i: usize, feat: &serde_json::Value) -> String {
     }
 }
 
-struct BboxAcc {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    count: usize,
-}
-
-impl BboxAcc {
-    fn new() -> Self {
-        Self {
-            min_x: f64::INFINITY,
-            min_y: f64::INFINITY,
-            max_x: f64::NEG_INFINITY,
-            max_y: f64::NEG_INFINITY,
-            count: 0,
-        }
-    }
-
-    fn push_pos(&mut self, v: &serde_json::Value) -> bool {
-        let Some(arr) = v.as_array() else {
-            return false;
-        };
-        if arr.len() < 2 {
-            return false;
-        }
-        let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
-            return false;
-        };
-        if !x.is_finite() || !y.is_finite() {
-            return false;
-        }
-        self.min_x = self.min_x.min(x);
-        self.min_y = self.min_y.min(y);
-        self.max_x = self.max_x.max(x);
-        self.max_y = self.max_y.max(y);
-        self.count += 1;
-        true
-    }
-
-    fn push_positions(&mut self, v: &serde_json::Value) -> bool {
-        let Some(arr) = v.as_array() else {
-            return false;
-        };
-        arr.iter().all(|p| self.push_pos(p))
-    }
-
-    fn push_position_lists(&mut self, v: &serde_json::Value) -> bool {
-        let Some(arr) = v.as_array() else {
-            return false;
-        };
-        arr.iter().all(|l| self.push_positions(l))
-    }
-
-    fn push_polygons(&mut self, v: &serde_json::Value) -> bool {
-        let Some(arr) = v.as_array() else {
-            return false;
-        };
-        arr.iter().all(|p| self.push_position_lists(p))
-    }
-
-    fn finish(self) -> Option<[f64; 4]> {
-        (self.count > 0).then_some([self.min_x, self.min_y, self.max_x, self.max_y])
-    }
-}
-
-fn accumulate_geometry_bbox(geom: &serde_json::Value, acc: &mut BboxAcc, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(obj) = geom.as_object() else {
-        return false;
-    };
-    let Some(ty) = obj.get("type").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    match ty {
-        "Point" => obj.get("coordinates").is_some_and(|c| acc.push_pos(c)),
-        "MultiPoint" | "LineString" => obj.get("coordinates").is_some_and(|c| acc.push_positions(c)),
-        "MultiLineString" | "Polygon" => obj
-            .get("coordinates")
-            .is_some_and(|c| acc.push_position_lists(c)),
-        "MultiPolygon" => obj.get("coordinates").is_some_and(|c| acc.push_polygons(c)),
-        "GeometryCollection" => obj
-            .get("geometries")
-            .and_then(|g| g.as_array())
-            .is_some_and(|gs| {
-                gs.iter()
-                    .all(|g| accumulate_geometry_bbox(g, acc, depth + 1))
-            }),
-        _ => false,
-    }
-}
-
 /// Derive a WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounding box from a GeoJSON geometry.
 fn geojson_geometry_bbox(geom: &serde_json::Value) -> Option<[f64; 4]> {
-    let mut acc = BboxAcc::new();
-    if accumulate_geometry_bbox(geom, &mut acc, 0) {
-        acc.finish()
-    } else {
-        None
+    use cogzilla_raster::geojson::{
+        GeoJsonError, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson_geometry,
+    };
+
+    struct BboxAcc {
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        count: usize,
     }
+
+    impl GeoJsonVisitor for BboxAcc {
+        type Error = GeoJsonError;
+
+        fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<(), GeoJsonError> {
+            self.min_x = self.min_x.min(x);
+            self.min_y = self.min_y.min(y);
+            self.max_x = self.max_x.max(x);
+            self.max_y = self.max_y.max(y);
+            self.count += 1;
+            Ok(())
+        }
+    }
+
+    let mut acc = BboxAcc {
+        min_x: f64::INFINITY,
+        min_y: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        max_y: f64::NEG_INFINITY,
+        count: 0,
+    };
+    let limits = GeoJsonLimits {
+        max_node_depth: 32,
+        max_collection_levels: None,
+        max_leaves: None,
+    };
+    walk_geojson_geometry(geom, GeoJsonMode::Strict, limits, &mut acc).ok()?;
+    (acc.count > 0).then_some([acc.min_x, acc.min_y, acc.max_x, acc.max_y])
 }
 
 fn parse_entry_bbox_checked(obj: &serde_json::Value) -> Result<[f64; 4], &'static str> {
@@ -2903,5 +2842,26 @@ mod tests {
             .await
             .unwrap();
         assert!(thumb_scenes.is_empty());
+    }
+
+    #[test]
+    fn geojson_geometry_bbox_enforces_depth_limit_and_strict_siblings() {
+        let mut at_32 = serde_json::json!({"type": "Point", "coordinates": [2.0, 3.0]});
+        for _ in 0..32 {
+            at_32 = serde_json::json!({"type": "GeometryCollection", "geometries": [at_32]});
+        }
+        assert_eq!(geojson_geometry_bbox(&at_32), Some([2.0, 3.0, 2.0, 3.0]));
+        let at_33 = serde_json::json!({"type": "GeometryCollection", "geometries": [at_32]});
+        assert_eq!(geojson_geometry_bbox(&at_33), None);
+
+        let mixed = serde_json::json!({
+            "type": "GeometryCollection",
+            "geometries": [
+                {"type": "Polygon", "coordinates": []},
+                {"type": "Point", "coordinates": [1.0, 2.0]},
+                {"type": "Point", "coordinates": ["bad", 2.0]}
+            ]
+        });
+        assert_eq!(geojson_geometry_bbox(&mixed), None);
     }
 }
