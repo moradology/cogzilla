@@ -70,69 +70,40 @@ impl WasmError {
         Self::new(Self::INTERNAL, message)
     }
 
-    fn classify_io(err: &IoError) -> &'static str {
-        match err.root() {
-            IoError::HttpStatus { status: 404, .. } => Self::NOT_FOUND,
-            IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => Self::NOT_FOUND,
-            IoError::Unsupported(_) | IoError::RangeNotSupported { .. } => Self::UNSUPPORTED,
-            IoError::InvalidUri(_)
-            | IoError::InvalidZone(_)
-            | IoError::ResponseTooLarge { .. }
-            | IoError::LimitExceeded { .. } => Self::BAD_REQUEST,
-            _ => Self::IO_ERROR,
+    fn classify_kind(kind: cogzilla_tiler::ErrorKind, default_code: &'static str) -> &'static str {
+        use cogzilla_tiler::ErrorKind;
+        match kind {
+            ErrorKind::NotFound | ErrorKind::OutOfBounds => Self::NOT_FOUND,
+            ErrorKind::Unsupported => Self::UNSUPPORTED,
+            ErrorKind::InvalidInput | ErrorKind::LimitExceeded => Self::BAD_REQUEST,
+            ErrorKind::Forbidden | ErrorKind::Upstream | ErrorKind::Timeout | ErrorKind::Io => {
+                Self::IO_ERROR
+            }
+            _ => default_code,
         }
+    }
+
+    fn classify_io(err: &IoError) -> &'static str {
+        Self::classify_kind(err.kind(), Self::IO_ERROR)
     }
 
     fn classify_zarr(err: &ZarrError) -> &'static str {
         match err {
-            ZarrError::NotFound { .. }
-            | ZarrError::OutOfBounds { .. }
-            | ZarrError::GroupNotFound { .. }
-            | ZarrError::VariableNotFound { .. }
-            | ZarrError::MissingChunk { .. } => Self::NOT_FOUND,
-            ZarrError::UnsupportedVersion(_)
-            | ZarrError::UnsupportedSampleType(_)
-            | ZarrError::UnsupportedRank(_)
-            | ZarrError::UnsupportedCodec { .. }
-            | ZarrError::UnsupportedCodecId { .. }
-            | ZarrError::UnsupportedCrs { .. }
-            | ZarrError::UnsupportedCalendar { .. }
-            | ZarrError::IrregularGrid { .. } => Self::UNSUPPORTED,
-            ZarrError::Io { .. }
-            | ZarrError::Forbidden(_)
-            | ZarrError::UpstreamRefused { .. }
-            | ZarrError::UpstreamTimeout { .. }
-            | ZarrError::UpstreamError { .. } => Self::IO_ERROR,
-            ZarrError::InvalidSelection { .. }
-            | ZarrError::InvalidSel { .. }
-            | ZarrError::SelOutOfRange { .. }
-            | ZarrError::AmbiguousVariable { .. }
-            | ZarrError::ChunkTooLarge { .. }
-            | ZarrError::NotAZarrStore { .. }
+            ZarrError::SelOutOfRange { .. }
             | ZarrError::Json(_)
             | ZarrError::MissingField { .. }
             | ZarrError::BadField { .. } => Self::BAD_REQUEST,
-            _ => Self::INTERNAL,
+            _ => Self::classify_kind(err.kind(), Self::INTERNAL),
         }
     }
 
     fn classify_tiler(err: &TilerError) -> &'static str {
         match err {
             TilerError::Shared(inner) => Self::classify_tiler(inner),
-            TilerError::BadRequest(_)
-            | TilerError::Tms(_)
-            | TilerError::Proj(_)
-            | TilerError::PayloadTooLarge(_) => Self::BAD_REQUEST,
-            TilerError::NotFound(_) | TilerError::NoContent => Self::NOT_FOUND,
-            TilerError::NotImplemented(_) | TilerError::MethodNotAllowed(_) => Self::UNSUPPORTED,
-            TilerError::RequestTimeout(_) | TilerError::BadGateway(_) => Self::IO_ERROR,
-            TilerError::Work(w) => match w {
-                cogzilla_tiler::WorkError::TooLarge { .. }
-                | cogzilla_tiler::WorkError::Busy { .. } => Self::BAD_REQUEST,
-            },
+            TilerError::Proj(_) | TilerError::Tms(_) => Self::BAD_REQUEST,
             TilerError::Io(io) => Self::classify_io(io),
             TilerError::Zarr(z) => Self::classify_zarr(z),
-            _ => Self::INTERNAL,
+            _ => Self::classify_kind(err.kind(), Self::INTERNAL),
         }
     }
 }

@@ -546,30 +546,7 @@ fn map_io_err_external<T>(key: String, err: IoError) -> Result<Option<T>, ZarrEr
 
 /// Scrub `?query`, `#fragment`, and `user:pass@` credentials from any URL tokens embedded
 /// inside free-form error text.
-fn redact_urls_in_text(text: &str) -> String {
-    if !text.contains("://") {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_pos) = rest.find("://") {
-        let prefix = &rest[..scheme_pos];
-        let scheme_start = prefix
-            .char_indices()
-            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        out.push_str(&rest[..scheme_start]);
-        let url_slice = &rest[scheme_start..];
-        let url_end = url_slice
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
-            .unwrap_or(url_slice.len());
-        let token = &url_slice[..url_end];
-        out.push_str(&cogzilla_io::redact_http_url(token));
-        rest = &url_slice[url_end..];
-    }
-    out.push_str(rest);
-    out
-}
+use cogzilla_io::redact_urls_in_text;
 
 /// Map a [`ZarrError`] into [`TilerError`], preserving error kind semantics across Zarr, STAC,
 /// and mosaic operations.
