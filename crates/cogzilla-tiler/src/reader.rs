@@ -346,61 +346,11 @@ fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, 
 }
 
 fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, count: usize) {
-    match planes {
-        RasterPlanes::Bool(v) => {
-            for &b in v.iter().take(count) {
-                out.extend_from_slice(&[u8::from(b != 0)]);
-            }
-        }
-        RasterPlanes::U8(v) => out.extend_from_slice(&v[..count.min(v.len())]),
-        RasterPlanes::I8(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U16(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I16(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U32(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I32(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::U64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::I64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F32(s) => {
-            for &x in s.as_slice().iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F64(v) => {
-            for &x in v.iter().take(count) {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        RasterPlanes::F16(_)
-        | RasterPlanes::ComplexF32(_)
-        | RasterPlanes::ComplexF64(_) => {}
+    if !matches!(
+        planes,
+        RasterPlanes::F16(_) | RasterPlanes::ComplexF32(_) | RasterPlanes::ComplexF64(_)
+    ) {
+        planes.write_le_bytes(out, count);
     }
 }
 
