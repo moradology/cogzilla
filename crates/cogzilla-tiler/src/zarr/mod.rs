@@ -81,6 +81,8 @@ pub mod zonal;
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports, dead_code, unreachable_pub)]
 pub(crate) mod zonal;
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
+pub(crate) mod zonal_curvilinear;
 
 use std::sync::Arc;
 
