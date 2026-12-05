@@ -190,17 +190,22 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
 pub(crate) trait PlaneFloat: Copy + Send + Sync + 'static {
     const NAN: Self;
     const RAW_FORMAT: OutputFormat;
+    const USE_RASTER_PLANES_FAST_PATH: bool;
     fn is_nan(self) -> bool;
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
     fn own_nodata(cog: &OpenedCog, own_f64: Option<f64>) -> Option<Self>;
     fn sample_checked(src: &cogzilla_kernel::BandSource<'_>, col: i32, row: i32) -> Self;
     fn decode_raw_plane(raw: &[u8], pixels: usize) -> Result<Vec<Self>, TilerError>;
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>>;
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>>;
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError>;
 }
 
 impl PlaneFloat for f32 {
     const NAN: Self = f32::NAN;
     const RAW_FORMAT: OutputFormat = OutputFormat::RawF32;
+    const USE_RASTER_PLANES_FAST_PATH: bool = true;
     #[inline] fn is_nan(self) -> bool { f32::is_nan(self) }
     #[inline] fn to_f64(self) -> f64 { f64::from(self) }
     #[inline] fn from_f64(v: f64) -> Self { v as f32 }
@@ -216,11 +221,19 @@ impl PlaneFloat for f32 {
         }
         Ok(f32s(raw))
     }
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>> { planes }
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>> {
+        super::warp_math::in_raster_type(planes, sample_type, unscale)
+    }
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError> {
+        super::warp_math::band_math(expr, planes)
+    }
 }
 
 impl PlaneFloat for f64 {
     const NAN: Self = f64::NAN;
     const RAW_FORMAT: OutputFormat = OutputFormat::RawF64;
+    const USE_RASTER_PLANES_FAST_PATH: bool = false;
     #[inline] fn is_nan(self) -> bool { f64::is_nan(self) }
     #[inline] fn to_f64(self) -> f64 { self }
     #[inline] fn from_f64(v: f64) -> Self { v }
@@ -238,6 +251,15 @@ impl PlaneFloat for f64 {
         } else {
             Err(TilerError::BadRequest("unexpected array size from the renderer".into()))
         }
+    }
+    fn from_f32_planes(planes: Vec<Vec<f32>>) -> Vec<Vec<Self>> {
+        planes.into_iter().map(|p| p.into_iter().map(f64::from).collect()).collect()
+    }
+    fn in_raster_type(planes: Vec<Vec<Self>>, sample_type: cogzilla_raster::SampleType, unscale: bool) -> Vec<Vec<Self>> {
+        super::warp_math::in_raster_type_f64(planes, sample_type, unscale)
+    }
+    fn eval_band_math(expr: &str, planes: &[Vec<Self>]) -> Result<Vec<Vec<Self>>, TilerError> {
+        super::warp_math::band_math_f64(expr, planes)
     }
 }
 
