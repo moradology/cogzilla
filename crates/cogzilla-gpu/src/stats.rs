@@ -15,7 +15,8 @@ use bytemuck::{Pod, Zeroable};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
 use crate::wgpu_util::{
-    IdleShrinkTracker, create_bind_group_buffers, create_compute_pipeline, with_error_scopes,
+    IdleShrinkTracker, ShrinkableBuffer, create_bind_group_buffers, create_compute_pipeline,
+    with_error_scopes,
 };
 
 pub(crate) const MAX_WG: u32 = 1024;
@@ -130,8 +131,7 @@ pub struct GpuStatsReducer {
     poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     pipeline: Arc<StatsPipeline>,
     params_buf: wgpu::Buffer,
-    src_buf: wgpu::Buffer,
-    src_cap_elems: usize,
+    src_buf: ShrinkableBuffer<wgpu::Buffer>,
     partials_buf: wgpu::Buffer,
     resolved_buf: wgpu::Buffer,
     hist_buf: wgpu::Buffer,
@@ -144,7 +144,7 @@ pub struct GpuStatsReducer {
 impl std::fmt::Debug for GpuStatsReducer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuStatsReducer")
-            .field("src_cap_elems", &self.src_cap_elems)
+            .field("src_cap_elems", &self.src_buf.capacity())
             .finish_non_exhaustive()
     }
 }
@@ -168,8 +168,10 @@ impl GpuStatsReducer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let src_cap_elems = MAX_RETAINED_SRC_ELEMS;
-        let src_buf = Self::alloc_src(&device, src_cap_elems);
+        let src_buf = ShrinkableBuffer::new(
+            Self::alloc_src(&device, MAX_RETAINED_SRC_ELEMS),
+            MAX_RETAINED_SRC_ELEMS,
+        );
 
         let partials_bytes = (MAX_WG as usize * std::mem::size_of::<PartialStats>()) as u64;
         let partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -221,7 +223,6 @@ impl GpuStatsReducer {
             pipeline,
             params_buf,
             src_buf,
-            src_cap_elems,
             partials_buf,
             resolved_buf,
             hist_buf,
@@ -268,33 +269,31 @@ impl GpuStatsReducer {
                 "stats input ({needed_bytes} bytes) exceeds adapter max_storage_buffer_binding_size ({max_binding} bytes)"
             )));
         }
-        if pixels.len() > self.src_cap_elems {
+        if pixels.len() > self.src_buf.capacity() {
             let max_elems = (max_binding / 4) as usize;
             let next_cap = pixels.len().next_power_of_two().min(max_elems);
-            self.src_buf =
-                with_error_scopes(&self.device, || Self::alloc_src(&self.device, next_cap))?;
-            self.src_cap_elems = next_cap;
+            let device = &self.device;
+            self.src_buf
+                .grow_to(next_cap, |cap| with_error_scopes(device, || Self::alloc_src(device, cap)))?;
         }
         self.used_oversized_src_this_job = pixels.len() > MAX_RETAINED_SRC_ELEMS;
         self.queue
-            .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(pixels));
-        let src_buf = self.src_buf.clone();
+            .write_buffer(self.src_buf.get(), 0, bytemuck::cast_slice(pixels));
+        let src_buf = self.src_buf.get().clone();
         self.reduce_buffer(&src_buf, pixels.len(), nodata, num_bins, hist_range, percentiles)
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
-        if !self
-            .shrink_tracker
-            .record_completion(self.src_cap_elems > MAX_RETAINED_SRC_ELEMS, used_oversized)
-        {
+        if !self.shrink_tracker.record_completion(
+            self.src_buf.capacity() > MAX_RETAINED_SRC_ELEMS,
+            used_oversized,
+        ) {
             return;
         }
-        if let Ok(buf) = with_error_scopes(&self.device, || {
-            Self::alloc_src(&self.device, MAX_RETAINED_SRC_ELEMS)
-        }) {
-            self.src_buf = buf;
-            self.src_cap_elems = MAX_RETAINED_SRC_ELEMS;
-        }
+        let device = &self.device;
+        self.src_buf.shrink_to(MAX_RETAINED_SRC_ELEMS, |cap| {
+            with_error_scopes(device, || Self::alloc_src(device, cap))
+        });
     }
 
     /// Compute full band statistics directly on a GPU-resident `GpuSlab` (zero CPU→GPU upload!).

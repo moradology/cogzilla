@@ -24,7 +24,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
         spec: &SpeckleTileSpec<'_>,
     ) -> Option<Bytes> {
-        if srcs.is_empty() || srcs.len() > 8 || srcs.iter().all(|s| s.all_nodata()) {
+        if GpuEligibility::bands(srcs.len()).is_err() || srcs.iter().all(|s| s.all_nodata()) {
             return None;
         }
         let cache_key = if source_id.cog_id != 0 {
@@ -299,7 +299,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog).ok()?;
+        let instrs = GpuEligibility::expr(prog).ok()?;
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
@@ -401,10 +401,8 @@ impl GpuBackend {
         // Every tile in the batch must stay within the GPU widened-scale limit.
         let mut gpu_mode = None;
         for &(u, v) in tile_uvs {
-            gpu_mode = Some(map_resample_on_widened(
-                style.resample,
-                &BboxCoordSource::Separable { u, v },
-            )?);
+            let coords = BboxCoordSource::Separable { u, v };
+            gpu_mode = Some(GpuEligibility::resample_widened(style.resample, &coords).ok()?);
         }
         let gpu_mode = gpu_mode?;
         let out_kind = match style.format {

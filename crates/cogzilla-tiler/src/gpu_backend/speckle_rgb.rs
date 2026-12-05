@@ -71,10 +71,16 @@ impl GpuBackend {
         active: usize,
         spec: SpeckleRenderSpec,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
-        if srcs.is_empty()
-            || srcs.len() > 8
-            || required_ch.is_some_and(|req| Self::speckle_out_channels(srcs.len(), speckle.post) != req)
+        let eligible = GpuEligibility {
+            resample: Some((resample, &coords, false)),
+            bands: Some(srcs.len()),
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
+        if required_ch
+            .is_some_and(|req| Self::speckle_out_channels(srcs.len(), speckle.post) != req)
         {
             return None;
         }
@@ -169,7 +175,7 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let gpu_formula = Self::translate_color_formula(opts.color_formula)?;
+        let gpu_formula = GpuEligibility::color_formula(opts.color_formula).ok()?;
         self.build_speckle_job(
             cache_key,
             coords,
@@ -270,12 +276,11 @@ impl GpuBackend {
         speckle: SpeckleFilterSpec,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = map_resample_on(stats.resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0
             || dst_h == 0
-            || srcs.is_empty()
-            || srcs.len() > 8
+            || GpuEligibility::bands(srcs.len()).is_err()
             || Self::speckle_out_channels(srcs.len(), speckle.post) != 1
         {
             self.record_fallback(if dst_w == 0 || dst_h == 0 {
@@ -286,8 +291,7 @@ impl GpuBackend {
             return None;
         }
         let gpu_post = Self::translate_speckle_post(speckle.post)?;
-        if !self.allow_deterministic_gpu(dst_w.saturating_mul(dst_h), self.stats_auto_min_pixels())
-        {
+        if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
@@ -328,10 +332,23 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let gpu_mode = map_resample_on_widened(opts.style.resample, &coords)?;
-        let gpu_formula = Self::translate_color_formula(opts.color_formula)?;
+        let eligible = GpuEligibility {
+            resample: Some((opts.style.resample, &coords, true)),
+            color_formula: opts.color_formula,
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
+        let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
-            cache_key, coords, srcs, gpu_mode.to_policy_op(), 1, 4, active,
+            cache_key,
+            coords,
+            srcs,
+            GpuOp::Rgb(gpu_mode),
+            1,
+            4,
+            active,
         )?;
         let (rescale_min, rescale_max, lupton_pair) = match opts.lupton {
             Some(lp) => (lp.minimum, [0.0; 3], Some([lp.q, lp.stretch])),
@@ -362,10 +379,16 @@ impl GpuBackend {
         params: &LuptonParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = map_resample_on_widened(resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_widened(resample, &coords).ok()?;
         let (active, _guard) = self.enter_in_flight();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
-            cache_key, coords, srcs, gpu_mode.to_policy_op(), 1, 12, active,
+            cache_key,
+            coords,
+            srcs,
+            GpuOp::Rgb(gpu_mode),
+            1,
+            12,
+            active,
         )?;
         self.coalescer
             .submit(CoalescedJob::Rgb {
@@ -394,8 +417,8 @@ impl GpuBackend {
         if req.ms_srcs.len() != expected_ms {
             return None;
         }
-        let ms_mode = map_resample_on(req.ms_resample, &req.ms_coords)?;
-        let pan_mode = map_resample_on(req.pan_resample, &req.pan_coords)?;
+        let ms_mode = GpuEligibility::resample_fixed(req.ms_resample, &req.ms_coords).ok()?;
+        let pan_mode = GpuEligibility::resample_fixed(req.pan_resample, &req.pan_coords).ok()?;
         let (dst_w, dst_h, ms_coord_bytes) = req.ms_coords.dims_and_upload_bytes()?;
         let (pan_w, pan_h, pan_coord_bytes) = req.pan_coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || dst_w != pan_w || dst_h != pan_h {
@@ -406,12 +429,9 @@ impl GpuBackend {
             return None;
         }
         let gpu_formula = if is_float {
-            GpuColorFormula {
-                rgb_lut: None,
-                saturation: None,
-            }
+            NO_FORMULA
         } else {
-            Self::translate_color_formula(req.color_formula)?
+            GpuEligibility::color_formula(req.color_formula).ok()?
         };
 
         let (active, _guard) = self.enter_in_flight();
@@ -494,17 +514,14 @@ impl GpuBackend {
             return None;
         }
         let gpu_formula = if is_float {
-            GpuColorFormula {
-                rgb_lut: None,
-                saturation: None,
-            }
+            NO_FORMULA
         } else {
-            Self::translate_color_formula(req.color_formula)?
+            GpuEligibility::color_formula(req.color_formula).ok()?
         };
         let (active, _guard) = self.enter_in_flight();
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
         if !self.decide_gpu(&DispatchRequest {
-            op: GpuOp::FusedColormapBilinear,
+            op: GpuOp::Rgb(GpuColormapMode::Bilinear),
             dst_pixels: npix,
             upload_bytes: npix * 12 + (req.w + req.h) * 4,
             readback_bytes,
@@ -604,10 +621,23 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let gpu_mode = map_resample_on(opts.style.resample, &coords)?;
-        let gpu_formula = Self::translate_color_formula(opts.color_formula)?;
+        let eligible = GpuEligibility {
+            resample: Some((opts.style.resample, &coords, false)),
+            color_formula: opts.color_formula,
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
+        let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
-            cache_key, coords, srcs, gpu_mode.to_policy_op(), 1, 4, active,
+            cache_key,
+            coords,
+            srcs,
+            GpuOp::SarRgb(gpu_mode),
+            1,
+            4,
+            active,
         )?;
         Some((
             CoalescedJob::SarRgb {
@@ -652,12 +682,25 @@ impl GpuBackend {
         if bands.srcs.len() != bands.unique_bands.len() || !is_rgba_format(opts.style.format) {
             return None;
         }
-        let gpu_mode = map_resample_on(opts.style.resample, &coords)?;
-        let gpu_formula = Self::translate_color_formula(opts.color_formula)?;
+        let eligible = GpuEligibility {
+            resample: Some((opts.style.resample, &coords, false)),
+            color_formula: opts.color_formula,
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
+        let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
         let (instrs, lens) = Self::compile_expr_rgb_to_gpu(bands.progs, bands.unique_bands)?;
         let (active, _guard) = self.enter_in_flight();
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
-            bands.cache_key, coords, bands.srcs, gpu_mode.to_policy_op(), 1, 4, active,
+            bands.cache_key,
+            coords,
+            bands.srcs,
+            GpuOp::Expr(gpu_mode),
+            1,
+            4,
+            active,
         )?;
         let job = CoalescedJob::ExprRgb {
             slab,
@@ -681,10 +724,14 @@ impl GpuBackend {
         active: usize,
     ) -> Option<CoalescedJob> {
         let nb = srcs.len();
-        if nb == 0 || nb > 8 {
-            return None;
+        let eligible = GpuEligibility {
+            resample: Some((resample, &coords, false)),
+            bands: Some(nb),
+            ..Default::default()
         }
-        let gpu_mode = map_resample_on(resample, &coords)?;
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             cache_key, coords, srcs, gpu_mode.to_policy_op(), nb, nb * 4, active,
         )?;
@@ -720,11 +767,17 @@ impl GpuBackend {
         if bands.srcs.len() != bands.unique_bands.len() {
             return None;
         }
-        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
         let (instrs, lens) = Self::compile_expr_rgb_to_gpu(bands.progs, bands.unique_bands)?;
         let (active, _guard) = self.enter_in_flight();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
-            bands.cache_key, coords, bands.srcs, gpu_mode.to_policy_op(), 3, 12, active,
+            bands.cache_key,
+            coords,
+            bands.srcs,
+            GpuOp::Expr(gpu_mode),
+            3,
+            12,
+            active,
         )?;
         self.coalescer
             .submit(CoalescedJob::ExprRgbF32 {

@@ -10,8 +10,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    IdleShrinkTracker, create_bind_group_buffers, create_output_pair_checked,
-    output_pair_descriptors, with_error_scopes,
+    IdleShrinkTracker, OutputPair, ShrinkableBuffer, create_bind_group_buffers, with_error_scopes,
 };
 
 const MAX_RETAINED_SRC_BYTES: usize = 1024 * 1024 * 4;
@@ -590,13 +589,10 @@ pub struct GpuJpegEncoder {
     pipeline: Arc<JpegDctPipeline>,
     params_buf: wgpu::Buffer,
     inv_q_buf: wgpu::Buffer,
-    src_buf: wgpu::Buffer,
-    src_cap_bytes: usize,
-    out_buf: wgpu::Buffer,
-    staging_buf: wgpu::Buffer,
+    src_buf: ShrinkableBuffer<wgpu::Buffer>,
+    out: ShrinkableBuffer<OutputPair>,
     active_ticket_gen: Option<u64>,
     next_ticket_gen: u64,
-    out_cap_words: usize,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_job: bool,
 }
@@ -604,8 +600,8 @@ pub struct GpuJpegEncoder {
 impl std::fmt::Debug for GpuJpegEncoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuJpegEncoder")
-            .field("src_cap_bytes", &self.src_cap_bytes)
-            .field("out_cap_words", &self.out_cap_words)
+            .field("src_cap_bytes", &self.src_buf.capacity())
+            .field("out_cap_words", &self.out.capacity())
             .finish_non_exhaustive()
     }
 }
@@ -635,10 +631,14 @@ impl GpuJpegEncoder {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let src_cap_bytes = MAX_RETAINED_SRC_BYTES;
-        let src_buf = Self::alloc_src(&device, src_cap_bytes);
-        let out_cap_words = MAX_RETAINED_OUT_WORDS;
-        let (out_buf, staging_buf) = Self::alloc_out(&device, out_cap_words);
+        let src_buf = ShrinkableBuffer::new(
+            Self::alloc_src(&device, MAX_RETAINED_SRC_BYTES),
+            MAX_RETAINED_SRC_BYTES,
+        );
+        let out = ShrinkableBuffer::new(
+            OutputPair::new_unchecked(&device, MAX_RETAINED_OUT_WORDS, Self::OUT_LABELS),
+            MAX_RETAINED_OUT_WORDS,
+        );
 
         static NEXT_ENCODER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let encoder_id = NEXT_ENCODER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -652,12 +652,9 @@ impl GpuJpegEncoder {
             params_buf,
             inv_q_buf,
             src_buf,
-            src_cap_bytes,
-            out_buf,
-            staging_buf,
+            out,
             active_ticket_gen: None,
             next_ticket_gen: 1,
-            out_cap_words,
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_this_job: false,
         }
@@ -679,14 +676,6 @@ impl GpuJpegEncoder {
     }
 
     const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-jpeg-out", "cogzilla-jpeg-staging");
-
-    fn alloc_out(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
-        (
-            device.create_buffer(&out_desc),
-            device.create_buffer(&staging_desc),
-        )
-    }
 
     /// Upload an RGBA8 image to the GPU, run WGSL 4:2:0 YCbCr + 8×8 FDCT + Quantize + Zigzag,
     /// and emit a standard Baseline JFIF `.jpg` (using multi-threaded `DRI`/`RST0..RST7`
@@ -717,13 +706,15 @@ impl GpuJpegEncoder {
         if expected > MAX_RETAINED_SRC_BYTES {
             self.used_oversized_this_job = true;
         }
-        if expected > self.src_cap_bytes {
+        if expected > self.src_buf.capacity() {
             let next_cap = expected.next_power_of_two().min(max_binding);
-            self.src_buf = with_error_scopes(&self.device, || Self::alloc_src(&self.device, next_cap))?;
-            self.src_cap_bytes = next_cap;
+            let device = &self.device;
+            self.src_buf
+                .grow_to(next_cap, |cap| with_error_scopes(device, || Self::alloc_src(device, cap)))?;
         }
-        self.queue.write_buffer(&self.src_buf, 0, &rgba[..expected]);
-        let src_buf = self.src_buf.clone();
+        self.queue
+            .write_buffer(self.src_buf.get(), 0, &rgba[..expected]);
+        let src_buf = self.src_buf.get().clone();
         self.encode_rgba8_from_buffer_inner(&src_buf, width, height, quality)
     }
 
@@ -780,12 +771,11 @@ impl GpuJpegEncoder {
         if total_words > MAX_RETAINED_OUT_WORDS {
             self.used_oversized_this_job = true;
         }
-        if total_words > self.out_cap_words {
+        if total_words > self.out.capacity() {
             let next_cap = total_words.next_power_of_two().min(max_words);
-            let (o, s) = create_output_pair_checked(&self.device, next_cap, Self::OUT_LABELS)?;
-            self.out_buf = o;
-            self.staging_buf = s;
-            self.out_cap_words = next_cap;
+            let device = &self.device;
+            self.out
+                .grow_to(next_cap, |cap| OutputPair::new_checked(device, cap, Self::OUT_LABELS))?;
         }
 
         let (_q_y, _q_c, inv_q) = build_inv_qtables(quality);
@@ -804,7 +794,12 @@ impl GpuJpegEncoder {
             &self.device,
             "cogzilla-jpeg-bg",
             &self.pipeline.bgl,
-            [&self.params_buf, src_buf, &self.inv_q_buf, &self.out_buf],
+            [
+                &self.params_buf,
+                src_buf,
+                &self.inv_q_buf,
+                &self.out.get().output,
+            ],
         );
 
         let out_bytes = (total_words * 4) as u64;
@@ -817,7 +812,13 @@ impl GpuJpegEncoder {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(mcu_w, mcu_h, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.out.get().output,
+            0,
+            &self.out.get().staging,
+            0,
+            out_bytes,
+        );
         let generation = self.next_ticket_gen;
         self.next_ticket_gen = self.next_ticket_gen.wrapping_add(1).max(1);
         self.active_ticket_gen = Some(generation);
@@ -847,7 +848,7 @@ impl GpuJpegEncoder {
         }
         self.active_ticket_gen = None;
         let res = self.poller.readback_staging(
-            &mut self.staging_buf,
+            &mut self.out.get_mut().staging,
             ticket.out_bytes,
             |mapped| huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality),
         );
@@ -859,33 +860,21 @@ impl GpuJpegEncoder {
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
-        let is_oversized = self.src_cap_bytes > MAX_RETAINED_SRC_BYTES
-            || self.out_cap_words > MAX_RETAINED_OUT_WORDS;
+        let is_oversized = self.src_buf.capacity() > MAX_RETAINED_SRC_BYTES
+            || self.out.capacity() > MAX_RETAINED_OUT_WORDS;
         if !self
             .shrink_tracker
             .record_completion(is_oversized, used_oversized)
         {
             return;
         }
-        if self.src_cap_bytes > MAX_RETAINED_SRC_BYTES
-            && let Ok(buf) = with_error_scopes(&self.device, || {
-                Self::alloc_src(&self.device, MAX_RETAINED_SRC_BYTES)
-            })
-        {
-            self.src_buf = buf;
-            self.src_cap_bytes = MAX_RETAINED_SRC_BYTES;
-        }
-        if self.out_cap_words > MAX_RETAINED_OUT_WORDS
-            && let Ok((o, s)) = create_output_pair_checked(
-                &self.device,
-                MAX_RETAINED_OUT_WORDS,
-                Self::OUT_LABELS,
-            )
-        {
-            self.out_buf = o;
-            self.staging_buf = s;
-            self.out_cap_words = MAX_RETAINED_OUT_WORDS;
-        }
+        let device = &self.device;
+        self.src_buf.shrink_to(MAX_RETAINED_SRC_BYTES, |cap| {
+            with_error_scopes(device, || Self::alloc_src(device, cap))
+        });
+        self.out.shrink_to(MAX_RETAINED_OUT_WORDS, |cap| {
+            OutputPair::new_checked(device, cap, Self::OUT_LABELS)
+        });
     }
 
     fn encode_rgba8_from_buffer_inner(

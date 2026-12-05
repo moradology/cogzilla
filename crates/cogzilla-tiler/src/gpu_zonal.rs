@@ -244,8 +244,7 @@ pub fn try_gpu_weighted_polygon_exprs(
     if opts.categorical
         || opts.histogram_edges.is_some()
         || exprs.is_empty()
-        || band_bufs.is_empty()
-        || band_bufs.len() > 8
+        || !GpuBackend::supports_band_count(band_bufs.len())
         || exprs.iter().any(|(_, prog)| prog.contains_where())
     {
         return None;

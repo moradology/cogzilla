@@ -1501,6 +1501,14 @@ fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
         GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::GpuFasterByMargin),
         None
     );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::SizeThresholdMet),
+        None
+    );
+    assert_eq!(
+        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::BelowSizeThreshold),
+        None
+    );
 
     assert_eq!(
         GpuFallbackReason::from_gpu_error(&GpuError::InvalidDimensions("x".into())),
@@ -1790,7 +1798,7 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
         v: &v_wide,
     };
     assert!(
-        map_resample_on_widened(ResampleMode::Cubic, &coords).is_none(),
+        GpuEligibility::resample_widened(ResampleMode::Cubic, &coords).is_err(),
         "5.0x widened scale must be rejected by MAX_GPU_WIDEN_SCALE"
     );
 }

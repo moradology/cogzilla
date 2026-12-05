@@ -38,10 +38,12 @@ use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
+    BandSource, ColorFormula, ColormapName, CustomColormap, ExprProgram,
     LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
     SpectralExpr, encode_rgba_tile,
 };
+#[cfg(test)]
+use cogzilla_kernel::DemAlgorithm;
 
 /// Cost-policy dispatch gate inputs shared by single-band and multi-band slab resolution.
 #[derive(Debug, Clone, Copy)]
@@ -156,7 +158,10 @@ impl GpuPolicyDeclineReason {
             DispatchReason::PolicyForcedCpu => Some(Self::PolicyForcedCpu),
             DispatchReason::QueueBackpressure => Some(Self::QueueBackpressure),
             DispatchReason::CpuFasterOrBelowMargin => Some(Self::CpuFasterOrBelowMargin),
-            DispatchReason::PolicyForcedGpu | DispatchReason::GpuFasterByMargin => None,
+            DispatchReason::PolicyForcedGpu
+            | DispatchReason::GpuFasterByMargin
+            | DispatchReason::SizeThresholdMet
+            | DispatchReason::BelowSizeThreshold => None,
         }
     }
 }
@@ -276,6 +281,12 @@ impl std::fmt::Debug for GpuBackend {
 }
 
 impl GpuBackend {
+    /// Whether `count` stacked input bands satisfies the GPU multi-band slab limit (`1..=8`).
+    #[inline]
+    pub(crate) fn supports_band_count(count: usize) -> bool {
+        GpuEligibility::bands(count).is_ok()
+    }
+
     /// Number of GPU tile/render operations currently executing.
     #[inline]
     pub fn in_flight(&self) -> usize {
@@ -306,38 +317,37 @@ impl GpuBackend {
     #[inline]
     pub(super) fn decide_gpu(&self, req: &DispatchRequest) -> bool {
         let decision = self.policy.decide(req);
-        if !decision.use_gpu
-            && let Some(reason) = GpuPolicyDeclineReason::from_dispatch_reason(decision.reason)
-        {
-            self.policy_declines[reason.index()].fetch_add(1, Ordering::Relaxed);
+        if !decision.use_gpu {
+            if decision.reason == DispatchReason::BelowSizeThreshold {
+                self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
+            } else if let Some(reason) =
+                GpuPolicyDeclineReason::from_dispatch_reason(decision.reason)
+            {
+                self.policy_declines[reason.index()].fetch_add(1, Ordering::Relaxed);
+            }
         }
         decision.use_gpu
     }
 
     /// Deterministic policy gate for operations whose GPU vs CPU outputs differ in
-    /// representation (1024-bin GPU statistics approximation, GPU vs CPU JPEG bytes/ETags):
-    /// - `PolicyOverride::Never` -> record `PolicyForcedCpu` decline and return `false`.
-    /// - `PolicyOverride::Always` -> return `true` (hard shader caps must already be checked).
-    /// - `PolicyOverride::Auto` -> deterministic `pixels >= min_pixels` cutoff alone, so
-    ///   dynamic `DispatchPolicy` calibration, cache state, and concurrent load cannot flip results.
+    /// representation (`Stats`, `WeightedStats`, `Jpeg`), delegated directly to
+    /// [`DispatchPolicy::decide`] so cutoffs live in one place and stay independent of
+    /// calibration and transient queue load.
     #[inline]
-    pub(super) fn allow_deterministic_gpu(&self, pixels: usize, min_pixels: usize) -> bool {
-        match self.policy.override_mode {
-            PolicyOverride::Never => {
-                self.policy_declines[GpuPolicyDeclineReason::PolicyForcedCpu.index()]
-                    .fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            PolicyOverride::Always => true,
-            PolicyOverride::Auto => {
-                if pixels < min_pixels {
-                    self.record_fallback(GpuFallbackReason::BelowSizeThreshold);
-                    false
-                } else {
-                    true
-                }
-            }
-        }
+    pub(super) fn decide_deterministic_gpu(
+        &self,
+        op: GpuOp,
+        dst_pixels: usize,
+        batch_size: usize,
+    ) -> bool {
+        self.decide_gpu(&DispatchRequest {
+            op,
+            dst_pixels,
+            upload_bytes: 0,
+            readback_bytes: 0,
+            batch_size,
+            in_flight: 0,
+        })
     }
 
     #[inline]
@@ -658,48 +668,190 @@ fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
 /// Larger shrink ratios stay on the CPU path.
 const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
 
-/// [`map_resample`] for pipelines whose WGSL shaders implement GDAL widened convolution
-/// (`Colormap`, `Rgb`, `Expr`). Removes the GPU-to-CPU cliff for downsampling `1.05 < scale <= 4.0`.
-fn map_resample_on_widened(
-    mode: ResampleMode,
-    coords: &BboxCoordSource<'_>,
-) -> Option<GpuColormapMode> {
-    let gpu_mode = map_resample(mode)?;
-    if mode != ResampleMode::Nearest {
-        let (sx, sy) = coords.scale();
-        let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
-            .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
-        if eff > MAX_GPU_WIDEN_SCALE {
-            return None;
-        }
-    }
-    Some(gpu_mode)
+/// Maximum stacked multi-band count supported by GPU slabs and expression/speckle shaders.
+pub(super) const MAX_GPU_BANDS: usize = 8;
+/// Minimum and maximum aligned scene counts supported by `mosaic.wgsl`.
+pub(super) const MIN_GPU_MOSAIC_SCENES: usize = 2;
+pub(super) const MAX_GPU_MOSAIC_SCENES: usize = 32;
+
+/// Structured reason a request is ineligible for GPU offload before [`DispatchPolicy`] routing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum GpuEligibilityError {
+    UnsupportedResample(ResampleMode),
+    ScaleExceedsCap { scale_x: f32, scale_y: f32, max: f32 },
+    KernelWidensFixedTap { scale_x: f32, scale_y: f32 },
+    BandCountOutOfRange { count: usize, max: usize },
+    MosaicScenesOutOfRange { count: usize, min: usize, max: usize },
+    UnsupportedColorFormula,
+    ExprFallback(GpuExprFallback),
 }
 
-/// [`map_resample`] for a render over `coords`, `None` (render on the CPU) when the request
-/// shrinks the source: the CPU widens convolution kernels there like GDAL, the shaders keep the
-/// fixed taps.
-fn map_resample_on(mode: ResampleMode, coords: &BboxCoordSource<'_>) -> Option<GpuColormapMode> {
-    let gpu_mode = map_resample(mode)?;
-    if mode != ResampleMode::Nearest {
-        let (sx, sy) = coords.scale();
-        if cogzilla_kernel::kernel_widens(mode, sx, sy) {
-            return None;
-        }
-    }
-    Some(gpu_mode)
+/// Validated and translated inputs produced by [`GpuEligibility::check`].
+#[derive(Debug, Default)]
+pub(super) struct EligibleGpuInputs {
+    pub(super) mode: Option<GpuColormapMode>,
+    pub(super) formula: Option<cogzilla_gpu::GpuColorFormula>,
+    pub(super) instrs: Option<Vec<cogzilla_gpu::GpuInstr>>,
 }
 
-fn dem_policy_op(alg: DemAlgorithm, mode: GpuColormapMode) -> GpuOp {
-    if matches!(alg, DemAlgorithm::Tpi { radius: 2..=32, .. }) {
-        GpuOp::TpiWindowed
-    } else if alg.is_horizon()
-        || alg.uses_horizon_lighting()
-        || matches!(mode, GpuColormapMode::Lanczos3)
-    {
-        GpuOp::DemHornLanczos3
-    } else {
-        GpuOp::DemHornCubic
+/// Declarative GPU eligibility gate unifying hard shader caps and translation preconditions:
+/// resample mode & widened (`<= 4.0`) vs fixed-tap scale caps, band count (`1..=8`), mosaic scene
+/// count (`2..=32`), [`ColorFormula`] LUT+saturation compatibility, and expression VM compilation.
+#[derive(Debug, Default)]
+pub(super) struct GpuEligibility<'a> {
+    pub(super) resample: Option<(ResampleMode, &'a BboxCoordSource<'a>, bool)>,
+    pub(super) bands: Option<usize>,
+    pub(super) mosaic_scenes: Option<usize>,
+    pub(super) color_formula: Option<&'a cogzilla_kernel::ColorFormula>,
+    pub(super) expr: Option<&'a cogzilla_kernel::ExprProgram>,
+}
+
+impl<'a> GpuEligibility<'a> {
+    pub(super) fn check(self) -> Result<EligibleGpuInputs, GpuEligibilityError> {
+        let mut out = EligibleGpuInputs::default();
+
+        if let Some((mode, coords, widened)) = self.resample {
+            let gpu_mode =
+                map_resample(mode).ok_or(GpuEligibilityError::UnsupportedResample(mode))?;
+            if mode != ResampleMode::Nearest {
+                let (sx, sy) = coords.scale();
+                if widened {
+                    let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
+                        .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
+                    if eff > MAX_GPU_WIDEN_SCALE {
+                        return Err(GpuEligibilityError::ScaleExceedsCap {
+                            scale_x: sx,
+                            scale_y: sy,
+                            max: MAX_GPU_WIDEN_SCALE,
+                        });
+                    }
+                } else if cogzilla_kernel::kernel_widens(mode, sx, sy) {
+                    return Err(GpuEligibilityError::KernelWidensFixedTap {
+                        scale_x: sx,
+                        scale_y: sy,
+                    });
+                }
+            }
+            out.mode = Some(gpu_mode);
+        }
+
+        if let Some(count) = self.bands
+            && (count == 0 || count > MAX_GPU_BANDS)
+        {
+            return Err(GpuEligibilityError::BandCountOutOfRange {
+                count,
+                max: MAX_GPU_BANDS,
+            });
+        }
+
+        if let Some(count) = self.mosaic_scenes
+            && !(MIN_GPU_MOSAIC_SCENES..=MAX_GPU_MOSAIC_SCENES).contains(&count)
+        {
+            return Err(GpuEligibilityError::MosaicScenesOutOfRange {
+                count,
+                min: MIN_GPU_MOSAIC_SCENES,
+                max: MAX_GPU_MOSAIC_SCENES,
+            });
+        }
+
+        if let Some(cf) = self.color_formula {
+            let (lut_opt, saturation) = cf
+                .as_lut_then_saturation()
+                .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
+            let rgb_lut =
+                lut_opt.map(|(r, g, b)| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
+            out.formula = Some(cogzilla_gpu::GpuColorFormula {
+                rgb_lut,
+                saturation,
+            });
+        }
+
+        if let Some(prog) = self.expr {
+            let instrs = GpuBackend::compile_expr_to_gpu(prog)
+                .map_err(GpuEligibilityError::ExprFallback)?;
+            out.instrs = Some(instrs);
+        }
+
+        Ok(out)
+    }
+
+    #[inline]
+    pub(super) fn resample_widened(
+        mode: ResampleMode,
+        coords: &'a BboxCoordSource<'a>,
+    ) -> Result<GpuColormapMode, GpuEligibilityError> {
+        Self {
+            resample: Some((mode, coords, true)),
+            ..Self::default()
+        }
+        .check()
+        .and_then(|ok| ok.mode.ok_or(GpuEligibilityError::UnsupportedResample(mode)))
+    }
+
+    #[inline]
+    pub(super) fn resample_fixed(
+        mode: ResampleMode,
+        coords: &'a BboxCoordSource<'a>,
+    ) -> Result<GpuColormapMode, GpuEligibilityError> {
+        Self {
+            resample: Some((mode, coords, false)),
+            ..Self::default()
+        }
+        .check()
+        .and_then(|ok| ok.mode.ok_or(GpuEligibilityError::UnsupportedResample(mode)))
+    }
+
+    #[inline]
+    pub(super) fn bands(count: usize) -> Result<(), GpuEligibilityError> {
+        Self {
+            bands: Some(count),
+            ..Self::default()
+        }
+        .check()
+        .map(|_| ())
+    }
+
+    #[inline]
+    pub(super) fn mosaic_scenes(count: usize) -> Result<(), GpuEligibilityError> {
+        Self {
+            mosaic_scenes: Some(count),
+            ..Self::default()
+        }
+        .check()
+        .map(|_| ())
+    }
+
+    #[inline]
+    pub(super) fn color_formula(
+        cf: Option<&'a cogzilla_kernel::ColorFormula>,
+    ) -> Result<cogzilla_gpu::GpuColorFormula, GpuEligibilityError> {
+        match cf {
+            None => Ok(cogzilla_gpu::GpuColorFormula {
+                rgb_lut: None,
+                saturation: None,
+            }),
+            Some(formula) => Self {
+                color_formula: Some(formula),
+                ..Self::default()
+            }
+            .check()
+            .and_then(|ok| ok.formula.ok_or(GpuEligibilityError::UnsupportedColorFormula)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn expr(
+        prog: &'a cogzilla_kernel::ExprProgram,
+    ) -> Result<Vec<cogzilla_gpu::GpuInstr>, GpuEligibilityError> {
+        Self {
+            expr: Some(prog),
+            ..Self::default()
+        }
+        .check()
+        .and_then(|ok| {
+            ok.instrs
+                .ok_or(GpuEligibilityError::ExprFallback(GpuExprFallback::EmptyProgram))
+        })
     }
 }
 
@@ -1477,7 +1629,7 @@ impl GpuBackend {
         }
         // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
         // `PolicyOverride::Always` cannot dispatch unsupported band counts.
-        if srcs.is_empty() || srcs.len() > 8 {
+        if GpuEligibility::bands(srcs.len()).is_err() {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
@@ -1916,21 +2068,8 @@ impl GpuBackend {
         }
     }
 
-    /// Deterministic `Auto` minimum pixel cutoff for GPU JPEG encoding (`1024×1024` on unified
-    /// memory / Apple GPUs, `512×512` on discrete GPUs) so identical tiles always produce
-    /// identical JPEG bytes/ETags across both fused and standalone paths.
-    #[inline]
-    fn jpeg_auto_min_pixels(&self) -> usize {
-        if self.ctx.info.unified_memory {
-            1024 * 1024
-        } else {
-            512 * 512
-        }
-    }
-
     /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`
-    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) via deterministic size cutoffs under
-    /// `Auto` (or `Always`/`Never` overrides).
+    /// (WGSL 4:2:0 YCbCr + 8×8 FDCT + Annex K Huffman) via `DispatchPolicy(GpuOp::Jpeg)`.
     pub fn encode_rgba_output(
         &self,
         dst_w: usize,
@@ -1945,10 +2084,7 @@ impl GpuBackend {
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
-            && self.allow_deterministic_gpu(
-                dst_w.saturating_mul(dst_h),
-                self.jpeg_auto_min_pixels(),
-            )
+            && self.decide_deterministic_gpu(GpuOp::Jpeg, dst_w.saturating_mul(dst_h), 1)
             && let Ok(mut enc) = self.jpeg.lock()
             && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
         {
@@ -1967,11 +2103,16 @@ impl GpuBackend {
         {
             return false;
         }
-        match self.policy.override_mode {
-            PolicyOverride::Never => false,
-            PolicyOverride::Always => true,
-            PolicyOverride::Auto => dst_w.saturating_mul(dst_h) >= self.jpeg_auto_min_pixels(),
-        }
+        self.policy
+            .decide(&DispatchRequest {
+                op: GpuOp::Jpeg,
+                dst_pixels: dst_w.saturating_mul(dst_h),
+                upload_bytes: 0,
+                readback_bytes: 0,
+                batch_size: 1,
+                in_flight: 0,
+            })
+            .use_gpu
     }
 
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
@@ -1980,10 +2121,7 @@ impl GpuBackend {
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
-            && self.allow_deterministic_gpu(
-                dst_w.saturating_mul(dst_h),
-                self.jpeg_auto_min_pixels(),
-            )
+            && self.decide_deterministic_gpu(GpuOp::Jpeg, dst_w.saturating_mul(dst_h), 1)
         {
             return Some(quality);
         }
@@ -2103,8 +2241,7 @@ impl GpuBackend {
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
-        if srcs.is_empty()
-            || srcs.len() > 8
+        if GpuEligibility::bands(srcs.len()).is_err()
             || bands_1based.len() != srcs.len()
             || ifd_idx > u16::MAX as usize
         {
@@ -2151,7 +2288,7 @@ impl GpuBackend {
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
-        if srcs.is_empty() || srcs.len() > 8 || bands_1based.len() != srcs.len() {
+        if GpuEligibility::bands(srcs.len()).is_err() || bands_1based.len() != srcs.len() {
             return None;
         }
         let s0 = &srcs[0];

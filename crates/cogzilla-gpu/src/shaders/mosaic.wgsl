@@ -12,7 +12,7 @@ struct MosaicParams {
     num_bands: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad2: u32,
     _pad3: f32,
     rescale_min_g: f32,
     inv_range_255_g: f32,

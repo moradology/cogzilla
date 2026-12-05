@@ -5,8 +5,8 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::GpuPixelOutput;
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    IdleShrinkTracker, create_buffer_checked, create_compute_pipeline, create_output_pair_checked,
-    output_pair_descriptors, with_error_scopes,
+    IdleShrinkTracker, OutputPair, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
+    create_compute_pipeline, with_error_scopes,
 };
 
 const MAX_RETAINED_SCENE_BYTES: usize = 512 * 512 * 4 * 4;
@@ -136,7 +136,7 @@ struct MosaicParams {
     num_bands: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad2: u32,
     _pad3: f32,
     rescale_min_g: f32,
     inv_range_255_g: f32,
@@ -163,7 +163,7 @@ impl MosaicParams {
             num_bands: 1,
             rescale_min: 0.0,
             inv_range_255: 1.0,
-            inv_range_254: 1.0,
+            _pad2: 0,
             _pad3: 0.0,
             rescale_min_g: 0.0,
             inv_range_255_g: 1.0,
@@ -181,12 +181,10 @@ impl MosaicParams {
         rescale_min: f32,
         rescale_max: f32,
     ) -> Self {
-        let (inv_range_255, inv_range_254) =
-            crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         Self {
             rescale_min,
             inv_range_255,
-            inv_range_254,
             ..Self::raw(width, height, plane_stride, num_scenes, method)
         }
     }
@@ -231,22 +229,20 @@ pub struct GpuMosaicCompositor {
     medoid_bands_pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
-    scene_buf: wgpu::Buffer,
-    scene_bytes_cap: usize,
+    scene_buf: ShrinkableBuffer<wgpu::Buffer>,
     max_scene_bytes: u64,
     min_storage_align: u64,
-    out_buf: wgpu::Buffer,
-    staging_buf: std::sync::Mutex<wgpu::Buffer>,
-    out_words_cap: usize,
+    out: std::sync::Mutex<ShrinkableBuffer<OutputPair>>,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_job: bool,
 }
 
 impl std::fmt::Debug for GpuMosaicCompositor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let out_words_cap = self.out.lock().map(|g| g.capacity()).unwrap_or(0);
         f.debug_struct("GpuMosaicCompositor")
-            .field("scene_bytes_cap", &self.scene_bytes_cap)
-            .field("out_words_cap", &self.out_words_cap)
+            .field("scene_bytes_cap", &self.scene_buf.capacity())
+            .field("out_words_cap", &out_words_cap)
             .finish_non_exhaustive()
     }
 }
@@ -303,10 +299,14 @@ impl GpuMosaicCompositor {
             mapped_at_creation: false,
         });
 
-        let init_words = MAX_RETAINED_OUT_WORDS;
-        let (out_buf, staging_buf) = Self::alloc_out_pair(&device, init_words);
-        let init_scene_bytes = MAX_RETAINED_SCENE_BYTES;
-        let scene_buf = Self::alloc_scene_buf(&device, init_scene_bytes);
+        let out = ShrinkableBuffer::new(
+            OutputPair::new_unchecked(&device, MAX_RETAINED_OUT_WORDS, Self::OUT_LABELS),
+            MAX_RETAINED_OUT_WORDS,
+        );
+        let scene_buf = ShrinkableBuffer::new(
+            Self::alloc_scene_buf(&device, MAX_RETAINED_SCENE_BYTES),
+            MAX_RETAINED_SCENE_BYTES,
+        );
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
         let max_scene_bytes = (limits.max_storage_buffer_binding_size as u64)
@@ -326,12 +326,9 @@ impl GpuMosaicCompositor {
             params_buf,
             lut_buf,
             scene_buf,
-            scene_bytes_cap: init_scene_bytes,
             max_scene_bytes,
             min_storage_align,
-            out_buf,
-            staging_buf: std::sync::Mutex::new(staging_buf),
-            out_words_cap: init_words,
+            out: std::sync::Mutex::new(out),
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_this_job: false,
         }
@@ -353,34 +350,20 @@ impl GpuMosaicCompositor {
         if bytes > MAX_RETAINED_SCENE_BYTES {
             self.used_oversized_this_job = true;
         }
-        if bytes > self.scene_bytes_cap {
-            self.scene_buf =
-                with_error_scopes(&self.device, || Self::alloc_scene_buf(&self.device, bytes))?;
-            self.scene_bytes_cap = bytes;
-        }
-        Ok(())
-    }
-
-    fn alloc_out_pair(device: &wgpu::Device, words: usize) -> (wgpu::Buffer, wgpu::Buffer) {
-        let (out_desc, staging_desc) = output_pair_descriptors(words, Self::OUT_LABELS);
-        (
-            device.create_buffer(&out_desc),
-            device.create_buffer(&staging_desc),
-        )
+        let device = &self.device;
+        self.scene_buf
+            .grow_to(bytes, |cap| with_error_scopes(device, || Self::alloc_scene_buf(device, cap)))
     }
 
     fn ensure_out_cap(&mut self, words: usize) -> Result<(), GpuError> {
         if words > MAX_RETAINED_OUT_WORDS {
             self.used_oversized_this_job = true;
         }
-        if words > self.out_words_cap {
-            let (out_buf, staging_buf) =
-                create_output_pair_checked(&self.device, words, Self::OUT_LABELS)?;
-            self.out_buf = out_buf;
-            *self.staging_buf.get_mut().unwrap_or_else(|e| e.into_inner()) = staging_buf;
-            self.out_words_cap = words;
-        }
-        Ok(())
+        let device = &self.device;
+        self.out
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .grow_to(words, |cap| OutputPair::new_checked(device, cap, Self::OUT_LABELS))
     }
 
     fn validate_scene_planes(
@@ -442,6 +425,7 @@ impl GpuMosaicCompositor {
             },
         )?;
         {
+            let _unmap = UnmapGuard(&buffer);
             let mut mapped = buffer.slice(..).get_mapped_range_mut();
             if planes.len() >= 2 && total_bytes >= 2 * 1024 * 1024 {
                 let n_threads = std::thread::available_parallelism()
@@ -471,7 +455,6 @@ impl GpuMosaicCompositor {
                 }
             }
         }
-        buffer.unmap();
         Ok(GpuSceneStack {
             buffer,
             width,
@@ -503,6 +486,7 @@ impl GpuMosaicCompositor {
             },
         )?;
         {
+            let _unmap = UnmapGuard(&buffer);
             let mut mapped = buffer.slice(..).get_mapped_range_mut();
             for (c, planes) in rgb_planes.iter().enumerate() {
                 let band_base = c * band_bytes;
@@ -513,7 +497,6 @@ impl GpuMosaicCompositor {
                 }
             }
         }
-        buffer.unmap();
         Ok(GpuSceneStack {
             buffer,
             width,
@@ -542,35 +525,22 @@ impl GpuMosaicCompositor {
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
-        let is_oversized = self.scene_bytes_cap > MAX_RETAINED_SCENE_BYTES
-            || self.out_words_cap > MAX_RETAINED_OUT_WORDS;
+        let out = self.out.get_mut().unwrap_or_else(|e| e.into_inner());
+        let is_oversized = self.scene_buf.capacity() > MAX_RETAINED_SCENE_BYTES
+            || out.capacity() > MAX_RETAINED_OUT_WORDS;
         if !self
             .shrink_tracker
             .record_completion(is_oversized, used_oversized)
         {
             return;
         }
-        if self.scene_bytes_cap > MAX_RETAINED_SCENE_BYTES
-            && let Ok(buf) = with_error_scopes(&self.device, || {
-                Self::alloc_scene_buf(&self.device, MAX_RETAINED_SCENE_BYTES)
-            })
-        {
-            self.scene_buf = buf;
-            self.scene_bytes_cap = MAX_RETAINED_SCENE_BYTES;
-        }
-        if self.out_words_cap > MAX_RETAINED_OUT_WORDS
-            && let Ok((o, s)) = create_output_pair_checked(
-                &self.device,
-                MAX_RETAINED_OUT_WORDS,
-                Self::OUT_LABELS,
-            )
-        {
-            self.out_buf = o;
-            if let Ok(mut guard) = self.staging_buf.lock() {
-                *guard = s;
-            }
-            self.out_words_cap = MAX_RETAINED_OUT_WORDS;
-        }
+        let device = &self.device;
+        self.scene_buf.shrink_to(MAX_RETAINED_SCENE_BYTES, |cap| {
+            with_error_scopes(device, || Self::alloc_scene_buf(device, cap))
+        });
+        out.shrink_to(MAX_RETAINED_OUT_WORDS, |cap| {
+            OutputPair::new_checked(device, cap, Self::OUT_LABELS)
+        });
     }
 
     fn composite_inner(
@@ -754,7 +724,7 @@ impl GpuMosaicCompositor {
         match upload {
             MosaicUpload::Staged(stack) => stack.buffer.as_entire_buffer_binding(),
             MosaicUpload::Direct { .. } => wgpu::BufferBinding {
-                buffer: &self.scene_buf,
+                buffer: self.scene_buf.get(),
                 offset: 0,
                 size: direct_bytes.and_then(std::num::NonZeroU64::new),
             },
@@ -810,7 +780,7 @@ impl GpuMosaicCompositor {
         match upload {
             MosaicUpload::StagedRgb(stack) => stack.buffer.as_entire_buffer_binding(),
             MosaicUpload::DirectRgb { .. } => wgpu::BufferBinding {
-                buffer: &self.scene_buf,
+                buffer: self.scene_buf.get(),
                 offset: 0,
                 size: direct_bytes.and_then(std::num::NonZeroU64::new),
             },
@@ -958,7 +928,7 @@ impl GpuMosaicCompositor {
                     let band_base = (b as u64) * aligned_band_stride;
                     for (s, p) in planes.iter().enumerate() {
                         self.queue.write_buffer(
-                            &self.scene_buf,
+                            self.scene_buf.get(),
                             band_base + (s * plane_bytes) as u64,
                             bytemuck::cast_slice(&p[..plane_stride]),
                         );
@@ -985,7 +955,7 @@ impl GpuMosaicCompositor {
                     self.queue
                         .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
                     let full_binding = wgpu::BufferBinding {
-                        buffer: &self.scene_buf,
+                        buffer: self.scene_buf.get(),
                         offset: 0,
                         size: std::num::NonZeroU64::new(total_scene_bytes as u64),
                     };
@@ -1015,7 +985,7 @@ impl GpuMosaicCompositor {
 
                 let bindings: Vec<wgpu::BufferBinding<'_>> = (0..band_planes.len())
                     .map(|b| wgpu::BufferBinding {
-                        buffer: &self.scene_buf,
+                        buffer: self.scene_buf.get(),
                         offset: (b as u64) * aligned_band_stride,
                         size: std::num::NonZeroU64::new(raw_band_bytes),
                     })
@@ -1041,7 +1011,7 @@ impl GpuMosaicCompositor {
         self.ensure_scene_cap(total_bytes)?;
         for (i, p) in planes.iter().enumerate() {
             self.queue.write_buffer(
-                &self.scene_buf,
+                self.scene_buf.get(),
                 (i * plane_bytes) as u64,
                 bytemuck::cast_slice(&p[..plane_stride]),
             );
@@ -1114,7 +1084,7 @@ impl GpuMosaicCompositor {
             let band_base = (c * band_bytes) as u64;
             for (s, p) in planes.iter().enumerate() {
                 self.queue.write_buffer(
-                    &self.scene_buf,
+                    self.scene_buf.get(),
                     band_base + (s * plane_bytes) as u64,
                     bytemuck::cast_slice(&p[..plane_stride]),
                 );
@@ -1200,7 +1170,11 @@ impl GpuMosaicCompositor {
         }
     }
 
-    fn make_bind_group(&self, scene_binding: wgpu::BufferBinding<'_>) -> wgpu::BindGroup {
+    fn make_bind_group(
+        &self,
+        scene_binding: wgpu::BufferBinding<'_>,
+        out_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cogzilla-mosaic-bg"),
             layout: &self.bind_group_layout,
@@ -1219,7 +1193,7 @@ impl GpuMosaicCompositor {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.out_buf.as_entire_binding(),
+                    resource: out_buf.as_entire_binding(),
                 },
             ],
         })
@@ -1242,9 +1216,10 @@ impl GpuMosaicCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-mosaic-bands-enc"),
             });
-        let mut staging = self.staging_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = out.get_mut();
         for (b, binding) in bindings.iter().enumerate() {
-            let bind_group = self.make_bind_group(binding.clone());
+            let bind_group = self.make_bind_group(binding.clone(), &pair.output);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("cogzilla-mosaic-band-pass"),
@@ -1255,16 +1230,16 @@ impl GpuMosaicCompositor {
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
             encoder.copy_buffer_to_buffer(
-                &self.out_buf,
+                &pair.output,
                 0,
-                &staging,
+                &pair.staging,
                 (b as u64) * band_bytes,
                 band_bytes,
             );
         }
         self.queue.submit(Some(encoder.finish()));
 
-        self.poller.readback_staging(&mut staging, total_bytes, |mapped| {
+        self.poller.readback_staging(&mut pair.staging, total_bytes, |mapped| {
             let all_f32: &[f32] = bytemuck::cast_slice(mapped);
             all_f32.chunks_exact(pixels).map(|c| c.to_vec()).collect()
         })
@@ -1279,7 +1254,9 @@ impl GpuMosaicCompositor {
         jpeg: &mut crate::GpuJpegEncoder,
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
-        let bind_group = self.make_bind_group(scene_binding);
+        let out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        let out_buf = &out.get().output;
+        let bind_group = self.make_bind_group(scene_binding, out_buf);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1296,12 +1273,13 @@ impl GpuMosaicCompositor {
         }
         let jpeg_ticket = jpeg.record_encode_rgba8_from_buffer(
             &mut encoder,
-            &self.out_buf,
+            out_buf,
             width,
             height,
             quality,
         )?;
         self.queue.submit(Some(encoder.finish()));
+        drop(out);
         jpeg.readback_jpeg(jpeg_ticket)
     }
 
@@ -1313,8 +1291,9 @@ impl GpuMosaicCompositor {
         wg_y: u32,
         out_bytes: usize,
     ) -> Result<Vec<u8>, GpuError> {
-        let bind_group = self.make_bind_group(scene_binding);
-        let mut staging = self.staging_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = out.get_mut();
+        let bind_group = self.make_bind_group(scene_binding, &pair.output);
 
         let mut encoder = self
             .device
@@ -1330,11 +1309,11 @@ impl GpuMosaicCompositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &staging, 0, out_bytes as u64);
+        encoder.copy_buffer_to_buffer(&pair.output, 0, &pair.staging, 0, out_bytes as u64);
         self.queue.submit(Some(encoder.finish()));
 
         self.poller
-            .readback_staging(&mut staging, out_bytes as u64, |mapped| mapped.to_vec())
+            .readback_staging(&mut pair.staging, out_bytes as u64, |mapped| mapped.to_vec())
     }
 }
 
@@ -2074,7 +2053,7 @@ mod tests {
         assert_eq!(p.num_bands, 1);
         assert_eq!(p.rescale_min, 0.0);
         assert_eq!(p.inv_range_255, 1.0);
-        assert_eq!(p.inv_range_254, 1.0);
+        assert_eq!(p._pad2, 0);
         assert_eq!(p._pad3, 0.0);
         assert_eq!(p.rescale_min_g, 0.0);
         assert_eq!(p.inv_range_255_g, 1.0);
@@ -2089,14 +2068,12 @@ mod tests {
         assert_eq!(p.num_bands, 1);
         assert_eq!(p.rescale_min, 10.0);
         assert!((p.inv_range_255 - 2.55).abs() < 1e-6);
-        assert!((p.inv_range_254 - 2.54).abs() < 1e-6);
     }
 
     #[test]
     fn mosaic_params_styled_zero_span_stays_finite() {
         let p = MosaicParams::styled(8, 8, 64, 2, GpuPixelSelection::First, 42.0, 42.0);
         assert!(p.inv_range_255.is_finite());
-        assert!(p.inv_range_254.is_finite());
     }
 
     #[test]

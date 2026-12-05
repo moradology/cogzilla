@@ -3,13 +3,10 @@
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuColorFormula, GpuInstr, GpuPixelOutput,
-    MultiBandSlabKey, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, MultiBandSlabKey, pack_rgb_lut,
 };
 use cogzilla_kernel::expr_vm::Op;
-use cogzilla_kernel::{
-    BandSource, ColorFormula, ExprProgram, ResampleMode, SpectralExpr,
-};
+use cogzilla_kernel::{BandSource, ExprProgram, ResampleMode, SpectralExpr};
 
 use super::*;
 
@@ -125,23 +122,6 @@ impl GpuBackend {
         res
     }
 
-    pub(super) fn translate_color_formula(cf: Option<&ColorFormula>) -> Option<GpuColorFormula> {
-        match cf {
-            None => Some(GpuColorFormula {
-                rgb_lut: None,
-                saturation: None,
-            }),
-            Some(formula) => {
-                let (lut_opt, saturation) = formula.as_lut_then_saturation()?;
-                let rgb_lut = lut_opt.map(|(r, g, b)| GpuColorFormula::pack_rgb_luts(r, g, b));
-                Some(GpuColorFormula {
-                    rgb_lut,
-                    saturation,
-                })
-            }
-        }
-    }
-
     /// Compile a built-in `SpectralExpr` (`Db`, `NormalizedDiff`, `Savi`, `Ratio`, `Diff`, `Evi`)
     /// directly into GPU VM bytecode via `SpectralExpr::to_ops()` (single source of truth).
     pub(crate) fn compile_spectral_to_gpu(expr: SpectralExpr) -> Option<Vec<GpuInstr>> {
@@ -163,9 +143,16 @@ impl GpuBackend {
         out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let gpu_mode = map_resample_on_widened(out.style.resample, &coords)?;
+        let eligible = GpuEligibility {
+            resample: Some((out.style.resample, &coords, true)),
+            bands: Some(srcs.len()),
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
+        if dst_w == 0 || dst_h == 0 {
             return None;
         }
         let out_kind = styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
@@ -177,7 +164,7 @@ impl GpuBackend {
             cache_key,
             srcs,
             PolicyGate {
-                op: gpu_mode.to_policy_op(),
+                op: GpuOp::Expr(gpu_mode),
                 dst_pixels: dst_w * dst_h,
                 coord_upload_bytes,
                 readback_bytes,
@@ -237,7 +224,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(expr.prog).ok()?;
+        let instrs = GpuEligibility::expr(expr.prog).ok()?;
         self.try_render_bbox_instrs(expr.cache_key, coords, expr.srcs, &instrs, out)
     }
 
@@ -265,7 +252,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog).ok()?;
+        let instrs = GpuEligibility::expr(prog).ok()?;
         self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
@@ -277,9 +264,16 @@ impl GpuBackend {
         instrs: &[GpuInstr],
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = map_resample_on_widened(resample, &coords)?;
+        let eligible = GpuEligibility {
+            resample: Some((resample, &coords, true)),
+            bands: Some(srcs.len()),
+            ..Default::default()
+        }
+        .check()
+        .ok()?;
+        let gpu_mode = eligible.mode?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
+        if dst_w == 0 || dst_h == 0 {
             return None;
         }
         let (active, _guard) = self.enter_in_flight();
@@ -287,7 +281,7 @@ impl GpuBackend {
             cache_key,
             srcs,
             PolicyGate {
-                op: gpu_mode.to_policy_op(),
+                op: GpuOp::Expr(gpu_mode),
                 dst_pixels: dst_w * dst_h,
                 coord_upload_bytes,
                 readback_bytes: dst_w * dst_h * 4,
@@ -318,13 +312,11 @@ impl GpuBackend {
         progs: &[ExprProgram; 3],
         unique_bands: &[u16],
     ) -> Option<(Vec<GpuInstr>, [u8; 3])> {
-        if unique_bands.is_empty() || unique_bands.len() > 8 {
-            return None;
-        }
+        GpuEligibility::bands(unique_bands.len()).ok()?;
         let mut packed = Vec::new();
         let mut lens = [0u8; 3];
         for (c, prog) in progs.iter().enumerate() {
-            let mut instrs = Self::compile_expr_to_gpu(prog).ok()?;
+            let mut instrs = GpuEligibility::expr(prog).ok()?;
             if instrs.len() > 255 {
                 return None;
             }

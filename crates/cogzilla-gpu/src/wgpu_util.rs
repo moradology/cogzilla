@@ -148,7 +148,7 @@ pub(crate) fn create_buffer_checked(
 }
 
 /// Build `(output, staging)` buffer descriptors for `words` 32-bit words.
-pub(crate) fn output_pair_descriptors<'a>(
+fn output_pair_descriptors<'a>(
     words: usize,
     labels: (&'a str, &'a str),
 ) -> (wgpu::BufferDescriptor<'a>, wgpu::BufferDescriptor<'a>) {
@@ -169,17 +169,101 @@ pub(crate) fn output_pair_descriptors<'a>(
     )
 }
 
-/// Create a matched `(output, staging)` buffer pair with separate checked allocations,
-/// returning both handles only after both allocations succeed.
-pub(crate) fn create_output_pair_checked(
-    device: &wgpu::Device,
-    words: usize,
-    labels: (&str, &str),
-) -> Result<(wgpu::Buffer, wgpu::Buffer), GpuError> {
-    let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
-    let out_buf = create_buffer_checked(device, &out_desc)?;
-    let staging_buf = create_buffer_checked(device, &staging_desc)?;
-    Ok((out_buf, staging_buf))
+/// Matched `(output, staging)` GPU buffer pair grown and shrunk atomically together.
+pub(crate) struct OutputPair {
+    pub(crate) output: wgpu::Buffer,
+    pub(crate) staging: wgpu::Buffer,
+}
+
+impl OutputPair {
+    /// Create an initial `(output, staging)` pair directly on `device` (startup allocation).
+    pub(crate) fn new_unchecked(
+        device: &wgpu::Device,
+        words: usize,
+        labels: (&str, &str),
+    ) -> Self {
+        let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
+        Self {
+            output: device.create_buffer(&out_desc),
+            staging: device.create_buffer(&staging_desc),
+        }
+    }
+
+    /// Create a matched `(output, staging)` buffer pair with separate checked allocations,
+    /// returning both handles only after both allocations succeed.
+    pub(crate) fn new_checked(
+        device: &wgpu::Device,
+        words: usize,
+        labels: (&str, &str),
+    ) -> Result<Self, GpuError> {
+        let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
+        let output = create_buffer_checked(device, &out_desc)?;
+        let staging = create_buffer_checked(device, &staging_desc)?;
+        Ok(Self { output, staging })
+    }
+}
+
+/// Capacity-tracked growable and idle-shrinkable GPU buffer (or paired buffers via [`OutputPair`]).
+///
+/// Allocates replacements before committing so failed growth propagates `Err` leaving the live
+/// allocation intact, and failed best-effort shrink preserves the oversized allocation until a
+/// subsequent idle shrink succeeds.
+pub(crate) struct ShrinkableBuffer<T> {
+    inner: T,
+    capacity: usize,
+}
+
+impl<T> ShrinkableBuffer<T> {
+    pub(crate) const fn new(inner: T, capacity: usize) -> Self {
+        Self { inner, capacity }
+    }
+
+    #[inline]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub(crate) const fn get(&self) -> &T {
+        &self.inner
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
+    /// Grow to `target` capacity if `target > self.capacity`, allocating before replacing.
+    pub(crate) fn grow_to(
+        &mut self,
+        target: usize,
+        alloc: impl FnOnce(usize) -> Result<T, GpuError>,
+    ) -> Result<(), GpuError> {
+        if target > self.capacity {
+            let fresh = alloc(target)?;
+            self.inner = fresh;
+            self.capacity = target;
+        }
+        Ok(())
+    }
+
+    /// Best-effort shrink to `retained` capacity if `self.capacity > retained`.
+    /// Returns `true` when the allocation was replaced.
+    pub(crate) fn shrink_to(
+        &mut self,
+        retained: usize,
+        alloc: impl FnOnce(usize) -> Result<T, GpuError>,
+    ) -> bool {
+        if self.capacity > retained
+            && let Ok(fresh) = alloc(retained)
+        {
+            self.inner = fresh;
+            self.capacity = retained;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Number of consecutive completions without oversized demand before reclaiming oversized
@@ -281,11 +365,11 @@ where
         },
     )?;
     let res = {
+        let _unmap = UnmapGuard(&buffer);
         let mut mapped = buffer.slice(..).get_mapped_range_mut();
         let dst: &mut [f32] = bytemuck::cast_slice_mut(&mut mapped);
         fill(dst)
     };
-    buffer.unmap();
     res?;
     Ok(buffer)
 }
@@ -899,5 +983,44 @@ mod tests {
         }
         ctx.check_healthy()
             .expect("repeated readbacks must not trigger any wgpu validation error");
+    }
+
+    #[test]
+    fn shrinkable_buffer_grow_and_shrink_invariants() {
+        let mut buf = ShrinkableBuffer::new("init", 64);
+
+        // No-op when target <= capacity (allocator must not be called).
+        buf.grow_to(64, |_| panic!("must not allocate when already at capacity"))
+            .unwrap();
+        assert_eq!((*buf.get(), buf.capacity()), ("init", 64));
+
+        // Failed grow leaves existing value and capacity intact.
+        let err = buf
+            .grow_to(256, |_| Err(GpuError::DeviceError("oom".into())))
+            .expect_err("failed grow must propagate error");
+        assert!(matches!(err, GpuError::DeviceError(_)));
+        assert_eq!((*buf.get(), buf.capacity()), ("init", 64));
+
+        // Successful grow commits value and capacity together.
+        buf.grow_to(256, |cap| {
+            assert_eq!(cap, 256);
+            Ok("grown")
+        })
+        .unwrap();
+        assert_eq!((*buf.get(), buf.capacity()), ("grown", 256));
+
+        // Failed shrink is best-effort and preserves oversized value + capacity.
+        assert!(!buf.shrink_to(64, |_| Err(GpuError::DeviceError("oom".into()))));
+        assert_eq!((*buf.get(), buf.capacity()), ("grown", 256));
+
+        // Successful shrink replaces value and resets capacity.
+        assert!(buf.shrink_to(64, |cap| {
+            assert_eq!(cap, 64);
+            Ok("shrunk")
+        }));
+        assert_eq!((*buf.get(), buf.capacity()), ("shrunk", 64));
+
+        // No-op shrink when already at or below retained cap.
+        assert!(!buf.shrink_to(64, |_| panic!("must not shrink when <= retained")));
     }
 }

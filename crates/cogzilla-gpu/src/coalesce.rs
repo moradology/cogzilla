@@ -24,8 +24,8 @@ use crate::jpeg::JpegDctPipeline;
 use crate::resample::GpuSlab;
 use crate::stats::StatsPipeline;
 use crate::wgpu_util::{
-    IdleShrinkTracker, MapWaitError, UnmapGuard, create_buffer_checked, safe_unmap,
-    with_error_scopes,
+    IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
+    safe_unmap, with_error_scopes,
 };
 use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
@@ -98,7 +98,7 @@ struct ExprParams {
     _pad1: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
     saturation: f32,
     rgb_min: [f32; 4],
     rgb_inv_255: [f32; 4],
@@ -138,7 +138,7 @@ impl ExprParams {
             _pad1: 0,
             rescale_min: 0.0,
             inv_range_255: 1.0,
-            inv_range_254: 1.0,
+            _pad0: 0,
             saturation: 1.0,
             rgb_min: [0.0; 4],
             rgb_inv_255: [1.0; 4],
@@ -169,7 +169,7 @@ struct SpeckleParams {
     looks: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    inv_range_254: f32,
+    _pad0: u32,
 }
 
 #[repr(C)]
@@ -1432,19 +1432,13 @@ struct JobSlot {
     instr_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
     dummy_ro_buf: wgpu::Buffer,
-    aux_buf: wgpu::Buffer,
-    aux_words_cap: usize,
-    u_buf: wgpu::Buffer,
-    u_cap: usize,
-    v_buf: wgpu::Buffer,
-    v_cap: usize,
+    aux_buf: ShrinkableBuffer<wgpu::Buffer>,
+    u_buf: ShrinkableBuffer<wgpu::Buffer>,
+    v_buf: ShrinkableBuffer<wgpu::Buffer>,
     pan_params_buf: wgpu::Buffer,
-    pan_u_buf: wgpu::Buffer,
-    pan_u_cap: usize,
-    pan_v_buf: wgpu::Buffer,
-    pan_v_cap: usize,
-    out_buf: wgpu::Buffer,
-    out_words_cap: usize,
+    pan_u_buf: ShrinkableBuffer<wgpu::Buffer>,
+    pan_v_buf: ShrinkableBuffer<wgpu::Buffer>,
+    out_buf: ShrinkableBuffer<wgpu::Buffer>,
     scratch_slab_buf: Option<wgpu::Buffer>,
     scratch_slab_words_cap: usize,
     jpeg_params_buf: wgpu::Buffer,
@@ -1542,19 +1536,13 @@ impl JobSlot {
                 instr_buf,
                 lut_buf,
                 dummy_ro_buf,
-                aux_buf,
-                aux_words_cap: 4,
-                u_buf,
-                u_cap: init_coord,
-                v_buf,
-                v_cap: init_coord,
+                aux_buf: ShrinkableBuffer::new(aux_buf, 4),
+                u_buf: ShrinkableBuffer::new(u_buf, init_coord),
+                v_buf: ShrinkableBuffer::new(v_buf, init_coord),
                 pan_params_buf,
-                pan_u_buf,
-                pan_u_cap: init_coord,
-                pan_v_buf,
-                pan_v_cap: init_coord,
-                out_buf,
-                out_words_cap: init_words,
+                pan_u_buf: ShrinkableBuffer::new(pan_u_buf, init_coord),
+                pan_v_buf: ShrinkableBuffer::new(pan_v_buf, init_coord),
+                out_buf: ShrinkableBuffer::new(out_buf, init_words),
                 scratch_slab_buf: None,
                 scratch_slab_words_cap: 0,
                 jpeg_params_buf,
@@ -1608,20 +1596,17 @@ impl JobSlot {
             self.used_oversized_this_frame = true;
         }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if u_len > self.u_cap {
+        if u_len > self.u_buf.capacity() {
             let next_cap = u_len.next_power_of_two().min(max_words.max(u_len));
-            self.u_buf = Self::alloc_coord(device, next_cap)?;
-            self.u_cap = next_cap;
+            self.u_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
         }
-        if v_len > self.v_cap {
+        if v_len > self.v_buf.capacity() {
             let next_cap = v_len.next_power_of_two().min(max_words.max(v_len));
-            self.v_buf = Self::alloc_coord(device, next_cap)?;
-            self.v_cap = next_cap;
+            self.v_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
         }
-        if out_words > self.out_words_cap {
+        if out_words > self.out_buf.capacity() {
             let next_cap = out_words.next_power_of_two().min(max_words.max(out_words));
-            self.out_buf = Self::alloc_out(device, next_cap)?;
-            self.out_words_cap = next_cap;
+            self.out_buf.grow_to(next_cap, |cap| Self::alloc_out(device, cap))?;
         }
         Ok(())
     }
@@ -1636,15 +1621,13 @@ impl JobSlot {
             self.used_oversized_this_frame = true;
         }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if pan_u_len > self.pan_u_cap {
+        if pan_u_len > self.pan_u_buf.capacity() {
             let next_cap = pan_u_len.next_power_of_two().min(max_words.max(pan_u_len));
-            self.pan_u_buf = Self::alloc_coord(device, next_cap)?;
-            self.pan_u_cap = next_cap;
+            self.pan_u_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
         }
-        if pan_v_len > self.pan_v_cap {
+        if pan_v_len > self.pan_v_buf.capacity() {
             let next_cap = pan_v_len.next_power_of_two().min(max_words.max(pan_v_len));
-            self.pan_v_buf = Self::alloc_coord(device, next_cap)?;
-            self.pan_v_cap = next_cap;
+            self.pan_v_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
         }
         Ok(())
     }
@@ -1681,14 +1664,14 @@ impl JobSlot {
     }
 
     fn is_oversized(&self) -> bool {
-        self.out_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
+        self.out_buf.capacity() > MAX_RETAINED_SLOT_OUT_WORDS
             || self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS
-            || self.u_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            || self.v_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            || self.pan_u_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            || self.pan_v_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.u_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.v_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.pan_u_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.pan_v_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
             || self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
-            || self.aux_words_cap > MAX_RETAINED_SLOT_AUX_WORDS
+            || self.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS
     }
 
     /// Release oversized transient buffers (e.g. `2048x2048` crop outputs and TPI scratch) back to
@@ -1700,57 +1683,36 @@ impl JobSlot {
         if !self.shrink_tracker.record_completion(is_oversized, used_oversized) {
             return;
         }
-        if self.out_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
-            && let Ok(buf) = Self::alloc_out(device, MAX_RETAINED_SLOT_OUT_WORDS)
-        {
-            self.out_buf = buf;
-            self.out_words_cap = MAX_RETAINED_SLOT_OUT_WORDS;
-        }
+        self.out_buf
+            .shrink_to(MAX_RETAINED_SLOT_OUT_WORDS, |cap| Self::alloc_out(device, cap));
         if self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS {
             self.jpeg_out_buf = None;
             self.jpeg_out_cap_words = 0;
         }
-        if self.u_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
-        {
-            self.u_buf = buf;
-            self.u_cap = MAX_RETAINED_SLOT_COORD_WORDS;
-        }
-        if self.v_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
-        {
-            self.v_buf = buf;
-            self.v_cap = MAX_RETAINED_SLOT_COORD_WORDS;
-        }
-        if self.pan_u_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
-        {
-            self.pan_u_buf = buf;
-            self.pan_u_cap = MAX_RETAINED_SLOT_COORD_WORDS;
-        }
-        if self.pan_v_cap > MAX_RETAINED_SLOT_COORD_WORDS
-            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
-        {
-            self.pan_v_buf = buf;
-            self.pan_v_cap = MAX_RETAINED_SLOT_COORD_WORDS;
-        }
+        self.u_buf
+            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
+        self.v_buf
+            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
+        self.pan_u_buf
+            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
+        self.pan_v_buf
+            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
         if self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS {
             self.scratch_slab_buf = None;
             self.scratch_slab_words_cap = 0;
         }
-        if self.aux_words_cap > MAX_RETAINED_SLOT_AUX_WORDS
-            && let Ok(buf) = create_buffer_checked(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-coal-aux"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                },
-            )
-        {
-            self.aux_buf = buf;
-            self.aux_words_cap = 4;
+        if self.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS {
+            self.aux_buf.shrink_to(4, |_| {
+                create_buffer_checked(
+                    device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("cogzilla-coal-aux"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    },
+                )
+            });
         }
     }
 
@@ -1787,18 +1749,19 @@ impl JobSlot {
             self.used_oversized_this_frame = true;
         }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if words > self.aux_words_cap {
+        if words > self.aux_buf.capacity() {
             let next_cap = words.next_power_of_two().min(max_words.max(words));
-            self.aux_buf = create_buffer_checked(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-coal-aux"),
-                    size: (next_cap.max(1) * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                },
-            )?;
-            self.aux_words_cap = next_cap;
+            self.aux_buf.grow_to(next_cap, |cap| {
+                create_buffer_checked(
+                    device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("cogzilla-coal-aux"),
+                        size: (cap.max(1) * std::mem::size_of::<u32>()) as u64,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    },
+                )
+            })?;
         }
         Ok(())
     }
@@ -1983,14 +1946,29 @@ struct InFlightBatch {
 }
 
 struct Staging {
-    buf: wgpu::Buffer,
-    words_cap: usize,
+    buf: ShrinkableBuffer<wgpu::Buffer>,
 }
 
 impl Staging {
+    fn new(buf: wgpu::Buffer, words_cap: usize) -> Self {
+        Self {
+            buf: ShrinkableBuffer::new(buf, words_cap),
+        }
+    }
+
+    #[inline]
+    fn buffer(&self) -> &wgpu::Buffer {
+        self.buf.get()
+    }
+
+    #[inline]
+    fn words_cap(&self) -> usize {
+        self.buf.capacity()
+    }
+
     #[inline]
     fn bytes(&self) -> u64 {
-        (self.words_cap * std::mem::size_of::<u32>()) as u64
+        (self.buf.capacity() * std::mem::size_of::<u32>()) as u64
     }
 }
 
@@ -2026,10 +2004,7 @@ impl RingFrame {
         let init_cap = 512 * 512 * 4;
         let staging = match WorkerState::alloc_staging(device, init_cap) {
             Ok(buf) => {
-                let s = Staging {
-                    buf,
-                    words_cap: init_cap,
-                };
+                let s = Staging::new(buf, init_cap);
                 telemetry.record_staging_event(StagingEvent::Allocate);
                 telemetry.update_staging_bytes(0, s.bytes());
                 Some(s)
@@ -2474,8 +2449,8 @@ impl WorkerGpu {
 
     #[inline]
     fn upload_coords(&self, slot: &JobSlot, u_slice: &[u8], v_slice: &[u8]) {
-        self.queue.write_buffer(&slot.u_buf, 0, u_slice);
-        self.queue.write_buffer(&slot.v_buf, 0, v_slice);
+        self.queue.write_buffer(slot.u_buf.get(), 0, u_slice);
+        self.queue.write_buffer(slot.v_buf.get(), 0, v_slice);
     }
 
     #[inline]
@@ -2513,7 +2488,7 @@ impl WorkerGpu {
             &self.device,
             label,
             &self.bgl,
-            [params, slab, &slot.u_buf, &slot.v_buf, &slot.lut_buf, out],
+            [params, slab, slot.u_buf.get(), slot.v_buf.get(), &slot.lut_buf, out],
         )
     }
 
@@ -2533,8 +2508,8 @@ impl WorkerGpu {
             [
                 &slot.tr_params_buf,
                 slab,
-                &slot.u_buf,
-                &slot.v_buf,
+                slot.u_buf.get(),
+                slot.v_buf.get(),
                 &slot.lut_buf,
                 out,
                 aux,
@@ -2557,8 +2532,8 @@ impl WorkerGpu {
             [
                 &slot.expr_params_buf,
                 slab,
-                &slot.u_buf,
-                &slot.v_buf,
+                slot.u_buf.get(),
+                slot.v_buf.get(),
                 &slot.instr_buf,
                 &slot.lut_buf,
                 out,
@@ -2694,7 +2669,7 @@ impl WorkerGpu {
             &slot.cm_params_buf,
             &slab.buffer,
             slot,
-            &slot.out_buf,
+            slot.out_buf.get(),
         );
         let (pipe_kind, wg_x) = match out {
             PreparedOutput::Rgba8 { .. } => (PipeKind::CmRgba8, (dst_w as u32).div_ceil(16)),
@@ -2972,7 +2947,7 @@ impl WorkerGpu {
                 "cogzilla-coal-tpi-horiz-bg",
                 slab_buf_ref,
                 slot,
-                &slot.aux_buf,
+                slot.aux_buf.get(),
                 &slot.dummy_ro_buf,
             );
             pre_passes.push((
@@ -2985,7 +2960,7 @@ impl WorkerGpu {
         }
 
         let aux_ref = if tpi_window_r.is_some() {
-            &slot.aux_buf
+            slot.aux_buf.get()
         } else {
             &slot.dummy_ro_buf
         };
@@ -2993,7 +2968,7 @@ impl WorkerGpu {
             "cogzilla-coal-tr-bg",
             slab_buf_ref,
             slot,
-            &slot.out_buf,
+            slot.out_buf.get(),
             aux_ref,
         );
 
@@ -3039,13 +3014,11 @@ impl WorkerGpu {
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 1);
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out.staging_words())?;
 
-        let (inv_range_255, inv_range_254) =
-            crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         let params = ExprParams {
             num_instrs: instrs.len() as u32,
             rescale_min,
             inv_range_255,
-            inv_range_254,
             ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
         self.queue
@@ -3058,7 +3031,7 @@ impl WorkerGpu {
         }
         self.upload_coords(slot, u_slice, v_slice);
 
-        let bind_group = self.bind_group_expr("coal-expr-bg", &slab.buffer, slot, &slot.out_buf);
+        let bind_group = self.bind_group_expr("coal-expr-bg", &slab.buffer, slot, slot.out_buf.get());
         let (wg_x, pipe_kind) = match out {
             PreparedOutput::Rgba8 { .. } => ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8),
             PreparedOutput::IndexedU8 { words_per_row, .. } => {
@@ -3180,7 +3153,7 @@ impl WorkerGpu {
             if is_sar { "coal-sar-rgb-bg" } else { "coal-rgb-bg" },
             &slab.buffer,
             slot,
-            &slot.out_buf,
+            slot.out_buf.get(),
         );
         let pipe_kind = if is_sar {
             PipeKind::SarRgbFormula
@@ -3247,7 +3220,7 @@ impl WorkerGpu {
         self.upload_coords(slot, u_slice, v_slice);
 
         let bind_group =
-            self.bind_group_expr("coal-expr-rgb-bg", &slab.buffer, slot, &slot.out_buf);
+            self.bind_group_expr("coal-expr-rgb-bg", &slab.buffer, slot, slot.out_buf.get());
         Ok(PreparedDispatch::single(
             slot_idx,
             out,
@@ -3284,7 +3257,7 @@ impl WorkerGpu {
         self.upload_coords(slot, u_slice, v_slice);
 
         let bind_group =
-            self.bind_group_expr("coal-mb-f32-bg", &slab.buffer, slot, &slot.out_buf);
+            self.bind_group_expr("coal-mb-f32-bg", &slab.buffer, slot, slot.out_buf.get());
         Ok(PreparedDispatch::single(
             slot_idx,
             out,
@@ -3335,7 +3308,7 @@ impl WorkerGpu {
         self.upload_coords(slot, u_slice, v_slice);
 
         let bind_group =
-            self.bind_group_expr("coal-expr-rgb-f32-bg", &slab.buffer, slot, &slot.out_buf);
+            self.bind_group_expr("coal-expr-rgb-f32-bg", &slab.buffer, slot, slot.out_buf.get());
         Ok(PreparedDispatch::single(
             slot_idx,
             out,
@@ -3406,8 +3379,8 @@ impl WorkerGpu {
         let out = PreparedOutput::pixels(output, dst_w, dst_h, out_channels);
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out.staging_words())?;
 
-        let (inv_range_255, inv_range_254) =
-            crate::wgpu_util::safe_inv_ranges(rescale_min[0], rescale_max[0]);
+        let inv_range_255 =
+            255.0 / crate::wgpu_util::safe_range(rescale_min[0], rescale_max[0]);
         let speckle_to_db = u32::from(matches!(post, GpuSpecklePost::None) && alg.to_db());
         let sp_params = SpeckleParams {
             src_w: slab.width,
@@ -3425,7 +3398,7 @@ impl WorkerGpu {
             looks: alg.looks(),
             rescale_min: rescale_min[0],
             inv_range_255,
-            inv_range_254,
+            _pad0: 0,
         };
         self.queue.write_buffer(
             &slot.speckle_params_buf,
@@ -3444,7 +3417,7 @@ impl WorkerGpu {
                 &slot.speckle_params_buf,
                 &slab.buffer,
                 slot,
-                &slot.out_buf,
+                slot.out_buf.get(),
             );
             let (pipe_kind, wg_z) = match output {
                 CoalescedOutput::Rgba8 => (PipeKind::SpeckleRgba8, 1),
@@ -3511,7 +3484,6 @@ impl WorkerGpu {
             formula_flags: flags,
             rescale_min: rescale_min[0],
             inv_range_255,
-            inv_range_254,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
@@ -3529,7 +3501,7 @@ impl WorkerGpu {
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
 
         let bind_group =
-            self.bind_group_expr("coal-speckle-post-bg", scratch_buf, slot, &slot.out_buf);
+            self.bind_group_expr("coal-speckle-post-bg", scratch_buf, slot, slot.out_buf.get());
         let wg_w = (dst_w as u32).div_ceil(16);
         let (wg_x, pipe_kind) = match (&post, &out) {
             (GpuSpecklePost::SarRgb, PreparedOutput::RawF32 { .. }) => (wg_w, PipeKind::SarRgbF32),
@@ -3640,11 +3612,11 @@ impl WorkerGpu {
         self.upload_coords(slot, ms_u_slice, ms_v_slice);
         self.queue
             .write_buffer(&slot.pan_params_buf, 0, bytemuck::bytes_of(&pp));
-        self.queue.write_buffer(&slot.pan_u_buf, 0, pan_u_slice);
-        self.queue.write_buffer(&slot.pan_v_buf, 0, pan_v_slice);
+        self.queue.write_buffer(slot.pan_u_buf.get(), 0, pan_u_slice);
+        self.queue.write_buffer(slot.pan_v_buf.get(), 0, pan_v_slice);
 
         let bind_group =
-            self.bind_group_expr("coal-pansharpen-ms-bg", &ms_slab.buffer, slot, &slot.out_buf);
+            self.bind_group_expr("coal-pansharpen-ms-bg", &ms_slab.buffer, slot, slot.out_buf.get());
         let pan_bind_group = crate::wgpu_util::create_bind_group_buffers(
             &self.device,
             "coal-pansharpen-pan-bg",
@@ -3652,8 +3624,8 @@ impl WorkerGpu {
             [
                 &slot.pan_params_buf,
                 &pan_slab.buffer,
-                &slot.pan_u_buf,
-                &slot.pan_v_buf,
+                slot.pan_u_buf.get(),
+                slot.pan_v_buf.get(),
             ],
         );
         let pipe_kind = if output == CoalescedOutput::RawF32 {
@@ -3710,7 +3682,7 @@ impl WorkerGpu {
             &self.jpeg_pipeline.bgl,
             [
                 &slot.jpeg_params_buf,
-                &slot.out_buf,
+                slot.out_buf.get(),
                 &slot.jpeg_inv_q_buf,
                 jpeg_out_buf,
             ],
@@ -3764,7 +3736,7 @@ impl WorkerGpu {
             &self.stats_pipeline.bgl,
             [
                 &sb.params_buf,
-                &slot.out_buf,
+                slot.out_buf.get(),
                 &sb.partials_buf,
                 &sb.resolved_buf,
                 &sb.hist_buf,
@@ -3905,7 +3877,7 @@ impl WorkerGpu {
                 | PreparedOutput::RawF32 { .. } => {
                     let bytes = job.output.staging_bytes() as u64;
                     encoder.copy_buffer_to_buffer(
-                        &slots[job.slot_idx].out_buf,
+                        slots[job.slot_idx].out_buf.get(),
                         0,
                         staging_buf,
                         job.staging_byte_off,
@@ -4074,7 +4046,7 @@ impl WorkerState {
             return false;
         };
         let staging = match staging_opt.take() {
-            Some(s) if total_staging_words <= s.words_cap => s,
+            Some(s) if total_staging_words <= s.words_cap() => s,
             old => {
                 let max_words = (gpu.device.limits().max_buffer_size / 4) as usize;
                 let next_cap = total_staging_words
@@ -4087,15 +4059,26 @@ impl WorkerState {
                 } else {
                     StagingEvent::Grow
                 };
-                match Self::alloc_staging(&gpu.device, next_cap) {
-                    Ok(buf) => {
-                        let s = Staging { buf, words_cap: next_cap };
+                let grown = match old {
+                    Some(mut s) => match s
+                        .buf
+                        .grow_to(next_cap, |cap| Self::alloc_staging(&gpu.device, cap))
+                    {
+                        Ok(()) => Ok(s),
+                        Err(e) => Err((e, Some(s))),
+                    },
+                    None => Self::alloc_staging(&gpu.device, next_cap)
+                        .map(|buf| Staging::new(buf, next_cap))
+                        .map_err(|e| (e, None)),
+                };
+                match grown {
+                    Ok(s) => {
                         self.telemetry.record_staging_event(event);
                         self.telemetry.update_staging_bytes(old_bytes, s.bytes());
                         s
                     }
-                    Err(e) => {
-                        *staging_opt = old;
+                    Err((e, prev)) => {
+                        *staging_opt = prev;
                         self.telemetry.record_staging_event(StagingEvent::AllocationFailed);
                         let msg = e.to_string();
                         for job in prepared {
@@ -4117,7 +4100,7 @@ impl WorkerState {
         }
 
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
-        let cmd = gpu.encode_batch(&frame.slots, &staging.buf, &prepared);
+        let cmd = gpu.encode_batch(&frame.slots, staging.buffer(), &prepared);
         let _sub_idx = gpu.queue.submit(Some(cmd));
         self.telemetry
             .batch_size
@@ -4125,7 +4108,7 @@ impl WorkerState {
         self.telemetry.ring_in_flight.fetch_add(1, Ordering::Relaxed);
 
         let total_bytes = (total_staging_words * 4) as u64;
-        let slice = staging.buf.slice(..total_bytes);
+        let slice = staging.buffer().slice(..total_bytes);
         let (tx, map_rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
@@ -4206,7 +4189,7 @@ impl WorkerState {
                 // into this ring frame allocates a fresh buffer instead of colliding with a
                 // still-mapped or pending-map buffer. `frame.state` remains `Free(None)`.
                 let old_bytes = staging.bytes();
-                safe_unmap(device, &staging.buf);
+                safe_unmap(device, staging.buffer());
                 drop(staging);
                 telemetry.record_staging_event(StagingEvent::Discard);
                 telemetry.update_staging_bytes(old_bytes, 0);
@@ -4231,8 +4214,8 @@ impl WorkerState {
                     duration_to_us(batch.map_started_at.elapsed()),
                 );
                 {
-                    let _unmap = UnmapGuard(&staging.buf);
-                    let slice = staging.buf.slice(..batch.total_bytes);
+                    let _unmap = UnmapGuard(staging.buffer());
+                    let slice = staging.buffer().slice(..batch.total_bytes);
                     let mapped = slice.get_mapped_range();
                     // Reply as each job is copied out, so a tile's encode starts while the rest
                     // of the batch is still being copied.
@@ -4241,12 +4224,12 @@ impl WorkerState {
                         let len = job.output.staging_bytes();
                         (job.reply)(Ok(job.output.extract_bytes(&mapped[start..start + len])));
                     }
-                    // `mapped` drops before `_unmap` unmaps `staging.buf`.
+                    // `mapped` drops before `_unmap` unmaps `staging.buffer()`.
                 }
                 let used_oversized_staging =
                     batch.total_bytes > (MAX_RETAINED_STAGING_WORDS as u64) * 4;
                 if frame.staging_shrink.record_completion(
-                    staging.words_cap > MAX_RETAINED_STAGING_WORDS,
+                    staging.words_cap() > MAX_RETAINED_STAGING_WORDS,
                     used_oversized_staging,
                 ) {
                     let old_bytes = staging.bytes();
@@ -5770,18 +5753,18 @@ mod tests {
         slot.ensure_aux_caps(&ctx.device, MAX_RETAINED_SLOT_AUX_WORDS + 1024)
             .expect("ensure_aux_caps grow");
         assert!(slot.is_oversized());
-        assert!(slot.aux_words_cap > MAX_RETAINED_SLOT_AUX_WORDS);
+        assert!(slot.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS);
 
         // First completion used the oversized aux buffer -> counter resets to 0.
         slot.maybe_shrink_oversized(&ctx.device);
-        assert!(slot.aux_words_cap > MAX_RETAINED_SLOT_AUX_WORDS);
+        assert!(slot.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS);
 
         for _ in 0..(IDLE_SHRINK_COMPLETIONS - 1) {
             slot.maybe_shrink_oversized(&ctx.device);
-            assert!(slot.aux_words_cap > MAX_RETAINED_SLOT_AUX_WORDS);
+            assert!(slot.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS);
         }
         slot.maybe_shrink_oversized(&ctx.device);
-        assert_eq!(slot.aux_words_cap, 4);
+        assert_eq!(slot.aux_buf.capacity(), 4);
         assert!(!slot.is_oversized());
     }
 

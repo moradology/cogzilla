@@ -287,12 +287,12 @@ macro_rules! private_layout_tests {
             layout_expr_params: ExprParams {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, num_instrs,
                 resample_mode, formula_flags, coord_mode, _pad1, rescale_min, inv_range_255,
-                inv_range_254, saturation, rgb_min, rgb_inv_255, rgb_nodata_fill,
+                _pad0, saturation, rgb_min, rgb_inv_255, rgb_nodata_fill,
                 scale_x, scale_y, _pad2, _pad3,
             } => EXPR_WGSL(0, 0);
             layout_speckle_params: SpeckleParams {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, resample_mode,
-                alg_mode, radius, coord_mode, to_db, looks, rescale_min, inv_range_255, inv_range_254,
+                alg_mode, radius, coord_mode, to_db, looks, rescale_min, inv_range_255, _pad0,
             } => SPECKLE_WGSL(0, 0);
             layout_pan_params: PanParams {
                 pan_src_w, pan_src_h, pan_src_stride, dst_w, dst_h, pan_resample_mode,
@@ -348,7 +348,7 @@ macro_rules! private_layout_tests {
         $crate::layout_reflection_tests::layout_tests! {
             layout_mosaic_params: MosaicParams {
                 width, height, plane_stride, num_scenes, method, band_stride, quantile, num_bands,
-                rescale_min, inv_range_255, inv_range_254, _pad3, rescale_min_g, inv_range_255_g,
+                rescale_min, inv_range_255, _pad2, _pad3, rescale_min_g, inv_range_255_g,
                 rescale_min_b, inv_range_255_b,
             } => MOSAIC_WGSL(0, 0);
         }
