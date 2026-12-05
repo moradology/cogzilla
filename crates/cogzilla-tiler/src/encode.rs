@@ -143,7 +143,7 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
     }
 }
 
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
@@ -157,7 +157,7 @@ pub(crate) fn encode_mosaic_rgba_output(
 
 /// Encode a mosaic's RGBA buffer for `format` (including `Auto`), applying terrain `nodata_height`
 /// fill before resolving effective output alpha via [`encode_auto_image`].
-#[cfg(any(feature = "mosaic", test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, feature = "mosaic"))]
 pub(crate) fn encode_mosaic_rgba_format(
     style: &RenderStyle,
     w: usize,

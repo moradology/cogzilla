@@ -118,14 +118,26 @@ struct RpcBuilder {
 }
 
 impl RpcBuilder {
+    /// `rpb`: the key comes from a `.RPB` file. Each format keeps its own spellings, as GDAL
+    /// does: `.RPB` has no `SAMPLE_*` / `LON_*` names, and GDAL metadata has no camelCase ones.
     fn apply(
         &mut self,
         key: &str,
         raw_val: &str,
+        rpb: bool,
         parse_scalar: fn(&str) -> Option<f64>,
         parse_list: fn(&str) -> Option<[f64; 20]>,
     ) {
-        match key.to_ascii_uppercase().as_str() {
+        let key = key.to_ascii_uppercase();
+        let other_format = if rpb {
+            key.starts_with("SAMPLE_") || key.starts_with("LON_")
+        } else {
+            !key.contains('_')
+        };
+        if other_format {
+            return;
+        }
+        match key.as_str() {
             "ERR_BIAS" | "ERRBIAS" => {
                 if let Some(v) = parse_scalar(raw_val) {
                     self.err_bias = v;
@@ -202,7 +214,7 @@ pub fn parse_rpc_gdal_metadata_items(
         if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA") {
             pixel_is_area = parse_bool_flag(v_trim);
         } else {
-            b.apply(name, v_trim, |s| s.parse::<f64>().ok(), parse_coeff_20);
+            b.apply(name, v_trim, false, |s| s.parse::<f64>().ok(), parse_coeff_20);
         }
     }
     b.finish(pixel_is_area, false)
@@ -245,6 +257,7 @@ pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
             b.apply(
                 key,
                 raw_val,
+                true,
                 |s| {
                     s.trim()
                         .trim_matches(|c| c == '"' || c == '\'' || c == ';')
@@ -368,6 +381,23 @@ END;
 "#;
         let parsed = parse_rpc_rpb(rpb_b).expect("valid RPC00B RPB");
         assert_eq!(parsed, sample_rpc00b());
+        // GDAL-metadata-only spellings are not RPB keys, as in GDAL.
+        let with_gdal_key = rpb_b.replace("END_GROUP", "LON_OFF = 5.0;\nEND_GROUP");
+        assert_eq!(parse_rpc_rpb(&with_gdal_key), Some(sample_rpc00b()));
+        // ...and RPB camelCase spellings are not GDAL metadata keys.
+        let want = sample_rpc00b();
+        let coef = |c: &[f64; 20]| c.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
+        let (ln, ld) = (coef(&want.line_num_coeff), coef(&want.line_den_coeff));
+        let (sn, sd) = (coef(&want.samp_num_coeff), coef(&want.samp_den_coeff));
+        let items = [
+            ("ERR_BIAS", "1.2"), ("ERR_RAND", "0.4"), ("LINE_OFF", "500"), ("SAMP_OFF", "500"),
+            ("LAT_OFF", "37.75"), ("LONG_OFF", "-122.25"), ("HEIGHT_OFF", "100"),
+            ("LINE_SCALE", "500"), ("SAMP_SCALE", "500"), ("LAT_SCALE", "0.05"),
+            ("LONG_SCALE", "0.05"), ("HEIGHT_SCALE", "500"), ("LINE_NUM_COEFF", &ln),
+            ("LINE_DEN_COEFF", &ld), ("SAMP_NUM_COEFF", &sn), ("SAMP_DEN_COEFF", &sd),
+            ("longOffset", "5"),
+        ];
+        assert_eq!(parse_rpc_gdal_metadata_items(&items, false), Some(want));
 
         // RPC00A puts PLH at index 7, L^2 at 8, L^2P at 12, LP^2 at 14, L^2H at 13, LH^2 at 17, P^2H at 16, PH^2 at 18
         let rpb_a = r#"

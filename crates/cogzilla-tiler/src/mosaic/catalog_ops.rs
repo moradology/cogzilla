@@ -348,11 +348,8 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
     opts: GeoparquetOptions,
 ) -> Result<Arc<GeoparquetCatalog<S>>, TilerError> {
     let key = geoparquet_cache_key(url, &opts);
-    if let Some((cached, validator)) = cache.get_with_validator(&key) {
-        if validator.is_some_and(|v| v.is_fresh(url)) {
-            return Ok(cached);
-        }
-        cache.remove(&key);
+    if let Some(cached) = cache.get_fresh(&key, url) {
+        return Ok(cached);
     }
     open_and_cache_geoparquet_catalog(cache, store, url, opts)
         .await

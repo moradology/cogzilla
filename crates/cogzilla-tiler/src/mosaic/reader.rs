@@ -194,7 +194,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let n = w * h;
 
         if hrefs.len() == 1 {
-            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0]).await?;
+            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0])
+                .await
+                .map_err(|e| open_error(&hrefs[0], e))?;
             let info = reader.info();
             let st = info.sample_type;
             let rule = DtypeRule::of(st);
@@ -256,15 +258,19 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let ctx = Arc::clone(ctx);
             let opts = single_opts.clone();
             async move {
-                let reader = CogReader::open(ctx, uri).await?;
+                let reader = CogReader::open(ctx, uri).await.map_err(|e| open_error(uri, e))?;
                 let info = reader.info();
                 let st = info.sample_type;
                 let source_nodata = info.nodata;
-                let buf = reader.read(geobox, &opts).await?;
-                Ok::<_, TilerError>((buf, st, source_nodata))
+                // Out of bounds is held back, so a sibling's failed open (an error) wins over it.
+                match reader.read(geobox, &opts).await {
+                    Ok(buf) => Ok::<_, TilerError>(Ok((buf, st, source_nodata))),
+                    Err(e @ TilerError::NotFound(_)) => Ok(Err(e)),
+                    Err(e) => Err(e),
+                }
             }
         });
-        let bufs = try_join_all(futs).await?;
+        let bufs = try_join_all(futs).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         let nb = bufs.len();
         let st = bufs
             .first()
@@ -428,6 +434,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             None
         };
+        let tolerate = self.query.tolerate_asset_failure;
+        let mut tracker = SceneErrorTracker::default();
         let mut batch_size = if method == Selection::First {
             1usize
         } else {
@@ -447,18 +455,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let ctx = Arc::clone(&self.ctx);
                     let opts = scene_read_opts.clone();
                     async move {
-                        let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
-                        match res {
-                            Ok(v) => Ok(Some(v)),
-                            Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => Ok(None),
-                            Err(e) => Err(e),
+                        // Fail the batch early only on errors the tracker would return anyway.
+                        match Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await {
+                            Err(e)
+                                if !matches!(e, TilerError::NotFound(_))
+                                    && !(tolerate && is_skippable_scene_error(&e)) =>
+                            {
+                                Err(e)
+                            }
+                            res => Ok(res),
                         }
                     }
                 });
                 let batch_results = TilerContext::<S>::scope_bulk_export(try_join_all(futs)).await?;
 
                 let mut done = false;
-                for item in batch_results.into_iter().flatten() {
+                for (hrefs, res) in slice.iter().zip(batch_results) {
+                    let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
+                        continue;
+                    };
                     let (flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
                     let mut nb = raw_nb;
                     scenes_evaluated += 1;
@@ -603,6 +618,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             if scene_hrefs.is_empty() {
                 break;
             }
+        }
+
+        if !tracker.any_ok()
+            && let Some(err) = tracker.last_err.take()
+        {
+            return Err(err);
         }
 
         let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
@@ -903,12 +924,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut out = Vec::new();
         let mut last_asset_err: Option<TilerError> = None;
         let tolerate = self.query.tolerate_asset_failure;
-        let map_asset_err = |href: &str, err: TilerError| -> TilerError {
-            match err {
-                TilerError::Io(io) => crate::error::asset_fetch_error(href, io),
-                other => other,
-            }
-        };
 
         for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
             let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
@@ -921,10 +936,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 let reader = match CogReader::open(Arc::clone(&self.ctx), &hrefs[0]).await {
                     Ok(r) => r,
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                        last_asset_err = Some(map_asset_err(&hrefs[0], e));
+                        last_asset_err = Some(open_error(&hrefs[0], e));
                         continue;
                     }
-                    Err(e) => return Err(map_asset_err(&hrefs[0], e)),
+                    Err(e) => return Err(open_error(&hrefs[0], e)),
                 };
                 match reader.point(lon, lat, opts).await {
                     Ok(pt) => {
@@ -940,10 +955,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         continue;
                     }
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                        last_asset_err = Some(map_asset_err(&hrefs[0], e));
+                        last_asset_err = Some(open_error(&hrefs[0], e));
                         continue;
                     }
-                    Err(e) => return Err(map_asset_err(&hrefs[0], e)),
+                    Err(e) => return Err(open_error(&hrefs[0], e)),
                 }
             } else {
                 let mut combined_vals = Vec::with_capacity(hrefs.len());
@@ -954,11 +969,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let reader = match CogReader::open(Arc::clone(&self.ctx), href).await {
                         Ok(r) => r,
                         Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                            last_asset_err = Some(map_asset_err(href, e));
+                            last_asset_err = Some(open_error(href, e));
                             skip_scene = true;
                             break;
                         }
-                        Err(e) => return Err(map_asset_err(href, e)),
+                        Err(e) => return Err(open_error(href, e)),
                     };
                     match reader.point(lon, lat, opts).await {
                         Ok(pt) => {
@@ -977,11 +992,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             break;
                         }
                         Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                            last_asset_err = Some(map_asset_err(href, e));
+                            last_asset_err = Some(open_error(href, e));
                             skip_scene = true;
                             break;
                         }
-                        Err(e) => return Err(map_asset_err(href, e)),
+                        Err(e) => return Err(open_error(href, e)),
                     }
                 }
                 if skip_scene {
@@ -1947,6 +1962,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
 /// `SingleBand`, `ExprVm`, `Rgb`, `ExprRgb`, `Spectral`, `SarRgb`, `LuptonRgb`, `Terrain`,
 /// `MultiBand`/`ExprMulti` (raw/npy/GeoTIFF only), `custom_colormap`, `color_formula`, and
 /// JPEG quality.
+/// Report a failed asset open as the asset's fetch error, as the other mosaic paths do.
+fn open_error(href: &str, err: TilerError) -> TilerError {
+    match err {
+        TilerError::Io(io) => crate::error::asset_fetch_error(href, io),
+        other => other,
+    }
+}
+
 fn encode_mosaic_composited_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
@@ -2916,6 +2939,33 @@ mod tests {
             matches!(only_oof_err, TilerError::NoContent),
             "expected NoContent, got {only_oof_err:?}"
         );
+
+        // `render` agrees across methods when no scene draws (#2048): out-of-bounds is an empty
+        // image, and a missing asset is an error even when tolerated.
+        let wide = wgs84_bbox_to_3857([-10.0, 40.0, -7.0, 41.0]);
+        let outside = GeoBox::from_bbox([-8.0, 40.2, -7.8, 40.4], CrsModel::Geographic, 8, 8).unwrap();
+        let plan = RenderPlan {
+            style: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+            format: TilerOutputFormat::Raster(OutputFormat::Png),
+            return_mask: true,
+            ..Default::default()
+        };
+        for uri in ["mem://pt_policy/good.tif", "mem://pt_policy/missing.tif"] {
+            for tolerate in [false, true] {
+                for method in [Selection::First, Selection::Mean, Selection::Median] {
+                    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry { uri: uri.into(), bbox_3857: wide, priority: 1 }]));
+                    let query = MosaicQuery { pixel_selection: method, tolerate_asset_failure: tolerate, ..Default::default() };
+                    let res = MosaicReader::new(Arc::clone(&ctx), cat, query).render(&outside, &plan).await;
+                    match res {
+                        Ok(_) => assert!(uri.ends_with("good.tif"), "{uri} {method:?} tolerate={tolerate}"),
+                        Err(e) => assert!(
+                            uri.ends_with("missing.tif") && matches!(e, TilerError::BadGateway(_)),
+                            "{uri} {method:?} tolerate={tolerate}: {e:?}"
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

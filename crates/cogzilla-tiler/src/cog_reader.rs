@@ -129,7 +129,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     crate::reader::check_geotiff_render_dims(&geobox)?;
                     let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                     let envelope = grid.envelope();
-                    let (raw, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+                    let (raw, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &self.ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
@@ -187,12 +187,11 @@ impl<S: CogBlockStore> CogReader<S> {
                         [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
                     )
                     .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
-                    let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
                     return Ok((
                         EncodedOutput {
                             bytes: tif_bytes,
                             content_type: "image/tiff; application=geotiff",
-                            path,
+                            path: receipt.to_render_path(),
                         },
                         receipt,
                     ));
@@ -257,7 +256,7 @@ impl<S: CogBlockStore> CogReader<S> {
         }
 
         // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-        let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+        let (bytes, receipt) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
             &self.ctx,
             std::slice::from_ref(&cog),
             &crate::bbox::BboxRenderRequest {
@@ -280,12 +279,11 @@ impl<S: CogBlockStore> CogReader<S> {
             grid.general_affine(),
         )
         .await?;
-        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
         Ok((
             EncodedOutput {
                 bytes,
                 content_type: raster_content_type(raster_fmt),
-                path,
+                path: receipt.to_render_path(),
             },
             receipt,
         ))
@@ -2834,5 +2832,69 @@ mod tests {
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
         );
+
+        // 6. render_with_receipt reports non-XYZ bbox GPU decisions (NotAttempted / Declined / Gpu).
+        use crate::dispatch::{ExecutionReceipt, GpuDecision};
+        let receipt_style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 40.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let receipt_plans = [
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawF32)),
+            RenderPlan::new(receipt_style, TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default())),
+        ];
+        // 600x600 takes the bulk prepare/await path (`w * h > 512 * 512`).
+        let bulk = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 600, 600).unwrap();
+        #[allow(unused_mut)]
+        let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> = vec![(
+            None,
+            ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+        )];
+        #[cfg(feature = "gpu")]
+        if let Some(g) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
+            let mut g_never = Arc::try_unwrap(g).expect("unique GpuBackend");
+            g_never.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
+            let mut g_always = Arc::try_unwrap(
+                crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"),
+            )
+            .expect("unique GpuBackend");
+            g_always.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            cases.push((Some(Arc::new(g_never)), ExecutionReceipt::fused_cpu(GpuDecision::Declined)));
+            cases.push((Some(Arc::new(g_always)), ExecutionReceipt::gpu()));
+        } else {
+            assert!(
+                std::env::var_os("COGZILLA_REQUIRE_GPU").is_none(),
+                "COGZILLA_REQUIRE_GPU is set but GPU backend failed to initialize"
+            );
+        }
+        for (gpu, expected) in cases {
+            let mut c = TilerContext::new(store.clone(), 1024 * 1024);
+            c.gpu = gpu.clone();
+            let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
+            // A declined render counts its policy decline once, even when the bulk path's
+            // prepare step declined before the CPU fallback.
+            #[cfg(feature = "gpu")]
+            let forced_cpu = || {
+                gpu.as_ref().map(|g| {
+                    g.fallback_snapshot().policy_declines
+                        [crate::GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                })
+            };
+            #[cfg(not(feature = "gpu"))]
+            let forced_cpu = || None::<u64>;
+            for geobox in [&north_up, &bulk] {
+                for p in &receipt_plans {
+                    let before = forced_cpu();
+                    let (out, receipt) = r.render_with_receipt(geobox, p).await.unwrap();
+                    assert_eq!(receipt, expected, "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    assert_eq!(out.path, expected.to_render_path());
+                    if expected == ExecutionReceipt::fused_cpu(GpuDecision::Declined) {
+                        assert_eq!(forced_cpu(), before.map(|n| n + 1), "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    }
+                }
+            }
+        }
     }
 }

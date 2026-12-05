@@ -189,6 +189,64 @@ pub fn band_math(
     })
 }
 
+/// Resolved 1- or 3-channel band-math expression(s) and default rescale range(s).
+pub(crate) enum AlgorithmExprChannels {
+    Single(String, (f32, f32)),
+    Rgb([(String, (f32, f32)); 3]),
+}
+
+/// Resolve a band-math [`crate::algorithms::AlgorithmDef`] into 1 or 3 `(expression, default_range)` channels.
+pub(crate) fn algorithm_expr_channels(
+    def: &crate::algorithms::AlgorithmDef,
+    bidx: &[u16],
+    default_bands: u16,
+    sample_type: SampleType,
+    unscale: bool,
+    cast_dtype: Option<&str>,
+    threshold: f32,
+) -> Result<AlgorithmExprChannels, TilerError> {
+    use crate::algorithms::AlgorithmId;
+
+    let alg_lower = def.name.to_ascii_lowercase();
+    let alg = alg_lower.as_str();
+    let bands: Vec<u16> = if !bidx.is_empty() {
+        bidx.to_vec()
+    } else {
+        (1..=default_bands.clamp(1, 16)).collect()
+    };
+    let whole = whole_numbers(sample_type, unscale);
+    let source_range = crate::array_type::default_rescale_for_dtype(sample_type, true);
+    if matches!(
+        def.id,
+        AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor
+    ) && bands.len() >= 3
+    {
+        let one = |b: u16| {
+            let (expr, range) = integer_band(alg, b, whole, cast_dtype);
+            (expr, range.unwrap_or(source_range))
+        };
+        return Ok(AlgorithmExprChannels::Rgb([
+            one(bands[0]),
+            one(bands[1]),
+            one(bands[2]),
+        ]));
+    }
+    let expr_str =
+        band_math(alg, &bands, whole, cast_dtype, threshold).map_err(TilerError::BadRequest)?;
+    let fallback = match def.id {
+        AlgorithmId::NormalizedIndex => (-1.0, 1.0),
+        AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor => {
+            integer_band(alg, bands[0], whole, cast_dtype)
+                .1
+                .unwrap_or(source_range)
+        }
+        AlgorithmId::Bitonal => (0.0, 255.0),
+        AlgorithmId::Sum => (source_range.0, source_range.1 * bands.len() as f32),
+        _ => source_range,
+    };
+    Ok(AlgorithmExprChannels::Single(expr_str, fallback))
+}
+
 /// A request expression over the results of the assets' own band math: each `bK` of it is
 /// the Kth result, worked out in brackets.
 pub fn compose_over_results(request: &str, results: &[String]) -> Result<String, TilerError> {
