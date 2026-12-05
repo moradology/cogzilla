@@ -10,8 +10,10 @@
 use crate::common;
 use std::sync::Arc;
 
-use cogzilla_parquet::compact::{CompactType, CompactWriter};
-use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+use cogzilla_parquet::fixture::{
+    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+};
+use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use common::{MockHttpRangeServer, get, get_ok_json, post_json};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -91,34 +93,22 @@ struct Cql2TestRow<'a> {
 }
 
 fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
-    let mut pfile = Vec::from(*PARQUET_MAGIC);
-    struct ColOut {
-        pt: PhysicalType,
-        path: Vec<&'static str>,
-        off: i64,
-        uncomp: usize,
-        comp: usize,
-        nvals: usize,
-        min_v: Option<Vec<u8>>,
-        max_v: Option<Vec<u8>>,
-        null_count: i64,
-    }
-
+    let mut fb = ParquetFixtureBuilder::new();
+    let rg_start = fb.len();
     let n = rows.len();
     let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut xmins = Vec::with_capacity(n);
-    let mut ymins = Vec::with_capacity(n);
-    let mut xmaxs = Vec::with_capacity(n);
-    let mut ymaxs = Vec::with_capacity(n);
-    let mut ids = Vec::with_capacity(n);
-    let mut dts = Vec::with_capacity(n);
-    let mut starts = Vec::with_capacity(n);
-    let mut ends = Vec::with_capacity(n);
-    let mut clouds = Vec::with_capacity(n);
-    let mut plats = Vec::with_capacity(n);
-    let mut titles = Vec::with_capacity(n);
-    let mut assets_jsons = Vec::with_capacity(n);
-
+    let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
+        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut ids, mut dts, mut starts, mut ends, mut clouds, mut plats, mut titles, mut assets_jsons) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
     for r in rows {
         overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
         overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
@@ -136,194 +126,102 @@ fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
         plats.push(r.platform);
         titles.push(r.title);
         assets_jsons.push(
-            json!({
-                "visual": { "href": r.visual_href, "type": "image/tiff; application=geotiff" }
-            })
-            .to_string(),
+            json!({ "visual": { "href": r.visual_href, "type": "image/tiff; application=geotiff" } })
+                .to_string(),
         );
     }
     let assets_refs: Vec<&str> = assets_jsons.iter().map(String::as_str).collect();
 
     let mut cols = Vec::new();
-    let push_f64 = |pfile: &mut Vec<u8>, cols: &mut Vec<ColOut>, path: Vec<&'static str>, vals: &[f64]| {
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_f64_page(vals);
-        pfile.extend_from_slice(&pg);
-        let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
-        let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        cols.push(ColOut {
-            pt: PhysicalType::Double,
-            path,
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: vals.len(),
-            min_v: Some(mn.to_le_bytes().to_vec()),
-            max_v: Some(mx.to_le_bytes().to_vec()),
-            null_count: 0,
+    let push = |fb: &mut ParquetFixtureBuilder,
+                cols: &mut Vec<FixtureChunk>,
+                pt: PhysicalType,
+                path: &[&str],
+                page: (Vec<u8>, usize, usize),
+                num_values: usize,
+                min_value: Option<Vec<u8>>,
+                max_value: Option<Vec<u8>>,
+                null_count: i64| {
+        let offset = fb.write_page_bytes(&page.0);
+        cols.push(FixtureChunk {
+            pt,
+            path: path.iter().map(|s| (*s).to_string()).collect(),
+            codec: CompressionCodec::Zstd,
+            encoding: Encoding::Plain,
+            offset,
+            uncomp: page.1,
+            comp: page.2,
+            num_values,
+            min_value,
+            max_value,
+            null_count: Some(null_count),
         });
     };
-    let push_str = |pfile: &mut Vec<u8>, cols: &mut Vec<ColOut>, path: Vec<&'static str>, vals: &[&str]| {
-        let off = pfile.len() as i64;
-        let (pg, u, c) = req_str_page(vals);
-        pfile.extend_from_slice(&pg);
-        let mn = *vals.iter().min().unwrap();
-        let mx = *vals.iter().max().unwrap();
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            path,
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: vals.len(),
-            min_v: Some(mn.as_bytes().to_vec()),
-            max_v: Some(mx.as_bytes().to_vec()),
-            null_count: 0,
-        });
+    let push_f64 = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[f64]| {
+        let mn = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
+        let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
+        push(fb, cols, PhysicalType::Double, path, req_f64_page(vals), vals.len(), Some(mn), Some(mx), 0);
     };
-    let push_opt_str = |pfile: &mut Vec<u8>, cols: &mut Vec<ColOut>, path: Vec<&'static str>, vals: &[Option<&str>]| {
-        let off = pfile.len() as i64;
-        let (pg, u, c) = nullable_str_page(vals);
-        pfile.extend_from_slice(&pg);
-        let null_count = vals.iter().filter(|v| v.is_none()).count() as i64;
+    let push_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[&str]| {
+        let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
+        let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
+        push(fb, cols, PhysicalType::ByteArray, path, req_str_page(vals), vals.len(), Some(mn), Some(mx), 0);
+    };
+    let push_opt_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[Option<&str>]| {
+        let nc = vals.iter().filter(|v| v.is_none()).count() as i64;
         let mn = vals.iter().flatten().copied().min().map(|s| s.as_bytes().to_vec());
         let mx = vals.iter().flatten().copied().max().map(|s| s.as_bytes().to_vec());
-        cols.push(ColOut {
-            pt: PhysicalType::ByteArray,
-            path,
-            off,
-            uncomp: u,
-            comp: c,
-            nvals: vals.len(),
-            min_v: mn,
-            max_v: mx,
-            null_count,
-        });
+        push(fb, cols, PhysicalType::ByteArray, path, nullable_str_page(vals), vals.len(), mn, mx, nc);
     };
 
-    push_f64(&mut pfile, &mut cols, vec!["bbox", "xmin"], &xmins);
-    push_f64(&mut pfile, &mut cols, vec!["bbox", "ymin"], &ymins);
-    push_f64(&mut pfile, &mut cols, vec!["bbox", "xmax"], &xmaxs);
-    push_f64(&mut pfile, &mut cols, vec!["bbox", "ymax"], &ymaxs);
-    push_str(&mut pfile, &mut cols, vec!["id"], &ids);
-    push_opt_str(&mut pfile, &mut cols, vec!["datetime"], &dts);
-    push_opt_str(&mut pfile, &mut cols, vec!["start_datetime"], &starts);
-    push_opt_str(&mut pfile, &mut cols, vec!["end_datetime"], &ends);
-    push_f64(&mut pfile, &mut cols, vec!["eo:cloud_cover"], &clouds);
-    push_str(&mut pfile, &mut cols, vec!["platform"], &plats);
-    push_str(&mut pfile, &mut cols, vec!["title"], &titles);
-    push_str(&mut pfile, &mut cols, vec!["assets"], &assets_refs);
+    push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
+    push_f64(&mut fb, &mut cols, &["bbox", "ymin"], &ymins);
+    push_f64(&mut fb, &mut cols, &["bbox", "xmax"], &xmaxs);
+    push_f64(&mut fb, &mut cols, &["bbox", "ymax"], &ymaxs);
+    push_str(&mut fb, &mut cols, &["id"], &ids);
+    push_opt_str(&mut fb, &mut cols, &["datetime"], &dts);
+    push_opt_str(&mut fb, &mut cols, &["start_datetime"], &starts);
+    push_opt_str(&mut fb, &mut cols, &["end_datetime"], &ends);
+    push_f64(&mut fb, &mut cols, &["eo:cloud_cover"], &clouds);
+    push_str(&mut fb, &mut cols, &["platform"], &plats);
+    push_str(&mut fb, &mut cols, &["title"], &titles);
+    push_str(&mut fb, &mut cols, &["assets"], &assets_refs);
 
-    let mut fmd = CompactWriter::new();
-    let mut fl = 0;
-    fmd.write_i32_field(&mut fl, 1, 2);
-    // 14 schema elements: root, bbox(4), id, datetime, start_datetime, end_datetime,
-    // eo:cloud_cover, platform, title, assets
-    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 14);
-    let write_group = |w: &mut CompactWriter, name: &str, rep: Repetition, kids: i32| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 3, rep as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_i32_field(&mut l, 5, kids);
-        w.write_stop();
-    };
-    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType, rep: Repetition| {
-        let mut l = 0;
-        w.write_i32_field(&mut l, 1, pt as i32);
-        w.write_i32_field(&mut l, 3, rep as i32);
-        w.write_str_field(&mut l, 4, name);
-        w.write_stop();
-    };
-    write_group(&mut fmd, "schema", Repetition::Required, 9);
-    write_group(&mut fmd, "bbox", Repetition::Required, 4);
-    write_leaf(&mut fmd, "xmin", PhysicalType::Double, Repetition::Required);
-    write_leaf(&mut fmd, "ymin", PhysicalType::Double, Repetition::Required);
-    write_leaf(&mut fmd, "xmax", PhysicalType::Double, Repetition::Required);
-    write_leaf(&mut fmd, "ymax", PhysicalType::Double, Repetition::Required);
-    write_leaf(&mut fmd, "id", PhysicalType::ByteArray, Repetition::Required);
-    write_leaf(&mut fmd, "datetime", PhysicalType::ByteArray, Repetition::Optional);
-    write_leaf(&mut fmd, "start_datetime", PhysicalType::ByteArray, Repetition::Optional);
-    write_leaf(&mut fmd, "end_datetime", PhysicalType::ByteArray, Repetition::Optional);
-    write_leaf(&mut fmd, "eo:cloud_cover", PhysicalType::Double, Repetition::Required);
-    write_leaf(&mut fmd, "platform", PhysicalType::ByteArray, Repetition::Required);
-    write_leaf(&mut fmd, "title", PhysicalType::ByteArray, Repetition::Required);
-    write_leaf(&mut fmd, "assets", PhysicalType::ByteArray, Repetition::Required);
-
-    fmd.write_i64_field(&mut fl, 3, n as i64);
-    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut rl = 0;
-    fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, cols.len());
-    for c in &cols {
-        let mut cc = 0;
-        fmd.write_i64_field(&mut cc, 2, c.off);
-        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-        let mut cm = 0;
-        fmd.write_i32_field(&mut cm, 1, c.pt as i32);
-        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-        fmd.write_list_header(CompactType::I32, 1);
-        fmd.write_i32(Encoding::Plain as i32);
-        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-        fmd.write_list_header(CompactType::Binary, c.path.len());
-        for seg in &c.path {
-            fmd.write_binary(seg.as_bytes());
-        }
-        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-        fmd.write_i64_field(&mut cm, 5, c.nvals as i64);
-        fmd.write_i64_field(&mut cm, 6, c.uncomp as i64);
-        fmd.write_i64_field(&mut cm, 7, c.comp as i64);
-        fmd.write_i64_field(&mut cm, 9, c.off);
-        if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
-            fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
-            let mut st = 0;
-            fmd.write_i64_field(&mut st, 3, c.null_count);
-            fmd.write_binary_field(&mut st, 5, mx);
-            fmd.write_binary_field(&mut st, 6, mn);
-            fmd.write_stop();
-        }
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_i64_field(&mut rl, 2, 256);
-    fmd.write_i64_field(&mut rl, 3, n as i64);
-    fmd.write_stop();
-
-    let geo_json = json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "geometry_types": ["Polygon"],
-                "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                "bbox": overall_bbox
+    fb.push_row_group(rg_start, n as i64, 256, cols);
+    fb.set_schema(vec![
+        FixtureSchema::group("schema", Repetition::Required, 9),
+        FixtureSchema::group("bbox", Repetition::Required, 4),
+        FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
+        FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
+        FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
+        FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
+        FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::leaf("datetime", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::leaf("start_datetime", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::leaf("end_datetime", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Required),
+        FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::leaf("title", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::leaf("assets", PhysicalType::ByteArray, Repetition::Required),
+    ]);
+    fb.add_kv(
+        "geo",
+        json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Polygon"],
+                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                    "bbox": overall_bbox
+                }
             }
-        }
-    });
-    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 1);
-    let mut kl = 0;
-    fmd.write_str_field(&mut kl, 1, "geo");
-    fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
-    fmd.write_stop();
-
-    // column_orders (field 7): 12 TypeDefinedOrder entries
-    fmd.write_field_hdr(&mut fl, 7, CompactType::List);
-    fmd.write_list_header(CompactType::Struct, 12);
-    for _ in 0..12 {
-        let mut co = 0;
-        fmd.write_field_hdr(&mut co, 1, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-    }
-    fmd.write_stop();
-
-    pfile.extend_from_slice(&fmd.buf);
-    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-    pfile.extend_from_slice(PARQUET_MAGIC);
-    pfile
+        })
+        .to_string(),
+    );
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(12));
+    fb.finish().0
 }
 
 fn percent_encode(s: &str) -> String {
