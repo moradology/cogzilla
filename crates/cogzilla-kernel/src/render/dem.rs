@@ -1086,12 +1086,17 @@ pub fn eval_dem_stencil(
     let gy = dem_gradient(n, z_c, s);
 
     match alg {
+        // Plain hillshade keeps an arm of its own with a literal `multidirectional = false`: in
+        // the shared arm, the runtime flag cost hillshade over DEMs with nodata 5-15% (#2061).
         DemAlgorithm::Hillshade {
+            azimuth_deg,
             altitude_deg,
             z_factor,
-            ..
+        } => {
+            let (dot, _) = hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
+            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
-        | DemAlgorithm::MultidirectionalHillshade {
+        DemAlgorithm::MultidirectionalHillshade {
             altitude_deg,
             z_factor,
         }
@@ -1101,12 +1106,10 @@ pub fn eval_dem_stencil(
             ..
         } => {
             let (az, multi) = match alg {
-                DemAlgorithm::Hillshade { azimuth_deg, .. } => (azimuth_deg, false),
-                DemAlgorithm::MultidirectionalHillshade { .. } => (0.0, true),
                 DemAlgorithm::ShadedRelief { azimuth_deg, multidirectional, .. } => {
                     (azimuth_deg, multidirectional)
                 }
-                _ => unreachable!(),
+                _ => (0.0, true),
             };
             let (dot, _) = hillshade_dot_from_grad(gx, gy, az, altitude_deg, z_factor, multi);
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
