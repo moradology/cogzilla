@@ -75,5 +75,13 @@ web-sys.workspace = true
 cogzilla-codec = { workspace = true, default-features = true, features = ["c-codecs"] }
 cogzilla-io = { path = ".", features = ["test-util"] }
 
+[[test]]
+name = "s3_robustness"
+required-features = ["test-util"]
+
+[[test]]
+name = "xml_responses"
+required-features = ["test-util"]
+
 [lints]
 workspace = true
