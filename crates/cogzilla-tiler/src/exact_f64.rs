@@ -81,6 +81,103 @@ pub struct ExactF64RenderRequest<'a> {
 /// `/cog/bbox`, `/cog/feature`, `/cog/tiles`), bypassing `f32` quantization while leaving the
 /// hot 8-bit/f32 render path untouched.
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+fn clamped_window(
+    u: (f64, f64),
+    v: (f64, f64),
+    pad: (i32, i32),
+    dims: (u32, u32),
+) -> (u32, u32, u32, u32) {
+    let max_c = (dims.0 as i32 - 1).max(0);
+    let max_r = (dims.1 as i32 - 1).max(0);
+    (
+        (u.0.floor() as i32).saturating_sub(pad.0).clamp(0, max_c) as u32,
+        (u.1.ceil() as i32).saturating_add(pad.0).clamp(0, max_c) as u32,
+        (v.0.floor() as i32).saturating_sub(pad.1).clamp(0, max_r) as u32,
+        (v.1.ceil() as i32).saturating_add(pad.1).clamp(0, max_r) as u32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn for_each_band_source<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    (c0, c1, r0, r1): (u32, u32, u32, u32),
+    bands_1based: &[u16],
+    return_mask: bool,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    mut on_band: impl FnMut(usize, &cogzilla_kernel::BandSource<'_>),
+) -> Result<(), TilerError> {
+    let ifd = &cog.index.ifds[ifd_idx];
+    let (tx0, tx1) = (c0 / ifd.tile_width, c1 / ifd.tile_width);
+    let (ty0, ty1) = (r0 / ifd.tile_height, r1 / ifd.tile_height);
+    let (gw, gh) = (tx1 - tx0 + 1, ty1 - ty0 + 1);
+    let tile_indices = |plane: u16| -> Vec<Option<u32>> {
+        (ty0..=ty1)
+            .flat_map(|ty| (tx0..=tx1).map(move |tx| Some(ifd.tile_index(tx, ty, plane) as u32)))
+            .collect()
+    };
+    let mut run_band = |bi: usize, b0: usize, band_refs: &[Option<&cogzilla_codec::DecodedBand>]| {
+        let mut src = cogzilla_kernel::BandSource::new(
+            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+            tx0, ty0, gw, gh, band_refs,
+        )
+        .with_nodata_override(nodata_override);
+        if unscale {
+            src = src.with_scale_offset_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0));
+        }
+        on_band(bi, &src);
+    };
+    match ifd.planar_config {
+        PlanarConfig::Chunky => {
+            let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(0), return_mask).await?;
+            for (bi, &b1) in bands_1based.iter().enumerate() {
+                let b0 = (b1 - 1) as usize;
+                let band_refs: Vec<_> = tiles.iter().map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0))).collect();
+                run_band(bi, b0, &band_refs);
+            }
+        }
+        PlanarConfig::Planar => {
+            for (bi, &b1) in bands_1based.iter().enumerate() {
+                let b0 = (b1 - 1) as usize;
+                let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(b0 as u16), return_mask).await?;
+                let band_refs: Vec<_> = tiles.iter().map(|t| t.as_ref().and_then(|dt| dt.bands.first())).collect();
+                run_band(bi, b0, &band_refs);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sample_exact_nearest_band<'a, T>(
+    src: &cogzilla_kernel::BandSource<'a>,
+    us: &[f64],
+    vs: &[f64],
+    dst: &mut [Option<T>],
+    sample: impl Fn(&cogzilla_kernel::BandSource<'a>, i32, i32) -> Option<T>,
+) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let (u, v) = (us[i], vs[i]);
+        if u.is_finite() && v.is_finite() && src.contains_sample_f64(u, v) {
+            *slot = sample(src, (u + 0.5).floor() as i32, (v + 0.5).floor() as i32);
+        }
+    }
+}
+
+fn resolve_exact_nodata<T>(
+    return_mask: bool,
+    nodata_override: Option<f64>,
+    native_nodata: Option<T>,
+    nodata_f64: Option<f64>,
+    convert: impl Fn(f64) -> Option<T>,
+) -> Option<T> {
+    if return_mask {
+        return None;
+    }
+    nodata_override.map_or_else(|| native_nodata.or_else(|| nodata_f64.and_then(&convert)), &convert)
+}
+
 pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
@@ -286,136 +383,42 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     .then_some(out_kind);
 
     if let Some(exact_kind) = exact_int64_kind {
-        let mut out_i64 = if exact_kind == cogzilla_raster::SampleType::Int64 {
-            vec![None; n_bands * pixels]
-        } else {
-            Vec::new()
-        };
-        let mut out_u64 = if exact_kind == cogzilla_raster::SampleType::Uint64 {
-            vec![None; n_bands * pixels]
-        } else {
-            Vec::new()
-        };
+        let is_i64 = exact_kind == cogzilla_raster::SampleType::Int64;
+        let mut out_i64 = if is_i64 { vec![None; n_bands * pixels] } else { Vec::new() };
+        let mut out_u64 = if !is_i64 { vec![None; n_bands * pixels] } else { Vec::new() };
         if min_u.is_finite() && min_v.is_finite() {
-            let max_c = (ifd.width as i32 - 1).max(0);
-            let max_r = (ifd.height as i32 - 1).max(0);
-            let c0 = (min_u.floor() as i32).saturating_sub(1).clamp(0, max_c) as u32;
-            let c1 = (max_u.ceil() as i32).saturating_add(1).clamp(0, max_c) as u32;
-            let r0 = (min_v.floor() as i32).saturating_sub(1).clamp(0, max_r) as u32;
-            let r1 = (max_v.ceil() as i32).saturating_add(1).clamp(0, max_r) as u32;
-            let tx0 = c0 / ifd.tile_width;
-            let tx1 = c1 / ifd.tile_width;
-            let ty0 = r0 / ifd.tile_height;
-            let ty1 = r1 / ifd.tile_height;
-            let gw = tx1 - tx0 + 1;
-            let gh = ty1 - ty0 + 1;
-
-            let sample_band = |src: &cogzilla_kernel::BandSource<'_>,
-                               bi: usize,
-                               out_i64: &mut [Option<i64>],
-                               out_u64: &mut [Option<u64>]| {
-                match exact_kind {
-                    cogzilla_raster::SampleType::Int64 => {
-                        let dst = &mut out_i64[bi * pixels..(bi + 1) * pixels];
-                        for i in 0..pixels {
-                            let (u, v) = (us[i], vs[i]);
-                            if u.is_finite() && v.is_finite() && src.contains_sample_f64(u, v) {
-                                let ix = (u + 0.5).floor() as i32;
-                                let iy = (v + 0.5).floor() as i32;
-                                dst[i] = src.sample_i64_checked(ix, iy);
-                            }
-                        }
+            let win = clamped_window((min_u, max_u), (min_v, max_v), (1, 1), (ifd.width, ifd.height));
+            for_each_band_source(
+                engine, cog, ifd_idx, win, bands_1based, return_mask, nodata_override, false,
+                |bi, src| {
+                    let range = bi * pixels..(bi + 1) * pixels;
+                    if is_i64 {
+                        sample_exact_nearest_band(
+                            src, &us, &vs, &mut out_i64[range],
+                            cogzilla_kernel::BandSource::sample_i64_checked,
+                        );
+                    } else {
+                        sample_exact_nearest_band(
+                            src, &us, &vs, &mut out_u64[range],
+                            cogzilla_kernel::BandSource::sample_u64_checked,
+                        );
                     }
-                    cogzilla_raster::SampleType::Uint64 => {
-                        let dst = &mut out_u64[bi * pixels..(bi + 1) * pixels];
-                        for i in 0..pixels {
-                            let (u, v) = (us[i], vs[i]);
-                            if u.is_finite() && v.is_finite() && src.contains_sample_f64(u, v) {
-                                let ix = (u + 0.5).floor() as i32;
-                                let iy = (v + 0.5).floor() as i32;
-                                dst[i] = src.sample_u64_checked(ix, iy);
-                            }
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            };
-
-            match ifd.planar_config {
-                PlanarConfig::Chunky => {
-                    let mut indices = Vec::with_capacity((gw * gh) as usize);
-                    for ty in ty0..=ty1 {
-                        for tx in tx0..=tx1 {
-                            indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                        }
-                    }
-                    let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
-                    for (bi, &b1) in bands_1based.iter().enumerate() {
-                        let b0 = (b1 - 1) as usize;
-                        let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-                            .iter()
-                            .map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0)))
-                            .collect();
-                        let src = cogzilla_kernel::BandSource::new(
-                            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                            tx0, ty0, gw, gh, &band_refs,
-                        )
-                        .with_nodata_override(nodata_override);
-                        sample_band(&src, bi, &mut out_i64, &mut out_u64);
-                    }
-                }
-                PlanarConfig::Planar => {
-                    for (bi, &b1) in bands_1based.iter().enumerate() {
-                        let b0 = (b1 - 1) as usize;
-                        let mut indices = Vec::with_capacity((gw * gh) as usize);
-                        for ty in ty0..=ty1 {
-                            for tx in tx0..=tx1 {
-                                indices.push(Some(ifd.tile_index(tx, ty, b0 as u16) as u32));
-                            }
-                        }
-                        let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
-                        let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-                            .iter()
-                            .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
-                            .collect();
-                        let src = cogzilla_kernel::BandSource::new(
-                            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                            tx0, ty0, gw, gh, &band_refs,
-                        )
-                        .with_nodata_override(nodata_override);
-                        sample_band(&src, bi, &mut out_i64, &mut out_u64);
-                    }
-                }
-            }
+                },
+            )
+            .await?;
         }
-        return Ok(match exact_kind {
-            cogzilla_raster::SampleType::Int64 => {
-                let absent = (!return_mask)
-                    .then(|| match nodata_override {
-                        Some(nd) => cogzilla_raster::exact_i64_from_f64(nd),
-                        None => cog.index.nodata_i64.or_else(|| {
-                            cog.index
-                                .nodata_f64
-                                .and_then(cogzilla_raster::exact_i64_from_f64)
-                        }),
-                    })
-                    .flatten();
-                cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, absent, return_mask)
-            }
-            cogzilla_raster::SampleType::Uint64 => {
-                let absent = (!return_mask)
-                    .then(|| match nodata_override {
-                        Some(nd) => cogzilla_raster::exact_u64_from_f64(nd),
-                        None => cog.index.nodata_u64.or_else(|| {
-                            cog.index
-                                .nodata_f64
-                                .and_then(cogzilla_raster::exact_u64_from_f64)
-                        }),
-                    })
-                    .flatten();
-                cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, absent, return_mask)
-            }
-            _ => unreachable!(),
+        return Ok(if is_i64 {
+            let absent = resolve_exact_nodata(
+                return_mask, nodata_override, cog.index.nodata_i64, cog.index.nodata_f64,
+                cogzilla_raster::exact_i64_from_f64,
+            );
+            cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, absent, return_mask)
+        } else {
+            let absent = resolve_exact_nodata(
+                return_mask, nodata_override, cog.index.nodata_u64, cog.index.nodata_f64,
+                cogzilla_raster::exact_u64_from_f64,
+            );
+            cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, absent, return_mask)
         });
     }
 
@@ -433,18 +436,13 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                 | ResampleMode::Q3
                 | ResampleMode::Sum
         );
-        let max_c = (ifd.width as i32 - 1).max(0);
-        let max_r = (ifd.height as i32 - 1).max(0);
-        let (c0, c1, r0, r1) = if widen_kernel {
+        let win = if widen_kernel {
             let mx = cogzilla_kernel::widened_kernel_radius(resample, scale_x).ceil() as i32 + 1;
             let my = cogzilla_kernel::widened_kernel_radius(resample, scale_y).ceil() as i32 + 1;
-            (
-                (min_u.floor() as i32).saturating_sub(mx).clamp(0, max_c) as u32,
-                (max_u.ceil() as i32).saturating_add(mx).clamp(0, max_c) as u32,
-                (min_v.floor() as i32).saturating_sub(my).clamp(0, max_r) as u32,
-                (max_v.ceil() as i32).saturating_add(my).clamp(0, max_r) as u32,
-            )
+            clamped_window((min_u, max_u), (min_v, max_v), (mx, my), (ifd.width, ifd.height))
         } else if is_footprint_mode {
+            let max_c = (ifd.width as i32 - 1).max(0);
+            let max_r = (ifd.height as i32 - 1).max(0);
             let hx = 0.5 * scale_x_f64.abs();
             let hy = 0.5 * scale_y_f64.abs();
             let c0 = ((min_u + 0.5 - hx).floor() as i32).clamp(0, max_c) as u32;
@@ -458,90 +456,22 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                 ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Gauss => 2,
                 _ => 1,
             };
-            (
-                (min_u.floor() as i32).saturating_sub(pad).clamp(0, max_c) as u32,
-                (max_u.ceil() as i32).saturating_add(pad).clamp(0, max_c) as u32,
-                (min_v.floor() as i32).saturating_sub(pad).clamp(0, max_r) as u32,
-                (max_v.ceil() as i32).saturating_add(pad).clamp(0, max_r) as u32,
-            )
+            clamped_window((min_u, max_u), (min_v, max_v), (pad, pad), (ifd.width, ifd.height))
         };
-        let tx0 = c0 / ifd.tile_width;
-        let tx1 = c1 / ifd.tile_width;
-        let ty0 = r0 / ifd.tile_height;
-        let ty1 = r1 / ifd.tile_height;
-        let gw = tx1 - tx0 + 1;
-        let gh = ty1 - ty0 + 1;
-
-        match ifd.planar_config {
-            PlanarConfig::Chunky => {
-                let mut indices = Vec::with_capacity((gw * gh) as usize);
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                    }
+        for_each_band_source(
+            engine, cog, ifd_idx, win, bands_1based, return_mask, nodata_override, unscale,
+            |bi, src| {
+                let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
+                for i in 0..pixels {
+                    dst[i] = if widen_kernel {
+                        cogzilla_kernel::sample_f64_kernel_widened(src, us[i], vs[i], scale_x, scale_y, resample)
+                    } else {
+                        cogzilla_kernel::sample_f64_scaled(src, us[i], vs[i], scale_x_f64, scale_y_f64, resample)
+                    };
                 }
-                let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
-                for (bi, &b1) in bands_1based.iter().enumerate() {
-                    let b0 = (b1 - 1) as usize;
-                    let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-                        .iter()
-                        .map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0)))
-                        .collect();
-                    let mut src = cogzilla_kernel::BandSource::new(
-                        ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                        tx0, ty0, gw, gh, &band_refs,
-                    )
-                    .with_nodata_override(nodata_override);
-                    if unscale {
-                        let sc = cog.index.band_scale_f64(b0);
-                        let off = cog.index.band_offset_f64(b0);
-                        src = src.with_scale_offset_f64(sc, off);
-                    }
-                    let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
-                    for i in 0..pixels {
-                        dst[i] = if widen_kernel {
-                            cogzilla_kernel::sample_f64_kernel_widened(&src, us[i], vs[i], scale_x, scale_y, resample)
-                        } else {
-                            cogzilla_kernel::sample_f64_scaled(&src, us[i], vs[i], scale_x_f64, scale_y_f64, resample)
-                        };
-                    }
-                }
-            }
-            PlanarConfig::Planar => {
-                for (bi, &b1) in bands_1based.iter().enumerate() {
-                    let b0 = (b1 - 1) as usize;
-                    let mut indices = Vec::with_capacity((gw * gh) as usize);
-                    for ty in ty0..=ty1 {
-                        for tx in tx0..=tx1 {
-                            indices.push(Some(ifd.tile_index(tx, ty, b0 as u16) as u32));
-                        }
-                    }
-                    let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
-                    let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-                        .iter()
-                        .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
-                        .collect();
-                    let mut src = cogzilla_kernel::BandSource::new(
-                        ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                        tx0, ty0, gw, gh, &band_refs,
-                    )
-                    .with_nodata_override(nodata_override);
-                    if unscale {
-                        let sc = cog.index.band_scale_f64(b0);
-                        let off = cog.index.band_offset_f64(b0);
-                        src = src.with_scale_offset_f64(sc, off);
-                    }
-                    let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
-                    for i in 0..pixels {
-                        dst[i] = if widen_kernel {
-                            cogzilla_kernel::sample_f64_kernel_widened(&src, us[i], vs[i], scale_x, scale_y, resample)
-                        } else {
-                            cogzilla_kernel::sample_f64_scaled(&src, us[i], vs[i], scale_x_f64, scale_y_f64, resample)
-                        };
-                    }
-                }
-            }
-        }
+            },
+        )
+        .await?;
     }
 
     let bytes = if as_raw_f64 {
