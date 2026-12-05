@@ -318,29 +318,10 @@ mod tests {
     #[tokio::test]
     async fn sample_mosaic_points_preserves_order_filters_misses_and_applies_math() {
         use cogzilla_io::MemoryByteStore;
-        use cogzilla_raster::SampleType;
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-        };
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
 
         let make_cog = |bbox: [f64; 4], fill: f32| -> Vec<u8> {
-            let raw: Vec<u8> = (0..16).flat_map(|_| fill.to_le_bytes()).collect();
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: 4,
-                    height: 4,
-                    bbox,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[fill])
         };
 
         let store = MemoryByteStore::new();

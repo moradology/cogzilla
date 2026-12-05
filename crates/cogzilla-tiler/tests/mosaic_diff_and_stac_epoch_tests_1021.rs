@@ -21,9 +21,8 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::{
     AssetSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode, MosaicDiffReader, MosaicQuery,
     MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochOpenOpts,
@@ -67,27 +66,16 @@ fn make_cog_f32_planes(
     for plane in planes {
         assert_eq!(plane.len(), pixels);
     }
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: planes.len() as u16,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata,
-        bbox: bounds,
-        epsg: 4326,
-    };
-    write_geotiff(&spec, |out| {
-        for i in 0..pixels {
-            for plane in planes {
-                out.extend_from_slice(&plane[i].to_le_bytes());
+    GeoTiffBuilder::new(w, h)
+        .bounds(bounds)
+        .nodata(nodata.and_then(|s| s.parse().ok()))
+        .build_raw(planes.len() as u16, GeoTiffSample::F32, GeoTiffLayout::Chunky, |out| {
+            for i in 0..pixels {
+                for plane in planes {
+                    out.extend_from_slice(&plane[i].to_le_bytes());
+                }
             }
-        }
-    })
-    .to_vec()
+        })
 }
 
 fn make_const_cog(

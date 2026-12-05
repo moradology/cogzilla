@@ -807,8 +807,7 @@ mod unit_tests {
     use super::*;
     use std::collections::BTreeMap;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
 
     use crate::cog::TilerContext;
@@ -1038,35 +1037,17 @@ mod unit_tests {
     async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_categorical() {
         // 16x16 raster on [-10, 40, -9, 41]: left half = 1.0, right half = 2.0, row 0 = NaN (nodata)
         let (w, h) = (16u32, 16u32);
-        let mut raw = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v: f32 = if y == 0 {
+        let tif = GeoTiffBuilder::new(w, h)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_fn(1, |_, x, y| {
+                if y == 0 {
                     f32::NAN
                 } else if x < w / 2 {
                     1.0
                 } else {
                     2.0
-                };
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let tif = write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+                }
+            });
         let store = MemoryByteStore::new();
         store.insert("mem://z.tif", tif);
         let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
@@ -1124,26 +1105,9 @@ mod unit_tests {
     async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1904() {
         use cogzilla_raster::{WorkError, WorkingMemoryBudget};
 
-        let raw: Vec<u8> = vec![5.0f32; 16 * 16]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let tif = write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec();
+        let tif = GeoTiffBuilder::new(16, 16)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_const(&[5.0]);
         let (pm, bbox) =
             PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
                 .unwrap();
