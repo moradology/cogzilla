@@ -59,7 +59,10 @@ pub(super) use self::items::{
 };
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};
-pub(super) use self::validation::{plain_numbers, query_pairs};
+#[cfg(test)]
+pub(super) fn query_pairs(raw_query: &str) -> Vec<(String, String)> {
+    crate::http::query::parse_searches_request(raw_query).pairs
+}
 pub(super) use crate::pgstac_http::item_meta::{asset_math_asked, item_preview_route};
 
 const MAX_SCENES_PER_TILE: usize = 256;
@@ -79,6 +82,7 @@ pub(super) struct Ctx<'a> {
     pub forwarded_prefix: &'a str,
     pub path: &'a str,
     pub raw_query: &'a str,
+    pub query_pairs: &'a [(String, String)],
     pub if_none_match: Option<&'a str>,
     pub only: Option<&'a Arc<Vec<MosaicItem>>>,
 }
@@ -87,7 +91,8 @@ impl<'a> Ctx<'a> {
     pub(super) fn from_request(req: super::RequestCtx<'a>) -> Self {
         Self {
             engine: req.engine, host: req.host, forwarded_prefix: req.forwarded_prefix,
-            path: req.path, raw_query: req.raw_query, if_none_match: req.if_none_match, only: None,
+            path: req.path, raw_query: req.raw_query, query_pairs: req.query_pairs,
+            if_none_match: req.if_none_match, only: None,
         }
     }
 }

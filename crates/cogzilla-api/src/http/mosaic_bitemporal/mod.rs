@@ -589,6 +589,8 @@ mod tests {
                 engine: &engine,
                 path: "/mosaic/unknown",
                 raw_query: "",
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
                 host: "http://localhost:8080",
                 forwarded_prefix: "",
                 if_none_match: None,
@@ -608,6 +610,8 @@ mod tests {
                 engine: &engine,
                 path: "/mosaic/bbox/not-a-bbox",
                 raw_query: "",
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
                 host: "http://localhost:8080",
                 forwarded_prefix: "",
                 if_none_match: None,
@@ -629,6 +633,8 @@ mod tests {
                 engine: &engine,
                 path: "/mosaic/feature.png",
                 raw_query: "",
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
                 host: "http://localhost:8080",
                 forwarded_prefix: "",
                 if_none_match: None,
@@ -651,6 +657,8 @@ mod tests {
                 engine: &engine,
                 path: "/mosaic/bbox/-10,-10,10,10.png",
                 raw_query: raw_q,
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
                 host: "http://localhost:8080",
                 forwarded_prefix: "",
                 if_none_match: None,

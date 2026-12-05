@@ -1,4 +1,4 @@
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
@@ -6,45 +6,25 @@ use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
 use crate::engine::EngineError;
 use crate::http::Resp;
-use crate::http::parsing::percent_decode;
 use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, engine_error, invalid_param, param_error};
-use crate::http::query::{ParsedQuery, RescaleSpec};
+use crate::http::query::{ParsedQuery, QueryDialect, RescaleSpec, StrictRenderScope, strict_render_error};
 use hyper::StatusCode;
 use crate::pgstac_http::mosaic_meta::validate_mosaic_query_raw;
 use crate::pgstac_http::query_params::{
     check_expression_names, classify_parse_error, parse_zxy_raw, validate_format_ext,
-    validate_render_query, validate_tileset_format,
+    validate_tileset_format,
 };
-
-pub(in crate::http) fn query_pairs(raw_query: &str) -> Vec<(String, String)> {
-    raw_query.split('&').filter(|p| !p.is_empty()).map(|p| {
-        let (k, v) = p.split_once('=').unwrap_or((p, ""));
-        (percent_decode(k), percent_decode(v))
-    }).collect()
-}
-
-pub(in crate::http) fn plain_numbers(raw_query: &str) -> String {
-    crate::pgstac_http::query_params::plain_numbers(raw_query, |k| crate::http::query_key(k).into_owned(), percent_decode)
-}
 
 pub(super) fn tile_bounds_error(pairs: &[(String, String)]) -> Option<Resp> {
     crate::pgstac_http::query_params::tile_bounds_error(pairs).map(param_error)
 }
 
 pub(super) fn point_query_error(pairs: &[(String, String)]) -> Option<Resp> {
-    let read: Vec<_> = pairs.iter().filter(|(k, _)| matches!(k.as_str(), "resampling" | "nodata" | "unscale")).cloned().collect();
-    render_query_error(&read)
+    strict_render_error(pairs, StrictRenderScope::Point).map(param_error)
 }
 
 pub(super) fn render_query_error(pairs: &[(String, String)]) -> Option<Resp> {
-    validate_render_query(
-        pairs,
-        |k, v| resample_method(k, v).is_some(),
-        |v| Selection::parse(v).is_some(),
-        |v| cogzilla_tiler::deps::kernel::ColorFormula::parse(v).is_ok(),
-        |v| crate::stats::get_algorithm_json(v).is_ok(),
-        |v| ColormapName::from_str_opt(v).is_some(),
-    ).map(param_error)
+    strict_render_error(pairs, StrictRenderScope::Picture).map(param_error)
 }
 
 pub(super) fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, Resp> {
@@ -108,12 +88,10 @@ pub(super) struct MosaicQuery {
 pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<ResampleMode, Resp> {
     match query_value(pairs, name) {
         None => Ok(ResampleMode::Nearest),
-        Some(method) => resample_method(name, method).ok_or_else(|| invalid_param("query", name, "Input should be a resampling method")),
+        Some(method) => QueryDialect::StrictTiTilerPgStac
+            .parse_resample(name, method)
+            .ok_or_else(|| invalid_param("query", name, "Input should be a resampling method")),
     }
-}
-
-pub(super) fn resample_method(parameter: &str, method: &str) -> Option<ResampleMode> {
-    crate::http::query::parse_resample_mode_strict(parameter, method)
 }
 
 pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
@@ -147,7 +125,7 @@ fn check_mosaic_query_inner(
             max_assets_per_item: MAX_ASSETS_PER_ITEM,
         },
         pairs,
-        |n| ColormapName::from_str_opt(n).is_some(),
+        |n| QueryDialect::StrictTiTilerPgStac.parse_colormap_name(n).is_some(),
     ).map_err(param_error)?;
     let selection = match temporal_windows {
         None => {
@@ -375,14 +353,14 @@ mod tests {
     }
 
     fn pairs(raw: &str) -> Vec<(String, String)> {
-        query_pairs(raw)
+        crate::http::query::parse_searches_request(raw).pairs
     }
 
     #[test]
     fn query_pairs_decodes_and_skips_empty_segments() {
-        assert!(query_pairs("").is_empty());
+        assert!(pairs("").is_empty());
         assert_eq!(
-            query_pairs("&&a=1&bare&&k%201=v%2F2&"),
+            pairs("&&a=1&bare&&k%201=v%2F2&"),
             vec![
                 ("a".to_string(), "1".to_string()),
                 ("bare".to_string(), String::new()),
@@ -393,12 +371,21 @@ mod tests {
 
     #[test]
     fn plain_numbers_normalizes_python_spelled_numbers_and_drops_zero_dims() {
-        let out = plain_numbers("tilesize=256.0&padding=100&width=0&buffer=1_0.5&assets=red");
+        let parsed = crate::http::query::parse_family_request(
+            "/searches/abc/tiles/WebMercatorQuad/0/0/0.png",
+            Some("searches"),
+            "tilesize=256.0&padding=100&width=0&buffer=1_0.5&assets=red",
+        );
+        let out = parsed.normalized_query.expect("expected normalized query");
         assert!(out.contains("tilesize=256"), "output: {out}");
         assert!(out.contains("padding=64"), "output: {out}");
         assert!(!out.contains("width=0"), "output: {out}");
         assert!(out.contains("buffer=10.5"), "output: {out}");
         assert!(out.contains("assets=red"), "output: {out}");
+        assert_eq!(parsed.common.tile_size, 256);
+        assert_eq!(parsed.common.buffer, 10.5);
+        assert!(parsed.pairs.iter().any(|(k, v)| k == "tilesize" && v == "256"));
+        assert!(!parsed.pairs.iter().any(|(k, _)| k == "width"));
     }
 
     #[test]
@@ -448,6 +435,37 @@ mod tests {
             render_query_error(&pairs("algorithm=no_such_algo")).unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    #[tokio::test]
+    async fn strict_pgstac_preserves_duplicate_precedence_alias_422_and_non_render_scope() {
+        use http_body_util::BodyExt;
+
+        // 1. Duplicate colormap_name: earlier uppercase VIRIDIS overridden by final lowercase viridis.
+        let dup_cm = crate::http::query::parse_searches_request(
+            "assets=red&colormap_name=VIRIDIS&colormap_name=viridis",
+        );
+        assert!(check_mosaic_query(&dup_cm.common, &dup_cm.pairs).is_ok());
+
+        // 2. Alias `resample=max` rejected with 422 and loc=["query", "resample"] (not 400).
+        let bad_alias = crate::http::query::parse_searches_request("assets=red&resample=max");
+        let err = check_mosaic_query(&bad_alias.common, &bad_alias.pairs).err().unwrap();
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = err.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"][0]["loc"], serde_json::json!(["query", "resample"]));
+
+        // 3. Canonical `resampling=bilinear` takes precedence over `resample=max`.
+        let canon = crate::http::query::parse_searches_request(
+            "assets=red&resample=max&resampling=bilinear",
+        );
+        let mq = check_mosaic_query(&canon.common, &canon.pairs).ok().unwrap();
+        assert_eq!(mq.resampling, ResampleMode::Bilinear);
+
+        // 4. Non-rendering routes (point/info) ignore strict-only colormap_name=VIRIDIS.
+        let non_render = crate::http::query::parse_searches_request("assets=red&colormap_name=VIRIDIS");
+        assert!(non_render.common.errors.is_empty());
+        assert!(point_query_error(&non_render.pairs).is_none());
     }
 
     #[test]

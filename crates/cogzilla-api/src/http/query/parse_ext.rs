@@ -1,7 +1,7 @@
 use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
-use crate::http::query::{decode_non_empty, push_sel_spec};
+use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
 use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
 use super::parse::{set_bool, set_opt_bool};
 
@@ -43,7 +43,13 @@ fn set_crs(dst: &mut Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>, v: &st
     }
 }
 
-pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_errors: &mut Vec<QueryParseError>) {
+pub(super) fn parse_extended_param(
+    k: &str,
+    v: &str,
+    dialect: QueryDialect,
+    pq: &mut ParsedQuery,
+    pq_errors: &mut Vec<QueryParseError>,
+) {
     let mut bad = |what: &str| {
         pq_errors.push(QueryParseError::invalid_value(
             k.to_string(),
@@ -119,10 +125,18 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 ));
             }
         }
-        "colormap_name" => match ColormapName::from_str_opt(percent_decode(v).trim()) {
-            Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
-            None => bad("unknown colormap (see /colorMaps)"),
-        },
+        "colormap_name" => {
+            let dec = percent_decode(v);
+            match dialect.parse_colormap_name(&dec) {
+                Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
+                // Strict-only rejections (e.g. uppercase) are enforced by route-local strict
+                // validators so last-value-wins and non-rendering routes (point/info) stay exact.
+                None if ColormapName::from_str_opt(dec.trim()).is_none() => {
+                    bad("unknown colormap (see /colorMaps)");
+                }
+                None => {}
+            }
+        }
         "color_formula" => pq.color_formula = Some(percent_decode(v)),
         "nodata" => {
             let decoded = percent_decode(v);
@@ -190,10 +204,16 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         "resample" | "resampling" | "reproject" => {
             let is_reproject = k == "reproject";
             let dst = if is_reproject { &mut pq.reproject } else { &mut pq.resample };
-            match parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
+            let dec = percent_decode(v);
+            match dialect.parse_resample(k, &dec) {
                 Some(m) => *dst = m,
                 None => {
-                    bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
+                    // Strict-only rejections (cubicspline, gauss-on-reproject, warp-only on read)
+                    // are enforced by route-local strict validators so 422 shapes and canonical
+                    // `resampling` over `resample` alias precedence remain exact.
+                    if parse_resample_mode(&dec.trim().to_ascii_lowercase()).is_none() {
+                        bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
+                    }
                     *dst = ResampleMode::Nearest;
                 }
             }
@@ -421,7 +441,7 @@ mod tests {
         let mut pq = parse_query(None);
         let mut errors = Vec::new();
         for &(k, v) in pairs {
-            parse_extended_param(k, v, &mut pq, &mut errors);
+            parse_extended_param(k, v, QueryDialect::StandardCogzilla, &mut pq, &mut errors);
         }
         (pq, errors)
     }

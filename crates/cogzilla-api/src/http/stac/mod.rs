@@ -44,6 +44,9 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
+    #[cfg(feature = "pgstac")]
+    let RequestCtx { engine, path, raw_query, query_pairs, host, forwarded_prefix, if_none_match } = ctx;
+    #[cfg(not(feature = "pgstac"))]
     let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
     let engine = Arc::clone(engine);
     let StacContext { prefix: stac_prefix, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
@@ -194,7 +197,7 @@ where
     if stac_prefix != "stac" {
         return match res {
             Err(e) => pgstac::engine_error(&e),
-            Ok((body, ct)) => match pgstac::item_fixup(sub, pgstac_item_extent.as_ref(), raw_query, body, ct) {
+            Ok((body, ct)) => match pgstac::item_fixup(sub, pgstac_item_extent.as_ref(), query_pairs, body, ct) {
                 Ok(fixed) => {
                     let mut resp = to_http_response(&engine, Ok(fixed), if_none_match);
                     attach_x_assets(&mut resp, &stac_x_assets);

@@ -80,7 +80,7 @@ where
     B::Error: std::fmt::Display,
 {
     let super::super::RequestCtx {
-        engine, path, raw_query, host, forwarded_prefix: _, if_none_match,
+        engine, path, raw_query, host, forwarded_prefix: _, if_none_match, ..
     } = ctx;
     let accept_hdr = req
         .headers()
@@ -277,6 +277,8 @@ mod tests {
                 engine,
                 path: "/zarr",
                 raw_query,
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
                 host: "http://localhost:8080",
                 forwarded_prefix: "",
                 if_none_match,
