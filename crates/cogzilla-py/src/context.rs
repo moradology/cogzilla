@@ -293,10 +293,13 @@ impl ContextInner {
         let tiler = if gpu {
             TilerContext::new(py_store, cache_bytes)
         } else {
-            TilerContext::new_with_gpu(py_store, cache_bytes, None)
+            TilerContext::new_with_gpu(py_store, cache_bytes, cogzilla_tiler::GpuSlot::none())
         };
+        // An init still running (e.g. a cold shader cache) is kept: the context starts on CPU
+        // and switches to the GPU when it finishes. Pending is read first: once it reads false,
+        // the slot's value is final.
         #[cfg(feature = "gpu")]
-        if gpu && tiler.gpu.is_none() {
+        if gpu && !tiler.gpu.is_pending() && tiler.gpu.is_none() {
             return Err(
                 "gpu=True requested, but no compatible GPU adapter could be initialized"
                     .to_string(),

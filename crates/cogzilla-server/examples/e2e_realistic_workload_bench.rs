@@ -456,13 +456,13 @@ async fn main() {
     let cpu_store = Arc::new(CogStore::new(512 * 1024 * 1024));
     let cpu_cog = cpu_store.register_local("s2", &tmp).expect("open cpu cog");
     let mut cpu_eng = TileEngine::with_store_and_tile_cache(cpu_store, 0);
-    cpu_eng.gpu = None;
+    cpu_eng.gpu = cogzilla_tiler::GpuSlot::none();
     let cpu_engine = Arc::new(cpu_eng);
 
     let gpu_store = Arc::new(CogStore::new(512 * 1024 * 1024));
     let gpu_cog = gpu_store.register_local("s2", &tmp).expect("open gpu cog");
     let gpu_engine = Arc::new(TileEngine::with_store_and_tile_cache(gpu_store, 0));
-    let Some(ref gpu) = gpu_engine.gpu else {
+    let Some(gpu) = gpu_engine.gpu.get() else {
         eprintln!("No GPU adapter available");
         return;
     };

@@ -1028,7 +1028,7 @@ impl WasmEngine {
             let base_reader = ZarrReader::open(
                 &probe_store,
                 caches_ref,
-                None,
+                cogzilla_tiler::GpuSlot::none(),
                 Some(Arc::clone(&self.ctx.stats)),
                 &base_url,
                 var_opt,
@@ -1192,7 +1192,7 @@ impl WasmEngine {
             ZarrReader::open(
                 &open_store,
                 &self.ctx.zarr_caches,
-                None,
+                cogzilla_tiler::GpuSlot::none(),
                 Some(Arc::clone(&self.ctx.stats)),
                 &base_url,
                 var_opt,
@@ -1210,7 +1210,7 @@ impl WasmEngine {
             let reader = ZarrReader::open(
                 &open_store,
                 &self.ctx.zarr_caches,
-                None,
+                cogzilla_tiler::GpuSlot::none(),
                 Some(Arc::clone(&self.ctx.stats)),
                 &base_url,
                 var_opt,

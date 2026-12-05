@@ -294,7 +294,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     } else {
         HistDtype::Float64
     };
-    let gpu_opt = ctx.gpu.as_ref().map(Arc::clone);
+    let gpu_opt = ctx.gpu.cloned();
     let gpu_stats_counter = Arc::clone(&ctx.stats);
     let gcp_poly = ifd.gcp_poly.clone();
     let compute_cpu = move || -> Result<serde_json::Value, cogzilla_zonal::ZonalError> {
