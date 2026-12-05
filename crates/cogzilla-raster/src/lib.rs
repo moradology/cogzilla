@@ -76,6 +76,7 @@ pub mod speckle;
 pub mod telemetry;
 pub mod temporal;
 pub mod text;
+pub mod uri;
 pub mod vocab;
 pub mod wkb;
 pub mod work;

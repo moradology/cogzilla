@@ -35,11 +35,6 @@ pub const MAX_STAC_EPOCHS: usize = 4;
 /// Maximum combined raster band slots across all epochs in a multi-item STAC expression.
 pub const MAX_STAC_EXPR_SLOTS: usize = 16;
 
-const REMOTE_SCHEMES: &[&str] = &[
-    "http://", "https://", "s3://", "gs://", "az://", "abfs://", "abfss://", "mem://",
-];
-const VSI_BUCKET_PREFIXES: &[&str] = &["/vsis3/", "/vsigs/", "/vsiaz/"];
-
 /// Raster storage format for an entry in [`StacItem::assets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetFormat {
@@ -189,31 +184,6 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
     is_tiff.then_some(AssetFormat::Cog)
 }
 
-fn split_remote_origin_and_path(item_uri: &str) -> Option<(&str, &str)> {
-    let path_only = item_uri.split(['?', '#']).next().unwrap_or(item_uri);
-    if let Some(rest) = path_only.strip_prefix("/vsicurl/") {
-        let after_scheme = "/vsicurl/".len() + rest.find("://")? + 3;
-        let origin_end = path_only[after_scheme..]
-            .find('/')
-            .map_or(path_only.len(), |p| after_scheme + p);
-        return Some((&path_only[..origin_end], &path_only[origin_end..]));
-    }
-    for vsi in VSI_BUCKET_PREFIXES {
-        if let Some(rest) = path_only.strip_prefix(vsi) {
-            let bucket_end = vsi.len() + rest.find('/').unwrap_or(rest.len());
-            return Some((&path_only[..bucket_end], &path_only[bucket_end..]));
-        }
-    }
-    if REMOTE_SCHEMES.iter().any(|s| path_only.starts_with(s)) {
-        let after_scheme = path_only.find("://")? + 3;
-        let origin_end = path_only[after_scheme..]
-            .find('/')
-            .map_or(path_only.len(), |p| after_scheme + p);
-        return Some((&path_only[..origin_end], &path_only[origin_end..]));
-    }
-    None
-}
-
 fn normalize_remote_path(base_dir: &str, href: &str) -> String {
     let (href_path, suffix) = match href.find(['?', '#']) {
         Some(idx) => (&href[..idx], &href[idx..]),
@@ -231,14 +201,11 @@ fn normalize_remote_path(base_dir: &str, href: &str) -> String {
 /// Resolve a relative asset HREF against a STAC Item URI (supporting local paths, `file://`,
 /// `http(s)://`, `s3://`, `gs://`, `az://`, `abfs(s)://`, `mem://`, and GDAL `/vsi*` prefixes).
 pub fn resolve_href(item_uri: &str, href: &str) -> String {
-    if REMOTE_SCHEMES.iter().any(|s| href.starts_with(s))
-        || href.starts_with("file://")
-        || href.starts_with("/vsicurl/")
-        || VSI_BUCKET_PREFIXES.iter().any(|s| href.starts_with(s))
-    {
+    if cogzilla_raster::uri::href_is_absolute(href) {
         return href.to_string();
     }
-    if let Some((origin, item_path)) = split_remote_origin_and_path(item_uri) {
+    if let Some((origin, item_path)) = cogzilla_raster::uri::split_remote_origin_and_path(item_uri)
+    {
         let base_dir = match item_path.rfind('/') {
             Some(idx) => &item_path[..=idx],
             None => "/",

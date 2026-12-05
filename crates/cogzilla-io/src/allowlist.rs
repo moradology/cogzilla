@@ -163,22 +163,10 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, NonLocalFileUriE
 }
 
 /// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
-/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`),
+/// matching URI schemes case-insensitively per RFC 3986.
 pub fn is_remote_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("s3://")
-        || trimmed.starts_with("gs://")
-        || trimmed.starts_with("az://")
-        || trimmed.starts_with("abfs://")
-        || trimmed.starts_with("abfss://")
-        || trimmed
-            .strip_prefix("/vsicurl/")
-            .is_some_and(|r| r.starts_with("http://") || r.starts_with("https://"))
-        || trimmed.starts_with("/vsis3/")
-        || trimmed.starts_with("/vsigs/")
-        || trimmed.starts_with("/vsiaz/")
+    cogzilla_raster::uri::is_remote_uri(uri)
 }
 
 /// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
