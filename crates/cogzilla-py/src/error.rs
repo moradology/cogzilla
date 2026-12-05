@@ -12,7 +12,7 @@
 //! - [`LimitError`] (`CogzillaError`)
 
 use cogzilla_tiler::{
-    CatalogError, IoError as EngineIoError, TilerError, TmsError, ZarrError,
+    CatalogError, ErrorKind, IoError as EngineIoError, TilerError, TmsError, ZarrError,
 };
 use pyo3::PyErr;
 use pyo3::create_exception;
@@ -83,70 +83,50 @@ fn is_out_of_bounds_message(msg: &str) -> bool {
         || lower.contains("out of range")
 }
 
+fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
+    match kind {
+        ErrorKind::OutOfBounds => OutOfBoundsError::new_err(msg),
+        ErrorKind::NotFound if is_out_of_bounds_message(&msg) => OutOfBoundsError::new_err(msg),
+        ErrorKind::NotFound => NotFoundError::new_err(msg),
+        ErrorKind::InvalidInput => BadRequestError::new_err(msg),
+        ErrorKind::Unsupported => UnsupportedError::new_err(msg),
+        ErrorKind::LimitExceeded => LimitError::new_err(msg),
+        ErrorKind::Timeout => TimeoutError::new_err(msg),
+        ErrorKind::Forbidden | ErrorKind::Upstream | ErrorKind::Io => IoError::new_err(msg),
+        ErrorKind::Corrupt | ErrorKind::Internal | _ if fallback_is_io => IoError::new_err(msg),
+        ErrorKind::Corrupt | ErrorKind::Internal | _ => CogzillaError::new_err(msg),
+    }
+}
+
 fn tiler_err_ref(err: &TilerError) -> PyErr {
     match err {
         TilerError::Shared(inner) => tiler_err_ref(inner),
-        TilerError::NotFound(msg) => {
-            if is_out_of_bounds_message(msg) {
-                OutOfBoundsError::new_err(msg.clone())
-            } else {
-                NotFoundError::new_err(msg.clone())
-            }
-        }
-        TilerError::BadRequest(msg) => BadRequestError::new_err(msg.clone()),
         TilerError::Proj(e) => BadRequestError::new_err(e.to_string()),
         TilerError::Tms(e) => BadRequestError::new_err(e.to_string()),
-        TilerError::NotImplemented(msg) => UnsupportedError::new_err(msg.clone()),
-        TilerError::PayloadTooLarge(msg) => LimitError::new_err(msg.clone()),
-        TilerError::RequestTimeout(msg) => TimeoutError::new_err(msg.clone()),
-        TilerError::Work(w) => match w {
-            cogzilla_tiler::WorkError::TooLarge { .. }
-            | cogzilla_tiler::WorkError::Busy { .. } => {
-                LimitError::new_err(w.to_string())
-            }
-        },
-        TilerError::BadGateway(msg) => IoError::new_err(msg.clone()),
+        TilerError::NoContent | TilerError::MethodNotAllowed(_) => {
+            CogzillaError::new_err(err.to_string())
+        }
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),
-        other => CogzillaError::new_err(other.to_string()),
+        TilerError::NotFound(msg)
+        | TilerError::BadRequest(msg)
+        | TilerError::NotImplemented(msg)
+        | TilerError::PayloadTooLarge(msg)
+        | TilerError::RequestTimeout(msg)
+        | TilerError::BadGateway(msg) => kind_to_py_err(err.kind(), msg.clone(), false),
+        other => kind_to_py_err(other.kind(), other.to_string(), false),
     }
 }
 
 fn zarr_err_ref(err: &ZarrError) -> PyErr {
     match err {
-        ZarrError::NotFound { key } => {
-            if is_out_of_bounds_message(key) {
-                OutOfBoundsError::new_err(err.to_string())
-            } else {
-                NotFoundError::new_err(err.to_string())
-            }
-        }
-        ZarrError::OutOfBounds { .. } | ZarrError::SelOutOfRange { .. } => {
+        ZarrError::NotFound { key } if is_out_of_bounds_message(key) => {
             OutOfBoundsError::new_err(err.to_string())
         }
-        ZarrError::GroupNotFound { .. }
-        | ZarrError::VariableNotFound { .. }
-        | ZarrError::MissingChunk { .. } => NotFoundError::new_err(err.to_string()),
-        ZarrError::InvalidSel { .. }
-        | ZarrError::InvalidSelection { .. }
-        | ZarrError::AmbiguousVariable { .. } => BadRequestError::new_err(err.to_string()),
-        ZarrError::UnsupportedVersion(_)
-        | ZarrError::UnsupportedSampleType(_)
-        | ZarrError::UnsupportedRank(_)
-        | ZarrError::UnsupportedCodec { .. }
-        | ZarrError::UnsupportedCodecId { .. }
-        | ZarrError::UnsupportedCrs { .. }
-        | ZarrError::UnsupportedCalendar { .. }
-        | ZarrError::UnsupportedOperation { .. } => UnsupportedError::new_err(err.to_string()),
-        ZarrError::ChunkTooLarge { .. } | ZarrError::CapExceeded { .. } => {
-            LimitError::new_err(err.to_string())
+        ZarrError::NotAZarrStore { .. } | ZarrError::IrregularGrid { .. } => {
+            CogzillaError::new_err(err.to_string())
         }
-        ZarrError::UpstreamTimeout { .. } => TimeoutError::new_err(err.to_string()),
-        ZarrError::Io { .. }
-        | ZarrError::Forbidden(_)
-        | ZarrError::UpstreamRefused { .. }
-        | ZarrError::UpstreamError { .. } => IoError::new_err(err.to_string()),
-        other => CogzillaError::new_err(other.to_string()),
+        _ => kind_to_py_err(err.kind(), err.to_string(), false),
     }
 }
 
@@ -160,20 +140,10 @@ fn io_err_ref(err: &EngineIoError) -> PyErr {
             BadRequestError::new_err(msg.clone())
         }
         EngineIoError::Unsupported(msg) => UnsupportedError::new_err(msg.clone()),
-        EngineIoError::ResponseTooLarge { .. } | EngineIoError::LimitExceeded { .. } => {
-            LimitError::new_err(err.to_string())
+        EngineIoError::UpstreamTimeout(_) | EngineIoError::RangeNotSupported { .. } => {
+            IoError::new_err(err.to_string())
         }
-        EngineIoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound => {
-            NotFoundError::new_err(err.to_string())
-        }
-        EngineIoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::TimedOut => {
-            TimeoutError::new_err(err.to_string())
-        }
-        EngineIoError::HttpStatus { status: 404, .. } => NotFoundError::new_err(err.to_string()),
-        EngineIoError::HttpStatus {
-            status: 408 | 504, ..
-        } => TimeoutError::new_err(err.to_string()),
-        other => IoError::new_err(other.to_string()),
+        _ => kind_to_py_err(err.kind(), err.to_string(), true),
     }
 }
 
@@ -187,11 +157,11 @@ pub fn tms_err(err: TmsError) -> PyErr {
 
 pub fn catalog_err(err: CatalogError) -> PyErr {
     match err {
+        CatalogError::Io(io) => io_err(io),
         CatalogError::NotFound(msg) => NotFoundError::new_err(msg),
         CatalogError::BadRequest(msg)
         | CatalogError::InvalidJson(msg)
         | CatalogError::InvalidCql2(msg) => BadRequestError::new_err(msg),
-        CatalogError::Io(io) => io_err(io),
         other => CogzillaError::new_err(other.to_string()),
     }
 }
