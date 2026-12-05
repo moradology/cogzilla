@@ -113,8 +113,8 @@ impl CatalogError {
 }
 
 pub use catalog::{
-    CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog,
-    SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
+    CatalogFuture, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
+    SceneCatalog, SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
     load_catalog_json_str_for_uri, parse_iso_datetime_bounds_ns, tile_to_quadkey,
     wgs84_bbox_to_3857,
 };

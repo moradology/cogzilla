@@ -35,8 +35,7 @@ use crate::statistics::compute_statistics_with_options_and_ortho;
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use crate::vector::{
-    ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode,
-    extract_vector_geojson, extract_vector_mvt,
+    ContourExtractSpec as VectorContourSpec, extract_vector_geojson, extract_vector_mvt,
 };
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
@@ -1013,7 +1012,6 @@ pub(crate) fn encode_vector_grid(
         ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
     }
     .map_err(TilerError::BadRequest)?;
-    let vec_mode = VecMode::from(mode);
     let vec_spec = VectorContourSpec::from_opts(
         Some(f64::from(spec.increment)),
         spec.minz.map(f64::from),
@@ -1021,13 +1019,13 @@ pub(crate) fn encode_vector_grid(
     )?;
     let bytes = match format {
         TilerOutputFormat::Mvt => {
-            extract_vector_mvt(&grid, clip_bbox, vec_mode, &vec_spec, mvt_buffer)?
+            extract_vector_mvt(&grid, clip_bbox, mode, &vec_spec, mvt_buffer)?
         }
         TilerOutputFormat::GeoJson => extract_vector_geojson(
             &grid,
             &target_geobox.crs,
             geojson_crs.unwrap_or(&CrsModel::Geographic),
-            vec_mode,
+            mode,
             &vec_spec,
         )?,
         _ => {

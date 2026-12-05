@@ -349,6 +349,18 @@ pub struct CatalogQuery {
 
 pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};
 
+/// The boxed future a [`SceneCatalog`] query method returns.
+pub type CatalogFuture<'a, T> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<T, crate::CatalogError>> + Send + 'a>,
+>;
+
+/// The error a catalog without CQL2 or collection filtering answers a filtered query with.
+fn unsupported_filter_error() -> crate::CatalogError {
+    crate::CatalogError::BadRequest(
+        "catalog backend does not support CQL2 / collection filtering".into(),
+    )
+}
+
 /// Pluggable spatial index for mosaic scene lookups.
 ///
 /// Implementations can back this with an in-memory spatial grid ([`InMemoryCatalog`]),
@@ -368,13 +380,7 @@ pub trait SceneCatalog: Send + Sync {
         max_x: f64,
         max_y: f64,
         _grid: Option<crate::coverage::SampleGrid>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> CatalogFuture<'a, Vec<String>> {
         let out = self.query_bbox_3857(min_x, min_y, max_x, max_y);
         Box::pin(async move { Ok(out) })
     }
@@ -386,18 +392,10 @@ pub trait SceneCatalog: Send + Sync {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::CatalogError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> CatalogFuture<'a, Vec<CatalogScene>> {
         Box::pin(async move {
             if q.filter.is_some() || !q.collections.is_empty() {
-                return Err(crate::CatalogError::BadRequest(
-                    "catalog backend does not support CQL2 / collection filtering".into(),
-                ));
+                return Err(unsupported_filter_error());
             }
             let mut uris = if let Some(ref dt) = q.datetime {
                 let range = DatetimeRange::parse(dt)?;
@@ -438,13 +436,7 @@ pub trait SceneCatalog: Send + Sync {
         _max_y: f64,
         _range: &'a DatetimeRange,
         _grid: Option<crate::coverage::SampleGrid>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> CatalogFuture<'a, Vec<String>> {
         Box::pin(async move {
             Err(crate::CatalogError::BadRequest(
                 "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
@@ -913,13 +905,7 @@ impl SceneCatalog for InMemoryCatalog {
         max_y: f64,
         range: &'a DatetimeRange,
         _grid: Option<crate::coverage::SampleGrid>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> CatalogFuture<'a, Vec<String>> {
         let out: Vec<String> = self
             .query_hits_3857(min_x, min_y, max_x, max_y)
             .into_iter()
@@ -938,19 +924,9 @@ impl SceneCatalog for InMemoryCatalog {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::CatalogError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> CatalogFuture<'a, Vec<CatalogScene>> {
         if q.filter.is_some() || !q.collections.is_empty() {
-            return Box::pin(async move {
-                Err(crate::CatalogError::BadRequest(
-                    "catalog backend does not support CQL2 / collection filtering".into(),
-                ))
-            });
+            return Box::pin(async move { Err(unsupported_filter_error()) });
         }
         let dt_range = match q.datetime.as_deref() {
             Some(dt) => match DatetimeRange::parse(dt) {

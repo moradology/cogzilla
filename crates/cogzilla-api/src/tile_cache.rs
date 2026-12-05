@@ -266,6 +266,17 @@ pub enum CachePolicy {
     Bypass,
 }
 
+impl CachePolicy {
+    /// [`Self::CacheAndCoalesce`] when the warm cache may be used, else [`Self::CoalesceOnly`].
+    pub(crate) const fn from_cache_ready(ready: bool) -> Self {
+        if ready {
+            Self::CacheAndCoalesce
+        } else {
+            Self::CoalesceOnly
+        }
+    }
+}
+
 impl TileCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
@@ -443,11 +454,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        let policy = if cache_ready {
-            CachePolicy::CacheAndCoalesce
-        } else {
-            CachePolicy::CoalesceOnly
-        };
+        let policy = CachePolicy::from_cache_ready(cache_ready);
         self.get_or_render_with_policy(key, policy, render_fn).await
     }
 
@@ -535,11 +542,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
     {
-        let policy = if cache_ready {
-            CachePolicy::CacheAndCoalesce
-        } else {
-            CachePolicy::CoalesceOnly
-        };
+        let policy = CachePolicy::from_cache_ready(cache_ready);
         self.get_or_render_with_etag_policy(key, policy, render_fn)
             .await
     }
@@ -600,11 +603,7 @@ impl TileCache {
             >,
         >,
     {
-        let policy = if cache_ready {
-            CachePolicy::CacheAndCoalesce
-        } else {
-            CachePolicy::CoalesceOnly
-        };
+        let policy = CachePolicy::from_cache_ready(cache_ready);
         self.get_or_render_with_etag_and_headers_policy(key, policy, render_fn)
             .await
     }

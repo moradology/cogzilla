@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
@@ -419,12 +419,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 }
             }
             if format == OutputFormat::RawF64 {
-                let mut out = BytesMut::with_capacity(vals.len() * 8);
-                for v in vals {
-                    out.put_slice(&v.to_le_bytes());
-                }
                 return Ok(BboxRenderOutput::Bytes(
-                    out.freeze(),
+                    crate::encode::f64_slice_to_le_bytes(&vals),
                     ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ));
             }
