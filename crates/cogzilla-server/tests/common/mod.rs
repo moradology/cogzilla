@@ -357,8 +357,8 @@ pub fn decode_npy_f32_2band(bytes: &[u8], expected_h: usize, expected_w: usize) 
         npy.header
     );
     let plane_len = expected_h * expected_w;
+    assert_eq!(npy.body.len(), 2 * plane_len * size_of::<f32>());
     let vals = npy.as_f32();
-    assert_eq!(vals.len(), 2 * plane_len);
     (vals[..plane_len].to_vec(), vals[plane_len..].to_vec())
 }
 
