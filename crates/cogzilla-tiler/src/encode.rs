@@ -24,6 +24,7 @@ pub use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_pic
 pub(crate) use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
 
 /// Pack a slice of `f64` values as little-endian bytes.
+#[inline]
 pub(crate) fn f64_slice_to_le_bytes(values: &[f64]) -> Bytes {
     let mut out = BytesMut::with_capacity(values.len() * 8);
     for &v in values {
@@ -33,6 +34,7 @@ pub(crate) fn f64_slice_to_le_bytes(values: &[f64]) -> Bytes {
 }
 
 /// Pack a slice of `f32` values as little-endian bytes.
+#[inline]
 pub(crate) fn f32_slice_to_le_bytes(values: &[f32]) -> Bytes {
     let mut out = BytesMut::with_capacity(values.len() * 4);
     for &v in values {
