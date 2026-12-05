@@ -20,6 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["native-io", "full-codecs"]
 full-codecs = ["cogzilla-codec/all-pure"]
+test-util = ["native-io"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",

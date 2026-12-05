@@ -2316,27 +2316,18 @@ mod tests {
 
     #[tokio::test]
     async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         // 1. Azure IMDS managed identity token fetch + quoted expires_on parsing
-        let imds_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let imds_addr = imds_listener.local_addr().unwrap();
-        let imds_srv = tokio::spawn(async move {
-            let (mut sock, _) = imds_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("resource=https%3A%2F%2Fstorage.azure.com%2F"), "{req}");
-            assert!(req.contains("client_id=cid-123"), "{req}");
-            assert!(req.to_ascii_lowercase().contains("metadata: true"), "{req}");
-            let body = r#"{"access_token":"az-imds-tok","expires_on":"4102444800"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+        let imds_srv = MockHttpServer::spawn(|req| {
+            assert!(req.raw.contains("resource=https%3A%2F%2Fstorage.azure.com%2F"), "{}", req.raw);
+            assert!(req.raw.contains("client_id=cid-123"), "{}", req.raw);
+            assert_eq!(req.header("metadata"), Some("true"));
+            MockResponse::ok(r#"{"access_token":"az-imds-tok","expires_on":"4102444800"}"#)
+                .header("Content-Type", "application/json")
+        })
+        .await;
+        let imds_addr = imds_srv.addr();
         let client = reqwest::Client::new();
         let (az_tok, az_ttl) = fetch_azure_imds_token_from(
             &client,
@@ -2348,21 +2339,16 @@ mod tests {
         .expect("Azure IMDS token");
         assert_eq!(az_tok, "az-imds-tok");
         assert!(az_ttl > 3600);
-        imds_srv.await.unwrap();
+        assert_eq!(imds_srv.hits(), 1);
 
         // 2. GCS HMAC keys (SigV4 signing against storage.googleapis.com / custom endpoint)
-        let hmac_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hmac_addr = hmac_listener.local_addr().unwrap();
-        let hmac_srv = tokio::spawn(async move {
-            let (mut sock, _) = hmac_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("AWS4-HMAC-SHA256 Credential=GOOG1ETEST/"), "{req}");
-            assert!(req.contains("/auto/s3/aws4_request"), "{req}");
-            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 8\r\nConnection: close\r\n\r\nHMACDATA";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+        let hmac_srv = MockHttpServer::spawn(|req| {
+            assert!(req.raw.contains("AWS4-HMAC-SHA256 Credential=GOOG1ETEST/"), "{}", req.raw);
+            assert!(req.raw.contains("/auto/s3/aws4_request"), "{}", req.raw);
+            MockResponse::partial("HMACDATA", 0, 7, 8)
+        })
+        .await;
+        let hmac_addr = hmac_srv.addr();
         let gcs_hmac_cfg = GcsConfig {
             endpoint: format!("http://{hmac_addr}"),
             no_sign: false,
@@ -2388,7 +2374,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bytes.as_ref(), b"HMACDATA");
-        hmac_srv.await.unwrap();
+        assert_eq!(hmac_srv.hits(), 1);
 
         // 3. GCS service-account JSON key -> RS256 JWT -> OAuth2 token exchange
         if let Ok(out) = std::process::Command::new("openssl")
@@ -2398,23 +2384,18 @@ mod tests {
         {
             let pem = String::from_utf8(out.stdout).unwrap();
             let escaped_pem = pem.replace('\n', "\\n");
-            let tok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let tok_addr = tok_listener.local_addr().unwrap();
-            let tok_srv = tokio::spawn(async move {
-                let (mut sock, _) = tok_listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.starts_with("POST /token HTTP/1.1"), "{req}");
-                assert!(req.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="), "{req}");
-                let body = r#"{"access_token":"sa-oauth2-tok","expires_in":3599}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+            let tok_srv = MockHttpServer::spawn(|req| {
+                assert!(req.raw.starts_with("POST /token HTTP/1.1"), "{}", req.raw);
+                assert!(
+                    req.raw.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="),
+                    "{}",
+                    req.raw
                 );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            });
+                MockResponse::ok(r#"{"access_token":"sa-oauth2-tok","expires_in":3599}"#)
+                    .header("Content-Type", "application/json")
+            })
+            .await;
+            let tok_addr = tok_srv.addr();
             let sa_json = format!(
                 r#"{{"client_email":"sa@proj.iam.gserviceaccount.com","private_key_id":"kid1","private_key":"{escaped_pem}","token_uri":"http://{tok_addr}/token"}}"#
             );
@@ -2424,13 +2405,13 @@ mod tests {
                 .expect("SA OAuth2 token");
             assert_eq!(tok, "sa-oauth2-tok");
             assert_eq!(ttl, 3599);
-            tok_srv.await.unwrap();
+            assert_eq!(tok_srv.hits(), 1);
         }
     }
 
     #[tokio::test]
     async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::test_http::{MockHttpServer, MockResponse};
 
         let client = reqwest::Client::new();
 
@@ -2452,43 +2433,18 @@ mod tests {
         // 2. Azure IMDS non-2xx and malformed JSON (never leaks secret header or body)
         let secret_hdr = "SUPER_SECRET_AZURE_IDENTITY_HDR_939";
         let secret_body = "SUPER_SECRET_AZURE_BODY_939";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
+        let srv = MockHttpServer::spawn_seq([
             // Req 1: 401 from IMDS
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                secret_body.len(),
-                secret_body
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::status(401, secret_body),
             // Req 2: 200 with missing access_token
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let body = format!(r#"{{"error":"{secret_body}"}}"#);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::ok(format!(r#"{{"error":"{secret_body}"}}"#)),
             // Req 3: Anonymous GCS 403
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
+            MockResponse::status(403, ""),
             // Req 4: Anonymous Azure 401
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut buf).await.unwrap();
-            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+            MockResponse::status(401, ""),
+        ])
+        .await;
+        let addr = srv.addr();
 
         let az_status_err = fetch_azure_imds_token_from(
             &client,
@@ -2597,7 +2553,7 @@ mod tests {
             other => panic!("expected HttpStatus 401, got {other:?}"),
         }
 
-        srv.await.unwrap();
+        assert_eq!(srv.hits(), 4);
     }
 
     #[tokio::test]
