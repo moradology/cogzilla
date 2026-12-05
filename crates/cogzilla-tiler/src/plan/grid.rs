@@ -144,6 +144,7 @@ impl<'a> ValidatedGrid<'a> {
     }
 
     /// Require a strictly north-up grid, returning [`TilerError::NotImplemented`] otherwise.
+    #[cfg_attr(not(any(feature = "zarr", feature = "mosaic")), allow(dead_code))]
     pub(crate) fn require_north_up(&self, operation: &str) -> Result<NorthUp, TilerError> {
         self.north_up().ok_or_else(|| {
             TilerError::NotImplemented(format!(
@@ -254,6 +255,7 @@ impl<'a> ValidatedGrid<'a> {
 
 impl NorthUp {
     #[inline]
+    #[cfg_attr(not(any(feature = "zarr", feature = "mosaic")), allow(dead_code))]
     pub(crate) const fn bbox(&self) -> [f64; 4] {
         self.bbox
     }

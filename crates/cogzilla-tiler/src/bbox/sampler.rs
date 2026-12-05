@@ -412,6 +412,8 @@ impl<'a> BboxSampler<'a> {
         let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| self.band_refs(b)).collect();
         let srcs: Vec<_> = ref_vecs.iter().map(|r| self.make_src(r)).collect();
         let halo = prog.halo_pixels();
+        let (ifd_w, ifd_h) = (self.ifd_width as f32, self.ifd_height as f32);
+        let in_bounds = |u: f32, v: f32| u >= -0.5 && u < ifd_w - 0.5 && v >= -0.5 && v < ifd_h - 0.5;
         if halo > 0 {
             let rw = self.w + 2 * halo;
             let rh = self.h + 2 * halo;
@@ -422,8 +424,8 @@ impl<'a> BboxSampler<'a> {
             let plane_refs: Vec<&[f32]> = rings.iter().map(Vec::as_slice).collect();
             let mut out_plane = vec![f32::NAN; self.w * self.h];
             prog.eval_plane_with_halo(&plane_refs, rw, rh, &mut out_plane);
-            self.coord_map.for_each_uv(self.w, self.h, |i, u, _| {
-                if u.is_nan() {
+            self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
+                if !in_bounds(u, v) {
                     out_plane[i] = f32::NAN;
                 }
             });
@@ -433,7 +435,7 @@ impl<'a> BboxSampler<'a> {
             let mut vals = [0.0f32; 16];
             let nb = srcs.len().min(16);
             self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-                if u.is_nan() {
+                if !in_bounds(u, v) {
                     return;
                 }
                 for k in 0..nb {

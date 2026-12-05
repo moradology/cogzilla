@@ -391,6 +391,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                     unscale,
                     ortho: &ortho,
                 },
+                None,
             ))
             .await?;
             band_strips.push(le_bytes_to_f32_vec(&raw, slot_w * slot_h));

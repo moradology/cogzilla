@@ -941,9 +941,9 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
-            crate::plan::grid::ValidatedGrid::try_new(&geobox)?
-                .require_north_up("MultiCogReader::read")?;
-            let bbox = geobox.bounds();
+            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+            crate::reader::check_geotiff_render_dims(&geobox)?;
+            let bbox = grid.envelope();
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
@@ -951,7 +951,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .iter()
                 .map(|c| ctx.store.with_nodata(c, opts.nodata_override))
                 .collect();
-            let nodata_f32: Option<f64> = None;
 
             let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
                 &opts.bands,
@@ -959,23 +958,27 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 |indices| meta_builder.build_band_meta(indices),
             )?;
 
-            let raw = crate::bbox::render_crs_bbox_style_with_ortho(
+            let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
                 &ctx,
                 &cogs,
-                bbox,
-                &geobox.crs,
-                w,
-                h,
-                None,
-                &style,
-                opts.resample,
-                OutputFormat::RawF32,
-                nodata_f32,
-                None,
-                None,
-                opts.return_mask,
-                opts.unscale,
-                &opts.ortho,
+                &crate::bbox::BboxRenderRequest {
+                    bbox,
+                    dst_crs: &geobox.crs,
+                    native_preview: false,
+                    width: w,
+                    height: h,
+                    poly_mask: None,
+                    style: &style,
+                    resample: opts.resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: None,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                    ortho: &opts.ortho,
+                },
+                grid.general_affine(),
             )
             .await?;
 
@@ -3117,10 +3120,139 @@ mod tests {
             );
         }
 
-        // Raster render still rejects south-up grids.
+        // Raster render now supports south-up grids on all-COG MultiCogReader.
         let raster_plan = RenderPlan::new(RenderStyle::default(), TilerOutputFormat::Raster(OutputFormat::Png));
-        let err = reader.render(&south_up, &raster_plan).await.unwrap_err();
-        assert!(matches!(err, TilerError::NotImplemented(_)), "got {err:?}");
+        let png_out = reader.render(&south_up, &raster_plan).await.unwrap();
+        assert!(png_out.bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[tokio::test]
+    async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids() {
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        let bounds = [0.0, 0.0, 4.0, 4.0];
+        // 4x4 ramp: value(col, row) = row * 10 + col.
+        let ramp4: Vec<f64> = (0..4).flat_map(|r| (0..4).map(move |c| (r * 10 + c) as f64)).collect();
+        // 8x8 ramp on same extent (heterogeneous native grid): value at (c/2, r/2) = 100 + (r/2)*10 + (c/2).
+        let ramp8: Vec<f64> = (0..8)
+            .flat_map(|r| (0..8).map(move |c| (100 + (r / 2) * 10 + (c / 2)) as f64))
+            .collect();
+        let write_tif = |vals: &[f64], dim: u32| {
+            write_geotiff_typed_f64_with_nodata_and_options(
+                vals,
+                1,
+                SampleType::Float32,
+                None,
+                GeoTiffGridSpec {
+                    width: dim,
+                    height: dim,
+                    bbox: bounds,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://r4a.tif", write_tif(&ramp4, 4));
+        store.insert("mem://r4b.tif", write_tif(&ramp4.iter().map(|v| v + 100.0).collect::<Vec<_>>(), 4));
+        store.insert("mem://r8.tif", write_tif(&ramp8, 8));
+        let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
+        let c4a = ctx.open_cog("mem://r4a.tif").await.unwrap();
+        let c4b = ctx.open_cog("mem://r4b.tif").await.unwrap();
+        let c8 = ctx.open_cog("mem://r8.tif").await.unwrap();
+
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let rotated = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
+
+        for (label, cogs) in [("same_grid", vec![Arc::clone(&c4a), c4b]), ("mixed_grid", vec![c4a, c8])] {
+            let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
+            for (glabel, gb, expected_at) in [
+                ("south_up", &south_up, (|r: usize, c: usize| ((3 - r) * 10 + c) as f32) as fn(usize, usize) -> f32),
+                ("rotated", &rotated, (|r: usize, c: usize| (c * 10 + r) as f32) as fn(usize, usize) -> f32),
+            ] {
+                let buf = reader
+                    .read(
+                        gb,
+                        &ReadOpts { resample: cogzilla_kernel::ResampleMode::Nearest, ..ReadOpts::default() },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(buf.geobox.affine, gb.affine);
+                let b0 = buf.band_f32_slice(0).unwrap();
+                let b1 = buf.band_f32_slice(1).unwrap();
+                for r in 0..4 {
+                    for c in 0..4 {
+                        let exp = expected_at(r, c);
+                        assert!((b0[r * 4 + c] - exp).abs() < 1e-4, "{label}/{glabel} b0 ({c},{r})");
+                        assert!((b1[r * 4 + c] - (exp + 100.0)).abs() < 1e-4, "{label}/{glabel} b1 ({c},{r})");
+                    }
+                }
+
+                // Render GeoTIFF and verify affine survives round-trip.
+                let mut gt_plan = RenderPlan::new(
+                    RenderStyle::MultiBand { bands_1based: vec![1, 2] },
+                    TilerOutputFormat::GeoTiff(Default::default()),
+                );
+                gt_plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+                let gt = reader.render(gb, &gt_plan).await.unwrap();
+                let uri = format!("mem://out_{label}_{glabel}.tif");
+                store.insert(&uri, gt.bytes.to_vec());
+                let reopened = ctx.open_cog(&uri).await.unwrap();
+                let got_aff = reopened.index.full_res().pixel_to_crs;
+                assert!(
+                    (got_aff.a - gb.affine.a).abs() < 1e-6
+                        && (got_aff.b - gb.affine.b).abs() < 1e-6
+                        && (got_aff.c - gb.affine.c).abs() < 1e-6
+                        && (got_aff.d - gb.affine.d).abs() < 1e-6
+                        && (got_aff.e - gb.affine.e).abs() < 1e-6
+                        && (got_aff.f - gb.affine.f).abs() < 1e-6,
+                    "{label}/{glabel}: expected {:?}, got {:?}",
+                    gb.affine,
+                    got_aff
+                );
+                // Re-read the written GeoTIFF on a canonical north-up GeoBox to prove pixel order matches affine.
+                let nu_gb = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+                let rt = crate::CogReader::from_opened(Arc::clone(&ctx), reopened)
+                    .read(
+                        &nu_gb,
+                        &ReadOpts { resample: cogzilla_kernel::ResampleMode::Nearest, ..ReadOpts::default() },
+                    )
+                    .await
+                    .unwrap();
+                let rt0 = rt.band_f32_slice(0).unwrap();
+                let rt1 = rt.band_f32_slice(1).unwrap();
+                for r in 0..4 {
+                    for c in 0..4 {
+                        let exp = (r * 10 + c) as f32;
+                        assert!((rt0[r * 4 + c] - exp).abs() < 1e-4, "{label}/{glabel} rt b0 ({c},{r})");
+                        assert!((rt1[r * 4 + c] - (exp + 100.0)).abs() < 1e-4, "{label}/{glabel} rt b1 ({c},{r})");
+                    }
+                }
+            }
+
+            // >4096px GeoBox fails fast with BadRequest before I/O.
+            let huge = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4097, 2).unwrap();
+            let err = reader.read(&huge, &ReadOpts::default()).await.unwrap_err();
+            assert!(matches!(err, TilerError::BadRequest(_)), "{label}: got {err:?}");
+        }
     }
 
     #[tokio::test]

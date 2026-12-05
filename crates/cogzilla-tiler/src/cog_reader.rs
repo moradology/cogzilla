@@ -737,10 +737,9 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
         }
     }
 
-    let bbox = match mode {
-        CogRenderMode::Single => grid.envelope(),
-        CogRenderMode::Multi => grid.require_north_up("MultiCogReader::render")?.bbox(),
-    };
+    crate::reader::check_geotiff_render_dims(&geobox)?;
+    let bbox = grid.envelope();
+    let dst_affine = grid.general_affine();
 
     let raster_fmt = match product {
         ValidatedProduct::GeoTiff(gt_opts) => {
@@ -753,7 +752,6 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                crate::reader::check_geotiff_render_dims(&geobox)?;
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let req = crate::bbox::BboxRenderRequest {
                     bbox,
@@ -772,23 +770,10 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                     unscale: plan.unscale,
                     ortho: &plan.ortho,
                 };
-                let (raw, receipt) = match mode {
-                    CogRenderMode::Single => {
-                        crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
-                            ctx,
-                            &cogs,
-                            &req,
-                            grid.general_affine(),
-                        )
-                        .await?
-                    }
-                    CogRenderMode::Multi => {
-                        let (raw, path) =
-                            crate::bbox::render_crs_bbox_style_with_ortho_and_path(ctx, &cogs, &req)
-                                .await?;
-                        (raw, crate::dispatch::ExecutionReceipt::from_render_path(path))
-                    }
-                };
+                let (raw, receipt) = crate::bbox::render_bbox_style_with_ortho_and_affine(
+                    ctx, &cogs, &req, dst_affine,
+                )
+                .await?;
                 let nodata = if plan.unscale {
                     None
                 } else {
@@ -805,7 +790,6 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                     nodata,
                     plan.return_mask,
                     gt_opts,
-                    mode == CogRenderMode::Single,
                     receipt.to_render_path(),
                 )?;
                 return Ok((out, receipt));
@@ -906,22 +890,8 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
         unscale: plan.unscale,
         ortho: &plan.ortho,
     };
-    let (bytes, receipt) = match mode {
-        CogRenderMode::Single => {
-            crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
-                ctx,
-                &cogs,
-                &req,
-                grid.general_affine(),
-            )
-            .await?
-        }
-        CogRenderMode::Multi => {
-            let (bytes, path) =
-                crate::bbox::render_crs_bbox_style_with_ortho_and_path(ctx, &cogs, &req).await?;
-            (bytes, crate::dispatch::ExecutionReceipt::from_render_path(path))
-        }
-    };
+    let (bytes, receipt) =
+        crate::bbox::render_bbox_style_with_ortho_and_affine(ctx, &cogs, &req, dst_affine).await?;
     Ok((
         EncodedOutput {
             bytes,
