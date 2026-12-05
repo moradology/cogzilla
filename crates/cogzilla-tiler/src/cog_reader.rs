@@ -984,10 +984,13 @@ pub(crate) fn encode_vector_grid(
         geojson_crs,
     } = *params;
     let grid_bbox = target_geobox.bounds();
-    let grid = if corner_lattice && mode != VectorExtractMode::Polygonize {
-        ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+    let (w, h) = (grid_w as usize, grid_h as usize);
+    let grid = if mode == VectorExtractMode::Polygonize {
+        ContourGrid::from_pixel_classes(grid_bbox, w, h, grid_vals)
+    } else if corner_lattice {
+        ContourGrid::from_vertex_corners(grid_bbox, w, h, grid_vals)
     } else {
-        ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+        ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
     }
     .map_err(TilerError::BadRequest)?;
     let vec_mode = VecMode::from(mode);

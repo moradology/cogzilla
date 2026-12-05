@@ -1553,5 +1553,27 @@ mod tests {
             let poly = crate::cog_reader::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
             assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
         }
+        // Polygonize accepts a single-row grid, which needs no 2x2 marching-squares cell.
+        let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::Geographic, 4, 1).unwrap();
+        for corner_lattice in [false, true] {
+            let out = crate::cog_reader::encode_vector_grid(
+                vec![1.0, 1.0, 2.0, 2.0],
+                &crate::cog_reader::EncodeVectorGridParams {
+                    target_geobox: &row,
+                    clip_bbox: row.bounds(),
+                    grid_w: 4,
+                    grid_h: 1,
+                    mode: Polygonize,
+                    spec: &crate::plan::ContourExtractSpec { increment: 1.0, minz: None, maxz: None, max_levels: 16 },
+                    mvt_buffer: 0,
+                    corner_lattice,
+                    format: &crate::plan::TilerOutputFormat::GeoJson,
+                    geojson_crs: None,
+                },
+            )
+            .unwrap();
+            let fc: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+            assert_eq!(fc["features"].as_array().unwrap().len(), 2, "corner_lattice={corner_lattice}");
+        }
     }
 }
