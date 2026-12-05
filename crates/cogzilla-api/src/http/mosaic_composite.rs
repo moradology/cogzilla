@@ -92,7 +92,7 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
 pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     engine: &TileEngine, scenes: &[Vec<String>], wgs_bbox: [f64; 4], poly_mask: Option<&PolygonMask>,
     pq: &ParsedQuery, stats_opts: &crate::stats::StatsOptions,
-) -> Result<(serde_json::Value, Vec<String>), EngineError> {
+) -> Result<(serde_json::Value, Vec<String>, Vec<String>), EngineError> {
     let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
     let pq = &eff_pq;
     let opts = MosaicStatsOpts {

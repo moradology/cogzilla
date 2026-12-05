@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
+use crate::mosaic::fold::SceneErrorTracker;
 use crate::mosaic::bitemporal::{
     TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
     query_catalog_windows_with_assets_wgs84, validate_temporal_assets, validate_window_quality_expr,
@@ -28,7 +29,8 @@ use crate::stac::item::{
 use crate::stac::server_helpers::expression_parts;
 use crate::stac::server_ops::query_cog_point_json;
 
-/// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`.
+/// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`, returning
+/// `(point_json, used_assets, failed_assets)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -43,7 +45,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     unscale: bool,
     nodata: Option<f64>,
     quality_expr: Option<&str>,
-) -> Result<(Value, Vec<String>), TilerError> {
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
@@ -61,6 +63,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
+    let mut failed_assets = Vec::new();
     let mut ref_bands = None;
     let default_ortho = OrthoOptions::default();
 
@@ -74,23 +77,25 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
         let mut fold: Option<Fold<f64>> = None;
         let mut raw_nb_opt: Option<usize> = None;
         let mut any_hit = false;
+        let mut tracker = SceneErrorTracker::default();
 
         for u in urls {
+            let scene = std::slice::from_ref(u);
             let cog = match ctx
                 .open_cog(u)
                 .await
                 .map(|c| ctx.store.with_nodata(&c, nodata))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(e),
-                Err(_) => continue,
+                Err(e) => {
+                    tracker.record_open_error(scene, e, true, false)?;
+                    continue;
+                }
             };
-            let pt = match query_cog_point_json(ctx, &cog, lon, lat, unscale, None, &default_ortho)
-                .await
-            {
-                Ok(p) => p,
-                Err(TilerError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            let sampled =
+                query_cog_point_json(ctx, &cog, lon, lat, unscale, None, &default_ortho).await;
+            let Some(pt) = tracker.observe_render(sampled, scene, true)? else {
+                continue;
             };
             let vals_all: Vec<f64> = pt["values"]
                 .as_array()
@@ -143,6 +148,12 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
             }
         }
+        if !tracker.rendered_any
+            && let Some(err) = tracker.last_err
+        {
+            return Err(err);
+        }
+        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
         if !any_hit {
             per_win_vals.push(None);
             continue;
@@ -198,11 +209,13 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
             "band_descriptions": orig_parts,
         }),
         used_assets,
+        failed_assets,
     ))
 }
 
 /// Sample a batch of WGS84 points across 2..=4 temporal windows, returning the stacked
-/// [`SampledPointMatrix`], rewritten expression string, and used asset labels.
+/// [`SampledPointMatrix`], rewritten expression string, used asset labels, and labels of assets
+/// skipped as unreadable.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -218,7 +231,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     quality_expr: Option<&str>,
     max_batch_blocks: usize,
     ds_m: Option<f64>,
-) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
+) -> Result<(SampledPointMatrix, String, Vec<String>, Vec<String>), TilerError> {
     validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     validate_window_quality_expr(windows.iter().map(|w| w.selection), quality_expr)?;
@@ -228,6 +241,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     let mut per_window_mats: Vec<Option<WindowSampleMatrix>> =
         Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
+    let mut failed_assets = Vec::new();
     let mut ref_nb: Option<usize> = None;
 
     for (w_idx, win) in windows.iter().enumerate() {
@@ -266,6 +280,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
         let mut asset_samples: HashMap<String, SampledPointMatrix> =
             HashMap::with_capacity(ordered_assets.len());
         let mut ref_names: Option<Vec<String>> = None;
+        let mut tracker = SceneErrorTracker::default();
         for asset_url in ordered_assets {
             let pt_idxs = &asset_point_indices[&asset_url];
             let sub_pts: Vec<(f64, f64)> = pt_idxs.iter().map(|&i| lonlat_pts[i]).collect();
@@ -275,8 +290,10 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 .map(|c| ctx.store.with_nodata(&c, nodata))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(e),
-                Err(_) => continue,
+                Err(e) => {
+                    tracker.record_open_error(std::slice::from_ref(&asset_url), e, true, false)?;
+                    continue;
+                }
             };
             let ifd_idx = match ds_m {
                 Some(d) if d > 0.0 => {
@@ -303,6 +320,12 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             used_assets.push(format!("t{}:{asset_url}", w_idx + 1));
             asset_samples.insert(asset_url, mat);
         }
+        if ref_names.is_none()
+            && let Some(err) = tracker.last_err
+        {
+            return Err(err);
+        }
+        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
 
         let Some(band_names) = ref_names else {
             per_window_mats.push(None);
@@ -411,7 +434,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
         blocks_fetched: 0,
         in_bounds_points: n_pts,
     };
-    Ok((mat, rewritten, used_assets))
+    Ok((mat, rewritten, used_assets, failed_assets))
 }
 
 /// Discretize a profile transect for a multi-window temporal mosaic (native grid or geodesic).
@@ -653,7 +676,7 @@ mod tests {
 
         let (lon, lat) = (-9.5, 40.5);
         let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-        let (val, assets) = query_temporal_mosaic_point_native(
+        let (val, assets, _) = query_temporal_mosaic_point_native(
             &ctx,
             &cat,
             &windows,
@@ -680,7 +703,7 @@ mod tests {
         assert_eq!(assets, vec![format!("t1:{u1}"), format!("t2:{u2}")]);
 
         // Subsetting with bidx = &[2] maps band 2 of each window to t1_b1 / t2_b1.
-        let (val_sub, _) = query_temporal_mosaic_point_native(
+        let (val_sub, _, _) = query_temporal_mosaic_point_native(
             &ctx,
             &cat,
             &windows,
@@ -771,7 +794,7 @@ mod tests {
         assert!(matches!(err, TilerError::NoContent));
 
         // 2. Union mode with missing window 2 -> evaluates mean(10, 30) = 20 via fallback branch.
-        let (val_union, _) = query_temporal_mosaic_point_native(
+        let (val_union, _, _) = query_temporal_mosaic_point_native(
             &ctx,
             &cat_t1_only,
             &windows_mean,
@@ -894,7 +917,7 @@ mod tests {
             make_window("2024-01", Selection::Mean),
             make_window("2024-07", Selection::LastBandHigh),
         ];
-        let (mat, rewritten, assets) = sample_temporal_mosaic_matrix_native(
+        let (mat, rewritten, assets, _) = sample_temporal_mosaic_matrix_native(
             &ctx,
             &cat,
             &windows,
@@ -927,7 +950,7 @@ mod tests {
             make_window("2024-01", Selection::Count),
             make_window("2024-07", Selection::Count),
         ];
-        let (mat_cnt, _, _) = sample_temporal_mosaic_matrix_native(
+        let (mat_cnt, _, _, _) = sample_temporal_mosaic_matrix_native(
             &ctx,
             &cat,
             &windows_count,
@@ -998,7 +1021,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, TilerError::NotFound(_)));
 
-        let (mat_union, _, _) = sample_temporal_mosaic_matrix_native(
+        let (mat_union, _, _, _) = sample_temporal_mosaic_matrix_native(
             &ctx,
             &cat_t1_only,
             &windows_first,

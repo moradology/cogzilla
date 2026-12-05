@@ -124,6 +124,36 @@ pub(super) fn attach_geo_and_assets(
     attach_x_assets(resp, x_assets);
 }
 
+/// Response metadata gathered by mosaic routes: geo headers, `X-Assets`, and assets skipped as
+/// unreadable (`X-Failed-Assets`).
+#[derive(Default)]
+pub(super) struct MosaicResponseMeta {
+    pub(super) geo_meta: Option<([f64; 4], Option<u16>, bool)>,
+    pub(super) x_assets: Vec<String>,
+    pub(super) failed_assets: Vec<String>,
+}
+
+/// Build a mosaic route response; a partial result (non-empty `failed_assets`) is always a `200`
+/// with `X-Failed-Assets`, `Cache-Control: no-store`, and no `ETag`, never a `304`.
+pub(super) fn finish_mosaic_response(
+    engine: &TileEngine,
+    res: Result<(Bytes, &'static str), EngineError>,
+    if_none_match: Option<&str>,
+    meta: MosaicResponseMeta,
+) -> Resp {
+    if !meta.failed_assets.is_empty()
+        && let Ok((bytes, content_type)) = res
+    {
+        let mut resp = plain_resp(StatusCode::OK, bytes, content_type);
+        crate::tile_cache::attach_failed_assets(&mut resp, &meta.failed_assets);
+        attach_geo_and_assets(&mut resp, meta.geo_meta, &meta.x_assets);
+        return resp;
+    }
+    let mut resp = to_http_response(engine, res, if_none_match);
+    attach_geo_and_assets(&mut resp, meta.geo_meta, &meta.x_assets);
+    resp
+}
+
 pub(super) fn json_full_ok(val: &serde_json::Value, content_type: &'static str) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
     let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);

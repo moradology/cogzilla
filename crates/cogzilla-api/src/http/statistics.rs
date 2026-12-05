@@ -19,6 +19,24 @@ use crate::http::request_helpers::fc_worker_count;
 pub(super) use core_stats::{reject_zones_url_with_body, wants_ndjson};
 pub(super) use core_zones::intersect_dataset_and_query_bbox;
 
+/// Assets skipped as unreadable across every per-geometry statistics computation of one
+/// request, surfaced on the finished response as `X-Failed-Assets` with `no-store`.
+#[derive(Clone, Default)]
+pub(super) struct FailedAssetSink(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl FailedAssetSink {
+    pub(super) fn extend(&self, failed: Vec<String>) {
+        if !failed.is_empty() {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(failed);
+        }
+    }
+
+    pub(super) fn attach(&self, resp: &mut Resp) {
+        let failed = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tile_cache::attach_failed_assets(resp, &failed);
+    }
+}
+
 pub(super) fn format_statistics_response(
     geojson: serde_json::Value,
     return_geometry: bool,

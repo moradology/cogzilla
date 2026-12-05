@@ -150,6 +150,15 @@ pub fn attach_cached_headers<B>(
     }
 }
 
+/// Attach `X-Failed-Assets` to a `2xx` response built outside the tile cache, with the same
+/// `Cache-Control: no-store` and no-`ETag` policy as [`attach_cached_headers`]. No-op when
+/// `failed` is empty.
+pub fn attach_failed_assets<B>(resp: &mut hyper::Response<B>, failed: &[String]) {
+    let mut extra = TileHeaders::new();
+    extra.push_failed_assets(failed);
+    attach_cached_headers(resp, &extra.headers, extra.has_failed_assets);
+}
+
 struct ReadyEntry {
     tile: CachedTile,
     byte_len: usize,
