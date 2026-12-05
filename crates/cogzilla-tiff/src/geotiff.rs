@@ -2037,7 +2037,9 @@ fn downsample_2x_raw(
                         mean_f64_slice(&valid[..cnt])
                     }),
                     GeoTiffSample::F32 => reduce_float!(f32, src_c4, OverviewNodata::F32, idxs, base_valid, dst_idx, |valid, cnt| {
-                        (valid[..cnt].iter().map(|&v| f64::from(v)).sum::<f64>() / (cnt as f64)) as f32
+                        // Match the original positive-zero accumulator, including for all -0.0 samples.
+                        let sum = valid[..cnt].iter().fold(0.0, |acc, &v| acc + f64::from(v));
+                        (sum / cnt as f64) as f32
                     }),
                     _ => {
                         let nd_f64 = match nodata {
@@ -3803,6 +3805,19 @@ mod writer_tests {
     use bytes::BufMut;
     use cogzilla_raster::SampleType;
     use crate::{PlanarConfig, parse_cog};
+
+    #[test]
+    fn f32_overview_negative_zeros_average_to_positive_zero() {
+        use super::{Downsample2xParams, GeoTiffSample, OverviewNodata, downsample_2x_raw};
+
+        let source = (-0.0f32).to_le_bytes().repeat(4);
+        let (raw, _) = downsample_2x_raw(&source, None, Downsample2xParams {
+            src_w: 2, src_h: 2, dst_w: 1, dst_h: 1, bands: 1,
+            sample: GeoTiffSample::F32, planar: false, alpha_band: None,
+            nodata: OverviewNodata::None,
+        });
+        assert_eq!(raw, 0.0f32.to_le_bytes());
+    }
 
     fn test_encode_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
         let mut s = String::from("(");
