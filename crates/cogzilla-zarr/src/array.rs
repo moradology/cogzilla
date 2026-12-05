@@ -650,7 +650,7 @@ impl<'a> ZarrArray<'a> {
     ///   (`raw * scale_factor + add_offset`) while invalid samples become `f64::NAN`.
     pub async fn read_cf_window(&self, window: PixelWindow) -> Result<ZarrWindow, ZarrError> {
         let raw = self.read_window(window).await?;
-        let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta);
+        let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta, None);
         let nodata_values = self.meta.nodata_values();
         let complex_nodata = self.meta.complex_nodata_values();
         let valid_range = ValidRangeFilter::from_meta(&self.meta);
