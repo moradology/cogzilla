@@ -654,54 +654,9 @@ mod tests {
 
     /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
     fn make_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
-        let pixel_data = vec![fill; (width * height) as usize];
-        let ifd_offset: u32 = 8;
-        let scale_offset: u32 = 176;
-        let tie_offset: u32 = 200;
-        let geokey_offset: u32 = 248;
-        let strip_offset: u32 = 272;
-
-        let entries: [(u16, u16, u32, u32); 13] = [
-            (256, 4, 1, width),
-            (257, 4, 1, height),
-            (258, 3, 1, 8),
-            (259, 3, 1, 1),
-            (262, 3, 1, 1),
-            (273, 4, 1, strip_offset),
-            (277, 3, 1, 1),
-            (278, 4, 1, height),
-            (279, 4, 1, pixel_data.len() as u32),
-            (339, 3, 1, 1),
-            (33550, 12, 3, scale_offset),
-            (33922, 12, 6, tie_offset),
-            (34735, 3, 8, geokey_offset),
-        ];
-
-        let mut buf = Vec::with_capacity(strip_offset as usize + pixel_data.len());
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&ifd_offset.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.resize(scale_offset as usize, 0);
-        for v in [1.0f64, 1.0, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [0.0f64, 0.0, 0.0, 0.0, height as f64, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.resize(strip_offset as usize, 0);
-        buf.extend_from_slice(&pixel_data);
-        buf
+        cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(width, height)
+            .bounds([0.0, 0.0, width as f64, height as f64])
+            .build_u8_planes(&[vec![fill; (width * height) as usize]])
     }
 
     #[test]
