@@ -6,7 +6,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::geo::coord_to_lonlat;
 use crate::http::parsing::parse_point_coord;
 use crate::http::query::ParsedQuery;
-use crate::http::stac_helpers::stac_entry_options;
+use super::helpers::stac_entry_options;
 use crate::stac::StacSource;
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;

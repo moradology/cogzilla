@@ -59,8 +59,6 @@ pub use cogzilla_tiler::stac::{
     get_colormap_image, get_colormap_json, get_colormap_png, select_stac_asset_names,
 };
 pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
-#[cfg(feature = "pgstac")]
-pub(crate) use cogzilla_tiler::stac::inspect_temporal_window_expr;
 
 pub(crate) async fn resolve_stac_assets_poly(
     engine: &TileEngine,

@@ -36,7 +36,6 @@ mod request_helpers;
 mod responses;
 mod router;
 mod stac;
-mod stac_helpers;
 mod statistics;
 mod wms;
 pub(crate) mod zarr;

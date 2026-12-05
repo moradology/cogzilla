@@ -301,44 +301,84 @@ impl FirstAccumulator {
     }
 
     #[inline]
-    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8], finite_only: bool) -> bool {
+    fn push_f32_planes(
+        &mut self,
+        body: &[u8],
+        nb: usize,
+        mut alpha_out: Option<&mut [f32]>,
+        finite_only: bool,
+    ) -> bool {
         let Self::F32 { bands, buf, filled_mask, filled, n_px } = self else {
-            debug_assert!(false, "push_f32_bytes on non-F32 FirstAccumulator");
+            debug_assert!(false, "push_f32 on non-F32 FirstAccumulator");
             return false;
         };
         let n_px = *n_px;
-        if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+        if n_px == 0 || nb == 0 || *bands.get_or_insert_with(|| { buf.resize(nb * n_px, f32::NAN); nb }) != nb {
             return false;
         }
-        let nb = raw.len() / (n_px * 4);
-        if nb == 0 {
-            return false;
+        if alpha_out.is_none() && !finite_only {
+            composite_float_first::<f32, f32>(buf, filled_mask, body, nb, n_px, filled);
+            return true;
         }
-        let acc_nb = *bands.get_or_insert_with(|| {
-            buf.resize(nb * n_px, f32::NAN);
-            nb
-        });
-        if acc_nb != nb {
-            return false;
-        }
-        if !finite_only {
-            composite_float_first::<f32, f32>(buf, filled_mask, raw, nb, n_px, filled);
-        } else {
-            let read = |b, i| {
-                let off = (b * n_px + i) * 4;
-                f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-            };
-            for i in 0..n_px {
-                if !filled_mask[i] && (0..nb).any(|b| read(b, i).is_finite()) {
-                    for b in 0..nb {
-                        buf[b * n_px + i] = read(b, i);
+        let read = |plane: usize, i: usize| {
+            let off = (plane * n_px + i) * 4;
+            f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]])
+        };
+        for i in 0..n_px {
+            if filled_mask[i] {
+                continue;
+            }
+            let claim = match alpha_out.as_deref_mut() {
+                Some(a_buf) => {
+                    let a = read(nb, i);
+                    if a.is_finite() && a > 0.0 && (0..nb).any(|b| !read(b, i).is_nan()) {
+                        a_buf[i] = a;
+                        true
+                    } else {
+                        false
                     }
-                    filled_mask[i] = true;
-                    *filled += 1;
                 }
+                None => (0..nb).any(|b| read(b, i).is_finite()),
+            };
+            if claim {
+                for b in 0..nb {
+                    buf[b * n_px + i] = read(b, i);
+                }
+                filled_mask[i] = true;
+                *filled += 1;
             }
         }
         true
+    }
+
+    #[inline]
+    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8], finite_only: bool) -> bool {
+        let Self::F32 { n_px, .. } = *self else {
+            debug_assert!(false, "push_f32_bytes on non-F32 FirstAccumulator");
+            return false;
+        };
+        if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+            return false;
+        }
+        self.push_f32_planes(raw, raw.len() / (n_px * 4), None, finite_only)
+    }
+
+    /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (where the trailing plane is
+    /// continuous `0.0..=255.0` alpha), copying the winning scene's alpha into `alpha_out`.
+    pub(crate) fn push_f32_npy_with_alpha(&mut self, raw: &[u8], h: usize, w: usize, alpha_out: &mut [f32]) -> bool {
+        let Self::F32 { n_px, .. } = *self else {
+            debug_assert!(false, "push_f32_npy_with_alpha on non-F32 FirstAccumulator");
+            return false;
+        };
+        if n_px == 0 || alpha_out.len() != n_px {
+            return false;
+        }
+        let Some((shape, start)) = cogzilla_raster::f32_npy_shape(raw) else { return false };
+        let [planes, nh, nw] = shape[..] else { return false };
+        if nh != h || nw != w || planes < 2 || raw.len() - start != planes * n_px * 4 {
+            return false;
+        }
+        self.push_f32_planes(&raw[start..], planes - 1, Some(alpha_out), false)
     }
 
     /// Composite one scene's `f64` CHW bytes, putting its values through `round` first.
@@ -955,19 +995,21 @@ pub(crate) fn encode_f64_raw_or_npy(
     }
 }
 
-/// Encode an `f32` CHW buffer as either `OutputFormat::Npy` or raw `f32` LE bytes.
-#[allow(dead_code)]
+/// Encode an `f32` CHW buffer as either `OutputFormat::Npy` or raw `f32` LE bytes,
+/// optionally carrying a continuous `0.0..=255.0` alpha plane when `fmt == OutputFormat::Npy`.
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_f32_raw_or_npy(
     values: &[f32],
     bands: usize,
     width: u32,
     height: u32,
     fmt: OutputFormat,
+    alpha_mask: Option<&[f32]>,
     return_mask: bool,
 ) -> Bytes {
     let raw = f32_slice_to_le_bytes(values);
     if matches!(fmt, OutputFormat::Npy) {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, height, width, return_mask)
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(raw, bands, height, width, alpha_mask, return_mask)
     } else {
         raw
     }
@@ -1216,5 +1258,46 @@ mod tests {
         assert!(super::feed_f64_or_widened_f32_to_fold(&mut fold, &f32_scene, 2, None, None, false));
         let sel = fold.finish().unwrap();
         assert_eq!(sel.values, vec![1_000_000_000_001.0, 7.0]);
+    }
+
+    #[test]
+    fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
+        // Front scene: pixel 0 transparent hole (alpha=0), pixel 1 semi-transparent (alpha=128),
+        // pixel 2 low alpha (alpha=1), pixel 3 opaque (alpha=255).
+        let front_vals = [0.0f32, 1000.0, 2000.0, 3000.0];
+        let front_alpha = [0.0f32, 128.0, 1.0, 255.0];
+        let front_npy = super::encode_f32_raw_or_npy(
+            &front_vals,
+            1,
+            2,
+            2,
+            cogzilla_kernel::OutputFormat::Npy,
+            Some(&front_alpha),
+            true,
+        );
+        // Rear scene fills pixel 0 with value 5000 and continuous alpha 64.
+        let rear_vals = [5000.0f32, 9999.0, 9999.0, 9999.0];
+        let rear_alpha = [64.0f32, 255.0, 255.0, 255.0];
+        let rear_npy = super::encode_f32_raw_or_npy(
+            &rear_vals,
+            1,
+            2,
+            2,
+            cogzilla_kernel::OutputFormat::Npy,
+            Some(&rear_alpha),
+            true,
+        );
+
+        let mut acc = super::FirstAccumulator::f32(4, None);
+        let mut alpha_out = vec![0.0f32; 4];
+        assert!(acc.push_f32_npy_with_alpha(&front_npy, 2, 2, &mut alpha_out));
+        assert!(acc.has_unfilled());
+        assert!(acc.push_f32_npy_with_alpha(&rear_npy, 2, 2, &mut alpha_out));
+        assert!(!acc.has_unfilled());
+
+        let (nb, vals, _, filled) = acc.into_f32(1);
+        assert_eq!((nb, filled), (1, 4));
+        assert_eq!(vals, vec![5000.0, 1000.0, 2000.0, 3000.0]);
+        assert_eq!(alpha_out, vec![64.0, 128.0, 1.0, 255.0]);
     }
 }

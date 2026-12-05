@@ -25,20 +25,20 @@ use hyper::Method;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
-use crate::tile_cache::{TileHeaders, attach_cached_headers};
+use crate::tile_cache::TileHeaders;
 
 use super::Resp;
 use crate::http::array_resolve::finalize_image_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
-use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
+use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_rescales_from_pq};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body, resolve_custom_lut_opt};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, finish_mosaic_response, to_http_response, to_http_response_cached};
-use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
 pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, pq: &ParsedQuery) -> Result<Arc<dyn SceneCatalog>, EngineError> {
@@ -53,10 +53,14 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
     num_windows: usize,
 ) -> Result<(), String> {
     let slots = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
+    let parsed_sels: Vec<_> = match pq.temporal_windows() {
+        Ok(ws) if !ws.is_empty() => ws.into_iter().take(num_windows).map(|w| w.pixel_selection).collect(),
+        _ => slots[..num_windows.min(4)].to_vec(),
+    };
     let mut requires = None;
     let mut any_accepts = false;
     let mut active_names: Vec<String> = Vec::new();
-    for sel in slots[..num_windows.min(4)].iter().map(|s| s.unwrap_or(pq.pixel_selection)) {
+    for sel in parsed_sels.into_iter().map(|s| s.unwrap_or(pq.pixel_selection)) {
         if sel.requires_quality_expr() && requires.is_none() {
             requires = Some(sel);
         }
@@ -95,7 +99,10 @@ pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>
     let raw: Vec<_> = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
     validate_bitemporal_quality_selection(pq, raw.len()).map_err(EngineError::BadRequest)?;
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
-        pq.has_percentile_rescale(), pq.expr_raw.is_some(), raw, pq.pixel_selection,
+        pq.has_percentile_rescale(),
+        pq.expr_raw.is_some(),
+        raw,
+        pq.pixel_selection,
     )
 }
 
@@ -134,7 +141,17 @@ pub(in crate::http) fn encode_temporal_selected_output(
     let is_rgb = selected.bands == 3;
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
     let custom_lut = resolve_custom_lut_opt(pq, None, &dummy_bands)?;
-    let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, custom_lut.as_ref())?;
+    let formula = pq.parse_color_formula()?;
+    let rescales = paint_rescales_from_pq(pq, &dummy_bands, selected.bands)?;
+    let rgba = cogzilla_tiler::mosaic::render_ops::paint_selected(
+        selected,
+        (out_w as usize).saturating_mul(out_h as usize),
+        &dummy_bands,
+        &rescales,
+        pq.colormap,
+        custom_lut.as_ref(),
+        formula.as_ref(),
+    );
     if auto_fmt { return Ok(crate::stats::encode_auto_image(out_w as usize, out_h as usize, &rgba, pq.jpeg_quality, pq.return_mask)); }
     let rgba_bytes = Bytes::from(rgba);
     let encoded = if is_rgb {
@@ -211,11 +228,7 @@ pub(super) async fn render_temporal_mosaic_tile(
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some((extra, has_failed)) = extra_headers {
-        attach_cached_headers(&mut resp, &extra, has_failed);
-    }
     attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
     resp
 }
@@ -712,6 +725,18 @@ mod tests {
         assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
         let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
         assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
+
+        // parse_window_specs validates repeatable datetime= windows and per-window overrides.
+        let pq_rep_ok = parse_query(Some(
+            "datetime=2024-01-01/2024-01-31&datetime=2024-02-01/2024-02-28&pixel_selection_b=quality_high&quality_expr=b1&expression=t2_b1-t1_b1",
+        ));
+        let wins = parse_window_specs(&pq_rep_ok).expect("valid repeatable temporal windows");
+        assert_eq!(wins.len(), 2);
+
+        let pq_rep_missing = parse_query(Some(
+            "datetime=2024-01-01/2024-01-31&datetime=2024-02-01/2024-02-28&pixel_selection_b=quality_high&expression=t2_b1-t1_b1",
+        ));
+        assert!(parse_window_specs(&pq_rep_missing).is_err());
     }
 
     #[test]

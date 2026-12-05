@@ -24,7 +24,7 @@ use crate::http::responses::{
     TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
 };
 use crate::stac::StacSource;
-use crate::tile_cache::{TileHeaders, attach_cached_headers};
+use crate::tile_cache::TileHeaders;
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native;
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
@@ -197,16 +197,12 @@ pub(super) async fn handle_tile(
 
     #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
-    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some((extra, has_failed)) = extra_headers {
-        attach_cached_headers(&mut resp, &extra, has_failed);
-    }
     if let (Some(z), Some(x), Some((y, sc, _))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) {
-        attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
+        let mut opts = stac_tile_geo;
+        opts.use_python_float = stac_prefix != "stac";
+        attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, opts);
     }
-    #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" { resp = pgstac::item_placed(resp, _sub, raw_query); }
     resp
 }
 

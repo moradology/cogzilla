@@ -9,14 +9,14 @@ use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, attac
 use crate::http::band_request::{algorithm_over_expression, aspect_preserving_dims, build_render_style, default_rescale_for_dtype};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox, parse_coord_crs_with_epsg, reproject_wgs84_bounds, wgs84_bboxes_intersect};
-use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
+use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_rescales_from_pq};
 use crate::http::ogc::{OgcTilesetParams, TileRequestParams, build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_pixel_selection, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range, validate_query};
 use crate::http::query::{RescaleSpec, parse_query};
 use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection_len, read_limited_body_with_timeout};
 use crate::http::responses::{classify_io_error, error_to_http_response};
 use crate::http::router::{PreferredEncoding, X_REQUEST_ID, negotiate_encoding};
-use crate::http::stac_helpers::resolve_bbox_dst_crs;
+use crate::http::stac::helpers::resolve_bbox_dst_crs;
 use crate::http::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
     negotiate_wms_version, parse_wms_format, validate_wms_layers,
@@ -57,17 +57,37 @@ fn assert_ct_vary(hdrs: &hyper::HeaderMap, ct_prefix: &str, ctx: &str) {
     assert!(hdrs.get(hyper::header::VARY).unwrap().to_str().unwrap().to_ascii_lowercase().contains("accept"), "{ctx}: missing Vary: Accept");
 }
 
+fn paint_selected_from_pq(
+    selected: Selected,
+    pixels: usize,
+    bands: &RenderStyle,
+    pq: &crate::http::query::ParsedQuery,
+    custom: Option<&CustomColormap>,
+) -> Result<Vec<u8>, EngineError> {
+    let formula = pq.parse_color_formula()?;
+    let rescales = paint_rescales_from_pq(pq, bands, selected.bands)?;
+    Ok(cogzilla_tiler::mosaic::render_ops::paint_selected(
+        selected,
+        pixels,
+        bands,
+        &rescales,
+        pq.colormap,
+        custom,
+        formula.as_ref(),
+    ))
+}
+
 #[test]
 fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
     let pq = parse_query(None);
     let nan = f32::NAN;
     let grey = single((0.0, 255.0), ColormapName::Grayscale);
-    assert_eq!(paint_selected(selected(1, &[33.0, 244.0, nan]), 3, &grey, &pq, None).unwrap(), [33, 33, 33, 255, 244, 244, 244, 255, 0, 0, 0, 0]);
-    assert_eq!(paint_selected(selected(1, &[0.3]), 1, &single((0.0, 0.3), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[33.0, 244.0, nan]), 3, &grey, &pq, None).unwrap(), [33, 33, 33, 255, 244, 244, 244, 255, 0, 0, 0, 0]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[0.3]), 1, &single((0.0, 0.3), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255]);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
-    assert_eq!(paint_selected(selected(3, &[10.0, nan, nan, 20.0, 20.0, nan, 30.0, nan, nan]), 3, &rgb, &pq, None).unwrap(), [10, 20, 30, 255, 0, 20, 0, 255, 0, 0, 0, 0]);
-    assert_eq!(paint_selected(selected(1, &[f32::INFINITY, f32::NEG_INFINITY]), 2, &grey, &pq, None).unwrap(), [255, 255, 255, 255, 0, 0, 0, 255]);
-    assert_eq!(paint_selected(selected(1, &[2.0, 3.0, 4.0]), 3, &single((3.0, 3.0), ColormapName::Grayscale), &pq, None).unwrap(), [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[10.0, nan, nan, 20.0, 20.0, nan, 30.0, nan, nan]), 3, &rgb, &pq, None).unwrap(), [10, 20, 30, 255, 0, 20, 0, 255, 0, 0, 0, 0]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[f32::INFINITY, f32::NEG_INFINITY]), 2, &grey, &pq, None).unwrap(), [255, 255, 255, 255, 0, 0, 0, 255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[2.0, 3.0, 4.0]), 3, &single((3.0, 3.0), ColormapName::Grayscale), &pq, None).unwrap(), [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
 }
 
 #[test]
@@ -79,24 +99,24 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     palette[1] = [10, 20, 30, 255];
     palette[2] = [40, 50, 60, 128];
     let own = CustomColormap::from_rgba_palette(&palette);
-    let rgba = paint_selected(values.clone(), 5, &grey, &pq, Some(&own)).unwrap();
+    let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&own)).unwrap();
     assert_eq!((&rgba[..8], &rgba[8..]), (&[10, 20, 30, 255, 40, 50, 60, 128][..], &[0u8; 12][..]));
 
     let classes = CustomColormap::from_json_str(r##"{"1": [1, 2, 3, 200], "300": "#ff0000"}"##, false).unwrap();
-    let rgba = paint_selected(values.clone(), 5, &grey, &pq, Some(&classes)).unwrap();
+    let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&classes)).unwrap();
     assert_eq!((&rgba[..4], &rgba[4..16], &rgba[16..]), (&[1, 2, 3, 200][..], &[0u8; 12][..], &[255, 0, 0, 255][..]));
 
     let spans = CustomColormap::from_json_str("[[[0, 5], [9, 9, 9, 255]], [[5, 10], [7, 7, 7, 255]]]", false).unwrap();
-    let rgba = paint_selected(values, 5, &grey, &pq, Some(&spans)).unwrap();
+    let rgba = paint_selected_from_pq(values, 5, &grey, &pq, Some(&spans)).unwrap();
     assert_eq!((&rgba[..12], &rgba[12..]), (&[9, 9, 9, 255, 9, 9, 9, 255, 7, 7, 7, 255][..], &[0u8; 8][..]));
 
     let ramp = CustomColormap::from_json_str_with_type(r#"{"0": [0, 0, 0, 255], "255": [255, 255, 255, 255]}"#, true, true).unwrap();
-    let rgba = paint_selected(selected(1, &[0.0, 50.0, 100.0]), 3, &single((0.0, 100.0), ColormapName::Grayscale), &pq, Some(&ramp)).unwrap();
+    let rgba = paint_selected_from_pq(selected(1, &[0.0, 50.0, 100.0]), 3, &single((0.0, 100.0), ColormapName::Grayscale), &pq, Some(&ramp)).unwrap();
     assert_eq!([rgba[0], rgba[8]], [0, 255]);
     assert!((126..=128).contains(&rgba[4]), "{}", rgba[4]);
 
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
-    assert_eq!(paint_selected(selected(3, &[1.0, 2.0, 3.0]), 1, &rgb, &pq, Some(&own)).unwrap(), [1, 2, 3, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[1.0, 2.0, 3.0]), 1, &rgb, &pq, Some(&own)).unwrap(), [1, 2, 3, 255]);
 }
 
 #[test]
@@ -136,10 +156,10 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
 #[test]
 fn a_pixel_selection_keeps_a_range_given_upside_down() {
     let pq = parse_query(None);
-    assert_eq!(paint_selected(selected(1, &[0.0, 51.0, 255.0, f32::NAN]), 4, &single((255.0, 0.0), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255, 204, 204, 204, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
-    assert_eq!(paint_selected(selected(1, &[0.0]), 1, &single((255.0, 0.0), ColormapName::Viridis), &pq, None).unwrap()[..3], ColormapName::Viridis.lut().rgb[255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[0.0, 51.0, 255.0, f32::NAN]), 4, &single((255.0, 0.0), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255, 204, 204, 204, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[0.0]), 1, &single((255.0, 0.0), ColormapName::Viridis), &pq, None).unwrap()[..3], ColormapName::Viridis.lut().rgb[255]);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 100.0, 0.0], rescale_max: [100.0, 0.0, 100.0] };
-    assert_eq!(paint_selected(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb, &pq, None).unwrap(), [51, 204, 51, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb, &pq, None).unwrap(), [51, 204, 51, 255]);
 }
 
 #[test]
@@ -147,16 +167,16 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
     let pq = parse_query(None);
     let prog = || ExprProgram::compile("b1").unwrap();
     let math = RenderStyle::ExprRgb { progs: [prog(), prog(), prog()], rescale_min: [0.0; 3], rescale_max: [100.0, 200.0, 400.0] };
-    assert_eq!(paint_selected(selected(3, &[100.0, 100.0, 100.0]), 1, &math, &pq, None).unwrap(), [255, 127, 63, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[100.0, 100.0, 100.0]), 1, &math, &pq, None).unwrap(), [255, 127, 63, 255]);
     let terrain = RenderStyle::Terrain { band_1based: 1, algorithm: DemAlgorithm::Terrarium { nodata_height: None }, math: None };
-    assert_eq!(paint_selected(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain, &pq, None).unwrap(), [128, 7, 255, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain, &pq, None).unwrap(), [128, 7, 255, 255]);
     let four = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] };
-    assert_eq!(paint_selected(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(), [1, 2, 3, 255]);
+    assert_eq!(paint_selected_from_pq(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(), [1, 2, 3, 255]);
     let two = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
-    assert_eq!(paint_selected(selected(2, &[64.0, 200.0]), 1, &two, &parse_query(Some("colormap_name=viridis")), None).unwrap()[..3], ColormapName::Viridis.lut().rgb[64]);
+    assert_eq!(paint_selected_from_pq(selected(2, &[64.0, 200.0]), 1, &two, &parse_query(Some("colormap_name=viridis")), None).unwrap()[..3], ColormapName::Viridis.lut().rgb[64]);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [4000.0; 3] };
-    assert_eq!(paint_selected(selected(1, &[2.0]), 1, &rgb, &pq, None).unwrap(), [2, 2, 2, 255]);
-    assert_eq!(paint_selected(selected(3, &[1.0, 2.0, 3.0]), 1, &single((0.0, 4000.0), ColormapName::Viridis), &pq, None).unwrap(), [1, 2, 3, 255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[2.0]), 1, &rgb, &pq, None).unwrap(), [2, 2, 2, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[1.0, 2.0, 3.0]), 1, &single((0.0, 4000.0), ColormapName::Viridis), &pq, None).unwrap(), [1, 2, 3, 255]);
 }
 
 #[test]
@@ -166,27 +186,27 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     let levels = paint::formula_levels(&formula);
     assert_ne!(levels[64], 64);
 
-    let rgba = paint_selected(selected(1, &[64.0, f32::NAN]), 2, &single((0.0, 255.0), ColormapName::Viridis), &pq, None).unwrap();
+    let rgba = paint_selected_from_pq(selected(1, &[64.0, f32::NAN]), 2, &single((0.0, 255.0), ColormapName::Viridis), &pq, None).unwrap();
     assert_eq!((&rgba[..3], &rgba[3..]), (&ColormapName::Viridis.lut().rgb[usize::from(levels[64])][..], &[255, 0, 0, 0, 0][..]));
-    assert_eq!(paint_selected(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, None).unwrap(), [levels[64], levels[64], levels[64], 255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, None).unwrap(), [levels[64], levels[64], levels[64], 255]);
 
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
-    assert_eq!(paint_selected(selected(3, &[64.0, 0.0, 255.0]), 1, &rgb, &pq, None).unwrap(), [levels[64], 0, 255, 255]);
+    assert_eq!(paint_selected_from_pq(selected(3, &[64.0, 0.0, 255.0]), 1, &rgb, &pq, None).unwrap(), [levels[64], 0, 255, 255]);
 
     let classes = CustomColormap::from_json_str(r#"{"64": [1, 2, 3, 255]}"#, false).unwrap();
-    let rgba = paint_selected(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, Some(&classes)).unwrap();
+    let rgba = paint_selected_from_pq(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, Some(&classes)).unwrap();
     let mut mapped = [1u8, 2, 3, 255];
     formula.apply_buffer_in_place(&mut mapped, 4);
     assert_ne!(mapped, [1, 2, 3, 255]);
     assert_eq!(rgba, mapped);
 
     let bad = parse_query(Some("color_formula=nonsense"));
-    assert!(matches!(paint_selected(selected(1, &[1.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &bad, None), Err(EngineError::BadRequest(_))));
+    assert!(matches!(paint_selected_from_pq(selected(1, &[1.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &bad, None), Err(EngineError::BadRequest(_))));
 }
 
 #[test]
 fn a_painted_pixel_selection_is_encoded_as_any_other_picture() {
-    let rgba = paint_selected(selected(1, &[33.0, f32::NAN, 200.0, 90.0]), 4, &single((0.0, 255.0), ColormapName::Grayscale), &parse_query(None), None).unwrap();
+    let rgba = paint_selected_from_pq(selected(1, &[33.0, f32::NAN, 200.0, 90.0]), 4, &single((0.0, 255.0), ColormapName::Grayscale), &parse_query(None), None).unwrap();
     assert_eq!(encode_rgba_output(2, 2, &rgba, OutputFormat::RawRgba, true).as_ref(), rgba.as_slice());
     let png = encode_rgba_output(2, 2, &rgba, OutputFormat::Png, true);
     let unmasked = encode_rgba_output(2, 2, &rgba, OutputFormat::Png, false);
