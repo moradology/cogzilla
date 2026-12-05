@@ -14,7 +14,7 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, eval_temporal_window_point, feed_point_window_fold,
+    PointWindowAcc, TemporalWindow, check_windows_availability, eval_temporal_window_point,
     query_catalog_window_with_assets_wgs84, query_catalog_windows_with_assets_wgs84,
     validate_temporal_assets, validate_window_quality_expr,
 };
@@ -64,19 +64,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
     let mut failed_assets = Vec::new();
-    let mut ref_bands = None;
     let default_ortho = OrthoOptions::default();
 
     for (w_idx, win) in windows.iter().enumerate() {
-        let method = win.selection;
         let urls = &window_urls[w_idx][..window_urls[w_idx].len().min(64)];
-        if urls.is_empty() {
-            per_win_vals.push(None);
-            continue;
-        }
-        let mut fold: Option<Fold<f64>> = None;
-        let mut raw_nb_opt: Option<usize> = None;
-        let mut any_hit = false;
+        let mut acc = PointWindowAcc::new(win.selection, quality_expr, nodata);
         let mut tracker = SceneErrorTracker::default();
 
         for u in urls {
@@ -116,39 +108,16 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
                 out
             };
-            if sel_vals.is_empty() { continue; }
-            let (accepted, done) = feed_point_window_fold(
-                &mut fold, &mut raw_nb_opt, method, quality_expr, nodata, sel_vals,
-            )?;
-            if accepted {
-                any_hit = true;
-                used_assets.push(format!("t{}:{u}", w_idx + 1));
-                if done { break; }
+            if acc.push(sel_vals)?.record(&mut used_assets, w_idx, u) {
+                break;
             }
         }
-        if !tracker.rendered_any
-            && let Some(err) = tracker.last_err
-        {
-            return Err(err);
-        }
-        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
-        if !any_hit {
-            per_win_vals.push(None);
-            continue;
-        }
-        let res_vals = match fold.and_then(Fold::finish) {
-            Some(sel) => sel.values,
-            None => vec![f64::NAN; raw_nb_opt.unwrap_or(1)],
-        };
-        ref_bands.get_or_insert(res_vals.len());
-        per_win_vals.push(Some(res_vals));
+        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
+        per_win_vals.push(acc.finish());
     }
 
-    let fallback_nb = ref_bands
-        .unwrap_or(if bidx.is_empty() { 1 } else { bidx.len() })
-        .max(1);
     let (out_json, band_names, orig_parts) =
-        eval_temporal_window_point(per_win_vals, fallback_nb, expr_raw, None, mode)?;
+        eval_temporal_window_point(per_win_vals, expr_raw, None, mode)?;
     Ok((
         json!({
             "coordinates": [x, y],
@@ -273,12 +242,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             used_assets.push(format!("t{}:{asset_url}", w_idx + 1));
             asset_samples.insert(asset_url, mat);
         }
-        if ref_names.is_none()
-            && let Some(err) = tracker.last_err
-        {
-            return Err(err);
-        }
-        failed_assets.extend(tracker.failed_assets.iter().map(|u| format!("t{}:{u}", w_idx + 1)));
+        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
 
         let Some(band_names) = ref_names else {
             per_window_mats.push(None);
