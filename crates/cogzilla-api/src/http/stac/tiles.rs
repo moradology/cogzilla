@@ -81,8 +81,8 @@ pub(super) async fn handle_tile(
     // Bypass Tier-0 encoded-tile retention whenever any selected STAC asset is a local
     // filesystem Zarr store so in-place chunk-only writes take effect immediately.
     let cache_ready = !zarr_val
-        .as_deref()
-        .is_some_and(|v| v.split(',').any(|p| p.starts_with("fs:")));
+        .as_ref()
+        .is_some_and(|(_, any_local_mutable)| *any_local_mutable);
     let cache_policy = if cache_ready {
         crate::tile_cache::CachePolicy::CacheAndCoalesce
     } else {
@@ -90,7 +90,7 @@ pub(super) async fn handle_tile(
     };
     let source_id = stac_plan_source_identity(&plan);
     let cache_key = match zarr_val {
-        Some(zv) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
+        Some((zv, _)) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
         None => format!("{path}?{raw_query}#{source_id:x}"),
     };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;

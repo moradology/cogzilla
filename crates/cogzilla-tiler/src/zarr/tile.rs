@@ -161,7 +161,7 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     let cache_key = ctx.gpu.and_then(|_| {
         make_zarr_slab_key(
             ctx.store_url,
-            ctx.validator,
+            ctx.revision,
             &sel_var.store_prefix,
             selection,
             opts.unscale,
@@ -583,7 +583,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                 };
                 let cache_key = make_zarr_slab_key(
                     ctx.store_url,
-                    ctx.validator,
+                    ctx.revision,
                     &sel_var.store_prefix,
                     selection,
                     unscale,
@@ -987,7 +987,7 @@ mod tests {
                 gpu: None,
                 stats: None,
                 store_url: &asset.store_url,
-                validator: &asset.validator,
+                revision: &asset.revision,
             };
             let base_target = ZarrTileTarget {
                 geo: &asset.geo,
@@ -1079,7 +1079,7 @@ mod tests {
                 gpu: None,
                 stats: None,
                 store_url: &asset.store_url,
-                validator: &asset.validator,
+                revision: &asset.revision,
             };
 
             for mode in [None, Some(ComplexMode::Phase)] {
@@ -1286,7 +1286,7 @@ mod tests {
                 gpu: None,
                 stats: None,
                 store_url: &asset_3d.store_url,
-                validator: &asset_3d.validator,
+                revision: &asset_3d.revision,
             };
             let caps = ZarrCaps::default();
 
@@ -1374,7 +1374,7 @@ mod tests {
                 gpu: None,
                 stats: None,
                 store_url: &asset_f64.store_url,
-                validator: &asset_f64.validator,
+                revision: &asset_f64.revision,
             };
             let f64_stats = compute_zarr_whole_stats_bands_with_ctx(
                 exec_ctx_f64,
@@ -1522,7 +1522,7 @@ mod tests {
                     gpu: None,
                     stats: None,
                     store_url: &asset.store_url,
-                    validator: &asset.validator,
+                    revision: &asset.revision,
                 };
                 let temporal_sel = ZarrBandSelection::Temporal(TemporalPlan {
                     op: TemporalOp::Mean,

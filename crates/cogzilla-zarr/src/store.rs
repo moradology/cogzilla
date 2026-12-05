@@ -18,6 +18,24 @@ pub type RangeWithValidator = (Vec<u8>, Option<String>);
 /// Suffix byte payload paired with total object size and an optional object revision validator.
 pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 
+/// Monotonic generation of a Parquet reference table revalidation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct RefsGeneration(pub u64);
+
+/// Composable token pinning decoded-chunk cache lookups and publications to both the backing
+/// cache clear epoch and any mutable virtual reference generation.
+///
+/// Captured once via [`ZarrStore::decoded_chunk_token`] before lookup, fetch, and decode, then
+/// passed to [`ZarrStore::get_decoded_chunk_at`] / [`ZarrStore::put_decoded_chunk_at`] on the
+/// same store handle.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct DecodedChunkToken {
+    /// Backing decoded-chunk cache clear epoch.
+    pub clear_epoch: u64,
+    /// Optional Parquet reference generation when reading through a Parquet reference store.
+    pub refs_generation: Option<RefsGeneration>,
+}
+
 /// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSend: Send {}
@@ -389,43 +407,53 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         false
     }
 
-    /// Monotonic generation token for decoded-chunk cache lookups and inserts.
+    /// Capture a [`DecodedChunkToken`] for decoded-chunk cache lookups and publications on this
+    /// store handle.
     ///
     /// Readers capture this token ONCE before lookup + fetch + decode, and pass it to
-    /// [`Self::get_decoded_chunk_at`] / [`Self::put_decoded_chunk_at`] so a concurrent
-    /// generation advance (e.g. `ParquetRefStore::revalidate_refs`) cannot publish
-    /// generation-N data under generation-(N+1)'s key.
-    fn decoded_chunk_generation(&self) -> u64 {
-        0
+    /// [`Self::get_decoded_chunk_at`] / [`Self::put_decoded_chunk_at`] on the same store handle so
+    /// neither a cache clear nor a concurrent reference-table revalidation can publish stale data
+    /// into a cleared cache or newer revision.
+    fn decoded_chunk_token(&self) -> DecodedChunkToken {
+        DecodedChunkToken::default()
     }
 
-    /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
-    /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
-    /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
+    /// Look up already-decoded native-endian N-D chunk bytes pinned to `token` (obtained from
+    /// [`Self::decoded_chunk_token`] on this store handle).
     ///
     /// Entries are treated as opaque byte buffers by the store: readers may append private
     /// metadata trailers under their own cache-key namespaces (e.g. `#sharded/...` appends a
-    /// shard revision validator trailer).
-    fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<Vec<u8>>> {
+    /// shard revision validator trailer). Returns `None` on miss, stale token, or when
+    /// decoded-chunk caching is disabled.
+    fn get_decoded_chunk_at(
+        &self,
+        _key: &str,
+        _token: DecodedChunkToken,
+    ) -> Option<Arc<Vec<u8>>> {
         None
     }
 
-    /// Look up already-decoded chunk bytes pinned to `generation` (obtained from
-    /// [`Self::decoded_chunk_generation`]).
-    fn get_decoded_chunk_at(&self, key: &str, _generation: u64) -> Option<Arc<Vec<u8>>> {
-        self.get_decoded_chunk(key)
+    /// Cache decoded native-endian N-D chunk bytes pinned to `token` (obtained from
+    /// [`Self::decoded_chunk_token`] on this store handle). Implementations must skip publication
+    /// if the store's current clear epoch or reference generation no longer matches `token`.
+    fn put_decoded_chunk_at(
+        &self,
+        _key: &str,
+        _token: DecodedChunkToken,
+        _bytes: Arc<Vec<u8>>,
+    ) {
     }
 
-    /// Cache decoded native-endian N-D chunk bytes for a logical chunk key.
-    fn put_decoded_chunk(&self, _key: &str, _bytes: Arc<Vec<u8>>) {}
+    /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
+    /// [`Self::get_decoded_chunk_at`].
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.get_decoded_chunk_at(key, self.decoded_chunk_token())
+    }
 
-    /// Cache decoded chunk bytes pinned to `generation` (obtained from
-    /// [`Self::decoded_chunk_generation`]). Skips publication if the store's generation has
-    /// advanced past `generation`.
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        if self.decoded_chunk_generation() == generation {
-            self.put_decoded_chunk(key, bytes);
-        }
+    /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
+    /// [`Self::put_decoded_chunk_at`].
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+        self.put_decoded_chunk_at(key, self.decoded_chunk_token(), bytes);
     }
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.

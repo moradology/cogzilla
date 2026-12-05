@@ -241,7 +241,7 @@ pub(super) async fn handle_post_profile(
         &body,
     )?;
     let target = resolve_zarr_profile_target(
-        &engine.tiler.zarr_caches, q.url(), &reader.asset.validator, &reader.asset.store,
+        &engine.tiler.zarr_caches, q.url(), &reader.asset.revision, &reader.asset.store,
         &reader.hierarchy, q.zp.group.as_deref(), &sel_var, Arc::clone(&reader.asset.geo),
         band_idx, &q.common.zarr_sel, q.zp.bidx.first().map(|&b| b - 1), q.zp.decode_times, q.zp.temporal_op.as_deref(),
         q.zp.trend_unit.as_deref(), q.zp.threshold_explicit, ds_m,

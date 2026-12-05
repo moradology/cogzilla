@@ -1106,27 +1106,27 @@ impl ZarrStore for IcechunkStore {
         self.backing.has_decoded_chunk_cache()
     }
 
-    fn decoded_chunk_generation(&self) -> u64 {
-        self.backing.decoded_chunk_generation()
+    fn decoded_chunk_token(&self) -> crate::DecodedChunkToken {
+        self.backing.decoded_chunk_token()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.backing.get_decoded_chunk(&self.decoded_cache_key(key))
-    }
-
-    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+    ) -> Option<Arc<Vec<u8>>> {
         self.backing
-            .get_decoded_chunk_at(&self.decoded_cache_key(key), generation)
+            .get_decoded_chunk_at(&self.decoded_cache_key(key), token)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: crate::DecodedChunkToken,
+        bytes: Arc<Vec<u8>>,
+    ) {
         self.backing
-            .put_decoded_chunk(&self.decoded_cache_key(key), bytes);
-    }
-
-    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
-        self.backing
-            .put_decoded_chunk_at(&self.decoded_cache_key(key), generation, bytes);
+            .put_decoded_chunk_at(&self.decoded_cache_key(key), token, bytes);
     }
 
     fn get_resolved_store_key<'a>(

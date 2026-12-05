@@ -95,10 +95,10 @@ pub use self::asset::{
     sample_zarr_plane, zarr_asset_covers_bbox, zarr_zoom_range,
 };
 pub use self::cache::{
-    MAX_ZARR_DECODED_CHUNK_CACHE_BYTES, MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES,
-    MAX_ZARR_SHARD_INDEX_CACHE_BYTES, ZarrCacheStats, ZarrCaches, ZarrDecodedChunkCache,
-    ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrMetricsSnapshot, ZarrRefCache,
-    ZarrRemoteChunkCache, ZarrShardIndexCache,
+    DataGeneration, MAX_ZARR_DECODED_CHUNK_CACHE_BYTES, MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES,
+    MAX_ZARR_SHARD_INDEX_CACHE_BYTES, OpenId, RootObject, ZarrCacheStats, ZarrCaches,
+    ZarrDecodedChunkCache, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrMetricsSnapshot,
+    ZarrRefCache, ZarrRemoteChunkCache, ZarrRootRevision, ZarrShardIndexCache, ZarrSourceRevision,
 };
 pub use self::reader::ZarrReader;
 pub use self::render::try_build_zarr_render_plan;

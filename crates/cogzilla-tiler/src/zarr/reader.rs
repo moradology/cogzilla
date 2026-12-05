@@ -30,7 +30,7 @@ use crate::plan::{
 use crate::reader::{DatasetReader, json_to_band_stats};
 
 use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
-use super::cache::{ZarrCaches, ZarrGeoResolveParams};
+use super::cache::{ZarrCaches, ZarrGeoResolveParams, ZarrSourceRevision};
 use super::ctx::{ZarrExecCtx, ZarrVarCtx};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
@@ -91,7 +91,7 @@ impl<S: ByteStore> std::fmt::Debug for ZarrReader<S> {
 struct ZarrReaderInitParams<'a, S: ZarrByteStore> {
     adapter: ByteStoreZarrAdapter<S>,
     hierarchy: Arc<ZarrHierarchy>,
-    validator: String,
+    revision: ZarrSourceRevision,
     caches: &'a Arc<ZarrCaches>,
     gpu: Option<Arc<GpuBackend>>,
     stats: Option<Arc<EngineStats>>,
@@ -108,7 +108,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let ZarrReaderInitParams {
             adapter,
             mut hierarchy,
-            validator,
+            revision,
             caches,
             gpu,
             stats,
@@ -153,7 +153,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let geo = caches
             .resolve_geo_cached(&ZarrGeoResolveParams {
                 url: Some(uri),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 group: &grp,
                 group_path: group,
@@ -197,7 +197,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             store: adapter,
             caches: Arc::clone(caches),
             store_url: uri.to_string(),
-            validator,
+            revision,
             store_prefix: sel_var.store_prefix,
             group_path: group.map(str::to_string),
             variable: sel_var.name,
@@ -234,7 +234,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         group: Option<&str>,
         opts: &ZarrOpenOpts,
     ) -> Result<Arc<Self>, ZarrError> {
-        let (adapter, hierarchy, validator) =
+        let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
         let (eff_group, eff_variable) = if opts.default_multiscale {
             resolve_default_multiscale_target(&hierarchy, group, variable)
@@ -244,7 +244,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
             hierarchy,
-            validator,
+            revision,
             caches,
             gpu,
             stats,
@@ -272,13 +272,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         out_dim: u32,
         opts: &ZarrOpenOpts,
     ) -> Result<Arc<Self>, ZarrError> {
-        let (adapter, hierarchy, validator) =
+        let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
         let (eff_group, eff_variable) =
             resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
                 caches,
                 url: (!uri.is_empty()).then_some(uri),
-                validator: &validator,
+                revision: &revision,
                 store: &adapter,
                 hierarchy: &hierarchy,
                 explicit_group: group,
@@ -291,7 +291,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         Self::from_store_and_hierarchy(ZarrReaderInitParams {
             adapter,
             hierarchy,
-            validator,
+            revision,
             caches,
             gpu,
             stats,
@@ -839,7 +839,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             self.gpu.as_deref(),
             self.stats.as_deref(),
             &self.asset.store_url,
-            &self.asset.validator,
+            &self.asset.revision,
         )
     }
 
@@ -1516,7 +1516,7 @@ mod tests {
             "expected explicit unsupported CRS BadRequest, got {crs_err:?}"
         );
 
-        let (adapter, hierarchy, validator) =
+        let (adapter, hierarchy, revision) =
             super::super::store_open::open_store_and_hierarchy_url(
                 &mem,
                 &caches,
@@ -1529,7 +1529,7 @@ mod tests {
         let val = super::super::metadata::build_zarr_validate_json(
             &caches,
             Some("mem://bad_crs.zarr"),
-            &validator,
+            &revision,
             &adapter,
             &hierarchy,
             None,

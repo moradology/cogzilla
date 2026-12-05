@@ -1276,15 +1276,16 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
                 spec: &spec,
                 fmt: OutputFormat::RawF32,
             };
+            let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
             let (cpu_tif, cpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
-                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, None, None, &store_url, "v1"),
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, None, None, &store_url, &test_rev),
                 &target,
                 &caps,
             )
             .await
             .unwrap();
             let (gpu_tif, gpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
-                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, Some(&gpu), None, &store_url, "v1"),
+                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, Some(&gpu), None, &store_url, &test_rev),
                 &target,
                 &caps,
             )
@@ -1419,12 +1420,13 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
     };
 
     let caps = cogzilla_zarr::ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
     let ctx = crate::zarr::ctx::ZarrExecCtx::new(
         crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sel_var),
         Some(&gpu),
         None,
         "mem://device-lost-1183",
-        "v1",
+        &test_rev,
     );
     let target = crate::zarr::render::ZarrCoordsTarget {
         geo: &geo,

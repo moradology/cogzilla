@@ -153,7 +153,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                     threshold: q.common.threshold,
                     unscale: q.common.unscale,
                     nodata: q.common.nodata,
-                    validator: &reader.asset.validator,
+                    revision: &reader.asset.revision,
                 },
             )
             .await?
@@ -386,11 +386,12 @@ pub(super) async fn handle_tile(
     })?;
 
     let reader = open_zarr_reader_for_tile(engine, q, &dst_crs, tile_bounds, out_dim).await?;
-    let validator = reader.asset.validator.clone();
+    let revision = reader.asset.revision.clone();
     // Bypass Tier-0 encoded-tile retention for local filesystem Zarr stores so in-place
     // chunk-only writes (`to_zarr(region=...)`) take effect immediately without stale ETags.
-    let cache_ready = !validator.starts_with("fs:");
-    let cache_key = format!("{path}?{raw_query}#{validator}");
+    let cache_ready = !revision.is_local_mutable();
+    let rev_key = revision.cache_scope_key();
+    let cache_key = format!("{path}?{raw_query}#{rev_key}");
 
     if let Some(vfmt) = vector_fmt {
         let spec = zarr_contour_spec(q)?;
@@ -508,8 +509,11 @@ pub(super) async fn handle_tile(
     engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
     match rendered {
         Ok(mut cached) => {
-            if validator.starts_with("icechunk:") {
-                cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&validator), &cached.bytes));
+            if revision.is_chunk_immutable() {
+                cached.etag = Some(crate::tile_cache::compute_tile_etag(
+                    Some(&rev_key),
+                    &cached.bytes,
+                ));
             }
             let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
             crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
@@ -517,15 +521,6 @@ pub(super) async fn handle_tile(
         }
         Err(e) => Ok(crate::http::responses::error_to_full_http_response(&e)),
     }
-}
-
-/// Strip any internal mutable-store `#mgen:<seq>` cache-namespace suffix when building HTTP
-/// response ETags so an unchanged mutable Zarr store keeps a stable ETag across TTL renewals
-/// (while `compute_tile_etag` still hashes the rendered response bytes, so any chunk/pixel change
-/// immediately produces a new ETag).
-#[inline]
-fn stable_etag_validator(validator: &str) -> &str {
-    validator.split("#mgen:").next().unwrap_or(validator)
 }
 
 pub(super) async fn handle_get_contours(
@@ -624,7 +619,7 @@ pub(super) async fn handle_get_contours(
 
     let etag_key = format!(
         "zarr:contours:{out_w}x{out_h}?{raw_query}#{}",
-        stable_etag_validator(&reader.asset.validator)
+        reader.asset.revision.stable_etag_token()
     );
     let mut resp = binary_ok_with_etag(out.bytes, vfmt.content_type(), &etag_key, if_none_match);
     crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
@@ -738,7 +733,7 @@ async fn handle_rect_common(
             )
         }
     };
-    let stable_val = stable_etag_validator(&reader.asset.validator);
+    let stable_val = reader.asset.revision.stable_etag_token();
     let etag_key = match auto_etag {
         Some(tag) => {
             format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{stable_val}|{tag}")
