@@ -337,15 +337,7 @@ pub(super) fn render_cpu_rgba(
                 | RenderStyle::Speckle { .. }
         ) || matches!(bands, RenderStyle::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
     {
-        color_formula.map(|cf| {
-            let mut t = [0u8; 256];
-            for (i, slot) in t.iter_mut().enumerate() {
-                let mut px = [i as u8, i as u8, i as u8, 255];
-                cf.apply_buffer_in_place(&mut px, 4);
-                *slot = px[0];
-            }
-            t
-        })
+        color_formula.map(crate::style::paint::formula_levels)
     } else {
         None
     };
