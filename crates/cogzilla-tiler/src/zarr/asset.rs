@@ -23,6 +23,7 @@ use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult}
 use crate::reader::json_to_band_stats;
 
 use super::cache::ZarrCaches;
+use super::ctx::ZarrVarCtx;
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{
@@ -30,11 +31,12 @@ use super::grid_plan::{
     zoom_range_for_zarr_geo,
 };
 use super::render::{
-    ZarrNonSpatialSliceParams, effective_zarr_nodata, resolve_non_spatial_slices_parts,
+    ZarrBandSelection, ZarrNonSpatialSliceParams, effective_zarr_nodata,
+    resolve_non_spatial_slices_parts,
 };
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
-use super::zonal::{ZarrAssetMaskStatsParams, compute_zarr_mask_stats_for_asset};
+use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
 #[derive(Debug, Clone)]
@@ -731,23 +733,26 @@ pub async fn compute_zarr_polygon_stats<S: ZarrByteStore>(
     nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
-    compute_zarr_mask_stats_for_asset(&ZarrAssetMaskStatsParams {
-        gpu_backend: gpu,
-        stats,
-        caches: &z.caches,
-        store: &z.store,
-        store_prefix: &z.store_prefix,
-        var_name: &z.variable,
-        meta: &z.meta,
-        dims: &z.dims,
-        geo: &z.geo,
-        pinned: &z.pinned,
-        mask,
-        area_weighted,
-        unscale,
-        nodata: nodata_override,
-        opts,
-    })
+    let sel_var = z.selected_variable();
+    let single = [("b1".to_string(), ZarrBandSelection::Single(z.pinned.clone()))];
+    compute_zarr_mask_stats_bands_with_ctx(
+        ZarrVarCtx::new(&z.store, &z.caches, &sel_var),
+        &ZarrMaskStatsRequest {
+            gpu_backend: gpu,
+            stats,
+            geo: &z.geo,
+            mask,
+            area_weighted,
+            unscale,
+            nodata: nodata_override,
+            opts,
+            empty_if_outside: false,
+            temporal_gpu: gpu.and_then(GpuBackend::temporal_cube_gpu),
+        },
+        &z.caps,
+        &single,
+        None,
+    )
     .await
     .map_err(zarr_err_to_tiler_err)
 }

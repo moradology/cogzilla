@@ -4,8 +4,6 @@
 //! generic over [`cogzilla_zarr::ZarrStore`]. Uses [`crate::algorithms::resolve_dem_spec`]
 //! as the single authoritative DEM algorithm resolver (#848).
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
@@ -22,6 +20,7 @@ use crate::gpu::{
     ZarrGpuSourceKey,
 };
 use crate::zarr::cache::ZarrCaches;
+use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_coords::{
     BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
 };
@@ -32,7 +31,6 @@ pub use super::render_encode::{
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
     resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
-pub(crate) use super::selection::read_zarr_window_rect;
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
     ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, coord_range_hint,
@@ -608,21 +606,49 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrRectScalarParams<'_, Z> {
     }
 }
 
+pub(crate) struct ZarrRectScalarTarget<'a> {
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub out_w: u32,
+    pub out_h: u32,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: ZarrRenderSpec,
+    pub mode_override: Option<ResampleMode>,
+    pub gpu: Option<&'a dyn TemporalCubeGpu>,
+}
+
 pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     params: ZarrRectScalarParams<'_, Z>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let caps = ZarrCaps::from_env();
-    render_zarr_rect_scalar_plane_with_caps(params, &caps).await
+    let ctx = ZarrVarCtx::new(params.store, params.caches, params.sel_var);
+    render_zarr_rect_scalar_with_ctx(
+        ctx,
+        ZarrRectScalarTarget {
+            geo: params.geo,
+            selection: params.selection,
+            dst_crs: params.dst_crs,
+            dst_bounds: params.dst_bounds,
+            out_w: params.out_w,
+            out_h: params.out_h,
+            opts: params.opts,
+            spec: params.spec,
+            mode_override: params.mode_override,
+            gpu: params.gpu,
+        },
+        &caps,
+    )
+    .await
 }
 
-pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
-    params: ZarrRectScalarParams<'_, Z>,
+pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    target: ZarrRectScalarTarget<'_>,
     caps: &ZarrCaps,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let ZarrRectScalarParams {
-        store,
-        caches,
-        sel_var,
+    let ZarrRectScalarTarget {
         geo,
         selection,
         dst_crs,
@@ -633,7 +659,7 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
         mut spec,
         mode_override,
         gpu,
-    } = params;
+    } = target;
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
     let mode = mode_override.unwrap_or(opts.resample);
@@ -656,15 +682,22 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
         });
     };
 
-    let wb = read_zarr_window_rect(
-        store, caches, sel_var, selection, (built.wx0, built.wy0, built.wx1, built.wy1), 16, caps, opts.nodata, opts.unscale, gpu,
-    )
-    .await?;
+    let wb = ctx
+        .read_window(
+            selection,
+            (built.wx0, built.wy0, built.wx1, built.wy1),
+            16,
+            caps,
+            opts.nodata,
+            opts.unscale,
+            gpu,
+        )
+        .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
         &wb,
         &refs,
-        sel_var.meta.dtype,
+        ctx.sel_var.meta.dtype,
         opts.unscale,
         opts.nodata,
         selection,
@@ -722,26 +755,59 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
     }
 }
 
+pub(crate) struct ZarrCoordsTarget<'a> {
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub dst_epsg: u16,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: &'a ZarrRenderSpec,
+    pub fmt: OutputFormat,
+}
+
 #[cfg(test)]
 pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
     params: &ZarrCoordsRenderParams<'_, Z>,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
     let caps = ZarrCaps::from_env();
-    render_zarr_coords_to_bytes_with_path_and_caps(params, &caps).await
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(params.store, params.caches, params.sel_var),
+        params.gpu,
+        params.stats,
+        params.store_url,
+        params.validator,
+    );
+    render_zarr_coords_with_ctx(
+        ctx,
+        &ZarrCoordsTarget {
+            geo: params.geo,
+            selection: params.selection,
+            dst_crs: params.dst_crs,
+            dst_bounds: params.dst_bounds,
+            dst_epsg: params.dst_epsg,
+            out_w: params.out_w,
+            out_h: params.out_h,
+            poly_mask: params.poly_mask,
+            opts: params.opts,
+            spec: params.spec,
+            fmt: params.fmt,
+        },
+        &caps,
+    )
+    .await
 }
 
-pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>(
-    params: &ZarrCoordsRenderParams<'_, Z>,
+pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
+    ctx: ZarrExecCtx<'_, Z>,
+    target: &ZarrCoordsTarget<'_>,
     caps: &ZarrCaps,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
-    let ZarrCoordsRenderParams {
-        gpu,
-        stats,
-        caches,
-        store_url,
-        validator,
-        store,
-        sel_var,
+    let sel_var = ctx.var.sel_var;
+    let ZarrCoordsTarget {
         geo,
         selection,
         dst_crs,
@@ -753,7 +819,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         opts,
         spec,
         fmt,
-    } = *params;
+    } = *target;
     use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
@@ -797,9 +863,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
-        .read_chunk_window_exact_int64(store, opts.nodata)
+        .read_chunk_window_exact_int64(ctx.var.store, opts.nodata)
         .await?;
-        caches.record_exact_int64_window_metrics(&exact_win);
+        ctx.var.caches.record_exact_int64_window_metrics(&exact_win);
         let plane = built
             .coords
             .sample_plane_cpu_exact_int64(&exact_win, built.grid_w, built.grid_h);
@@ -818,11 +884,16 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         ));
     }
 
-    let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window_rect(
-        store, caches, sel_var, selection, (built.wx0, built.wy0, built.wx1, built.wy1), 16, caps, opts.nodata, opts.unscale, temporal_gpu,
-    )
-    .await?;
+    let wb = ctx
+        .read_window(
+            selection,
+            (built.wx0, built.wy0, built.wx1, built.wy1),
+            16,
+            caps,
+            opts.nodata,
+            opts.unscale,
+        )
+        .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
         &wb,
@@ -857,9 +928,9 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
 
     if !src.is_complex()
         && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
-            gpu,
-            store_url,
-            validator,
+            gpu: ctx.gpu,
+            store_url: ctx.store_url,
+            validator: ctx.validator,
             array_path: &sel_var.store_prefix,
             selection,
             built: &built,
@@ -874,9 +945,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
             src_dtype: sel_var.meta.dtype,
         })
     {
-        if let Some(st) = stats {
-            st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-        }
+        ctx.record_gpu_dispatch();
         return Ok((gpu_bytes, RenderPath::Gpu));
     }
 
@@ -911,10 +980,16 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         {
             halo_built.sample_plane_cpu(&src, mode, effective_cm)
         } else {
-            let wb_h = read_zarr_window_rect(
-                store, caches, sel_var, selection, (halo_built.wx0, halo_built.wy0, halo_built.wx1, halo_built.wy1), 16, caps, opts.nodata, opts.unscale, temporal_gpu,
-            )
-            .await?;
+            let wb_h = ctx
+                .read_window(
+                    selection,
+                    (halo_built.wx0, halo_built.wy0, halo_built.wx1, halo_built.wy1),
+                    16,
+                    caps,
+                    opts.nodata,
+                    opts.unscale,
+                )
+                .await?;
             let refs_h = wb_h.block_refs();
             let src_h = configure_band_source(
                 &wb_h,

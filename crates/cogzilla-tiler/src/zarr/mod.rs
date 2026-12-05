@@ -4,6 +4,7 @@
 
 mod asset;
 pub mod cache;
+mod ctx;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod grid_coords;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]

@@ -945,83 +945,20 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrWindowReadParams<'_, Z> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_zarr_window_rect<Z: ZarrStore>(
-    store: &Z,
-    caches: &ZarrCaches,
-    sel_var: &SelectedVariable<'_>,
-    selection: &ZarrBandSelection,
-    (x0, y0, x1, y1): (u32, u32, u32, u32),
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata: Option<f64>,
-    unscale: bool,
-    gpu: Option<&dyn TemporalCubeGpu>,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    read_zarr_window(&ZarrWindowReadParams {
-        store, caches, sel_var, selection, x0, y0, x1, y1, max_concurrency, caps, nodata, unscale, gpu,
-    })
-    .await
-}
-
 pub async fn read_zarr_window<Z: ZarrStore>(
     params: &ZarrWindowReadParams<'_, Z>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
-    let ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0,
-        y0,
-        x1,
-        y1,
-        max_concurrency,
-        caps,
-        nodata,
-        unscale,
-        gpu,
-    } = *params;
-    let wb = match selection {
-        ZarrBandSelection::Single(pinned) => {
-            cogzilla_zarr::ChunkWindowRequest::new(
-                &sel_var.store_prefix,
-                sel_var.meta,
-                x0,
-                y0,
-                x1,
-                y1,
-            )
-            .with_slices(&sel_var.dims, pinned)
-            .with_concurrency(max_concurrency)
-            .with_caps(*caps)
-            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
-            .read_chunk_window(store)
-            .await?
-        }
-        ZarrBandSelection::Temporal(plan) => {
-            cogzilla_zarr::TemporalWindowRequest::from_ranges(
-                &sel_var.store_prefix,
-                sel_var.meta,
-                &sel_var.dims,
-                plan.op,
-                &plan.slices,
-                x0..x1,
-                y0..y1,
-            )
-            .with_time_axis(plan.time_axis)
-            .with_pinned(&plan.pinned)
-            .with_params(plan.params)
-            .with_concurrency(max_concurrency)
-            .with_caps(*caps)
-            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
-            .with_unscale(unscale)
-            .read_temporal_window_with_gpu(store, gpu)
-            .await?
-        }
-    };
-    caches.record_window_metrics(&wb);
-    Ok(wb)
+    super::ctx::ZarrVarCtx::new(params.store, params.caches, params.sel_var)
+        .read_window(
+            params.selection,
+            (params.x0, params.y0, params.x1, params.y1),
+            params.max_concurrency,
+            params.caps,
+            params.nodata,
+            params.unscale,
+            params.gpu,
+        )
+        .await
 }
 
 #[cfg(test)]
